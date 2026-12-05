@@ -889,7 +889,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				break
 			}
 			ck.ty(s.Type)
-			ck.requireSized(s.Type, s.Pos)
+			ck.requireSizedValue(s.Type, s.Pos)
 			ck.staticRefs(s.Type, true)
 			want := ck.resolve(s.Type)
 			var got *Ty
@@ -909,6 +909,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.flow.partial = false
 				}
 				ck.expect(startPos(s.Init), got, want, "E0308")
+				ip, isIdent := s.Pat.(*syntax.IdentPat)
+				u, isDeref := unparenExpr(s.Init).(*syntax.UnaryExpr)
+				if isIdent && isDeref && u.Op == "*" && s.Type == nil && !ip.ByRef && ip.Sub == nil && got != nil && (got.K == TyDyn || got.known() && (got.Def == strDef || got.Def == sliceDef)) {
+					ck.unsizedErr(got, nil, ip.Pos) // a local holds a value of unknown size
+				}
 			}
 			if s.Else != nil {
 				ck.cut(func() {
@@ -1447,6 +1452,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	ft := ck.valuePath(pe.Path)
 	ck.fnMutCall(pe)
 	ck.typeIDOf(pe.Path, startPos(e.Fn))
+	ck.callSized(pe.Path)
 	args := make([]*Ty, len(e.Args))
 	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)

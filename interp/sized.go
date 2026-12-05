@@ -127,11 +127,94 @@ func (ck *checker) requireSized(t syntax.Type, pos syntax.Pos) {
 	}
 }
 
+// requireSizedValue is requireSized for a function parameter or let
+// annotation, which also must not be a type parameter declared ?Sized.
+func (ck *checker) requireSizedValue(t syntax.Type, pos syntax.Pos) {
+	if name := bareParam(t); name != "" && ck.maybeUnsizedParam(name) {
+		ck.unsizedErr(&Ty{K: TyParam, Name: name}, t, pos)
+		return
+	}
+	ck.requireSized(t, pos)
+}
+
 func (ck *checker) unsizedErr(u *Ty, t syntax.Type, pos syntax.Pos) {
 	if p := typePos(t); p.Line != 0 {
 		pos = p
 	}
 	ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+}
+
+// maybeUnsizedParam reports whether the type parameter name in scope is
+// declared ?Sized (inline or in a where clause).
+func (ck *checker) maybeUnsizedParam(name string) bool {
+	for _, g := range ck.genericDecls {
+		if !isTypeParam(g, name) {
+			continue
+		}
+		for _, b := range paramBounds(g, name) {
+			if b.Maybe && b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sizedTurbofish reports E0277 for an explicit generic argument naming a
+// ?Sized type parameter where the callee's parameter is implicitly Sized:
+// own lists the callee's type parameters, maybe those declared ?Sized.
+func (ck *checker) sizedTurbofish(ga *syntax.GenericArgs, own []string, maybe map[string]bool) {
+	if ga == nil || ga.Paren {
+		return
+	}
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+			continue
+		}
+		if k >= len(own) {
+			return
+		}
+		if name := bareParam(a.Type); name != "" && !maybe[own[k]] && ck.maybeUnsizedParam(name) {
+			ck.unsizedErr(&Ty{K: TyParam, Name: name}, a.Type, typePos(a.Type))
+		}
+		k++
+	}
+}
+
+// callSized checks the explicit generic arguments of a called function
+// path against the Sized bounds of its type parameters (std's size_of and
+// align_of require Sized).
+func (ck *checker) callSized(p *syntax.Path) {
+	if p == nil || p.QSelf != nil || len(p.Segments) == 0 {
+		return
+	}
+	last := p.Segments[len(p.Segments)-1]
+	if last.Args == nil {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	if fd, ok := ent.(*FnDef); ok {
+		if fd.Item == nil || fd.Impl != nil || fd.Trait != nil {
+			return
+		}
+		g := &fd.Item.Sig.Generics
+		own := typeParamNames(g)
+		maybe := map[string]bool{}
+		for _, n := range own {
+			for _, b := range paramBounds(g, n) {
+				if b.Maybe {
+					maybe[n] = true
+				}
+			}
+		}
+		ck.sizedTurbofish(last.Args, own, maybe)
+		return
+	}
+	if ent != nil && (last.Name == "size_of" || last.Name == "align_of") {
+		ck.sizedTurbofish(last.Args, []string{"T"}, nil)
+	}
 }
 
 // diagTypeName renders a type for a compile error as rustc does: without

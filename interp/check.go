@@ -632,7 +632,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	}
 	ck.withGenerics(&sig.Generics, func() {
 		for _, p := range sig.Params {
-			ck.requireSized(p.Type, body.Pos)
+			ck.requireSizedValue(p.Type, body.Pos)
 		}
 		ck.requireSized(sig.Ret, body.Pos)
 		if sp := sig.SelfParam; sp != nil && !sp.Ref && sp.Type == nil && ck.selfTy != nil {
