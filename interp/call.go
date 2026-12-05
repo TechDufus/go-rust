@@ -1744,8 +1744,8 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			if v.Ref() == nil {
 				return nil, nil
 			}
-			// `impl Tr for &&T`: a reference whose depth matches the impl's
-			// self type is itself the receiver, before autoderef reaches T.
+			// Types with impls on references (`impl Tr for &&T`) follow
+			// rustc's probe at this step: receiver type U, then &U.
 			if v.T == VRef {
 				base, k := v, 0
 				for base.T == VRef && base.Ref() != nil {
@@ -1753,8 +1753,8 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 					k++
 				}
 				if def := typeDefOf(base); def != nil {
-					if m := in.refImplMethod(def, name, k); m != nil {
-						return m, p
+					if m, at := in.refStepMethod(def, name, k, p); m != nil {
+						return m, at
 					}
 				}
 			}
@@ -2254,26 +2254,46 @@ func (in *Interp) settleLazy(v, other Value) Value {
 	return v
 }
 
-// refImplMethod finds a method of an impl on a k-deep reference to def
-// (`impl Tr for &'a &'b Foo` has k == 2).
-func (in *Interp) refImplMethod(def *TypeDef, name string, k int) *methodRef {
+// refStepMethod resolves a method at an autoderef step whose receiver is a
+// k-deep reference to def (U = &^k T), for types with impls on references,
+// returning the method and the place to pass as its receiver.
+func (in *Interp) refStepMethod(def *TypeDef, name string, k int, p *Value) (*methodRef, *Value) {
 	if !def.hasRefImpls {
-		return nil
+		return nil, nil
 	}
-	for _, im := range def.Impls {
-		if refDepth(im.SelfAST) != k {
-			continue
-		}
-		if f, ok := im.Fns[name]; ok && f.HasSelf() {
-			return &methodRef{fn: f, impl: im}
-		}
-		if im.Trait != nil {
-			if f := in.traitDefaultFn(im.Trait, name); f != nil {
+	find := func(match func(d int, sp *syntax.SelfParam) bool) *methodRef {
+		for _, im := range def.Impls {
+			f, ok := im.Fns[name]
+			if !ok && im.Trait != nil {
+				f = in.traitDefaultFn(im.Trait, name)
+			}
+			if f != nil && f.HasSelf() && match(refDepth(im.SelfAST), f.Item.Sig.SelfParam) {
 				return &methodRef{fn: f, impl: im}
 			}
 		}
+		return nil
 	}
-	return nil
+	byValue := func(sp *syntax.SelfParam) bool { return !sp.Ref && sp.Type == nil }
+	byRef := func(sp *syntax.SelfParam) bool { return sp.Ref && !sp.Mut }
+	// Receiver type U = &^k T by value: `self` of an impl for U, or `&self`
+	// of an impl for &^(k-1) T (whose self is then the referent).
+	if m := find(func(d int, sp *syntax.SelfParam) bool { return d == k && byValue(sp) }); m != nil {
+		return m, p
+	}
+	if m := find(func(d int, sp *syntax.SelfParam) bool { return d == k-1 && byRef(sp) }); m != nil {
+		return m, p.Ref()
+	}
+	// Autoref, receiver type &U: `&self` of an impl for U, or `self` of an
+	// impl for &U.
+	if m := find(func(d int, sp *syntax.SelfParam) bool { return d == k && byRef(sp) }); m != nil {
+		return m, p
+	}
+	if m := find(func(d int, sp *syntax.SelfParam) bool { return d == k+1 && byValue(sp) }); m != nil {
+		cell := new(Value)
+		*cell = refV(p, false)
+		return m, cell
+	}
+	return nil, nil
 }
 
 func refDepth(t syntax.Type) int {
