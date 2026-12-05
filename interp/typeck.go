@@ -2373,6 +2373,16 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			return nil
 		}
 	}
+	if r := stripRefs(recv); r.known() && r.Def == d && (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion) {
+		refs := 0
+		for t := recv; t.known() && t.Def == refDef && refs < 8; t = t.arg(0) {
+			refs++
+		}
+		if ck.unreachableSelf(d, refs, e.Method) {
+			ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), diagTypeName(r))
+			return nil
+		}
+	}
 	if ck.traitOutOfScope(recv, d, e.Method) {
 		kind, name := kindWord(d), rustTypeName(recv)
 		if recv.known() && recv.Def == refDef {
