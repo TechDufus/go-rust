@@ -401,6 +401,31 @@ func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
 	}
 }
 
+// arrayLen checks that an array length (of a type or a repeat expression)
+// is a usize; each length is judged once, as types may be checked twice.
+func (ck *checker) arrayLen(e syntax.Expr) {
+	if e == nil || ck.lenSeen[e] {
+		return
+	}
+	if ck.lenSeen == nil {
+		ck.lenSeen = map[syntax.Expr]bool{}
+	}
+	ck.lenSeen[e] = true
+	macro := false
+	visitSyntax(e, func(n any) bool {
+		if _, ok := n.(*syntax.MacroCall); ok {
+			macro = true // the checker does not see every expansion
+		}
+		return !macro
+	})
+	if macro {
+		return
+	}
+	var got *Ty
+	ck.quiet(func() { got = ck.expr(e) })
+	ck.expect(startPos(e), got, usizeTy, "E0308")
+}
+
 // discriminants checks the explicit discriminants of an enum against its
 // representation type (`#[repr(u8)]`, else isize), as rustc types them.
 func (ck *checker) discriminants(it *syntax.EnumItem) {
@@ -2438,6 +2463,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		elem := ck.expr(e.Elem)
 		ck.expr(e.Len)
 		ck.constOperand(e.Len, false)
+		ck.arrayLen(e.Len)
 		a := defTy(arrayDef, elem)
 		if l, ok := e.Len.(*syntax.LitExpr); ok && l.Kind == syntax.LitInt && l.UOK {
 			a.Len = int(l.U)

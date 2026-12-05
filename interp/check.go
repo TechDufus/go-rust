@@ -146,7 +146,9 @@ type checker struct {
 	scopeTrait *TraitDef
 	// autoSeen holds the auto-trait culprits already reported for captures
 	// in the current function (rustc reports each predicate once).
-	autoSeen  map[string]bool
+	autoSeen map[string]bool
+	// lenSeen holds the array lengths already checked to be usize.
+	lenSeen   map[syntax.Expr]bool
 	rawBorrow bool
 	rawDeref  *syntax.UnaryExpr
 	// noWF is set inside type alias definitions, whose types rustc does
@@ -792,6 +794,7 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.ArrayType:
 		ck.ty(t.Elem)
 		ck.constOperand(t.Len, true)
+		ck.arrayLen(t.Len)
 	case *syntax.ParenType:
 		ck.ty(t.Elem)
 	case *syntax.TupleType:
