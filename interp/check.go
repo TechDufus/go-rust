@@ -73,6 +73,33 @@ type checker struct {
 	// div is set when an unconditionally evaluated part of the current
 	// statement diverges (has type `!`).
 	div bool
+	// flow tracks moves within the current function body.
+	flow flowState
+}
+
+// flowState is the move-tracking state of one function body.
+type flowState struct {
+	// moved maps the index (in vars) of a local moved by an earlier
+	// statement to the position of the move.
+	moved map[int]syntax.Pos
+	// pending holds moves of the current statement, recorded at its end.
+	pending []moveAt
+	// placeOnly is set while evaluating `x` in `let _ = x;`, not a use.
+	placeOnly bool
+	// cond counts enclosing conditionally evaluated parts (cut).
+	cond int
+	// unreachable is set after a diverging statement of the current block.
+	unreachable bool
+}
+
+// popVars ends the scope of the locals from index mark on.
+func (ck *checker) popVars(mark int) {
+	for i := range ck.flow.moved {
+		if i >= mark {
+			delete(ck.flow.moved, i)
+		}
+	}
+	ck.vars = ck.vars[:mark]
 }
 
 // checkCrate statically checks the items of the user crate parsed as f.
@@ -333,6 +360,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	if body == nil {
 		return
 	}
+	savedFlow := ck.flow
+	ck.flow = flowState{moved: map[int]syntax.Pos{}}
+	defer func() { ck.flow = savedFlow }()
 	ck.withGenerics(&sig.Generics, func() {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {
@@ -367,7 +397,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		got := ck.block(body)
 		ck.expect(body.Pos, got, ck.retTy, "E0308")
 		ck.retTy = savedRet
-		ck.vars = ck.vars[:mark]
+		ck.popVars(mark)
 	})
 }
 

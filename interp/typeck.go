@@ -145,8 +145,125 @@ func hasProjection(t syntax.Type, isParam func(string) bool) bool {
 // enclosing statement diverge.
 func (ck *checker) cut(f func()) {
 	saved := ck.div
+	ck.flow.cond++
 	f()
+	ck.flow.cond--
 	ck.div = saved
+}
+
+// moveAt is a move of the local at vars[idx].
+type moveAt struct {
+	idx int
+	pos syntax.Pos
+}
+
+// varIdx returns the index in vars of the local a single-segment path
+// names, or -1.
+func (ck *checker) varIdx(e syntax.Expr) int {
+	pe, ok := e.(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 {
+		return -1
+	}
+	s := pe.Path.Segments[0]
+	for i := len(ck.vars) - 1; i >= 0; i-- {
+		if ck.vars[i].name == s.Name {
+			if ck.vars[i].mark != s.Mark {
+				return -1
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+// noteMove records that e, evaluated by value, moves a local of a type
+// that is certainly not Copy. Moves in conditionally evaluated code are
+// ignored.
+func (ck *checker) noteMove(e syntax.Expr) {
+	if ck.flow.cond > 0 || ck.flow.moved == nil {
+		return
+	}
+	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
+		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
+	}
+}
+
+// movesTy reports whether values of type t are certainly not Copy.
+// bindsByValue reports whether pattern p binds part of the matched value
+// by value (so matching moves it); `_`, `ref x` and literal parts do not.
+func (ck *checker) bindsByValue(p syntax.Pat) bool {
+	switch p := p.(type) {
+	case *syntax.IdentPat:
+		if !ck.in.identIsBinding(p, ck.frame()) {
+			return false
+		}
+		return !p.ByRef || p.Sub != nil && ck.bindsByValue(p.Sub)
+	case *syntax.TuplePat:
+		for _, e := range p.Elems {
+			if ck.bindsByValue(e) {
+				return true
+			}
+		}
+		return false
+	case *syntax.TupleStructPat:
+		for _, e := range p.Elems {
+			if ck.bindsByValue(e) {
+				return true
+			}
+		}
+		return false
+	case *syntax.StructPat:
+		for _, f := range p.Fields {
+			if ck.bindsByValue(f.Pat) {
+				return true
+			}
+		}
+		return false
+	case *syntax.SlicePat:
+		for _, e := range p.Elems {
+			if ck.bindsByValue(e) {
+				return true
+			}
+		}
+		return false
+	case *syntax.ParenPat:
+		return ck.bindsByValue(p.Elem)
+	case *syntax.WildPat, *syntax.RestPat, *syntax.LitPat, *syntax.RangePat, *syntax.PathPat, *syntax.RefPat:
+		return false
+	}
+	return true
+}
+
+func (ck *checker) movesTy(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	switch {
+	case d == stringDef || d == vecDef || d == boxDef:
+		return true
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
+			return true
+		}
+	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
+		if d.Mod == nil || d.Mod.Crate == ck.in.g.std || d.Derives["Copy"] {
+			return false
+		}
+		for _, im := range d.Impls {
+			if im.Trait != nil && im.Trait.Name == "Copy" {
+				return false
+			}
+		}
+		for _, bi := range ck.in.g.blanketImpls {
+			if bi.Trait != nil && bi.Trait.Name == "Copy" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // expect reports code when got certainly cannot coerce to want.
@@ -375,7 +492,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			} else {
 				mark := len(ck.vars)
 				ck.patT(a, t)
-				ck.vars = ck.vars[:mark]
+				ck.popVars(mark)
 			}
 		}
 	case *syntax.MacroPat:
@@ -409,8 +526,10 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 		ck.retTy = nil // `return`/`?` leave the block, not the function
 	}
 	mark := len(ck.vars)
+	savedUnreachable := ck.flow.unreachable
 	t := ck.stmts(b.Stmts)
-	ck.vars = ck.vars[:mark]
+	ck.flow.unreachable = savedUnreachable
+	ck.popVars(mark)
 	ck.mod = saved
 	ck.retTy = savedRet
 	if b.Async {
@@ -441,7 +560,15 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			want := ck.resolve(s.Type)
 			var got *Ty
 			if s.Init != nil {
+				wild := wildOnly(s.Pat)
+				// `let _ = x;` neither moves nor uses x.
+				_, bare := s.Init.(*syntax.PathExpr)
+				ck.flow.placeOnly = wild && bare
 				got = ck.expr(s.Init)
+				ck.flow.placeOnly = false
+				if ck.bindsByValue(s.Pat) {
+					ck.noteMove(s.Init)
+				}
 				ck.expect(s.Init.ExprPos(), got, want, "E0308")
 			}
 			if s.Else != nil {
@@ -499,8 +626,17 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 		}
 		if ck.div {
 			diverges = true
+			// Code after a diverging statement is unreachable: rustc's
+			// borrow checker does not see it.
+			ck.flow.unreachable = true
 		}
 		ck.div = saved || ck.div
+		for _, m := range ck.flow.pending {
+			if _, ok := ck.flow.moved[m.idx]; !ok && m.idx < len(ck.vars) {
+				ck.flow.moved[m.idx] = m.pos
+			}
+		}
+		ck.flow.pending = ck.flow.pending[:0]
 	}
 	switch {
 	case hasTail:
@@ -519,8 +655,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 func (ck *checker) cond(e syntax.Expr) {
 	switch c := e.(type) {
 	case *syntax.LetExpr:
-		ck.patT(c.Pat, nil)
+		_, bare := c.X.(*syntax.PathExpr)
+		ck.flow.placeOnly = bare && wildOnly(c.Pat) // `if let _ = x` does not read x
 		ck.expr(c.X)
+		ck.flow.placeOnly = false
+		ck.patT(c.Pat, nil)
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" {
 			ck.cond(c.L)
@@ -533,6 +672,25 @@ func (ck *checker) cond(e syntax.Expr) {
 	default:
 		ck.boolCond(e)
 	}
+}
+
+// wildOnly reports whether p matches anything without binding or
+// inspecting it (`_`, tuples of `_`).
+func wildOnly(p syntax.Pat) bool {
+	switch p := p.(type) {
+	case *syntax.WildPat, *syntax.RestPat:
+		return true
+	case *syntax.ParenPat:
+		return wildOnly(p.Elem)
+	case *syntax.TuplePat:
+		for _, e := range p.Elems {
+			if !wildOnly(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func (ck *checker) boolCond(e syntax.Expr) {
@@ -605,6 +763,12 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	first := path.Segments[0]
 	if len(path.Segments) == 1 && !path.Global {
 		if ck.hasVar(first.Name) {
+			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
+				if at, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
+					ck.errorf(path.Pos, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, at.Line, at.Col)
+					delete(ck.flow.moved, i)
+				}
+			}
 			return ck.varTy(first.Name, first.Mark)
 		}
 		if ck.isGeneric(first.Name) {
@@ -730,17 +894,24 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	pe, isPath := e.Fn.(*syntax.PathExpr)
 	if !isPath {
 		ck.expr(e.Fn)
-		ck.exprs(e.Args)
+		for _, a := range e.Args {
+			ck.expr(a)
+			ck.noteMove(a)
+		}
 		return nil
 	}
 	ck.valuePath(pe.Path)
 	args := make([]*Ty, len(e.Args))
 	for i, a := range e.Args {
 		args[i] = ck.expr(a)
+		ck.noteMove(a)
 	}
 	p := pe.Path
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
 		return nil
+	}
+	if t := ck.stdCtor(p, args); t != nil {
+		return t
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
@@ -774,6 +945,27 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
 		return defTy(d)
+	}
+	return nil
+}
+
+// stdCtor types a few constructors of runtime-native std types
+// (`String::from`, `Vec::new`, `Box::new`, ...).
+func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
+	if p.Global || len(p.Segments) != 2 || p.Segments[0].Args != nil {
+		return nil
+	}
+	d, _ := ck.in.lookupName(ck.mod, p.Segments[0].Name, nsType).(*TypeDef)
+	if d == nil {
+		return nil
+	}
+	switch name := p.Segments[1].Name; {
+	case d == stringDef && (name == "new" || name == "from" || name == "with_capacity"):
+		return stringTy
+	case d == vecDef && (name == "new" || name == "with_capacity"):
+		return defTy(vecDef)
+	case d == boxDef && name == "new" && len(args) == 1:
+		return defTy(boxDef, args[0])
 	}
 	return nil
 }
@@ -845,6 +1037,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	vals := make([]*Ty, len(e.Fields))
 	for i, f := range e.Fields {
 		vals[i] = ck.expr(f.Value)
+		ck.noteMove(f.Value)
 	}
 	ck.expr(e.Base)
 	var def *TypeDef
@@ -990,7 +1183,10 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	recv := ck.expr(e.Recv)
 	ck.genericArgs(e.Turbo)
-	ck.exprs(e.Args)
+	for _, a := range e.Args {
+		ck.expr(a)
+		ck.noteMove(a)
+	}
 	b := derefBase(recv)
 	if !b.known() {
 		return nil
@@ -1048,7 +1244,7 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	ck.cond(e.Cond)
 	var th, el *Ty
 	ck.cut(func() { th = ck.block(e.Then) })
-	ck.vars = ck.vars[:mark]
+	ck.popVars(mark)
 	if e.Else == nil {
 		if th.known() && !isUnitTy(th) {
 			ck.errorf(e.Pos, "E0317", "`if` may be missing an `else` clause: expected `()`, found `%s`", th)
@@ -1064,7 +1260,16 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 }
 
 func (ck *checker) match(e *syntax.MatchExpr) *Ty {
+	_, bare := e.X.(*syntax.PathExpr)
+	allWild := bare
+	for _, arm := range e.Arms {
+		if !wildOnly(arm.Pat) {
+			allWild = false
+		}
+	}
+	ck.flow.placeOnly = allWild // `match x { _ => .. }` does not read x
 	x := ck.expr(e.X)
+	ck.flow.placeOnly = false
 	res := neverTy
 	for _, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {
@@ -1083,7 +1288,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			}
 			t = ck.expr(arm.Body)
 		})
-		ck.vars = ck.vars[:mark]
+		ck.popVars(mark)
 		if res != nil && ck.strictMismatch(t, res) {
 			ck.errorf(arm.Body.ExprPos(), "E0308", "`match` arms have incompatible types: `%s` and `%s`", res, t)
 			res = nil
@@ -1177,7 +1382,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.binary(e)
 	case *syntax.AssignExpr:
 		r := ck.expr(e.R)
-		ck.assignTarget(e.L)
+		if e.Op == "=" {
+			ck.noteMove(e.R)
+		}
+		ck.assignTarget(e.L, e.Op)
 		l, plain := ck.assignee(e.L)
 		if e.Op == "=" {
 			if plain {
@@ -1225,6 +1433,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		args := make([]*Ty, len(e.Elems))
 		for i, x := range e.Elems {
 			args[i] = ck.expr(x)
+			ck.noteMove(x)
 		}
 		return defTy(tupleDef, args...)
 	case *syntax.ParenExpr:
@@ -1233,6 +1442,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		var elem *Ty
 		for _, x := range e.Elems {
 			t := ck.expr(x)
+			ck.noteMove(x)
 			switch {
 			case elem == nil:
 				elem = t
@@ -1270,7 +1480,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			mark := len(ck.vars)
 			ck.cond(e.Cond)
 			ck.block(e.Body)
-			ck.vars = ck.vars[:mark]
+			ck.popVars(mark)
 		})
 		return unitTy
 	case *syntax.LoopExpr:
@@ -1278,11 +1488,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return nil
 	case *syntax.ForExpr:
 		ck.expr(e.Iter)
+		ck.noteMove(e.Iter)
 		ck.cut(func() {
 			mark := len(ck.vars)
 			ck.patT(e.Pat, nil)
 			ck.block(e.Body)
-			ck.vars = ck.vars[:mark]
+			ck.popVars(mark)
 		})
 		return unitTy
 	case *syntax.MatchExpr:
@@ -1303,7 +1514,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.cut(func() { t = ck.expr(e.Body) })
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
 		ck.retTy = savedRet
-		ck.vars = ck.vars[:mark]
+		ck.popVars(mark)
 		if e.Async {
 			return nil
 		}
@@ -1312,6 +1523,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		t := unitTy
 		if e.X != nil {
 			t = ck.expr(e.X)
+			ck.noteMove(e.X)
 		}
 		ck.expect(e.Pos, t, ck.retTy, "E0308")
 		return neverTy
@@ -1550,16 +1762,26 @@ func (ck *checker) placeMut(e syntax.Expr) (*Ty, int) {
 // assignTarget checks that the left side of an assignment may be written:
 // E0384 for a second assignment to an immutable local, E0594 for a field
 // or element of an immutable place.
-func (ck *checker) assignTarget(e syntax.Expr) {
+func (ck *checker) assignTarget(e syntax.Expr, op string) {
 	switch x := e.(type) {
 	case *syntax.ParenExpr:
-		ck.assignTarget(x.X)
+		ck.assignTarget(x.X, op)
 		return
 	case *syntax.PathExpr:
 		p := x.Path
 		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 {
 			if v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark); v != nil && v.immut && !v.lateInit {
 				ck.errorf(p.Pos, "E0384", "cannot assign twice to immutable variable `%s`", v.name)
+			}
+			if i := ck.varIdx(x); i >= 0 && op == "=" {
+				delete(ck.flow.moved, i) // reinitialized
+				kept := ck.flow.pending[:0]
+				for _, m := range ck.flow.pending {
+					if m.idx != i {
+						kept = append(kept, m)
+					}
+				}
+				ck.flow.pending = kept
 			}
 		}
 		return
