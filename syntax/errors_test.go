@@ -37,3 +37,29 @@ func TestParseErrors(t *testing.T) {
 		t.Errorf("2015 `async` binding: %v", err)
 	}
 }
+
+// TestCodedParseErrors pins rustc's code and position for doc comments that
+// document nothing and for unterminated raw strings.
+func TestCodedParseErrors(t *testing.T) {
+	cases := []struct {
+		src, code string
+		pos       Pos
+	}{
+		{"fn f() {\n    /// nothing\n}\n", "E0585", Pos{2, 5}},
+		{"struct S {\n    a: u8,\n    /// nothing\n}\n", "E0585", Pos{3, 5}},
+		{"trait T {\n    fn f();\n    /// nothing\n}\n", "E0584", Pos{3, 5}},
+		{"fn f() {}\n//! inner\n", "E0753", Pos{2, 1}},
+		{"fn main() {\n    let s = r#\"open;\n}\n", "E0748", Pos{2, 13}},
+	}
+	for _, c := range cases {
+		_, err := ParseFile("t.rs", c.src, Edition2021)
+		se, ok := err.(*Error)
+		if !ok || se.Code != c.code || se.Pos != c.pos {
+			t.Errorf("%q: got %#v, want %s at %v", c.src, err, c.code, c.pos)
+		}
+	}
+	// A documented item after a doc comment is fine.
+	if _, err := ParseFile("t.rs", "struct S {\n    /// doc\n    a: u8,\n}\n/// doc\nfn f() {}\n", Edition2021); err != nil {
+		t.Errorf("documented items: %v", err)
+	}
+}

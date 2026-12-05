@@ -318,7 +318,7 @@ func (lx *lexer) blockComment() error {
 }
 
 func (lx *lexer) docAttr(p Pos, inner bool, text string) {
-	lx.emit(Token{Kind: Punct, Text: "#", Pos: p, Joint: inner})
+	lx.emit(Token{Kind: Punct, Text: "#", Pos: p, Joint: inner, Doc: true})
 	if inner {
 		lx.emit(Token{Kind: Punct, Text: "!", Pos: p})
 	}
@@ -532,7 +532,9 @@ func (lx *lexer) rawString(start Pos, kind Kind, prefix string) error {
 	closing := "\"" + strings.Repeat("#", hashes)
 	idx := strings.Index(lx.src[lx.off:], closing)
 	if idx < 0 {
-		return lx.errf(start, "unterminated raw string")
+		err := lx.errf(start, "unterminated raw string")
+		err.(*Error).Code = "E0748"
+		return err
 	}
 	val := strings.ReplaceAll(lx.src[lx.off:lx.off+idx], "\r\n", "\n")
 	lx.advance(idx + len(closing))

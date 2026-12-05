@@ -361,7 +361,11 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 	crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
 	f, err := syntax.ParseFile(file, src, in.g.edition)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		if se, ok := err.(*syntax.Error); ok && se.Code != "" {
+			fmt.Fprintf(stderr, "error[%s]: %v\n", se.Code, err)
+		} else {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+		}
 		return nil, nil, 1
 	}
 	crate, err := in.loadCrate("main", f, file)

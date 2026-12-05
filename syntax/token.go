@@ -56,6 +56,7 @@ type Token struct {
 	// older edition (`try` in 2015); it is Raw but prints without r#.
 	Plain  bool
 	Joint  bool // no whitespace between this token and the next one
+	Doc    bool // the `#` of an attribute desugared from a doc comment
 	Pos    Pos
 	Text   string
 	Val    string
@@ -162,6 +163,7 @@ type Error struct {
 	File string
 	Pos  Pos
 	Msg  string
+	Code string // rustc's error code, when it has one
 }
 
 func (e *Error) Error() string {

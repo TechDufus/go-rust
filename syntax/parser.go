@@ -18,6 +18,11 @@ type Parser struct {
 	guard    bool // parsing a match guard: `let` scrutinees may be struct literals
 	// exprAttrs records attributes in gated expression positions (File.ExprAttrs).
 	exprAttrs map[Expr]Pos
+	// docEnd is the token index right after the last outer attribute list
+	// that held a doc comment, docPos that comment's position: a parse
+	// error there is a doc comment documenting nothing (E0584/E0585).
+	docEnd int
+	docPos Pos
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -231,7 +236,21 @@ func (p *Parser) eat(s string) bool {
 }
 
 func (p *Parser) fail(format string, args ...any) {
-	panic(&Error{File: p.file, Pos: p.tok().Pos, Msg: fmt.Sprintf(format, args...)})
+	e := &Error{File: p.file, Pos: p.tok().Pos, Msg: fmt.Sprintf(format, args...)}
+	const nothing = "found a documentation comment that doesn't document anything"
+	switch t := p.tok(); {
+	case t.Doc && p.isAt(1, "!"):
+		e.Code, e.Msg = "E0753", "expected outer doc comment"
+	case t.Doc:
+		e.Code, e.Msg = "E0585", nothing
+	case p.docEnd > 0 && p.docEnd == p.pos:
+		e.Code, e.Pos = "E0585", p.docPos
+		if strings.Contains(e.Msg, "item") {
+			e.Code = "E0584" // where an item was expected
+		}
+		e.Msg = nothing
+	}
+	panic(e)
 }
 
 func (p *Parser) expect(s string) Token {
@@ -399,10 +418,17 @@ func (p *Parser) parseInnerAttrs() []Attr {
 
 func (p *Parser) parseOuterAttrs() []Attr {
 	var attrs []Attr
+	doc := false
 	for p.is("#") && p.isAt(1, "[") {
 		pos := p.tok().Pos
+		if p.tok().Doc {
+			doc, p.docPos = true, pos
+		}
 		p.pos++
 		attrs = appendAttr(attrs, p.parseAttrBody(pos, false))
+	}
+	if doc {
+		p.docEnd = p.pos
 	}
 	return attrs
 }
