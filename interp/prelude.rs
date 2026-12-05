@@ -1142,9 +1142,6 @@ pub mod num {
             crate::fmt::Display::fmt(&self.0, f)
         }
     }
-    impl<T> From<NonZero<T>> for u128 where T: Into<u128> {
-        fn from(n: NonZero<T>) -> u128 { n.0.into() }
-    }
     pub type NonZeroU8 = NonZero<u8>;
     pub type NonZeroU16 = NonZero<u16>;
     pub type NonZeroU32 = NonZero<u32>;

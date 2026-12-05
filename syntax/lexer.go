@@ -12,6 +12,9 @@ import (
 // comments are converted to #[doc = "..."] / #![doc = "..."] attribute
 // tokens, as rustc does.
 func Lex(file, src string, ed Edition) ([]Token, error) {
+	if ed == 0 {
+		ed = Edition2021
+	}
 	lx := &lexer{file: file, src: src, line: 1, col: 1, ed: ed}
 	if strings.HasPrefix(src, "\ufeff") {
 		lx.advance(3)

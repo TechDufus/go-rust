@@ -397,13 +397,22 @@ type filterIter struct {
 	f   Value
 }
 
+// itemRef is the `&Self::Item` a predicate or key closure receives: always
+// one more reference than the item (an item that is itself a reference
+// gives `&&T`).
+func itemRef(v Value) Value {
+	cell := new(Value)
+	*cell = v
+	return refV(cell, false)
+}
+
 func (m *filterIter) Next(in *Interp, want *Ty) (Value, bool) {
 	for {
 		x, ok := m.src.Next(in, want)
 		if !ok {
 			return Value{}, false
 		}
-		if in.callValue(m.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N != 0 {
+		if in.callValue(m.f, []Value{itemRef(x)}, boolTy, syntax.Pos{}).N != 0 {
 			return x, true
 		}
 		in.dropTemp(x)
@@ -416,7 +425,7 @@ func (m *filterIter) NextBack(in *Interp, want *Ty) (Value, bool) {
 		if !ok {
 			return Value{}, false
 		}
-		if in.callValue(m.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N != 0 {
+		if in.callValue(m.f, []Value{itemRef(x)}, boolTy, syntax.Pos{}).N != 0 {
 			return x, true
 		}
 		in.dropTemp(x)
@@ -684,7 +693,7 @@ func (t *takeWhileIter) Next(in *Interp, want *Ty) (Value, bool) {
 		t.done = true
 		return Value{}, false
 	}
-	if in.callValue(t.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N == 0 {
+	if in.callValue(t.f, []Value{itemRef(x)}, boolTy, syntax.Pos{}).N == 0 {
 		t.done = true
 		in.dropTemp(x)
 		return Value{}, false
@@ -704,7 +713,7 @@ func (t *skipWhileIter) Next(in *Interp, want *Ty) (Value, bool) {
 		if !ok {
 			return Value{}, false
 		}
-		if t.done || in.callValue(t.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N == 0 {
+		if t.done || in.callValue(t.f, []Value{itemRef(x)}, boolTy, syntax.Pos{}).N == 0 {
 			t.done = true
 			return x, true
 		}
@@ -973,7 +982,7 @@ type inspectIter struct {
 func (m *inspectIter) Next(in *Interp, want *Ty) (Value, bool) {
 	x, ok := m.src.Next(in, want)
 	if ok {
-		in.callValue(m.f, []Value{refTo(x)}, nil, syntax.Pos{})
+		in.callValue(m.f, []Value{itemRef(x)}, nil, syntax.Pos{})
 	}
 	return x, ok
 }
@@ -1379,7 +1388,7 @@ func init() {
 				if !ok {
 					return noneV()
 				}
-				if in.callValue(args[0], []Value{refTo(v)}, boolTy, c.pos).N != 0 {
+				if in.callValue(args[0], []Value{itemRef(v)}, boolTy, c.pos).N != 0 {
 					return someV(v)
 				}
 				in.dropTemp(v)
@@ -1392,7 +1401,7 @@ func init() {
 				if !ok {
 					return noneV()
 				}
-				if in.callValue(args[0], []Value{refTo(v)}, boolTy, c.pos).N != 0 {
+				if in.callValue(args[0], []Value{itemRef(v)}, boolTy, c.pos).N != 0 {
 					return someV(v)
 				}
 			}
@@ -1476,7 +1485,7 @@ func init() {
 				if !ok {
 					break
 				}
-				if in.callValue(args[0], []Value{refTo(v)}, boolTy, c.pos).N != 0 {
+				if in.callValue(args[0], []Value{itemRef(v)}, boolTy, c.pos).N != 0 {
 					yes = append(yes, v)
 				} else {
 					no = append(no, v)
@@ -1678,7 +1687,7 @@ func (in *Interp) extremum(it Iter, key, cmpFn *Value, max bool, pos syntax.Pos)
 	}
 	var bestKey Value
 	if key != nil {
-		bestKey = in.callValue(*key, []Value{refTo(best)}, nil, pos)
+		bestKey = in.callValue(*key, []Value{itemRef(best)}, nil, pos)
 	}
 	for {
 		v, ok := it.Next(in, nil)
@@ -1689,10 +1698,10 @@ func (in *Interp) extremum(it Iter, key, cmpFn *Value, max bool, pos syntax.Pos)
 		var k Value
 		switch {
 		case key != nil:
-			k = in.callValue(*key, []Value{refTo(v)}, nil, pos)
+			k = in.callValue(*key, []Value{itemRef(v)}, nil, pos)
 			c = in.totalCmp(k, bestKey, pos)
 		case cmpFn != nil:
-			c = orderingToInt(in.callValue(*cmpFn, []Value{refTo(v), refTo(best)}, nil, pos))
+			c = orderingToInt(in.callValue(*cmpFn, []Value{itemRef(v), itemRef(best)}, nil, pos))
 		default:
 			c = in.totalCmp(v, best, pos)
 		}

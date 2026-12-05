@@ -14,8 +14,9 @@ bin/gorust run --edition 2015 program.rs
 bin/gorust parse program.rs           # syntax check only
 ```
 
-The edition defaults to 2021; 2015, 2018 and 2024 select that edition's keywords, `use` path
-rules and `panic!` semantics.
+The edition defaults to 2021. Edition 2015 and 2018 behaviour is modelled (`async`, `await`
+and `try` as identifiers, crate-root `use` paths, unformatted single-argument `panic!`);
+2024 is accepted and currently behaves like 2021.
 
 `GORUST_CPUPROFILE=file` writes a Go CPU profile of a run.
 

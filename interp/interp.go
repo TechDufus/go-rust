@@ -195,6 +195,9 @@ func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Rea
 		defer debug.SetGCPercent(debug.SetGCPercent(400))
 	}
 	defer runMu.Unlock()
+	if ed == 0 {
+		ed = syntax.Edition2021
+	}
 	g := &Global{
 		file:       file,
 		edition:    ed,

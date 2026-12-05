@@ -556,6 +556,17 @@ func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
 		if !out.known() {
 			return v
 		}
+		if c := v.R.(*Callable); c.Kind == CUser {
+			// Same return type (lifetime-only transmutes): the pointer is
+			// unchanged.
+			src := unitTy
+			if r := c.Fn.Item.Sig.Ret; r != nil {
+				src = in.resolveTyIn(r, c.Fn.Mod, nil, nil)
+			}
+			if src.known() && tyCompatible(src, out) && tyCompatible(out, src) {
+				return v
+			}
+		}
 		return fnV(&Callable{Kind: CNative, Name: "{transmuted}", Native: func(in *Interp, args []Value, _ *Ty) Value {
 			return in.transmuteValue(in.callValue(v, args, nil, syntax.Pos{}), nil, out)
 		}})

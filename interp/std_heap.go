@@ -14,6 +14,8 @@ type HeapObj struct {
 	d     []Value
 	dirty bool // root may have been modified through PeekMut
 	et    *Ty
+	// capHint is a with_capacity request beyond what is preallocated.
+	capHint int
 }
 
 func (*HeapObj) TypeName() string { return "BinaryHeap" }
@@ -275,7 +277,8 @@ func init() {
 			return boolV(len(heapOf(recv).d) == 0)
 		},
 		"capacity": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return usizeV(cap(heapOf(recv).d))
+			h := heapOf(recv)
+			return usizeV(max(cap(h.d), h.capHint))
 		},
 		"reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
@@ -414,7 +417,9 @@ func init() {
 		"default": newFn,
 		"with_capacity": func(in *Interp, args []Value, want *Ty) Value {
 			h := newHeap(want)
-			h.d = make([]Value, 0, args[0].Int())
+			n := args[0].Int()
+			h.capHint = n
+			h.d = make([]Value, 0, min(n, 1<<16))
 			return nativeV(h)
 		},
 		"from":      from,
