@@ -34,9 +34,9 @@ func orAlternatives(p syntax.Pat) []syntax.Pat {
 	case *syntax.ParenPat:
 		return orAlternatives(p.Elem)
 	case *syntax.TuplePat:
-		return patProduct(p.Elems, p, func(e []syntax.Pat) syntax.Pat { return &syntax.TuplePat{Elems: e} })
+		return patProduct(p.Elems, p, func(e []syntax.Pat) syntax.Pat { return &syntax.TuplePat{Elems: e, Pos: p.Pos} })
 	case *syntax.SlicePat:
-		return patProduct(p.Elems, p, func(e []syntax.Pat) syntax.Pat { return &syntax.SlicePat{Elems: e} })
+		return patProduct(p.Elems, p, func(e []syntax.Pat) syntax.Pat { return &syntax.SlicePat{Elems: e, Pos: p.Pos} })
 	case *syntax.TupleStructPat:
 		return patProduct(p.Elems, p, func(e []syntax.Pat) syntax.Pat {
 			return &syntax.TupleStructPat{Path: p.Path, Elems: e}
@@ -60,7 +60,7 @@ func orAlternatives(p syntax.Pat) []syntax.Pat {
 		})
 	case *syntax.BoxPat:
 		return patProduct([]syntax.Pat{p.Elem}, p, func(e []syntax.Pat) syntax.Pat {
-			return &syntax.BoxPat{Elem: e[0]}
+			return &syntax.BoxPat{Elem: e[0], Pos: p.Pos}
 		})
 	case *syntax.IdentPat:
 		if p.Sub != nil {

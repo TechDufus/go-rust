@@ -164,7 +164,8 @@ input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `
 
 Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`): `dead_code` for
 private items named only at their declaration, `unused_variables`, `unreachable_code`,
-`unreachable_patterns` (arms after a catch-all, repeated literal or path patterns),
+`unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
+usefulness against the unguarded arms before them),
 `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens`, `unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
 of the crate root named nowhere else, traits excepted).

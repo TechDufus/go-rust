@@ -2802,6 +2802,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	}
 	if len(ck.errs) == errs { // ill-typed arms are not judged for coverage
 		ck.exhaustive(e, x)
+		ck.unreachableAlts(e, x)
 	}
 	return res
 }

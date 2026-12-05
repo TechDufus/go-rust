@@ -461,7 +461,10 @@ type TuplePat struct {
 	Elems []Pat
 	Pos   Pos
 }
-type SlicePat struct{ Elems []Pat }
+type SlicePat struct {
+	Elems []Pat
+	Pos   Pos // the `[`
+}
 type PathPat struct{ Path *Path }
 type TupleStructPat struct {
 	Path  *Path
@@ -480,7 +483,10 @@ type StructPat struct {
 }
 type OrPat struct{ Alts []Pat }
 type MacroPat struct{ Mac *MacroCall }
-type BoxPat struct{ Elem Pat }
+type BoxPat struct {
+	Elem Pat
+	Pos  Pos // the `box` keyword
+}
 type ParenPat struct{ Elem Pat }
 
 func (*WildPat) patNode()        {}

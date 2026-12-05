@@ -699,6 +699,16 @@ func patStart(p syntax.Pat) syntax.Pos {
 		return p.Pos
 	case *syntax.StructPat:
 		return p.Path.Pos
+	case *syntax.SlicePat:
+		return p.Pos
+	case *syntax.BoxPat:
+		return p.Pos
+	case *syntax.ParenPat:
+		return patStart(p.Elem)
+	case *syntax.RangePat:
+		if p.Lo != nil {
+			return startPos(p.Lo)
+		}
 	case *syntax.OrPat:
 		if len(p.Alts) > 0 {
 			return patStart(p.Alts[0])

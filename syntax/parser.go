@@ -2151,10 +2151,10 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			}
 		}
 		p.expect("]")
-		return &SlicePat{Elems: elems}
+		return &SlicePat{Elems: elems, Pos: t.Pos}
 	case p.isKw("box"):
 		p.next()
-		return &BoxPat{Elem: p.parsePatNoTopAlt()}
+		return &BoxPat{Elem: p.parsePatNoTopAlt(), Pos: t.Pos}
 	case p.isKw("ref") || p.isKw("mut"):
 		ip := &IdentPat{Pos: t.Pos}
 		if p.eat("ref") {
