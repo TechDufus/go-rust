@@ -181,6 +181,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.items(f.Items)
 	ck.imports()
 	ck.coherence(f.Attrs)
+	ck.featureGates(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col

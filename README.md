@@ -81,6 +81,11 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     E0505, E0506, E0515, E0597, also `&local` forced to `&'static`), following loans through
     references, calls of functions returning references, and borrowing methods, precise per field and through dereferences, with call arguments, raw borrows and moves of non-`Copy` generic values (built-in indexing projects, `Vec` indexing borrows the whole);
   - unsafe operations outside unsafe code (E0133);
+  - unstable features used without `#![feature]` (E0658): internal and experimental
+    attributes, unstable cfg predicates and ABIs, the `!` type outside return types, auto traits,
+    trait aliases, extern types, inherent associated types, `impl Trait` in type aliases, generic
+    consts, const trait impls, `#[repr(simd)]`, `try` blocks, `yield`, box patterns (a crate that
+    enables any feature is not judged);
   - macro recursion limit and empty-matching repetitions.
 
 ## Verification
@@ -104,7 +109,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,064 (28.7%).
+  counting a rejection only when it carries one of rustc's error codes: 2,162 (30.1%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
