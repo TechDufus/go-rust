@@ -650,13 +650,19 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		}
 		return &term{k: tTuple, args: in.exprs(e.Elems)}
 	case *syntax.ArrayExpr:
+		var expElem *term
 		if exp != nil {
 			if x := find(exp); x.k == tArray || x.k == tSlice {
 				elem := x.args[0]
-				for _, el := range e.Elems {
-					in.coerce(in.exprExp(el, elem), elem, startPos(el))
+				if find(elem).k != tVar {
+					for _, el := range e.Elems {
+						in.coerce(in.exprExp(el, elem), elem, startPos(el))
+					}
+					return &term{k: tArray, args: []*term{elem}, n: len(e.Elems)}
 				}
-				return &term{k: tArray, args: []*term{elem}, n: len(e.Elems)}
+				// An element type still to infer: elements meet as below
+				// (fn items as a fn pointer), then fix it.
+				expElem = elem
 			}
 		}
 		// Without an expectation, elements meet as in a match (`&mut T`
@@ -674,6 +680,9 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		if len(e.Elems) == 0 {
 			elem = newVar(litNone)
 			elem.gen = true // only the context can fix it, as for a generic
+		}
+		if expElem != nil {
+			in.try(expElem, elem)
 		}
 		return &term{k: tArray, args: []*term{elem}, n: len(e.Elems)}
 	case *syntax.ArrayRepeatExpr:

@@ -197,8 +197,12 @@ func (in *inferer) unify(a, b *term) bool {
 		}
 		return true
 	case tFn:
-		// Distinct fn items and closures meet as fn pointers; only the
-		// shapes must agree.
+		// Two different fn items (or constructors) are different types;
+		// they meet as fn pointers only at a join (see join). Closures and
+		// fn pointers meet when their shapes agree.
+		if isFnItem(a.id) && isFnItem(b.id) && a.id != b.id {
+			return false
+		}
 		if len(a.args) == len(b.args) {
 			for i := range a.args {
 				in.try(a.args[i], b.args[i])
@@ -209,6 +213,16 @@ func (in *inferer) unify(a, b *term) bool {
 		return a.name == b.name
 	}
 	return true
+}
+
+// isFnItem reports whether id (of a tFn term) is a fn item: a function or
+// a tuple-struct or tuple-variant constructor.
+func isFnItem(id any) bool {
+	switch id.(type) {
+	case *FnDef, *VariantDef, *TypeDef:
+		return true
+	}
+	return false
 }
 
 func (in *inferer) bindVar(v, t *term) bool {
@@ -334,6 +348,10 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 			in.mismatch(pos, e, f)
 		}
 		return
+	case e.k == tFn && f.k == tFn && isFnItem(e.id) && isFnItem(f.id) && e.id != f.id:
+		// A fn item does not coerce to a different fn item.
+		in.report(pos, "E0308", "mismatched types: expected fn item, found a different fn item")
+		return
 	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
 		in.try(f, e)
 		return
@@ -384,6 +402,12 @@ func (in *inferer) join(a, b *term, pos syntax.Pos, what string) *term {
 		return a
 	case x.k == tErr || y.k == tErr:
 		return errT
+	case x.k == tFn && y.k == tFn && isFnItem(x.id) && isFnItem(y.id) && x.id != y.id && len(x.args) == len(y.args):
+		// Distinct fn items in branches coerce to a common fn pointer.
+		for i := range x.args {
+			in.try(x.args[i], y.args[i])
+		}
+		return &term{k: tFn, args: x.args}
 	}
 	if in.try(x, y) {
 		return a
