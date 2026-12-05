@@ -820,3 +820,71 @@ func mentions(node any, name string) mention {
 	walk(reflect.ValueOf(node))
 	return res
 }
+
+// forcedOuterRefs maps the type parameters among names whose explicit
+// argument in ga is a reference with 'static or an enclosing item's
+// lifetime (`::<&'static u32>`).
+func (ck *checker) forcedOuterRefs(names []string, ga *syntax.GenericArgs) map[string]bool {
+	if ga == nil || ga.Paren {
+		return nil
+	}
+	var out map[string]bool
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+			continue
+		}
+		if k >= len(names) {
+			break
+		}
+		if rt, ok := a.Type.(*syntax.RefType); ok && (rt.Lifetime == "'static" || rt.Lifetime != "" && rt.Lifetime != "'_" && slices.Contains(ck.ltScope, rt.Lifetime)) {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[names[k]] = true
+		}
+		k++
+	}
+	return out
+}
+
+// forcedBorrow reports E0597 when value, passed where the declared type is
+// a type parameter forced to an outer-lifetime reference, borrows a local.
+func (ck *checker) forcedBorrow(forced map[string]bool, declared syntax.Type, value syntax.Expr) {
+	pt, ok := declared.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || pt.Path.QSelf != nil || !forced[pt.Path.Segments[0].Name] {
+		return
+	}
+	v := ck.escapingLocal(value)
+	if v == nil {
+		v = ck.borrowedOwnedVar(value)
+	}
+	if v != nil {
+		ck.errorf(startPos(value), "E0597", "`%s` does not live long enough", v.name)
+	}
+}
+
+// typeParamNames lists the type parameters of g in order.
+func typeParamNames(g *syntax.Generics) []string {
+	var out []string
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
+// forcedFields checks the field values of a tuple constructor of a type
+// with the given type parameters instantiated by ga.
+func (ck *checker) forcedFields(generics []string, ga *syntax.GenericArgs, fields []FieldDef, values []syntax.Expr) {
+	forced := ck.forcedOuterRefs(generics, ga)
+	if forced == nil {
+		return
+	}
+	for i := range fields {
+		if i < len(values) {
+			ck.forcedBorrow(forced, fields[i].Type, values[i])
+		}
+	}
+}

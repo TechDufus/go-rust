@@ -1446,6 +1446,15 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.unsafeOp(e.Pos, "call to unsafe function `"+d.Name+"`")
 		}
 		ck.constCall(d, startPos(e.Fn))
+		if d.Item.Sig.SelfParam == nil {
+			if forced := ck.forcedOuterRefs(typeParamNames(&d.Item.Sig.Generics), p.Segments[len(p.Segments)-1].Args); forced != nil {
+				for i, prm := range d.Item.Sig.Params {
+					if i < len(e.Args) {
+						ck.forcedBorrow(forced, prm.Type, e.Args[i])
+					}
+				}
+			}
+		}
 		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
 			return nil
@@ -1475,6 +1484,11 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d.Def, d.Fields, args)
+		ga := p.Segments[len(p.Segments)-1].Args
+		if ga == nil && len(p.Segments) >= 2 {
+			ga = p.Segments[len(p.Segments)-2].Args // SomeEnum::<T>::Variant
+		}
+		ck.forcedFields(d.Def.Generics, ga, d.Fields, e.Args)
 		return ctorTy(d.Def, d.Fields, args)
 	case *TypeDef:
 		if d.Kind == TDStruct && d.SKind == syntax.UnitStruct && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
@@ -1485,6 +1499,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
+		ck.forcedFields(d.Generics, p.Segments[len(p.Segments)-1].Args, d.Fields, e.Args)
 		return ctorTy(d, d.Fields, args)
 	case *ConstDef:
 		ck.notCallableErr(e.Fn, ft)
@@ -1785,6 +1800,14 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	} else if def.Kind != TDStruct && def.Kind != TDUnion {
 		return nil
 	}
+	var forced map[string]bool
+	if p := e.Path; p != nil && len(p.Segments) > 0 {
+		ga := p.Segments[len(p.Segments)-1].Args
+		if ga == nil && variant != nil && len(p.Segments) >= 2 {
+			ga = p.Segments[len(p.Segments)-2].Args
+		}
+		forced = ck.forcedOuterRefs(def.Generics, ga)
+	}
 	seen := map[string]bool{}
 	for i, f := range e.Fields {
 		j, ok := idx[f.Name]
@@ -1794,6 +1817,9 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		}
 		seen[f.Name] = true
 		ck.expect(startPos(f.Value), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
+		if forced != nil {
+			ck.forcedBorrow(forced, fields[j].Type, f.Value)
+		}
 	}
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {
@@ -2080,6 +2106,20 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		for _, im := range d.Impls {
 			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil && !f.Item.Sig.Const {
 				ck.errorf(e.Pos, "E0015", "cannot call non-const method `%s::%s` in %s", d.Name, e.Method, ck.constCtx)
+			}
+		}
+	}
+	if e.Turbo != nil && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+		for _, im := range d.Impls {
+			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil {
+				if forced := ck.forcedOuterRefs(typeParamNames(&f.Item.Sig.Generics), e.Turbo); forced != nil {
+					for i, prm := range f.Item.Sig.Params {
+						if i < len(e.Args) {
+							ck.forcedBorrow(forced, prm.Type, e.Args[i])
+						}
+					}
+				}
+				break
 			}
 		}
 	}
