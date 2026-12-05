@@ -1116,6 +1116,11 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 			def, fields = d, d.Fields
 		}
 	})
+	if p := e.Path; def == nil && p != nil && len(p.Segments) == 1 && p.Segments[0].Name == "Self" {
+		if st := ck.selfTy; st.known() && st.Def.Kind == TDStruct {
+			def, fields = st.Def, st.Def.Fields
+		}
+	}
 	if def == nil || def.Mod == nil || def.Mod.Crate != ck.in.g.main {
 		for _, f := range e.Fields {
 			in.expr(f.Value)
@@ -1128,6 +1133,12 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 	it, sub := instance(def)
 	if e.Path != nil && len(e.Path.Segments) > 0 {
 		in.typeArgs(it, e.Path.Segments[len(e.Path.Segments)-1].Args)
+	}
+	if p := e.Path; p != nil && len(p.Segments) == 1 && p.Segments[0].Name == "Self" && p.Segments[0].Args == nil {
+		// `Self { .. }` has the impl's self type, arguments included.
+		if st := ck.selfTy; st.known() && st.Def == def {
+			in.try(it, in.fromTy(st, in.sub))
+		}
 	}
 	if exp != nil {
 		in.try(it, exp)
