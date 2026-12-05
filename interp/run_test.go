@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/TechDufus/go-rust/syntax"
 )
 
 // TestPrograms runs every testdata/**/*.rs program and compares stdout and
@@ -44,7 +46,11 @@ func TestPrograms(t *testing.T) {
 				stdin = b
 			}
 			var out, errOut bytes.Buffer
-			code := Run(f, string(src), nil, bytes.NewReader(stdin), &out, &errOut)
+			ed, ok := syntax.HeaderEdition(string(src))
+			if !ok {
+				ed = syntax.Edition2021
+			}
+			code := Run(f, string(src), ed, nil, bytes.NewReader(stdin), &out, &errOut)
 			if out.String() != string(want) {
 				t.Errorf("stdout mismatch\n--- got ---\n%s\n--- want ---\n%s\n--- stderr ---\n%s", out.String(), want, errOut.String())
 			}

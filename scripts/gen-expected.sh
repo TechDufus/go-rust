@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Records rustc's behaviour for Rust test programs: compiles each .rs with
-# rustc (debug build, edition 2021), runs it, and writes <name>.stdout and
+# rustc (debug build, edition 2021 unless an `//@ edition: N` header says
+# otherwise), runs it, and writes <name>.stdout and
 # <name>.exit next to it. Programs that read stdin get <name>.stdin piped in.
 #
 # usage: scripts/gen-expected.sh [file.rs ...]   (default: all of testdata/)
@@ -16,7 +17,8 @@ fi
 
 for f in "${files[@]}"; do
 	base="${f%.rs}"
-	if ! rustc --edition 2021 -A warnings -o "$tmp/prog" "$f" 2>"$tmp/err"; then
+	edition=$(sed -n 's|^//@ *edition: *\([0-9]\{4\}\).*|\1|p' "$f" | head -1)
+	if ! rustc --edition "${edition:-2021}" -A warnings -o "$tmp/prog" "$f" 2>"$tmp/err"; then
 		echo "COMPILE ERROR: $f" >&2
 		cat "$tmp/err" >&2
 		continue

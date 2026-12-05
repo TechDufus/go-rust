@@ -238,8 +238,9 @@ type Module struct {
 
 // Crate is a compilation unit (the user program or the runtime prelude).
 type Crate struct {
-	Name string
-	Root *Module
+	Name    string
+	Root    *Module
+	Edition syntax.Edition
 }
 
 // importRef is an unresolved `use` path.

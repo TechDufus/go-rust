@@ -185,7 +185,6 @@ var nativeTypeSpecs = []struct {
 	{"char", "ParseCharError", nil},
 	{"char", "CharTryFromError", nil},
 	{"string", "FromUtf8Error", nil},
-	{"alloc", "Layout", nil},
 }
 
 // initDefs creates fresh primitive and native type definitions.
@@ -384,7 +383,7 @@ func builtinImplements(t *Ty, trait string) bool {
 // loadStd parses the Rust-source prelude and installs runtime natives.
 func (in *Interp) loadStd() error {
 	initDefs()
-	f, err := syntax.ParseFile("<std>", preludeSrc)
+	f, err := syntax.ParseFile("<std>", preludeSrc, syntax.Edition2021)
 	if err != nil {
 		return err
 	}

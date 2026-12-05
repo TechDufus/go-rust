@@ -67,8 +67,9 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			return b
 		}
 		args := in.splitExprArgs(toks)
-		if len(args) == 1 && len(args[0]) == 1 && args[0][0].Kind != syntax.Str {
-			// 2015/2018 panic!(payload)
+		if len(args) == 1 && (m.Crate.Edition < syntax.Edition2021 || len(args[0]) == 1 && args[0][0].Kind != syntax.Str) {
+			// panic!(payload): any single argument before 2021 (a string
+			// literal is not formatted), a non-literal in 2021.
 			b.Args = []syntax.Expr{in.parseExprToks(args[0], pos)}
 			return b
 		}
@@ -230,7 +231,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
-		ltoks, err := syntax.Lex(path, string(data))
+		ltoks, err := syntax.Lex(path, string(data), in.g.edition)
 		if err != nil {
 			fail(pos, "%v", err)
 		}
@@ -401,7 +402,7 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
-		f, err := syntax.ParseFile(path, string(data))
+		f, err := syntax.ParseFile(path, string(data), in.g.edition)
 		if err != nil {
 			fail(pos, "%v", err)
 		}

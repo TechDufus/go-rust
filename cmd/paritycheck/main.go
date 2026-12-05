@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/TechDufus/go-rust/syntax"
 )
 
 type result struct {
@@ -120,7 +122,13 @@ func check(bin, file string, timeout time.Duration) result {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "run", file)
+	args := []string{"run"}
+	if src, err := os.ReadFile(file); err == nil {
+		if ed, ok := syntax.HeaderEdition(string(src)); ok {
+			args = append(args, "--edition", strconv.Itoa(int(ed)))
+		}
+	}
+	cmd := exec.CommandContext(ctx, bin, append(args, file)...)
 	cmd.Dir = filepath.Dir(file)
 	if b, err := os.ReadFile(base + ".stdin"); err == nil {
 		cmd.Stdin = bytes.NewReader(b)

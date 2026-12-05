@@ -27,9 +27,48 @@ func NewParser(file string, toks []Token) *Parser {
 	return p
 }
 
-// ParseFile lexes and parses a source file.
-func ParseFile(name, src string) (f *File, err error) {
-	toks, err := Lex(name, src)
+// Edition is a Rust edition (2015, 2018, 2021, 2024).
+type Edition int
+
+const (
+	Edition2015 Edition = 2015
+	Edition2018 Edition = 2018
+	Edition2021 Edition = 2021
+	Edition2024 Edition = 2024
+)
+
+// HeaderEdition reads a rustc test header `//@ edition: 2015` (a range
+// `2015..2021` gives its first edition).
+func HeaderEdition(src string) (Edition, bool) {
+	for _, line := range strings.Split(src, "\n") {
+		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "//@")
+		if !ok {
+			continue
+		}
+		rest, ok = strings.CutPrefix(strings.TrimSpace(rest), "edition:")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		if len(rest) >= 4 {
+			switch rest[:4] {
+			case "2015":
+				return Edition2015, true
+			case "2018":
+				return Edition2018, true
+			case "2021":
+				return Edition2021, true
+			case "2024":
+				return Edition2024, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// ParseFile lexes and parses a source file of the given edition.
+func ParseFile(name, src string, ed Edition) (f *File, err error) {
+	toks, err := Lex(name, src, ed)
 	if err != nil {
 		return nil, err
 	}

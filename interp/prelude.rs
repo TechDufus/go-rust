@@ -1036,6 +1036,61 @@ pub mod io {
         Other,
     }
 }
+pub mod alloc {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Layout {
+        size: usize,
+        align: crate::num::NonZero<usize>,
+    }
+    impl Layout {
+        pub const fn new<T>() -> Layout {
+            unsafe { Layout::from_size_align_unchecked(crate::mem::size_of::<T>(), crate::mem::align_of::<T>()) }
+        }
+        pub fn for_value<T: ?Sized>(t: &T) -> Layout {
+            unsafe { Layout::from_size_align_unchecked(crate::mem::size_of_val(t), crate::mem::align_of_val(t)) }
+        }
+        pub const fn from_size_align(size: usize, align: usize) -> Result<Layout, LayoutError> {
+            if align == 0 || !align.is_power_of_two() || size > isize::MAX as usize - (align - 1) {
+                return Err(LayoutError);
+            }
+            Ok(unsafe { Layout::from_size_align_unchecked(size, align) })
+        }
+        pub const unsafe fn from_size_align_unchecked(size: usize, align: usize) -> Layout {
+            Layout { size, align: crate::num::NonZero::new_unchecked(align) }
+        }
+        pub const fn size(&self) -> usize {
+            self.size
+        }
+        pub const fn align(&self) -> usize {
+            self.align.get()
+        }
+        pub fn array<T>(n: usize) -> Result<Layout, LayoutError> {
+            match crate::mem::size_of::<T>().checked_mul(n) {
+                Some(size) => Layout::from_size_align(size, crate::mem::align_of::<T>()),
+                None => Err(LayoutError),
+            }
+        }
+        pub fn pad_to_align(&self) -> Layout {
+            let a = self.align();
+            unsafe { Layout::from_size_align_unchecked((self.size + a - 1) / a * a, a) }
+        }
+        pub fn align_to(&self, align: usize) -> Result<Layout, LayoutError> {
+            Layout::from_size_align(self.size, if align > self.align() { align } else { self.align() })
+        }
+    }
+    impl crate::fmt::Debug for Layout {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            write!(f, "Layout {{ size: {}, align: {} (1 << {}) }}", self.size, self.align(), self.align().trailing_zeros())
+        }
+    }
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct LayoutError;
+    impl crate::fmt::Display for LayoutError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("invalid parameters to Layout::from_size_align")
+        }
+    }
+}
 pub mod num {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum IntErrorKind {

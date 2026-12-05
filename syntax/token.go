@@ -50,8 +50,11 @@ func (k Kind) String() string { return kindNames[k] }
 // string-like literals and Suffix the literal suffix. For punctuation Text is
 // the operator spelling.
 type Token struct {
-	Kind   Kind
-	Raw    bool // raw identifier (r#name) or raw string literal
+	Kind Kind
+	Raw  bool // raw identifier (r#name) or raw string literal
+	// Plain marks a later edition's keyword used as an identifier in an
+	// older edition (`try` in 2015); it is Raw but prints without r#.
+	Plain  bool
 	Joint  bool // no whitespace between this token and the next one
 	Pos    Pos
 	Text   string
@@ -76,7 +79,7 @@ func (t Token) String() string {
 	case EOF:
 		return "<eof>"
 	case Ident:
-		if t.Raw {
+		if t.Raw && !t.Plain {
 			return "r#" + t.Text
 		}
 		return t.Text

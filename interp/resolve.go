@@ -145,12 +145,17 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 			start++
 		}
 	default:
-		// 2018 edition: first segment is an extern crate or a name in scope.
 		segNs := nsType
 		if len(path) == 1 {
 			segNs = ns
 		}
-		cur = in.lookupNameNoImport(ir.From, path[0], segNs, ir)
+		from := ir.From
+		if from.Crate.Edition < syntax.Edition2018 {
+			// 2015: use paths are relative to the crate root.
+			from = from.Crate.Root
+		}
+		// 2018+: the first segment is an extern crate or a name in scope.
+		cur = in.lookupNameNoImport(from, path[0], segNs, ir)
 		if cur == nil {
 			return nil
 		}

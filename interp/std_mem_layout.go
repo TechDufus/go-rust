@@ -838,8 +838,6 @@ func (in *Interp) nativeLayout(d *TypeDef, t *Ty, depth int) *layout {
 		return scalarLayout(8, niche{})
 	case "TypeId":
 		return &layout{size: 16, align: 8}
-	case "Layout":
-		return &layout{size: 16, align: 8, n: niche{ok: true, off: 8, size: 8, start: 1, end: 1 << 62}}
 	case "Sender", "Receiver", "SyncSender":
 		return &layout{size: 16, align: 8, n: ptrNiche}
 	case "JoinHandle":

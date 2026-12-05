@@ -66,7 +66,10 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 			}
 		}
 	}()
-	c = &Crate{Name: name}
+	c = &Crate{Name: name, Edition: syntax.Edition2021}
+	if name != "std" {
+		c.Edition = in.g.edition
+	}
 	root := newModule(name, nil, c)
 	root.Path = "crate"
 	if name == "std" {
@@ -236,7 +239,7 @@ func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
 		if err != nil {
 			continue
 		}
-		f, err := syntax.ParseFile(c, string(src))
+		f, err := syntax.ParseFile(c, string(src), in.g.edition)
 		if err != nil {
 			panic(err)
 		}

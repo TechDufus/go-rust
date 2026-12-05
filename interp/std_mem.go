@@ -510,7 +510,7 @@ func (in *Interp) tyNeedsDrop(t *Ty, depth int) bool {
 	case TDNative:
 		switch d.Name {
 		case "ManuallyDrop", "MaybeUninit", "NonNull", "PhantomData", "Wrapping", "Duration", "Instant",
-			"SystemTime", "TypeId", "Layout", "Mutex", "RwLock", "Pin":
+			"SystemTime", "TypeId", "Mutex", "RwLock", "Pin":
 			return false
 		case "Cell", "UnsafeCell", "RefCell", "OnceCell":
 			return in.tyNeedsDrop(t.arg(0), depth+1)

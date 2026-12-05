@@ -32,7 +32,7 @@ func TestParseCorpus(t *testing.T) {
 		if err != nil {
 			continue
 		}
-		if _, err := ParseFile(f, string(src)); err != nil {
+		if _, err := ParseFile(f, string(src), Edition2021); err != nil {
 			failed = append(failed, err.Error())
 			msg := err.(*Error).Msg
 			failures[msg]++

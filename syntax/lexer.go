@@ -8,10 +8,11 @@ import (
 	"unicode/utf8"
 )
 
-// Lex tokenizes a complete Rust source file. Doc comments are converted to
-// #[doc = "..."] / #![doc = "..."] attribute tokens, as rustc does.
-func Lex(file, src string) ([]Token, error) {
-	lx := &lexer{file: file, src: src, line: 1, col: 1}
+// Lex tokenizes a complete Rust source file of the given edition. Doc
+// comments are converted to #[doc = "..."] / #![doc = "..."] attribute
+// tokens, as rustc does.
+func Lex(file, src string, ed Edition) ([]Token, error) {
+	lx := &lexer{file: file, src: src, line: 1, col: 1, ed: ed}
 	if strings.HasPrefix(src, "\ufeff") {
 		lx.advance(3)
 	}
@@ -41,6 +42,7 @@ type lexer struct {
 	line, col int32
 	toks      []Token
 	done      bool
+	ed        Edition
 	// names interns identifier text so equal names share storage (string
 	// comparisons in name lookup then short-circuit on the pointer).
 	names map[string]string
@@ -187,7 +189,12 @@ func (lx *lexer) next() error {
 		return lx.charLit(start, Byte, "b")
 	case isIdentStart(r):
 		name := lx.intern(lx.ident())
-		lx.emit(Token{Kind: Ident, Text: name, Pos: start, Joint: true})
+		t := Token{Kind: Ident, Text: name, Pos: start, Joint: true}
+		if lx.ed < Edition2018 && (name == "async" || name == "await" || name == "try") {
+			// Keywords only since 2018 are plain identifiers in 2015.
+			t.Raw, t.Plain = true, true
+		}
+		lx.emit(t)
 		return nil
 	case '0' <= r && r <= '9':
 		return lx.number(start)

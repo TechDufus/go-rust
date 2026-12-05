@@ -51,6 +51,7 @@ type Global struct {
 	std      *Crate
 	main     *Crate
 	file     string
+	edition  syntax.Edition // of the user program
 	Stdout   *bufio.Writer
 	Stderr   io.Writer
 	Stdin    *bufio.Reader
@@ -181,8 +182,9 @@ func fail(pos syntax.Pos, format string, args ...any) {
 	panic(&CompileError{Pos: pos, Msg: fmt.Sprintf(format, args...)})
 }
 
-// Run loads and executes a Rust program, returning the process exit code.
-func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+// Run loads and executes a Rust program of the given edition, returning
+// the process exit code.
+func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	runMu.Lock()
 	if os.Getenv("GOGC") == "" {
 		// Interpreted values are small and short-lived; trade memory for
@@ -192,6 +194,7 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 	defer runMu.Unlock()
 	g := &Global{
 		file:       file,
+		edition:    ed,
 		Stdout:     bufio.NewWriterSize(stdout, 64*1024),
 		Stderr:     stderr,
 		Stdin:      bufio.NewReader(stdin),
@@ -213,7 +216,7 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 			return 3
 		}
 		crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
-		f, err := syntax.ParseFile(file, src)
+		f, err := syntax.ParseFile(file, src, ed)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
