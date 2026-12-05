@@ -34,3 +34,11 @@ fn mine<T: Mine>(_: T) {}
 fn lit() {
     takes(Some(&1));
 }
+// a bound does not unsize `&[T; N]` to `&[T]`, unless a type argument or
+// a slice expression makes it one
+fn arrays() {
+    let z = [0, 1, 2, 3];
+    length(&z);
+    length::<i32, &[i32]>(&z);
+    length(&z[..]);
+}
