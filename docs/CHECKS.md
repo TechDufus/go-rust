@@ -133,7 +133,9 @@ listed std methods), closures that write their captures (not `Copy`), values mov
 in a previous loop iteration, by an earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
 reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
-(`{x} + &x`; a borrow of a moved value is reported at the `&`), moving out of a borrow (E0507),
+(`{x} + &x`; a borrow of a moved value is reported at the `&`), uses of a field moved out of a
+local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
+`take(s.name); &s`), moving out of a borrow (E0507),
 moving a field out of a type implementing `Drop` (E0509), mutability (E0384, E0596, E0594
 including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut

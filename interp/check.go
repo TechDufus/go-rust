@@ -245,8 +245,16 @@ type flowState struct {
 	// branchMoves are moves made in conditionally evaluated parts of the
 	// current statement (maybe moved), recorded at its end.
 	branchMoves []moveAt
+	// partMoved holds the fields moved out of locals by earlier statements
+	// of straight-line code; pendingParts those of the current statement.
+	partMoved    map[int][]partMove
+	pendingParts []partMove
 	// placeOnly is set while evaluating `x` in `let _ = x;`, not a use.
 	placeOnly bool
+	// scrutRead is set while evaluating a plain-path scrutinee of a
+	// destructuring let, match or if-let: the pattern uses only the parts
+	// it binds, so a partially moved local is not used whole there.
+	scrutRead bool
 	// loopReported holds move positions already reported as moves in a
 	// previous loop iteration.
 	loopReported map[syntax.Pos]bool
@@ -284,6 +292,11 @@ type flowState struct {
 // popVars ends the scope of the locals from index mark on.
 func (ck *checker) popVars(mark int) {
 	ck.endScope(mark)
+	for i := range ck.flow.partMoved {
+		if i >= mark {
+			delete(ck.flow.partMoved, i)
+		}
+	}
 	for i := range ck.flow.moved {
 		if i >= mark {
 			delete(ck.flow.moved, i)

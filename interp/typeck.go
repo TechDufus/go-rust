@@ -169,6 +169,12 @@ func (ck *checker) cut(f func()) []moveAt {
 	// theirs, and must not commit the enclosing statement's or a sibling
 	// branch's.
 	outerPending, outerBranch := ck.flow.pending, ck.flow.branchMoves
+	// Partial moves are tracked in straight-line code only: a branch may
+	// report a use, but leaves the record as it was.
+	beforeParts := make(map[int][]partMove, len(ck.flow.partMoved))
+	for k, v := range ck.flow.partMoved {
+		beforeParts[k] = v
+	}
 	ck.flow.pending, ck.flow.branchMoves = nil, nil
 	f()
 	ck.flow.cond--
@@ -189,6 +195,7 @@ func (ck *checker) cut(f func()) []moveAt {
 	ck.flow.pending = outerPending
 	ck.flow.branchMoves = append(outerBranch, moves...)
 	ck.flow.moved = before
+	ck.flow.partMoved = beforeParts
 	ck.div = saved
 	return moves
 }
@@ -262,6 +269,8 @@ func (ck *checker) noteMove(e syntax.Expr) {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
+	} else {
+		ck.notePartMove(e)
 	}
 }
 
@@ -281,6 +290,7 @@ func (ck *checker) commitMoves() {
 	}
 	ck.flow.pending = ck.flow.pending[:0]
 	ck.flow.branchMoves = ck.flow.branchMoves[:0]
+	ck.commitParts()
 }
 
 // moveOutOfBorrow reports E0507 when e, evaluated by value, moves a value
@@ -1046,7 +1056,10 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				_, bare := s.Init.(*syntax.PathExpr)
 				ck.flow.placeOnly = wild && bare
 				ck.noteIfCtx(s.Init, false)
+				_, whole := s.Pat.(*syntax.IdentPat)
+				ck.flow.scrutRead = bare && !whole
 				got = ck.expr(s.Init)
+				ck.flow.scrutRead = false
 				ck.checkStaticBorrow(s.Type, s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
@@ -1171,13 +1184,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.flow.unreachable = true
 		}
 		ck.div = saved || ck.div
-		for _, m := range append(ck.flow.pending, ck.flow.branchMoves...) {
-			if _, ok := ck.flow.moved[m.idx]; !ok && m.idx < len(ck.vars) {
-				ck.flow.moved[m.idx] = m.pos
-			}
-		}
-		ck.flow.pending = ck.flow.pending[:0]
-		ck.flow.branchMoves = ck.flow.branchMoves[:0]
+		ck.commitMoves()
 	}
 	switch {
 	case hasTail:
@@ -1199,7 +1206,9 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 	case *syntax.LetExpr:
 		_, bare := c.X.(*syntax.PathExpr)
 		ck.flow.placeOnly = bare && wildOnly(c.Pat) // `if let _ = x` does not read x
+		ck.flow.scrutRead = bare
 		x := ck.expr(c.X)
+		ck.flow.scrutRead = false
 		ck.flow.placeOnly = false
 		mark := len(ck.vars)
 		ck.patT(c.Pat, x)
@@ -1376,8 +1385,8 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 						}
 					}
 				}
+				var proj []string
 				if !ck.flow.placeOnly {
-					var proj []string
 					if ck.flow.readSet && ck.flow.readRoot == i {
 						proj, ck.flow.readSet = ck.flow.readPath, false
 						if len(proj) > 0 && proj[len(proj)-1] == fruRead {
@@ -1414,6 +1423,11 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					}
 					ck.errorf(at, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, mv.Line, mv.Col)
 					delete(ck.flow.moved, i)
+				} else if len(ck.flow.partMoved[i]) > 0 && !ck.flow.unreachable && !ck.flow.placeOnly && !ck.flow.scrutRead {
+					if ck.refAt.Line > 0 {
+						at = ck.refAt
+					}
+					ck.partRead(i, first.Name, proj, at)
 				}
 			}
 			return ck.varTy(first.Name, first.Mark)
@@ -2834,7 +2848,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		}
 	}
 	ck.flow.placeOnly = allWild // `match x { _ => .. }` does not read x
+	ck.flow.scrutRead = bare
 	x := ck.expr(e.X)
+	ck.flow.scrutRead = false
 	ck.flow.placeOnly = false
 	res := neverTy
 	errs := len(ck.errs)
@@ -3591,6 +3607,7 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			}
 			if i := ck.varIdx(x); i >= 0 && op == "=" {
 				delete(ck.flow.moved, i) // reinitialized
+				delete(ck.flow.partMoved, i)
 				ck.vars[i].uninit = false
 				kept := ck.flow.pending[:0]
 				for _, m := range ck.flow.pending {
@@ -3627,6 +3644,9 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			ck.assignTarget(f.Value, op)
 		}
 	case *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
+		if i, path := ck.placePath(e); i >= 0 && op == "=" {
+			ck.reinitParts(i, path)
+		}
 		_, m, why := ck.placeMutWhy(e)
 		if m != 0 {
 			return
