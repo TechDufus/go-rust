@@ -406,7 +406,7 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 				continue
 			}
 		}
-		if t.Kind == syntax.Ident {
+		if t.Kind == syntax.Ident || t.Kind == syntax.Lifetime {
 			t.Mark = mark
 		}
 		out = append(out, t)
@@ -677,6 +677,31 @@ func splitArgs(toks []syntax.Token) [][]syntax.Token {
 		args = append(args, toks[start:])
 	}
 	return args
+}
+
+// splitExprArgs splits builtin macro arguments, using the expression parser
+// to find each argument's extent so that commas inside generic arguments
+// (`f::<A, B>(x)`) do not split. `name = expr` arguments keep their name
+// tokens. Arguments that do not parse as expressions (e.g. the pattern of
+// matches!) fall back to splitting on top-level commas.
+func (in *Interp) splitExprArgs(toks []syntax.Token) [][]syntax.Token {
+	var out [][]syntax.Token
+	for i := 0; i < len(toks); {
+		start := i
+		if i+1 < len(toks) && toks[i].Kind == syntax.Ident && toks[i+1].Is("=") {
+			i += 2
+		}
+		_, n, err := syntax.NewParser(in.g.file, toks[i:]).ParseExprPrefix()
+		if err != nil || n == 0 || (i+n < len(toks) && !toks[i+n].Is(",")) {
+			return append(out, splitArgs(toks[start:])...)
+		}
+		i += n
+		out = append(out, toks[start:i])
+		if i < len(toks) {
+			i++ // the comma
+		}
+	}
+	return out
 }
 
 func (in *Interp) parseExprToks(toks []syntax.Token, pos syntax.Pos) syntax.Expr {

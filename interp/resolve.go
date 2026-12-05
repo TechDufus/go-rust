@@ -653,7 +653,7 @@ func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, 
 			} else {
 				v = in.evalConstExpr(a.Const, m, nil)
 			}
-			t.Args = append(t.Args, &Ty{K: TyInfer, Len: v.Int()})
+			t.Args = append(t.Args, constTy(v))
 		}
 	}
 	return t
@@ -756,6 +756,12 @@ func (in *Interp) unifyAST(ast syntax.Type, t *Ty, m *Module, env map[string]*Ty
 	case *syntax.ArrayType:
 		if t.known() {
 			in.unifyAST(a.Elem, t.arg(0), m, env)
+			// [T; N] binds a const parameter N to the array length.
+			if pe, ok := a.Len.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && t.Def == arrayDef {
+				if cur, ok := env[pe.Path.Segments[0].Name]; ok && (cur == nil || cur.Const == nil) {
+					env[pe.Path.Segments[0].Name] = constTy(usizeV(t.Len))
+				}
+			}
 		}
 	case *syntax.TupleType:
 		if t.known() && t.Def == tupleDef {
@@ -1150,6 +1156,10 @@ func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, p
 		return fnV(&Callable{Kind: CNative, Native: d.Fn, Name: d.Name})
 	case *nativeConst:
 		return d.V
+	case *Ty:
+		if d.Const != nil {
+			return *d.Const
+		}
 	}
 	fail(pos, "expected value, found %s `%s`", describeEntity(ent), pathText(path))
 	return unitV
@@ -1164,7 +1174,7 @@ func (in *Interp) turbofish(g syntax.Generics, args *syntax.GenericArgs, fr *Fra
 		if a.Type == nil || a.AssocName != "" {
 			if a.Const != nil && i < len(names) {
 				v := in.eval(a.Const, fr, nil)
-				env[names[i]] = &Ty{K: TyInfer, Len: v.Int()}
+				env[names[i]] = constTy(v)
 				i++
 			}
 			continue
@@ -1178,6 +1188,11 @@ func (in *Interp) turbofish(g syntax.Generics, args *syntax.GenericArgs, fr *Fra
 		i++
 	}
 	return env
+}
+
+// constTy wraps a const generic argument value.
+func constTy(v Value) *Ty {
+	return &Ty{K: TyInfer, Len: v.Int(), Const: &v}
 }
 
 func (in *Interp) staticPlace(e *syntax.PathExpr, fr *Frame) *Value {

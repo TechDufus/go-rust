@@ -250,6 +250,8 @@ type Ty struct {
 	Traits []*TraitDef
 	// Associated type bindings for dyn/impl traits (Iterator<Item = T>).
 	Assoc map[string]*Ty
+	// Const is the value of a const generic argument (`Foo<3>`, `f::<N>()`).
+	Const *Value
 }
 
 var inferTy = &Ty{K: TyInfer}

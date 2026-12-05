@@ -1216,6 +1216,12 @@ func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
 		if d, ok := v.R.(derefer); ok {
 			return d.derefPlace()
 		}
+	case VSlice, VStr:
+		// `*s` for s: &[T] / &str names the unsized place; the slice value
+		// already denotes it.
+		cell := new(Value)
+		*cell = v
+		return cell
 	case VString:
 		cell := new(Value)
 		*cell = strV(v.Str())

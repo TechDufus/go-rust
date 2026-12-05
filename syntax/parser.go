@@ -102,8 +102,16 @@ func (p *Parser) ParseStmtsAll() (stmts []Stmt, err error) {
 	return
 }
 
+// ParseExprPrefix parses one expression at the start of the stream and
+// reports how many input tokens it consumed.
+func (p *Parser) ParseExprPrefix() (e Expr, n int, err error) {
+	defer p.recover(&err)
+	e = p.parseExpr()
+	return e, p.Consumed(), nil
+}
+
 // ParseFragment parses a macro_rules fragment of the given kind from the
-// front of the stream and returns the number of tokens it consumed.
+// front of the stream.
 func (p *Parser) ParseFragment(kind string) (node any, err error) {
 	defer p.recover(&err)
 	switch kind {
@@ -1475,6 +1483,9 @@ func (p *Parser) assocWithArgsAhead() bool {
 				return false // the second `>` closes an enclosing list
 			}
 			depth -= 2
+		case t.Is(">="):
+			// `Item<'a>=T`: the list closes and a binding follows.
+			return depth == 1
 		case t.Kind == EOF || t.Is(";") || t.Is("{"):
 			return false
 		}
@@ -2466,7 +2477,7 @@ func (p *Parser) parsePrimary() Expr {
 	switch t.Kind {
 	case Lifetime:
 		if p.isAt(1, ":") {
-			label := t.Text
+			label := labelText(*t)
 			p.pos += 2
 			switch {
 			case p.isKw("loop"):
@@ -2538,6 +2549,14 @@ func (p *Parser) parsePrimary() Expr {
 			return p.parseClosure(false, false)
 		case "::", "<", "<<":
 			return p.parsePathStart()
+		case "..", "..=":
+			// Prefix range as an operand (`&..0`).
+			p.next()
+			r := &RangeExpr{ExprBase: ExprBase{pos}, Inclusive: t.Text == "..="}
+			if p.canStartExpr() {
+				r.Hi = p.parseExprPrec(precRange + 1)
+			}
+			return r
 		case "#":
 			p.parseOuterAttrs()
 			return p.parsePrimary()
@@ -2624,7 +2643,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			b := &BreakExpr{ExprBase: ExprBase{pos}}
 			if p.tok().Kind == Lifetime {
-				b.Label = p.next().Text
+				b.Label = labelText(p.next())
 			}
 			if p.canStartExpr() && !(p.noStruct && p.is("{")) {
 				b.X = p.parseExpr()
@@ -2634,7 +2653,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			c := &ContinueExpr{ExprBase: ExprBase{pos}}
 			if p.tok().Kind == Lifetime {
-				c.Label = p.next().Text
+				c.Label = labelText(p.next())
 			}
 			return c
 		case "let":

@@ -41,7 +41,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			return &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "eprint", Fmt: fa}
 		}
 	case "write", "writeln", "write_str":
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		if len(args) == 0 {
 			fail(pos, "write! requires a destination")
 		}
@@ -66,7 +66,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			b.Text = "explicit panic"
 			return b
 		}
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		if len(args) == 1 && len(args[0]) == 1 && args[0][0].Kind != syntax.Str {
 			// 2015/2018 panic!(payload)
 			b.Args = []syntax.Expr{in.parseExprToks(args[0], pos)}
@@ -87,7 +87,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		}
 		return b
 	case "assert", "debug_assert":
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		if len(args) == 0 {
 			fail(pos, "assert! requires a boolean argument")
 		}
@@ -102,7 +102,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		}
 		return b
 	case "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne":
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		if len(args) < 2 {
 			fail(pos, "%s! requires two arguments", name)
 		}
@@ -122,7 +122,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		}
 		return b
 	case "assert_matches", "debug_assert_matches":
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		e := in.parseExprToks(args[0], pos)
 		pat := in.parsePatToks(toks[len(args[0])+1:], pos)
 		mexpr := &syntax.MatchExpr{ExprBase: syntax.ExprBase{Pos: pos}, X: e, Arms: []syntax.MatchArm{
@@ -140,7 +140,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		inner = append(inner, syntax.Token{Kind: syntax.Punct, Text: "]", Pos: pos})
 		return builtinExpr(pos, "vec", in.parseExprToks(inner, pos))
 	case "matches":
-		args := splitArgs(toks)
+		args := in.splitExprArgs(toks)
 		if len(args) < 2 {
 			fail(pos, "matches! requires an expression and a pattern")
 		}
@@ -223,7 +223,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		var exprs []syntax.Expr
 		b := builtinExpr(pos, "dbg")
 		var texts []string
-		for _, a := range splitArgs(toks) {
+		for _, a := range in.splitExprArgs(toks) {
 			exprs = append(exprs, in.parseExprToks(a, pos))
 			texts = append(texts, syntax.TokensString(a))
 		}
@@ -344,6 +344,9 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 		// static NAME: T = init; ...
 		var items []syntax.Item
 		toks := mac.Tokens
+		if n := len(toks); n > 0 && !toks[n-1].Is(";") {
+			toks = append(toks[:n:n], syntax.Token{Kind: syntax.Punct, Text: ";", Pos: toks[n-1].Pos})
+		}
 		p := syntax.NewParser(in.g.file, toks)
 		all, err := p.ParseItemsAll()
 		if err != nil {
@@ -388,7 +391,7 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 
 // parseFormatArgs parses `"fmt", args...` into a FormatArgsExpr.
 func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module) *syntax.FormatArgsExpr {
-	args := splitArgs(toks)
+	args := in.splitExprArgs(toks)
 	fa := &syntax.FormatArgsExpr{ExprBase: syntax.ExprBase{Pos: pos}}
 	if len(args) == 0 {
 		return fa

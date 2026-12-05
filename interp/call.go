@@ -134,8 +134,8 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		}
 		for _, g := range sig.Generics.Params {
 			if g.Kind == syntax.ConstParam {
-				if t := tyArgs[g.Name]; t != nil {
-					fr.bind(g.Name, 0, usizeV(t.Len))
+				if t := tyArgs[g.Name]; t != nil && t.Const != nil {
+					fr.bind(g.Name, 0, in.coerce(*t.Const, in.resolveTy(g.Type, fr)))
 				} else {
 					in.bindConstParam(fr, g, sig)
 				}
@@ -930,7 +930,7 @@ func (in *Interp) callAssocValues(a *assocItem, args []Value, fr *Frame, want *T
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
 	}
-	if t.known() && t.Def.Derives["Default"] && a.Name == "default" {
+	if t.known() && a.Name == "default" && len(args) == 0 {
 		return in.defaultFor(t, pos)
 	}
 	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
@@ -1315,6 +1315,35 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			}
 		}
 		switch v.T {
+		case VInt:
+			if v.K == uint8(IUnk) {
+				// An untyped literal takes the integer type whose impl
+				// provides the method (`impl Foo for isize` + `3.foo()`).
+				for _, k := range intLiteralKinds {
+					if m := in.userMethodOn(intDefs[k], name, truncInt(k, 0)); m != nil {
+						*p = castInt(v, k)
+						return m, p
+					}
+				}
+			}
+		case VFloat:
+			if v.K == FUnk {
+				if m := in.userMethodOn(f32Def, name, floatV(F32, 0)); m != nil {
+					*p = floatV(F32, v.Float())
+					return m, p
+				}
+			}
+		case VVec, VArray:
+			// Vec<T> and [T; N] auto-deref to [T] for user impls on slices.
+			if m := in.methodOf(sliceDef, name, v); m != nil {
+				return m, p
+			}
+		case VString:
+			if m := in.methodOf(strDef, name, v); m != nil {
+				return m, p
+			}
+		}
+		switch v.T {
 		case VRef, VPtr:
 			if v.R.(*Value) == nil {
 				return nil, nil
@@ -1338,14 +1367,22 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 		break
 	}
 	// Methods available on every type (clone, to_string, into, ...).
-	v := *start
-	for {
-		if m := universalMethod(in, name, deref(v)); m != nil {
-			return m, start
-		}
-		break
+	if m := universalMethod(in, name, deref(*start)); m != nil {
+		return m, start
 	}
 	return nil, nil
+}
+
+// intLiteralKinds are tried, after the default i32, for untyped integer
+// receivers.
+var intLiteralKinds = []IntKind{I64, Isize, U8, U16, U32, U64, Usize, I8, I16, I128, U128}
+
+// userMethodOn finds a non-native (user impl) method of def.
+func (in *Interp) userMethodOn(def *TypeDef, name string, v Value) *methodRef {
+	if m := in.methodOf(def, name, v); m != nil && m.native == nil {
+		return m
+	}
+	return nil
 }
 
 // methodOf finds a method defined for values of def.
