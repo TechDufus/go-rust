@@ -306,6 +306,45 @@ func (g *gateWalker) attr(a syntax.Attr) {
 			pos.Col++
 		}
 		g.ck.errorf(pos, "", "cannot find attribute `%s` in this scope", a.Path)
+	case strings.Contains(a.Path, "::"):
+		g.attrPath(a)
+	}
+}
+
+// toolAttrs are the tools whose attributes (`#[rustfmt::skip]`) need no
+// declaration.
+var toolAttrs = map[string]bool{
+	"rustfmt": true, "clippy": true, "diagnostic": true, "rust_analyzer": true, "miri": true, "rustdoc": true,
+}
+
+// attrPath reports E0433 for a multi-segment attribute path whose head is
+// neither a tool nor a crate: an unknown module, or a module of the crate
+// (which cannot define attribute macros) lacking the next segment.
+func (g *gateWalker) attrPath(a syntax.Attr) {
+	segs := strings.Split(a.Path, "::")
+	first := segs[0]
+	switch first {
+	case "", "std", "core", "alloc", "crate", "self", "super":
+		return
+	}
+	if toolAttrs[first] {
+		return
+	}
+	pos := a.Pos
+	pos.Col += 2 // after `#[`
+	if a.Inner {
+		pos.Col++
+	}
+	ck := g.ck
+	switch m := ck.in.lookupName(ck.mod, first, nsType).(type) {
+	case nil:
+		ck.errorf(pos, "E0433", "cannot find module or crate `%s` in this scope", first)
+	case *Module:
+		if len(m.Globs) > 0 || moduleHas(m, segs[1]) {
+			return
+		}
+		pos.Col += int32(len(first) + 2)
+		ck.errorf(pos, "E0433", "cannot find `%s` in `%s`", segs[1], first)
 	}
 }
 

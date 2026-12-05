@@ -1543,7 +1543,7 @@ func (p *Parser) parsePath(mode pathMode) *Path {
 			p.fail("expected path segment, found `%s`", t.String())
 		}
 		p.next()
-		seg := PathSegment{Name: t.Text, Mark: t.Mark}
+		seg := PathSegment{Pos: t.Pos, Name: t.Text, Mark: t.Mark}
 		switch mode {
 		case pathExpr:
 			if p.is("::") && (p.isAt(1, "<") || p.isAt(1, "<<")) {
@@ -3070,7 +3070,7 @@ func (p *Parser) parseStructLit(path *Path) Expr {
 		if p.eat(":") {
 			se.Fields = append(se.Fields, FieldInit{Name: name, Value: p.parseExpr()})
 		} else {
-			pe := &PathExpr{ExprBase: ExprBase{t.Pos}, Path: &Path{Pos: t.Pos, Segments: []PathSegment{{Name: name, Mark: t.Mark}}}}
+			pe := &PathExpr{ExprBase: ExprBase{t.Pos}, Path: &Path{Pos: t.Pos, Segments: []PathSegment{{Pos: t.Pos, Name: name, Mark: t.Mark}}}}
 			se.Fields = append(se.Fields, FieldInit{Name: name, Value: pe, Shorthand: true})
 		}
 		if !p.eat(",") {

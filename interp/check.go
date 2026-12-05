@@ -989,11 +989,104 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 	}
 	first := path.Segments[0].Name
 	switch first {
-	case "self", "super", "crate", "std", "core", "alloc":
+	case "std", "core", "alloc":
+		return // gorust's std is incomplete
+	case "self", "super", "crate":
+		ck.pathSegments(path)
 		return
 	}
 	if ck.typeNameKnown(first) {
+		ck.pathSegments(path)
 		return
 	}
 	ck.errorf(path.Pos, "E0433", "failed to resolve: use of undeclared type or module `%s`", first)
+}
+
+// pathSegments checks the segments of a multi-segment path below its head
+// (E0433): each segment before the last must exist in the module named so
+// far (a module of the user crate without glob imports), and an enum
+// variant cannot be followed by more segments (`E::V::x`).
+func (ck *checker) pathSegments(path *syntax.Path) {
+	segs := path.Segments
+	var m *Module
+	i := 1
+	switch segs[0].Name {
+	case "crate":
+		m = ck.mod.Crate.Root
+	case "self", "super":
+		m = ck.mod
+		for m != nil && m.isBlock {
+			m = m.Parent
+		}
+		i = 0
+		for i < len(segs)-1 && (segs[i].Name == "super" || i == 0 && segs[i].Name == "self") {
+			if segs[i].Name == "super" {
+				if m == nil || m.Parent == nil {
+					return
+				}
+				m = m.Parent
+				for m != nil && m.isBlock {
+					m = m.Parent
+				}
+			}
+			i++
+		}
+	default:
+		switch e := ck.in.lookupName(ck.mod, segs[0].Name, nsType).(type) {
+		case *Module:
+			m = e
+		case *TypeDef:
+			ck.variantThenMore(e, segs, 1)
+			return
+		default:
+			return
+		}
+	}
+	for ; m != nil && i < len(segs)-1; i++ {
+		if m.Crate != ck.in.g.main || len(m.Globs) > 0 {
+			return
+		}
+		name := segs[i].Name
+		if !moduleHas(m, name) {
+			where := "`" + segs[i-1].Name + "`"
+			if m == m.Crate.Root && segs[i-1].Name == "crate" {
+				where = "the crate root"
+			}
+			ck.errorf(segs[i].Pos, "E0433", "cannot find `%s` in %s", name, where)
+			return
+		}
+		switch e := m.Types[name].(type) {
+		case *Module:
+			m = e
+		case *TypeDef:
+			ck.variantThenMore(e, segs, i+1)
+			return
+		default:
+			return
+		}
+	}
+}
+
+// variantThenMore reports E0433 when segs[i] names a variant of enum d and
+// further segments follow it.
+func (ck *checker) variantThenMore(d *TypeDef, segs []syntax.PathSegment, i int) {
+	if d.Kind != TDEnum || i >= len(segs)-1 || d.Mod == nil || d.Mod.Crate != ck.in.g.main {
+		return
+	}
+	if _, ok := d.VariantIdx[segs[i].Name]; ok && segs[i].Pos.Line > 0 {
+		ck.errorf(segs[i].Pos, "E0433", "cannot find module `%s` in `%s`", segs[i].Name, d.Name)
+	}
+}
+
+// moduleHas reports whether module m declares or imports name in any
+// namespace.
+func moduleHas(m *Module, name string) bool {
+	if _, ok := m.Types[name]; ok {
+		return true
+	}
+	if _, ok := m.Values[name]; ok {
+		return true
+	}
+	_, ok := m.Macros[name]
+	return ok
 }

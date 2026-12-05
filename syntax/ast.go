@@ -41,6 +41,7 @@ type GenericArgs struct {
 
 // PathSegment is one segment of a path.
 type PathSegment struct {
+	Pos  Pos
 	Name string
 	Args *GenericArgs
 	Mark uint32 // hygiene mark (single-segment local lookups)
