@@ -244,7 +244,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
 		if ck.flow.cond == 0 {
-			ck.access(i, accMove, e.ExprPos())
+			ck.access(i, nil, accMove, e.ExprPos())
 		}
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
 	}
@@ -997,7 +997,11 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		if ck.hasVar(first.Name) {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
 				if !ck.flow.placeOnly {
-					ck.access(i, accRead, path.Pos)
+					var proj []string
+					if ck.flow.readSet && ck.flow.readRoot == i {
+						proj, ck.flow.readSet = ck.flow.readPath, false
+					}
+					ck.access(i, proj, accRead, path.Pos)
 				}
 				if v := &ck.vars[i]; v.uninit && !ck.flow.unreachable && !ck.flow.placeOnly {
 					ck.errorf(path.Pos, "E0381", "used binding `%s` isn't initialized", first.Name)
@@ -1295,8 +1299,38 @@ func derefBase(t *Ty) *Ty {
 	return nil
 }
 
+// startPos returns the position of the first token of a place or call
+// chain (`s.a[i]`, `v.iter().x`), where rustc reports accesses to it.
+func startPos(e syntax.Expr) syntax.Pos {
+	for {
+		switch x := e.(type) {
+		case *syntax.FieldExpr:
+			e = x.X
+		case *syntax.IndexExpr:
+			e = x.X
+		case *syntax.MethodCallExpr:
+			e = x.Recv
+		default:
+			return e.ExprPos()
+		}
+	}
+}
+
+// projBase checks the base of a field or index expression e, marking the
+// read of the local at the root of the place chain as a read of e's field
+// path only (reading `s.b` does not read `s.a`).
+func (ck *checker) projBase(e, base syntax.Expr) *Ty {
+	if !ck.flow.readSet {
+		if i, p := ck.placePath(e); i >= 0 {
+			ck.flow.readSet, ck.flow.readRoot, ck.flow.readPath = true, i, p
+			defer func() { ck.flow.readSet = false }()
+		}
+	}
+	return ck.expr(base)
+}
+
 func (ck *checker) field(e *syntax.FieldExpr) *Ty {
-	x := derefBase(ck.expr(e.X))
+	x := derefBase(ck.projBase(e, e.X))
 	if !x.known() {
 		return nil
 	}
@@ -1342,7 +1376,12 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		vals[i] = ck.expr(f.Value)
 		ck.noteMove(f.Value)
 	}
+	// `S { a, ..x }` reads only the fields of x not written out: its
+	// borrow conflicts are not judged.
+	savedPlace := ck.flow.placeOnly
+	ck.flow.placeOnly = true
 	ck.expr(e.Base)
+	ck.flow.placeOnly = savedPlace
 	var def *TypeDef
 	var variant *VariantDef
 	ck.quiet(func() { def, variant, _ = ck.in.resolveStructPath(e.Path, ck.frame()) })
@@ -1570,7 +1609,8 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
 			}
 			if owned {
-				ck.access(ck.rootVar(e.Recv), accMut, e.Pos)
+				i, p := ck.placePath(e.Recv)
+				ck.access(i, p, accMut, startPos(e.Recv))
 			}
 		}
 	}
@@ -1740,7 +1780,7 @@ func (ck *checker) missingMethod(d *TypeDef, name string) bool {
 }
 
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {
-	x, i := derefBase(ck.expr(e.X)), ck.expr(e.Index)
+	x, i := derefBase(ck.projBase(e, e.X)), ck.expr(e.Index)
 	if !x.known() || !i.known() || !isIntDef(i.Def) {
 		return nil
 	}
@@ -1980,9 +2020,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				if _, m := ck.placeMut(e.X); m == 0 {
 					ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
 				}
-				ck.access(ck.rootVar(e.X), accMut, e.Pos)
+				i, p := ck.placePath(e.X)
+				ck.access(i, p, accMut, e.Pos)
 			} else {
-				ck.access(ck.rootVar(e.X), accShared, e.Pos)
+				i, p := ck.placePath(e.X)
+				ck.access(i, p, accShared, e.Pos)
 			}
 		}
 		savedRaw, savedDeref := ck.rawBorrow, ck.rawDeref
@@ -2006,7 +2048,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.noteMove(e.R)
 			ck.noteEscape(e.L, e.R)
 		}
-		ck.access(ck.rootVar(e.L), accWrite, e.L.ExprPos())
+		li, lp := ck.placePath(e.L)
+		ck.access(li, lp, accWrite, startPos(e.L))
 		ck.assignTarget(e.L, e.Op)
 		l, plain := ck.assignee(e.L)
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)

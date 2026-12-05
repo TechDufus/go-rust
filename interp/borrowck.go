@@ -147,17 +147,70 @@ func (ck *checker) endScope(mark int) {
 // target;`, or a reference derived from such a holder (`let z = &ref;`,
 // `let w = f(ref);`). Records of one loan share its origin.
 type borrowRec struct {
-	ref, target int // indices in vars
+	ref, target int      // indices in vars
+	path        []string // fields of target borrowed (nil: all of it)
 	mut         bool
 	frame       int // index in flow.frames of the block that declared ref
 	origin      int
 }
 
-// loan is a borrow of the local target that a value holds.
+// loan is a borrow of (fields of) the local target that a value holds.
 type loan struct {
 	target int
+	path   []string
 	mut    bool
 	origin int
+}
+
+// placePath returns the local a place expression is rooted at and its
+// field path (`s.a.b` → s, [a b]), or -1. Indexing borrows the whole
+// indexed value (`s.v[i].x` → s, [v]).
+func (ck *checker) placePath(e syntax.Expr) (int, []string) {
+	var rev []string
+	for {
+		switch x := e.(type) {
+		case *syntax.ParenExpr:
+			e = x.X
+		case *syntax.FieldExpr:
+			rev = append(rev, x.Name)
+			e = x.X
+		case *syntax.IndexExpr:
+			// Built-in indexing (arrays, slices) is a place projection:
+			// `a[i].x` and `a[j].y` are disjoint, `a[i]` and `a[j]` may
+			// overlap. Overloaded indexing (Vec, maps) borrows the whole
+			// container.
+			if bt := derefBase(ck.exprTys[x.X]); bt.known() && bt.Def != arrayDef && bt.Def != sliceDef {
+				rev = rev[:0]
+			} else {
+				rev = append(rev, "[_]")
+			}
+			e = x.X
+		case *syntax.PathExpr:
+			i := ck.varIdx(x)
+			if i < 0 {
+				return -1, nil
+			}
+			var path []string
+			for k := len(rev) - 1; k >= 0; k-- {
+				path = append(path, rev[k])
+			}
+			return i, path
+		default:
+			return -1, nil
+		}
+	}
+}
+
+// overlaps reports whether two field paths of one local name overlapping
+// places (one is a prefix of the other).
+func overlaps(a, b []string) bool {
+	n := min(len(a), len(b))
+	for k := range n {
+		if a[k] != b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // stmtFrame is a statement list being checked and the current index.
@@ -202,7 +255,7 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	ck.vars = saved
 	frame := len(ck.flow.frames) - 1
 	for _, l := range loans {
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, mut: l.mut, frame: frame, origin: l.origin})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin})
 	}
 }
 
@@ -223,12 +276,18 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 		if x.Raw {
 			return nil
 		}
-		t := ck.varIdx(x.X)
+		t, path := ck.placePath(x.X)
 		if t < 0 {
 			return nil
 		}
+		held := ck.heldLoans(t)
+		if tt := ck.vars[t].ty; len(path) > 0 && (!tt.known() || tt.Def == refDef || tt.Def == ptrDef) {
+			// `&r.f` through a reference borrows (*r).f, not r: only r's
+			// own loans stay alive.
+			return held
+		}
 		ck.flow.origins++
-		return append([]loan{{target: t, mut: x.Mut, origin: ck.flow.origins}}, ck.heldLoans(t)...)
+		return append([]loan{{target: t, path: path, mut: x.Mut, origin: ck.flow.origins}}, held...)
 	case *syntax.PathExpr:
 		if i := ck.varIdx(x); i >= 0 {
 			return ck.heldLoans(i)
@@ -344,7 +403,7 @@ func (ck *checker) heldLoans(i int) []loan {
 	var out []loan
 	for _, b := range ck.flow.borrows {
 		if b.ref == i {
-			out = append(out, loan{b.target, b.mut, b.origin})
+			out = append(out, loan{b.target, b.path, b.mut, b.origin})
 		}
 	}
 	return out
@@ -481,15 +540,15 @@ func (ck *checker) rootVar(e syntax.Expr) int {
 	}
 }
 
-// access reports a conflict between an access to local idx and a live
-// borrow of it.
-func (ck *checker) access(idx int, kind accessKind, pos syntax.Pos) {
+// access reports a conflict between an access to (the field path of)
+// local idx and a live borrow of an overlapping place.
+func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Pos) {
 	if idx < 0 {
 		return
 	}
 	for bi := 0; bi < len(ck.flow.borrows); bi++ {
 		b := ck.flow.borrows[bi]
-		if b.target != idx || !b.mut && (kind == accRead || kind == accShared) {
+		if b.target != idx || !b.mut && (kind == accRead || kind == accShared) || !overlaps(b.path, path) {
 			continue
 		}
 		// Closures capture precisely (patterns that inspect nothing capture
@@ -501,6 +560,12 @@ func (ck *checker) access(idx int, kind accessKind, pos syntax.Pos) {
 			continue
 		}
 		name := ck.vars[idx].name
+		for _, s := range path {
+			if s != "[_]" {
+				name += "."
+			}
+			name += s
+		}
 		switch {
 		case kind == accMut && b.mut:
 			ck.errorf(pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)

@@ -120,7 +120,12 @@ type flowState struct {
 	borrows []borrowRec
 	// origins numbers the loans created so far (borrowRec.origin).
 	origins int
-	frames  []stmtFrame
+	// readSet marks that the next read of local readRoot is the root of
+	// a field/index chain reading only readPath (see projBase).
+	readSet  bool
+	readRoot int
+	readPath []string
+	frames   []stmtFrame
 	// closure counts enclosing closure bodies.
 	closure int
 	// escapes are `r = &x;` assignments to outer references (E0597).
