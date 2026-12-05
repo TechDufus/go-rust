@@ -1,6 +1,10 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"slices"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Static typing for the checker. Expressions get a type when it can be
 // determined locally (literals, annotations, signatures, fields, ...);
@@ -1870,6 +1874,14 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), d.Name)
 		return nil
 	}
+	if ck.traitOutOfScope(recv, d, e.Method) {
+		kind, name := kindWord(d), rustTypeName(recv)
+		if recv.known() && recv.Def == refDef {
+			kind = "reference"
+		}
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kind, name)
+		return nil
+	}
 	native := d.Kind == TDPrim || d == stringDef || d == vecDef
 	if !native {
 		return nil
@@ -2029,6 +2041,99 @@ func (ck *checker) missingMethod(d *TypeDef, name string) bool {
 		}
 	}
 	return true
+}
+
+// traitOutOfScope reports a method call on a user ADT (through references)
+// whose method only traits provide, none of them in scope: rustc
+// only considers the traits declared or imported in the current scope
+// (and the trait of an enclosing impl or trait definition).
+func (ck *checker) traitOutOfScope(recv *Ty, d *TypeDef, name string) bool {
+	in := ck.in
+	if d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion || d.Mod == nil || d.Mod.Crate != in.g.main || d.hasRefImpls {
+		return false
+	}
+	for t := recv; t.known() && t.Def != d; t = t.arg(0) {
+		switch {
+		case t.Def == refDef:
+		default:
+			return false
+		}
+	}
+	if universalTable[name] != nil || universalExtra[name] != nil {
+		return false
+	}
+	for k := range d.Derives {
+		for _, m := range deriveMethods[k] {
+			if m == name {
+				return false
+			}
+		}
+	}
+	var providers []*TraitDef
+	for _, im := range d.Impls {
+		_, own := im.Fns[name]
+		switch {
+		case im.Trait == nil && own:
+			return false // inherent
+		case im.Trait != nil && (own || in.traitDefaultFn(im.Trait, name) != nil):
+			providers = append(providers, im.Trait)
+		}
+	}
+	for _, bi := range in.g.blanketImpls {
+		if bi.Trait == nil {
+			continue
+		}
+		if _, own := bi.Fns[name]; own || in.traitDefaultFn(bi.Trait, name) != nil {
+			providers = append(providers, bi.Trait)
+		}
+	}
+	if len(providers) == 0 {
+		return false
+	}
+	for _, td := range providers {
+		if ck.traitInScope(td) {
+			return false
+		}
+	}
+	return true
+}
+
+// traitInScope reports whether trait td's methods may be called in the
+// current scope: it is named there (declared, imported, glob-imported or
+// in the prelude), imported under another name or `as _`, or it is the
+// trait of the enclosing impl or trait definition.
+func (ck *checker) traitInScope(td *TraitDef) bool {
+	in := ck.in
+	if ck.scopeTrait != nil && (ck.scopeTrait == td || slices.Contains(in.supertraits(ck.scopeTrait), td)) {
+		return true
+	}
+	if in.lookupName(ck.mod, td.Name, nsType) == any(td) {
+		return true
+	}
+	for _, u := range in.g.uses {
+		if u.glob || u.rename == "" {
+			continue
+		}
+		visible := false
+		for m := ck.mod; m != nil; m = m.Parent {
+			if u.mod == m {
+				visible = true
+				break
+			}
+			if !m.isBlock {
+				break
+			}
+		}
+		if !visible {
+			continue
+		}
+		var ent any
+		ck.quiet(func() { ent = in.resolveImport(&importRef{Path: u.path, From: u.mod}, nsType) })
+		if ent == any(td) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {

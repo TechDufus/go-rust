@@ -141,6 +141,9 @@ type checker struct {
 	unsafeBlocks int
 	// threadLocal is set while checking the items of a `thread_local!`.
 	threadLocal int
+	// scopeTrait is the trait of the enclosing impl or trait definition,
+	// whose methods are in scope there.
+	scopeTrait *TraitDef
 	// autoSeen holds the auto-trait culprits already reported for captures
 	// in the current function (rustc reports each predicate once).
 	autoSeen  map[string]bool
@@ -411,6 +414,12 @@ func (ck *checker) item(it syntax.Item) {
 		})
 		ck.noWF = false
 	case *syntax.ImplItem:
+		saved := ck.scopeTrait
+		defer func() { ck.scopeTrait = saved }()
+		ck.scopeTrait = nil
+		if it.Trait != nil {
+			ck.quiet(func() { ck.scopeTrait, _ = ck.in.resolvePathIn(it.Trait, nsType, ck.mod, nil).(*TraitDef) })
+		}
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.ty(it.SelfTy)
@@ -427,6 +436,9 @@ func (ck *checker) item(it syntax.Item) {
 			}
 		})
 	case *syntax.TraitItem:
+		saved := ck.scopeTrait
+		defer func() { ck.scopeTrait = saved }()
+		ck.scopeTrait, _ = ck.in.lookupName(ck.mod, it.Name, nsType).(*TraitDef)
 		ck.withGenerics(&it.Generics, func() {
 			ck.selfTy = &Ty{K: TyParam, Name: "Self"}
 			ck.genericsDecl(&it.Generics)
