@@ -1,10 +1,6 @@
 package interp
 
-import (
-	"strings"
-
-	"github.com/TechDufus/go-rust/syntax"
-)
+import "github.com/TechDufus/go-rust/syntax"
 
 // Static typing for the checker. Expressions get a type when it can be
 // determined locally (literals, annotations, signatures, fields, ...);
@@ -824,6 +820,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			mark := len(ck.vars)
 			ck.patT(s.Pat, bt)
+			if s.Else == nil {
+				ck.refutable(s.Pat, bt, "local binding")
+			}
 			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && bt.known() && bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
 				ck.vars[mark].pending = s
 			}
@@ -2079,88 +2078,6 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	return res
 }
 
-// exhaustive reports E0004 for a match on a bool or enum value that has
-// no arm at all for some value: a variant (or `true`/`false`) never named
-// by a pattern, with no catch-all arm. Arms naming a variant with nested
-// refutable patterns count as covering it, so the check never needs
-// pattern-matrix reasoning.
-func (ck *checker) exhaustive(e *syntax.MatchExpr, x *Ty) {
-	t := derefBase(x)
-	if !t.known() || (t.Def != boolDef && t.Def.Kind != TDEnum) {
-		return
-	}
-	d := t.Def
-	if d.Kind == TDEnum && hasAttr(itemAttrs(d.Item), "non_exhaustive") && d.Mod != nil && d.Mod.Crate != ck.in.g.main {
-		return
-	}
-	covered := map[string]bool{}
-	var cover func(p syntax.Pat) bool // reports a catch-all
-	cover = func(p syntax.Pat) bool {
-		switch p := p.(type) {
-		case *syntax.WildPat:
-			return true
-		case *syntax.IdentPat:
-			if p.Sub != nil {
-				return cover(p.Sub)
-			}
-			if ck.in.identIsBinding(p, ck.frame()) {
-				return true
-			}
-			covered[p.Name] = true
-		case *syntax.ParenPat:
-			return cover(p.Elem)
-		case *syntax.RefPat:
-			return cover(p.Elem)
-		case *syntax.OrPat:
-			for _, a := range p.Alts {
-				if cover(a) {
-					return true
-				}
-			}
-		case *syntax.LitPat:
-			if l, ok := p.Lit.(*syntax.LitExpr); ok && l.Kind == syntax.LitBool {
-				covered[strconvBool(l.Bool)] = true
-			} else {
-				return true // not a variant pattern: give up
-			}
-		case *syntax.PathPat:
-			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
-		case *syntax.TupleStructPat:
-			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
-		case *syntax.StructPat:
-			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
-		default:
-			return true // macros, ranges, ...: give up
-		}
-		return false
-	}
-	for _, arm := range e.Arms {
-		if !ck.in.cfgAttrs(arm.Attrs) {
-			continue
-		}
-		if cover(arm.Pat) && arm.Guard == nil {
-			return
-		}
-	}
-	var missing []string
-	if d == boolDef {
-		for _, v := range []string{"false", "true"} {
-			if !covered[v] {
-				missing = append(missing, v)
-			}
-		}
-	} else {
-		for _, v := range d.Variants {
-			if !covered[v.Name] {
-				missing = append(missing, d.Name+"::"+v.Name)
-			}
-		}
-	}
-	if len(missing) > 0 {
-		ck.errorf(e.X.ExprPos(), "E0004", "non-exhaustive patterns: `%s` not covered", strings.Join(missing, "`, `"))
-	}
-}
-
 func strconvBool(b bool) string {
 	if b {
 		return "true"
@@ -2394,6 +2311,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.patT(e.Pat, nil)
+			ck.refutable(e.Pat, nil, "`for` loop binding")
 			ck.block(e.Body)
 			ck.popVars(mark)
 		}))

@@ -74,7 +74,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
     (E0369), missing methods and associated items (E0599), unsized values, unsatisfied user-trait bounds of
     generic calls and `for` over non-iterables (E0277), argument counts (E0061), missing
-    match arms (E0004);
+    match arms (E0004, by pattern-matrix usefulness) and refutable bindings (E0005);
   - regions: a reference returned, pushed into `&mut Vec<&'r T>` or assigned through
     `&mut` from a parameter whose lifetime does not outlive the target's (E0621 and
     rustc's "lifetime may not live long enough");
@@ -120,7 +120,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,575 (35.9%).
+  counting a rejection only when it carries one of rustc's error codes: 2,600 (36.2%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

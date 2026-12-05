@@ -599,6 +599,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		for _, p := range sig.Params {
 			ck.patT(p.Pat, ck.resolve(p.Type))
+			ck.refutable(p.Pat, ck.resolve(p.Type), "function argument")
 		}
 		if sig.VarArgs != nil {
 			ck.patT(sig.VarArgs, nil)
