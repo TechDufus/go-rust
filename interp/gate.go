@@ -55,6 +55,10 @@ func (ck *checker) featureGates(f *syntax.File) {
 			return
 		}
 	}
+	// Syntax gated before cfg-stripping is reported even in #[cfg(false)] code.
+	for _, gt := range f.Gates {
+		ck.errorf(gt.Pos, "E0658", "%s", gt.Msg)
+	}
 	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
 	g.walk(reflect.ValueOf(f), false, gateNone)
 }

@@ -2851,6 +2851,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BreakExpr:
 		ck.expr(e.X)
 		return neverTy
+	case *syntax.YeetExpr:
+		ck.expr(e.X) // `do yeet x` returns the residual of x: diverges
+		return neverTy
 	case *syntax.YieldExpr:
 		ck.expr(e.X)
 		return nil

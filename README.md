@@ -129,8 +129,10 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - unstable features used without `#![feature]` (E0658): internal and experimental
     attributes, unstable cfg predicates and ABIs, the `!` type outside return types, auto traits,
     trait aliases, extern types, inherent associated types, `impl Trait` in type aliases, generic
-    consts, const trait impls, `#[repr(simd)]`, `try` blocks, `yield`, box patterns (a crate that
-    enables any feature is not judged);
+    consts, const trait impls, `#[repr(simd)]`, `try` blocks, `yield`, box patterns, and, even
+    inside `#[cfg(false)]` code as rustc does, `do yeet`, `super let`, postfix `.match`, `final`
+    trait functions, `const { }` items and `reuse` delegation (a crate that enables any feature
+    is not judged);
   - macro recursion limit and empty-matching repetitions.
 
 ## Verification
@@ -154,7 +156,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,025 (42.1%).
+  counting a rejection only when it carries one of rustc's error codes: 3,033 (42.2%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

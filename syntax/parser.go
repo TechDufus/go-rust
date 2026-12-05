@@ -23,6 +23,9 @@ type Parser struct {
 	// error there is a doc comment documenting nothing (E0584/E0585).
 	docEnd int
 	docPos Pos
+	// gates records syntax that rustc gates before cfg-stripping (`do yeet`,
+	// `super let`, ...): reported even inside #[cfg(false)] code.
+	gates []Gate
 	// recovering is set by ParseFileRecover: a syntax error in a block
 	// statement or an item is recorded in errs and parsing resumes after
 	// it, as rustc does.
@@ -93,6 +96,7 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 		f.Items = append(f.Items, p.parseItem())
 	}
 	f.ExprAttrs = p.exprAttrs
+	f.Gates = p.gates
 	return f, nil
 }
 
@@ -122,6 +126,7 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 		f.Items = append(f.Items, it)
 	}
 	f.ExprAttrs = p.exprAttrs
+	f.Gates = p.gates
 	return f, p.errs, nil
 }
 
@@ -701,6 +706,23 @@ func (p *Parser) parseItem() Item {
 func (p *Parser) parseItemKind(base ItemBase) Item {
 	t := p.tok()
 	switch {
+	case p.isKw("const") && p.isAt(1, "{"):
+		// `const { .. }` item: `const _: () = { .. };`
+		p.gate("const block items are experimental")
+		p.next()
+		return &ConstItem{ItemBase: base, Name: "_", Type: &TupleType{}, Value: p.parseBlock()}
+	case t.Is("reuse") && (p.peek(1).Kind == Ident || p.isAt(1, "::") || p.isAt(1, "<")):
+		p.gate("functions delegation is not yet fully implemented")
+		p.next()
+		for !p.atEOF() && !p.is(";") && !p.is("{") {
+			p.next()
+		}
+		if p.is("{") {
+			p.tokenTree()
+		} else {
+			p.expect(";")
+		}
+		return &DelegationItem{ItemBase: base}
 	case p.isKw("use"):
 		p.next()
 		tree := p.parseUseTree()
@@ -1319,6 +1341,10 @@ func (p *Parser) parseAssocItem() Item {
 	vis := p.parseVis()
 	base := ItemBase{Pos: pos, Attrs: attrs, Vis: vis}
 	if p.is("default") && (p.isKwAt(1, "type") || p.isKwAt(1, "const")) {
+		p.next()
+	}
+	if p.isKw("final") && p.isKwAt(1, "fn") {
+		p.gate("`final` on trait functions is experimental")
 		p.next()
 	}
 	if p.isKw("type") {
@@ -2382,6 +2408,10 @@ func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 			return &ItemStmt{Item: n}
 		}
 	}
+	if p.isKw("super") && p.isKwAt(1, "let") {
+		p.gate("`super let` is experimental")
+		p.next()
+	}
 	if p.isKw("let") {
 		pos := p.next().Pos
 		ls := &LetStmt{Pos: pos, Attrs: attrs}
@@ -2775,6 +2805,12 @@ func (p *Parser) parsePostfix(e Expr) Expr {
 					f := p.next()
 					e = &FieldExpr{ExprBase: ExprBase{f.Pos}, X: e, Name: f.Text}
 				}
+			case n.Is("match"):
+				p.gate("postfix match is experimental")
+				p.next()
+				m := &MatchExpr{ExprBase: ExprBase{n.Pos}, X: e}
+				p.parseMatchArms(m)
+				e = m
 			case n.Kind == Ident:
 				p.next()
 				var turbo *GenericArgs
@@ -3056,6 +3092,16 @@ func (p *Parser) parsePrimary() Expr {
 			start := p.tok().Pos
 			p.next()
 			return p.parseClosure(start, true, false)
+		case "do":
+			if p.isAt(1, "yeet") {
+				p.gate("`do yeet` expression is experimental")
+				p.pos += 2
+				y := &YeetExpr{ExprBase: ExprBase{pos}}
+				if p.canStartExpr() {
+					y.X = p.parseExpr()
+				}
+				return y
+			}
 		case "return":
 			p.next()
 			r := &ReturnExpr{ExprBase: ExprBase{pos}}
@@ -3261,6 +3307,12 @@ func (p *Parser) parseMatch() Expr {
 	pos := p.next().Pos
 	m := &MatchExpr{ExprBase: ExprBase{pos}}
 	m.X = p.parseExprNoStruct()
+	p.parseMatchArms(m)
+	return m
+}
+
+// parseMatchArms parses the braced arm list of a match on m.X.
+func (p *Parser) parseMatchArms(m *MatchExpr) {
 	p.expect("{")
 	p.parseInnerAttrs()
 	for !p.is("}") {
@@ -3285,7 +3337,11 @@ func (p *Parser) parseMatch() Expr {
 		}
 	}
 	p.expect("}")
-	return m
+}
+
+// gate records a pre-expansion feature gate at the current token.
+func (p *Parser) gate(msg string) {
+	p.gates = append(p.gates, Gate{Pos: p.tok().Pos, Msg: msg})
 }
 
 func (p *Parser) parseLoop(label string) Expr {

@@ -291,6 +291,12 @@ type Macro2Item struct {
 	Rules []MacroRule
 }
 
+// DelegationItem is `reuse path ...;` (fn_delegation, unstable); its body is
+// not kept.
+type DelegationItem struct {
+	ItemBase
+}
+
 type MacroRule struct {
 	Matcher []Token // contents of the matcher delimiter (without the delimiters)
 	Body    []Token // contents of the transcriber delimiter
@@ -327,6 +333,7 @@ func (*ExternCrateItem) itemNode() {}
 func (*ExternBlockItem) itemNode() {}
 func (*MacroRulesItem) itemNode()  {}
 func (*Macro2Item) itemNode()      {}
+func (*DelegationItem) itemNode()  {}
 func (*MacroItem) itemNode()       {}
 
 // File is a parsed source file.
@@ -338,6 +345,14 @@ type File struct {
 	// written before them where rustc does not allow one on stable
 	// (`let x = #[a] e;`): not a statement, list element, arm or field.
 	ExprAttrs map[Expr]Pos
+	// Gates are unstable syntax rustc rejects before cfg-stripping.
+	Gates []Gate
+}
+
+// Gate is a use of unstable syntax at Pos (rustc's E0658 message Msg).
+type Gate struct {
+	Pos Pos
+	Msg string
 }
 
 // ---------------------------------------------------------------------------
@@ -766,6 +781,12 @@ type MacroExpr struct {
 
 type UnderscoreExpr struct{ ExprBase }
 
+// YeetExpr is `do yeet [expr]` (unstable).
+type YeetExpr struct {
+	ExprBase
+	X Expr // may be nil
+}
+
 type YieldExpr struct {
 	ExprBase
 	X Expr
@@ -849,6 +870,7 @@ func (*ContinueExpr) exprNode()    {}
 func (*MacroExpr) exprNode()       {}
 func (*UnderscoreExpr) exprNode()  {}
 func (*YieldExpr) exprNode()       {}
+func (*YeetExpr) exprNode()        {}
 func (*BoxExpr) exprNode()         {}
 func (*FormatArgsExpr) exprNode()  {}
 func (*BuiltinExpr) exprNode()     {}

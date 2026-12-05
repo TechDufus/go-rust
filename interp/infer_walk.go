@@ -709,6 +709,9 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		return &term{k: tNever}
 	case *syntax.ContinueExpr:
 		return &term{k: tNever}
+	case *syntax.YeetExpr:
+		in.expr(e.X)
+		return &term{k: tNever}
 	case *syntax.ReturnExpr:
 		if e.X != nil {
 			in.coerce(in.expr(e.X), in.ret, startPos(e.X))
