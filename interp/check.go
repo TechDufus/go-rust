@@ -852,6 +852,7 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 			ck.inBounds--
 		})
 	}
+	ck.defaultBounds(g)
 }
 
 func (ck *checker) bounds(bs []syntax.Bound) {

@@ -309,9 +309,39 @@ func (ck *checker) projectionBound(p *syntax.Path, value bool) {
 	if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
 		pos := p.Pos // a type: rustc points at the `<`
 		if value {
-			pos = typePos(p.QSelf) // a value: at the self type
+			// A value: at the self type, which starts after the `<`.
+			if pos = typePos(p.QSelf); pos.Line == 0 {
+				pos = syntax.Pos{Line: p.Pos.Line, Col: p.Pos.Col + 1}
+			}
 		}
 		ck.boundErr(pos, t, tr)
+	}
+}
+
+// defaultBounds reports E0277 when a type parameter's concrete default
+// certainly lacks a trait the parameter is bounded by, inline or in a
+// where clause (`T: Copy = String`). rustc points at the bound.
+func (ck *checker) defaultBounds(g *syntax.Generics) {
+	for _, p := range g.Params {
+		if p.Kind != syntax.TypeParam || p.Default == nil {
+			continue
+		}
+		d := ck.resolve(p.Default)
+		if !concreteTy(d, 0) {
+			continue
+		}
+		for _, b := range paramBounds(g, p.Name) {
+			// rustc checks a default only against bounds that mention no
+			// other generic parameter; bounds with arguments are not judged.
+			if b.Maybe || b.Trait == nil || b.Trait.Segments[len(b.Trait.Segments)-1].Args != nil {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(d, tr) {
+				ck.boundErr(b.Trait.Pos, d, tr)
+			}
+		}
 	}
 }
 

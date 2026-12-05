@@ -122,7 +122,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     method calls (type parameters judged by their declared bounds, untyped literals by every type
     they may become, references by impls written for references, `Option`/`Result`/tuples/arrays
     by their contents), of user types' parameters where the types
-    are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, associated type bindings (`T: Tr<Out = u32>`) the selected impl
+    are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, of
+    concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`) the selected impl
     contradicts (E0271)
     and of `[x; n]` repeats needing `Copy`, `for` over non-iterables (scalars, strings, `&&Vec`,
     user types without the traits) (E0277), argument counts (E0061), missing
@@ -206,7 +207,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,384 (47.1%).
+  counting a rejection only when it carries one of rustc's error codes: 3,385 (47.1%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
