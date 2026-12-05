@@ -57,6 +57,9 @@ type checkVar struct {
 	// immut marks a binding declared without `mut`; lateInit one declared
 	// without an initializer (`let x;`), which may be assigned once.
 	immut, lateInit bool
+	// uninit marks a `let x;` not yet assigned anywhere; param a function
+	// parameter (its data outlives the body).
+	uninit, param bool
 }
 
 type checker struct {
@@ -92,6 +95,8 @@ type flowState struct {
 	frames  []stmtFrame
 	// closure counts enclosing closure bodies.
 	closure int
+	// escapes are `r = &x;` assignments to outer references (E0597).
+	escapes []escapeRec
 	// cond counts enclosing conditionally evaluated parts (cut).
 	cond int
 	// unreachable is set after a diverging statement of the current block.
@@ -100,6 +105,7 @@ type flowState struct {
 
 // popVars ends the scope of the locals from index mark on.
 func (ck *checker) popVars(mark int) {
+	ck.endScope(mark)
 	for i := range ck.flow.moved {
 		if i >= mark {
 			delete(ck.flow.moved, i)
@@ -401,6 +407,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		if sig.VarArgs != nil {
 			ck.patT(sig.VarArgs, nil)
+		}
+		for i := mark; i < len(ck.vars); i++ {
+			ck.vars[i].param = true
 		}
 		savedRet := ck.retTy
 		ck.retTy = unitTy

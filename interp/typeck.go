@@ -1,6 +1,8 @@
 package interp
 
 import (
+	"strings"
+
 	"github.com/TechDufus/go-rust/syntax"
 )
 
@@ -594,6 +596,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Init == nil {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
+					ck.vars[i].uninit = true
 				}
 			}
 			if s.Init != nil {
@@ -604,6 +607,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if last && !s.Semi {
 				tail, hasTail = t, true
 				ck.div = false // the tail's own type stands for the block
+				if len(ck.flow.frames) == 1 && ck.flow.moved != nil {
+					ck.checkEscape(s.Expr) // the function body's tail
+				}
 			}
 		case *syntax.ItemStmt:
 			ck.item(s.Item)
@@ -773,6 +779,10 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
 				if !ck.flow.placeOnly {
 					ck.access(i, accRead, path.Pos)
+				}
+				if v := &ck.vars[i]; v.uninit && !ck.flow.unreachable && !ck.flow.placeOnly {
+					ck.errorf(path.Pos, "E0381", "used binding `%s` isn't initialized", first.Name)
+					v.uninit = false
 				}
 				if at, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
 					ck.errorf(path.Pos, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, at.Line, at.Col)
@@ -1314,7 +1324,97 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			res = join(res, t)
 		}
 	}
+	ck.exhaustive(e, x)
 	return res
+}
+
+// exhaustive reports E0004 for a match on a bool or enum value that has
+// no arm at all for some value: a variant (or `true`/`false`) never named
+// by a pattern, with no catch-all arm. Arms naming a variant with nested
+// refutable patterns count as covering it, so the check never needs
+// pattern-matrix reasoning.
+func (ck *checker) exhaustive(e *syntax.MatchExpr, x *Ty) {
+	t := derefBase(x)
+	if !t.known() || (t.Def != boolDef && t.Def.Kind != TDEnum) {
+		return
+	}
+	d := t.Def
+	if d.Kind == TDEnum && hasAttr(itemAttrs(d.Item), "non_exhaustive") && d.Mod != nil && d.Mod.Crate != ck.in.g.main {
+		return
+	}
+	covered := map[string]bool{}
+	var cover func(p syntax.Pat) bool // reports a catch-all
+	cover = func(p syntax.Pat) bool {
+		switch p := p.(type) {
+		case *syntax.WildPat:
+			return true
+		case *syntax.IdentPat:
+			if p.Sub != nil {
+				return cover(p.Sub)
+			}
+			if ck.in.identIsBinding(p, ck.frame()) {
+				return true
+			}
+			covered[p.Name] = true
+		case *syntax.ParenPat:
+			return cover(p.Elem)
+		case *syntax.RefPat:
+			return cover(p.Elem)
+		case *syntax.OrPat:
+			for _, a := range p.Alts {
+				if cover(a) {
+					return true
+				}
+			}
+		case *syntax.LitPat:
+			if l, ok := p.Lit.(*syntax.LitExpr); ok && l.Kind == syntax.LitBool {
+				covered[strconvBool(l.Bool)] = true
+			} else {
+				return true // not a variant pattern: give up
+			}
+		case *syntax.PathPat:
+			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
+		case *syntax.TupleStructPat:
+			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
+		case *syntax.StructPat:
+			covered[p.Path.Segments[len(p.Path.Segments)-1].Name] = true
+		default:
+			return true // macros, ranges, ...: give up
+		}
+		return false
+	}
+	for _, arm := range e.Arms {
+		if !ck.in.cfgAttrs(arm.Attrs) {
+			continue
+		}
+		if cover(arm.Pat) && arm.Guard == nil {
+			return
+		}
+	}
+	var missing []string
+	if d == boolDef {
+		for _, v := range []string{"false", "true"} {
+			if !covered[v] {
+				missing = append(missing, v)
+			}
+		}
+	} else {
+		for _, v := range d.Variants {
+			if !covered[v.Name] {
+				missing = append(missing, d.Name+"::"+v.Name)
+			}
+		}
+	}
+	if len(missing) > 0 {
+		ck.errorf(e.X.ExprPos(), "E0004", "non-exhaustive patterns: `%s` not covered", strings.Join(missing, "`, `"))
+	}
+}
+
+func strconvBool(b bool) string {
+	if b {
+		return "true"
+	}
+	return "false"
 }
 
 func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
@@ -1405,6 +1505,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		r := ck.expr(e.R)
 		if e.Op == "=" {
 			ck.noteMove(e.R)
+			ck.noteEscape(e.L, e.R)
 		}
 		ck.access(ck.rootVar(e.L), accWrite, e.L.ExprPos())
 		ck.assignTarget(e.L, e.Op)
@@ -1548,6 +1649,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.X != nil {
 			t = ck.expr(e.X)
 			ck.noteMove(e.X)
+			if ck.flow.moved != nil {
+				ck.checkEscape(e.X)
+			}
 		}
 		ck.expect(e.Pos, t, ck.retTy, "E0308")
 		return neverTy
@@ -1799,6 +1903,7 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			}
 			if i := ck.varIdx(x); i >= 0 && op == "=" {
 				delete(ck.flow.moved, i) // reinitialized
+				ck.vars[i].uninit = false
 				kept := ck.flow.pending[:0]
 				for _, m := range ck.flow.pending {
 					if m.idx != i {
@@ -1809,6 +1914,22 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			}
 		}
 		return
+	case *syntax.TupleExpr:
+		for _, x := range x.Elems {
+			ck.assignTarget(x, op)
+		}
+	case *syntax.ArrayExpr:
+		for _, x := range x.Elems {
+			ck.assignTarget(x, op)
+		}
+	case *syntax.CallExpr:
+		for _, x := range x.Args {
+			ck.assignTarget(x, op)
+		}
+	case *syntax.StructExpr:
+		for _, f := range x.Fields {
+			ck.assignTarget(f.Value, op)
+		}
 	case *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
 		if _, m := ck.placeMut(e); m == 0 {
 			ck.errorf(e.ExprPos(), "E0594", "cannot assign to `%s`, as it is not declared as mutable", exprText(e))

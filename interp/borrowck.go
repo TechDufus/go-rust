@@ -7,6 +7,116 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
+// escapingLocal returns the local whose data e borrows when e is `&x`,
+// `&x.f` or `&x[i]` of an owned local of the current function (not a
+// parameter), or nil.
+func (ck *checker) escapingLocal(e syntax.Expr) *checkVar {
+	for {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.X
+	}
+	re, ok := e.(*syntax.RefExpr)
+	if !ok || re.Raw || ck.flow.closure > 0 {
+		return nil
+	}
+	i := ck.rootVar(re.X)
+	if i < 0 {
+		return nil
+	}
+	v := &ck.vars[i]
+	if v.param || !v.ty.known() || v.ty.Def == refDef || v.ty.Def == ptrDef {
+		return nil
+	}
+	// `&x.f` where a field step derefs a reference is not local data.
+	if _, bare := re.X.(*syntax.PathExpr); !bare {
+		if t, _ := ck.placeMut(re.X); t == nil {
+			return nil
+		}
+		for x := re.X; ; {
+			var base syntax.Expr
+			switch y := x.(type) {
+			case *syntax.FieldExpr:
+				base = y.X
+			case *syntax.IndexExpr:
+				base = y.X
+			case *syntax.ParenExpr:
+				base = y.X
+			}
+			if base == nil {
+				break
+			}
+			if bt, _ := ck.placeMut(base); !bt.known() || bt.Def == refDef || bt.Def == boxDef || bt.Def.Kind == TDNative {
+				return nil
+			}
+			x = base
+		}
+	}
+	return v
+}
+
+// checkEscape reports E0515 when a function returns a reference to one of
+// its own locals.
+func (ck *checker) checkEscape(e syntax.Expr) {
+	if r := ck.retTy; !r.known() || r.Def != refDef {
+		return // e.g. a coercion to a raw pointer
+	}
+	if v := ck.escapingLocal(e); v != nil {
+		ck.errorf(e.ExprPos(), "E0515", "cannot return reference to local variable `%s`", v.name)
+	}
+}
+
+// escapeRec is `r = &x;` assigning a borrow of local x to an outer local r.
+type escapeRec struct {
+	ref, target int
+	pos         syntax.Pos
+}
+
+// noteEscape records `r = &x` when r was declared before x.
+func (ck *checker) noteEscape(l, r syntax.Expr) {
+	ref := ck.varIdx(l)
+	v := ck.escapingLocal(r)
+	if ref < 0 || v == nil {
+		return
+	}
+	target := ck.rootVar(r.(*syntax.RefExpr).X)
+	if target > ref {
+		ck.flow.escapes = append(ck.flow.escapes, escapeRec{ref, target, r.ExprPos()})
+	}
+}
+
+// endScope reports E0597 for borrows of locals from index mark on, about
+// to go out of scope, that outer references still use afterwards.
+func (ck *checker) endScope(mark int) {
+	kept := ck.flow.escapes[:0]
+	for _, es := range ck.flow.escapes {
+		switch {
+		case es.ref >= mark:
+			continue // the reference dies too
+		case es.target >= mark:
+			name := ck.vars[es.ref].name
+			for f := len(ck.flow.frames) - 1; f >= 0; f-- {
+				fr := ck.flow.frames[f]
+				if fr.i+1 > len(fr.stmts) {
+					continue
+				}
+				m := mentions(fr.stmts[fr.i+1:], name)
+				if m == mentionYes {
+					ck.errorf(es.pos, "E0597", "`%s` does not live long enough", ck.vars[es.target].name)
+				}
+				if m != mentionNo {
+					break
+				}
+			}
+			continue
+		}
+		kept = append(kept, es)
+	}
+	ck.flow.escapes = kept
+}
+
 // A small, sound subset of borrow checking: a local bound to a borrow of
 // another whole local (`let r = &mut x;`) conflicts with incompatible
 // accesses to x made by later statements while r is still used afterwards
