@@ -2418,10 +2418,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return unitTy
 	case *syntax.CastExpr:
-		ck.expr(e.X)
+		from := ck.expr(e.X)
 		ck.checkStaticBorrow(e.Type, e.X)
 		ck.ty(e.Type)
-		return ck.resolve(e.Type)
+		to := ck.resolve(e.Type)
+		ck.castCheck(e, from, to)
+		return to
 	case *syntax.TypeAscribeExpr:
 		ck.expr(e.X)
 		return nil
