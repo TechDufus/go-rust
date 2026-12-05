@@ -36,6 +36,7 @@ func main() {
 	timeout := flag.Duration("timeout", 10*time.Second, "per-program timeout")
 	list := flag.String("list", "", "write failing program names to this file")
 	verbose := flag.Bool("v", false, "print every failure")
+	checkMode := flag.String("check", "", "static-check mode instead of running: accept (gorust check must succeed) or reject (it must report an error)")
 	flag.Parse()
 	if *dir == "" {
 		flag.Usage()
@@ -54,7 +55,11 @@ func main() {
 		go func() {
 			defer wg.Done()
 			for f := range work {
-				results <- check(*bin, f, *timeout)
+				if *checkMode != "" {
+					results <- checkStatic(*bin, f, *checkMode, *timeout)
+				} else {
+					results <- check(*bin, f, *timeout)
+				}
 			}
 		}()
 	}
@@ -107,6 +112,38 @@ func main() {
 	total := len(files)
 	fmt.Printf("pass %d / %d (%.1f%%), fail %d, timeout %d\n", counts["pass"], total,
 		100*float64(counts["pass"])/float64(max(total, 1)), counts["fail"], counts["timeout"])
+}
+
+// checkStatic runs `gorust check` on file. In accept mode it must succeed;
+// in reject mode (rustc compile-fail tests) it must report an error.
+func checkStatic(bin, file, mode string, timeout time.Duration) result {
+	name := filepath.Base(file)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	args := []string{"check"}
+	if src, err := os.ReadFile(file); err == nil {
+		if ed, ok := syntax.HeaderEdition(string(src)); ok {
+			args = append(args, "--edition", strconv.Itoa(int(ed)))
+		}
+	}
+	cmd := exec.CommandContext(ctx, bin, append(args, file)...)
+	cmd.Dir = filepath.Dir(file)
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	runErr := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return result{name: name, status: "timeout", reason: "timeout"}
+	}
+	rejected := runErr != nil
+	if rejected == (mode == "reject") {
+		return result{name: name, status: "pass"}
+	}
+	if mode == "accept" {
+		return result{name: name, status: "fail", reason: firstErrorLine(errOut.String())}
+	}
+	// Missed rejection: report rustc's error codes for the test.
+	codes, _ := os.ReadFile(strings.TrimSuffix(file, ".rs") + ".errors")
+	return result{name: name, status: "fail", reason: "rustc: " + strings.TrimSpace(string(codes))}
 }
 
 func check(bin, file string, timeout time.Duration) result {

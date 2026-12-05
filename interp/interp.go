@@ -200,44 +200,23 @@ func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Rea
 		defer debug.SetGCPercent(debug.SetGCPercent(400))
 	}
 	defer runMu.Unlock()
-	if ed == 0 {
-		ed = syntax.Edition2021
-	}
-	g := &Global{
-		file:       file,
-		edition:    ed,
-		Stdout:     bufio.NewWriterSize(stdout, 64*1024),
-		Stderr:     stderr,
-		Stdin:      bufio.NewReader(stdin),
-		Args:       append([]string{file}, args...),
-		pathCache:  map[*syntax.Path]any{},
-		identCache: map[*syntax.IdentPat]any{},
-		blockMods:  map[*syntax.BlockExpr]*Module{},
-		macroCache: map[*syntax.MacroCall]any{},
-		tyCache:    map[syntax.Type]*Ty{},
-		statics:    map[*ConstDef]*Value{},
-	}
+	in := &Interp{g: newGlobal(file, ed, args, stdin, stdout, stderr)}
+	g := in.g
 	defer g.Stdout.Flush()
-	in := &Interp{g: g}
 	g.gil.Lock()
 	g.anyDrop = needsDropTracking(src)
 	code := in.protect(func() int {
-		if err := in.loadStd(); err != nil {
-			fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
-			return 3
+		crate, f, code := in.loadProgram(file, src)
+		if crate == nil {
+			return code
 		}
-		crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
-		f, err := syntax.ParseFile(file, src, ed)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
+		// Like rustc, a program with compile errors does not run.
+		if errs := in.checkCrate(crate, f); len(errs) > 0 {
+			for _, e := range errs {
+				fmt.Fprintln(stderr, e)
+			}
 			return 1
 		}
-		crate, err := in.loadCrate("main", f, file)
-		if err != nil {
-			fmt.Fprintf(stderr, "error: %v\n", err)
-			return 1
-		}
-		g.main = crate
 		mainFn, ok := crate.Root.Values["main"].(*FnDef)
 		if !ok {
 			fmt.Fprintf(stderr, "error[E0601]: `main` function not found in crate\n")
@@ -261,6 +240,53 @@ func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Rea
 	g.shutdownThreads()
 	g.gil.Unlock()
 	return code
+}
+
+// newGlobal makes the per-run state of a program.
+func newGlobal(file string, ed syntax.Edition, args []string, stdin io.Reader, stdout, stderr io.Writer) *Global {
+	if ed == 0 {
+		ed = syntax.Edition2021
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	return &Global{
+		file:       file,
+		edition:    ed,
+		Stdout:     bufio.NewWriterSize(stdout, 64*1024),
+		Stderr:     stderr,
+		Stdin:      bufio.NewReader(stdin),
+		Args:       append([]string{file}, args...),
+		pathCache:  map[*syntax.Path]any{},
+		identCache: map[*syntax.IdentPat]any{},
+		blockMods:  map[*syntax.BlockExpr]*Module{},
+		macroCache: map[*syntax.MacroCall]any{},
+		tyCache:    map[syntax.Type]*Ty{},
+		statics:    map[*ConstDef]*Value{},
+	}
+}
+
+// loadProgram loads the runtime and the user crate. On failure it prints
+// the error and returns a nil crate with the exit status.
+func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
+	stderr := in.g.Stderr
+	if err := in.loadStd(); err != nil {
+		fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
+		return nil, nil, 3
+	}
+	crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
+	f, err := syntax.ParseFile(file, src, in.g.edition)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return nil, nil, 1
+	}
+	crate, err := in.loadCrate("main", f, file)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return nil, nil, 1
+	}
+	in.g.main = crate
+	return crate, f, 0
 }
 
 // protect runs fn, translating Rust panics and exits into exit codes.

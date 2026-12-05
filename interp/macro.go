@@ -781,16 +781,24 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 }
 
 func (in *Interp) expandItemMacro(mac *syntax.MacroCall, m *Module) []syntax.Item {
+	// Cached so the static checker sees the items the loader collected.
+	if e, ok := in.g.macroCache[mac]; ok {
+		return e.([]syntax.Item)
+	}
 	md := in.macroFor(mac, m)
+	var items []syntax.Item
 	if md.builtin != "" {
-		return in.expandBuiltinItems(md.builtin, mac, m)
+		items = in.expandBuiltinItems(md.builtin, mac, m)
+	} else {
+		toks := in.expandUser(md, mac)
+		p := syntax.NewParser(in.g.file, toks)
+		var err error
+		items, err = p.ParseItemsAll()
+		if err != nil {
+			fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+		}
 	}
-	toks := in.expandUser(md, mac)
-	p := syntax.NewParser(in.g.file, toks)
-	items, err := p.ParseItemsAll()
-	if err != nil {
-		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
-	}
+	in.g.macroCache[mac] = items
 	return items
 }
 

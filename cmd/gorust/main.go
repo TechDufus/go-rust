@@ -12,7 +12,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust parse [--edition ...] <file.rs>")
+	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>")
 	os.Exit(2)
 }
 
@@ -44,6 +44,8 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "check":
+		os.Exit(interp.Check(file, string(src), ed, os.Stderr))
 	case "run":
 		if path := os.Getenv("GORUST_CPUPROFILE"); path != "" {
 			f, err := os.Create(path)
