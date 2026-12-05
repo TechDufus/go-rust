@@ -99,16 +99,6 @@ func (ck *checker) unstableImports() {
 	}
 }
 
-// featuresOn reports whether the crate enables any unstable feature.
-func (ck *checker) featuresOn() bool {
-	for _, a := range ck.crateAttrs {
-		if a.Inner && a.Path == "feature" {
-			return true
-		}
-	}
-	return false
-}
-
 // blanketProvides reports whether a blanket impl of the user crate (the only
 // kind of user impl a closure or fn type can have) provides method name.
 func (ck *checker) blanketProvides(name string) bool {

@@ -103,18 +103,126 @@ func (ck *checker) anyFeature() bool {
 	return false
 }
 
-// nonStructuralConst reports a constant used as a pattern whose type is a
-// user ADT without a derived PartialEq (rustc's structural match).
+// nonStructuralConst reports a constant used as a pattern whose value is not
+// structural-match (rustc judges the evaluated value): of a user ADT type
+// without a derived PartialEq, or built from one (or from a std type such
+// as Vec) anywhere inside it, `None`-like parts excepted.
 func (ck *checker) nonStructuralConst(pos syntax.Pos, c *ConstDef) {
 	if c.Static || c.Type == nil || c.Mod == nil || c.Mod.Crate != ck.in.g.main {
 		return
 	}
 	var t *Ty
 	ck.quiet(func() { t = ck.in.resolveTyIn(c.Type, c.Mod, nil, nil) })
-	if !t.known() || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main {
-		return
+	if t.known() && t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main {
+		if d := t.Def; (d.Kind == TDStruct || d.Kind == TDEnum) && !d.Derives["PartialEq"] {
+			ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", diagTypeName(t))
+			return
+		}
 	}
-	if d := t.Def; (d.Kind == TDStruct || d.Kind == TDEnum) && !d.Derives["PartialEq"] {
-		ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", diagTypeName(t))
+	if name := ck.nonStructuralValue(c.Expr, c.Mod, 0); name != "" {
+		ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", name)
 	}
+}
+
+// nonStructuralStd are std types whose values are never structural-match.
+var nonStructuralStd = map[string]bool{
+	"Vec": true, "String": true, "Box": true, "Rc": true, "Arc": true, "HashMap": true,
+	"HashSet": true, "BTreeMap": true, "BTreeSet": true, "VecDeque": true, "Cell": true, "RefCell": true,
+}
+
+// nonStructuralValue returns the name of a non-structural type the value
+// of constant expression e (in module m) certainly contains, or "". Only
+// constructors it can see are judged: ADT literals and constructor calls,
+// unit variants, other constants, tuples, arrays, references and block
+// tails; `Vec::new()`-like calls of non-structural std types.
+func (ck *checker) nonStructuralValue(e syntax.Expr, m *Module, depth int) string {
+	if e == nil || depth > 16 {
+		return ""
+	}
+	userADT := func(d *TypeDef) string {
+		if d != nil && d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum) && !d.Derives["PartialEq"] {
+			return d.Name
+		}
+		return ""
+	}
+	resolve := func(p *syntax.Path) any {
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, m, nil) })
+		return ent
+	}
+	all := func(es []syntax.Expr) string {
+		for _, x := range es {
+			if n := ck.nonStructuralValue(x, m, depth+1); n != "" {
+				return n
+			}
+		}
+		return ""
+	}
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return ck.nonStructuralValue(x.X, m, depth+1)
+	case *syntax.RefExpr:
+		return ck.nonStructuralValue(x.X, m, depth+1)
+	case *syntax.TupleExpr:
+		return all(x.Elems)
+	case *syntax.ArrayExpr:
+		return all(x.Elems)
+	case *syntax.BlockExpr:
+		if n := len(x.Stmts); n > 0 && !x.Unsafe {
+			if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi && n == 1 {
+				return ck.nonStructuralValue(es.Expr, m, depth+1)
+			}
+		}
+	case *syntax.PathExpr:
+		switch d := resolve(x.Path).(type) {
+		case *VariantDef:
+			return userADT(d.Def)
+		case *TypeDef:
+			return userADT(d) // unit struct
+		case *ConstDef:
+			if !d.Static && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+				return ck.nonStructuralValue(d.Expr, d.Mod, depth+1)
+			}
+		}
+	case *syntax.CallExpr:
+		pe, ok := x.Fn.(*syntax.PathExpr)
+		if !ok {
+			return ""
+		}
+		switch d := resolve(pe.Path).(type) {
+		case *VariantDef:
+			if n := userADT(d.Def); n != "" {
+				return n
+			}
+			return all(x.Args)
+		case *TypeDef:
+			if n := userADT(d); n != "" {
+				return n
+			}
+			return all(x.Args)
+		}
+		segs := pe.Path.Segments
+		if len(segs) == 2 && pe.Path.QSelf == nil && segs[1].Name == "new" && nonStructuralStd[segs[0].Name] && !ck.userNamed(segs[0].Name) {
+			return segs[0].Name
+		}
+	case *syntax.StructExpr:
+		var d *TypeDef
+		ck.quiet(func() {
+			sd, v, _ := ck.in.resolveStructPath(x.Path, &Frame{mod: m})
+			if v != nil {
+				d = v.Def
+			} else {
+				d = sd
+			}
+		})
+		if n := userADT(d); n != "" {
+			return n
+		}
+		for _, f := range x.Fields {
+			if n := ck.nonStructuralValue(f.Value, m, depth+1); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
 }

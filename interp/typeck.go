@@ -2385,7 +2385,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	// Calling a closure or fn through its Fn trait method needs `fn_traits`.
-	if fnTraitCalls[e.Method] && (d == closureDef || d == fnItemDef || d == fnPtrDef) && !ck.blanketProvides(e.Method) && !ck.featuresOn() {
+	if fnTraitCalls[e.Method] && (d == closureDef || d == fnItemDef || d == fnPtrDef) && !ck.blanketProvides(e.Method) && !ck.anyFeature() {
 		ck.errorf(e.Pos, "E0658", "use of unstable library feature `fn_traits`")
 	}
 	if r := stripRefs(recv); r.known() && r.Def == d && (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion) {

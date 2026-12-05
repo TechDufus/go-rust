@@ -155,8 +155,10 @@ union field), reported, as rustc does, only in bodies that type-check.
 
 ## Constants, patterns and attributes
 
-Generic parameters in const operations (`[u8; N + 1]`), constants of non-structural types in
-patterns, lifetime parameters declared after type parameters, unknown attributes, malformed
+Generic parameters in const operations (`[u8; N + 1]`), constants used as patterns whose value is
+not structural-match (a type without derived `PartialEq`, also nested in a derived one, or a
+`Vec`/`String` built in it; `None` parts excepted), lifetime parameters declared after type
+parameters, unknown attributes, malformed
 input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `deprecated`,
 `link`, word-only attributes, ...) (E0539, E0565).
 
