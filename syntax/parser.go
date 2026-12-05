@@ -1750,7 +1750,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		return &NeverType{}
 	case t.Is("_"):
 		p.next()
-		return &InferType{}
+		return &InferType{Pos: t.Pos}
 	case t.Is("&") || t.Is("&&"):
 		if t.Is("&&") {
 			p.splitPunct("&")

@@ -333,6 +333,7 @@ func (ck *checker) item(it syntax.Item) {
 	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = nil, nil, nil, 0, nil, 0
 	defer func() { ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = savedUnsafe, savedImpl, savedBlocks }()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
+	ck.signaturePlaceholders(it, false)
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		ck.fn(&it.Sig, it.Body)
@@ -440,6 +441,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 	}
 	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
 	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
+	ck.signaturePlaceholders(it, true)
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		saved := ck.vars
