@@ -19,6 +19,18 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	if in.g.userMethods[name] || universalTable[name] != nil || universalExtra[name] != nil {
 		return false
 	}
+	// An untyped literal misses a method no type it may become has.
+	switch d {
+	case litIntDef:
+		for _, c := range intDefs {
+			if c != nil && c != litIntDef && !ck.stdMissingMethod(c, name) {
+				return false
+			}
+		}
+		return true
+	case litFloatDef:
+		return false // rustc reports E0689 (ambiguous numeric type) there
+	}
 	key := stdMethodKey(d)
 	if key == "" || realStdMethods[key][name] {
 		return false

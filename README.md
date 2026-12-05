@@ -87,7 +87,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
     (E0369), missing methods and associated items, trait methods whose trait is not in scope,
     methods none of a type parameter's crate-trait bounds provide, and derived or inherent
-    methods whose derive or impl bounds the receiver's type arguments break
+    methods whose derive or impl bounds the receiver's type arguments break, `cloned`/`copied` on an
+    `Option`/`Result` of a non-reference, and methods no integer type has on an untyped integer
     (E0599), unsized values (including by-value `?Sized` type parameters, `?Sized` explicit
     arguments to Sized parameters, and locals bound to `*x` of `str`, `[T]` or `dyn`), unsatisfied trait bounds (E0277) of generic calls and inherent
     method calls (type parameters judged by their declared bounds, untyped literals by every type
@@ -164,7 +165,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,074 (42.8%).
+  counting a rejection only when it carries one of rustc's error codes: 3,076 (42.8%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

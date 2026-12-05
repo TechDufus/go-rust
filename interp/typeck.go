@@ -2207,9 +2207,21 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	// or projected type may supply the trait in scope: the trait-provided
 	// universal methods are then not judged.
 	unsure := traitProvidedUniversal[e.Method] && (recv.known() && recv.Def == refDef || ck.whereBoundsConcrete())
-	if r := stripRefs(recv); !unsure && r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || ck.stdMissingMethod(d, e.Method)) {
+	// An untyped literal is judged only when it is the receiver itself:
+	// a reference to it has the methods of `&T` (Deref, ...).
+	litRef := d == litIntDef && recv.Def != litIntDef
+	if r := stripRefs(recv); !unsure && !litRef && r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || ck.stdMissingMethod(d, e.Method)) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), d.Name)
 		return nil
+	}
+	// Option::cloned/copied (and Result's) exist only for a reference
+	// payload.
+	if r := stripRefs(recv); (e.Method == "cloned" || e.Method == "copied") && r.known() && r.Def == d &&
+		(d == optionDef || d == resultDef) && !ck.in.g.userMethods[e.Method] {
+		if p := r.arg(0); p.known() && p.Def != refDef && p.Def != litIntDef && p.Def != litFloatDef {
+			ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), diagTypeName(r))
+			return nil
+		}
 	}
 	if ck.traitOutOfScope(recv, d, e.Method) {
 		kind, name := kindWord(d), rustTypeName(recv)
