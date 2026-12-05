@@ -60,8 +60,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   can see it is certain. Missing methods on std receivers count as certain only for names
   that Rust's std does not have (`interp/std_method_names.go`, generated from the toolchain's
   rustdoc by `scripts/gen-std-methods.sh`); a real std method gorust lacks fails only if it
-  runs. `gorust check` recovers from syntax errors in items and block statements (and lexes past unknown
-  characters, reading Unicode lookalikes of ASCII punctuation as rustc does), as rustc does: it reports them (with rustc's code for unterminated literals and comments) and checks
+  runs. Like rustc, `gorust check` recovers from syntax errors in items and block statements
+  and lexes past unknown characters (reading Unicode lookalikes of ASCII punctuation as
+  ASCII): it reports them (with rustc's code for unterminated literals and comments) and checks
   the rest of the file. None of the checks rejects a program of the accept corpora below, but
   they catch only part of what rustc rejects:
   - names: unresolved values (including a local named in a module-level `macro_rules!` body,
