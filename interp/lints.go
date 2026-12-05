@@ -1,0 +1,378 @@
+package interp
+
+import (
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Lints. rustc's warn-by-default lints are errors under #![deny(..)] /
+// #![forbid(..)] (directly, through the `unused` group or `warnings`). The
+// checker implements a few, reporting only what is certain: rustc may find
+// more, never less. Lint errors carry no code, as in rustc.
+
+// unusedGroup lists the lints of rustc's `unused` group.
+var unusedGroup = map[string]bool{
+	"unused_imports": true, "unused_variables": true, "unused_assignments": true,
+	"dead_code": true, "unused_mut": true, "unreachable_code": true,
+	"unreachable_patterns": true, "unused_must_use": true, "unused_unsafe": true,
+	"path_statements": true, "unused_attributes": true, "unused_macros": true,
+	"unused_macro_rules": true, "unused_allocation": true, "unused_doc_comments": true,
+	"unused_extern_crates": true, "unused_features": true, "unused_labels": true,
+	"unused_parens": true, "unused_braces": true, "redundant_semicolons": true,
+	"map_unit_fn": true,
+}
+
+// lintNames returns the plain lint names an attribute like deny(a, b)
+// names (tool lints such as clippy::x are left out).
+func lintNames(a syntax.Attr) []string {
+	var out []string
+	toks := a.Tokens
+	for i, t := range toks {
+		if t.Kind != syntax.Ident {
+			continue
+		}
+		if i > 0 && toks[i-1].Is("::") || i+1 < len(toks) && toks[i+1].Is("::") {
+			continue
+		}
+		out = append(out, t.Text)
+	}
+	return out
+}
+
+// lintDenied reports whether lint is an error at the current position:
+// the crate attributes, then the attributes of the enclosing items, then
+// extra (statement-level) attribute lists, the last matching one winning
+// (a forbid cannot be relaxed).
+func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
+	denied, forbidden := false, false
+	apply := func(attrs []syntax.Attr) {
+		for _, a := range attrs {
+			level := a.Path
+			switch level {
+			case "deny", "forbid", "allow", "warn", "expect":
+			default:
+				continue
+			}
+			for _, n := range lintNames(a) {
+				if n != lint && n != "warnings" && !(n == "unused" && unusedGroup[lint]) {
+					continue
+				}
+				switch {
+				case level == "forbid":
+					denied, forbidden = true, true
+				case forbidden:
+				case level == "deny":
+					denied = true
+				default:
+					denied = false
+				}
+			}
+		}
+	}
+	apply(ck.crateAttrs)
+	for _, attrs := range ck.lintAttrs {
+		apply(attrs)
+	}
+	for _, attrs := range extra {
+		apply(attrs)
+	}
+	return denied
+}
+
+// withLintAttrs runs f with attrs as the innermost item lint attributes.
+func (ck *checker) withLintAttrs(attrs []syntax.Attr, f func()) {
+	ck.lintAttrs = append(ck.lintAttrs, attrs)
+	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
+	f()
+}
+
+// unreachableLint reports the first statement after a diverging one; it
+// returns false for statements that are not code (items, empty ones), so
+// the next statement is considered instead.
+func (ck *checker) unreachableLint(s syntax.Stmt, last bool) bool {
+	pos := syntax.Pos{}
+	what := "statement"
+	switch s := s.(type) {
+	case *syntax.LetStmt:
+		if !ck.in.cfgAttrs(s.Attrs) {
+			return false
+		}
+		pos = s.Pos
+	case *syntax.ExprStmt:
+		pos = startPos(s.Expr)
+		if last && !s.Semi {
+			what = "expression"
+		}
+	case *syntax.MacroStmt:
+		if !ck.in.cfgAttrs(s.Attrs) {
+			return false
+		}
+		pos = s.Mac.Pos
+	default:
+		return false
+	}
+	ck.fnUnreachable = true
+	if ck.lintDenied("unreachable_code") {
+		ck.errorf(pos, "", "unreachable %s", what)
+	}
+	return true
+}
+
+// fnLints runs the body lints of a function: while_true and
+// unused_variables.
+func (ck *checker) fnLints(sig *syntax.FnSig, body *syntax.BlockExpr) {
+	if body == nil {
+		return
+	}
+	whileTrue := ck.lintDenied("while_true")
+	unusedVars := ck.lintDenied("unused_variables") && !ck.fnUnreachable
+	if !whileTrue && !unusedVars {
+		return
+	}
+	type binding struct {
+		p     *syntax.IdentPat
+		attrs []syntax.Attr
+	}
+	var binds []binding
+	extra := map[*syntax.IdentPat][]syntax.Attr{}
+	mentioned := map[string]bool{}
+	var strs []string
+	// addPat records the lint attributes in force for each binding of p:
+	// the statement's (let, arm, parameter) and those of enclosing struct
+	// pattern fields.
+	var addPat func(p syntax.Pat, attrs []syntax.Attr)
+	addPat = func(p syntax.Pat, attrs []syntax.Attr) {
+		visitSyntax(p, func(n any) bool {
+			switch n := n.(type) {
+			case *syntax.IdentPat:
+				extra[n] = attrs
+			case *syntax.StructPat:
+				for _, f := range n.Fields {
+					addPat(f.Pat, append(append([]syntax.Attr(nil), attrs...), f.Attrs...))
+				}
+				return false
+			}
+			return true
+		})
+	}
+	for _, p := range sig.Params {
+		addPat(p.Pat, p.Attrs)
+		visitSyntax(p.Pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok {
+				binds = append(binds, binding{ip, nil})
+			}
+			return true
+		})
+	}
+	tokens := func(toks []syntax.Token) {
+		for _, t := range toks {
+			switch t.Kind {
+			case syntax.Ident:
+				mentioned[t.Text] = true
+			case syntax.Str:
+				strs = append(strs, t.Val)
+			}
+		}
+	}
+	visitSyntax(body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.ItemStmt:
+			// Nested items cannot use the function's locals, but their
+			// tokens are counted anyway (conservative).
+			visitSyntax(n.Item, func(m any) bool {
+				switch m := m.(type) {
+				case *syntax.PathExpr:
+					for _, s := range m.Path.Segments {
+						mentioned[s.Name] = true
+					}
+				case *syntax.MacroCall:
+					tokens(m.Tokens)
+				case *syntax.MacroRulesItem:
+					for _, r := range m.Rules {
+						tokens(r.Body)
+					}
+				}
+				return true
+			})
+			return false
+		case *syntax.WhileExpr:
+			if lit, ok := n.Cond.(*syntax.LitExpr); ok && whileTrue && lit.Kind == syntax.LitBool && lit.Bool && n.Label == "" {
+				ck.errorf(n.Pos, "", "denote infinite loops with `loop { ... }`")
+			}
+		case *syntax.LetStmt:
+			addPat(n.Pat, n.Attrs)
+		case *syntax.MatchArm:
+			addPat(n.Pat, n.Attrs)
+		case *syntax.IdentPat:
+			binds = append(binds, binding{n, extra[n]})
+		case *syntax.PathExpr:
+			for _, s := range n.Path.Segments {
+				mentioned[s.Name] = true
+			}
+		case *syntax.MacroCall:
+			tokens(n.Tokens)
+			return false
+		case *syntax.MacroRulesItem:
+			for _, r := range n.Rules {
+				tokens(r.Body)
+			}
+		}
+		return true
+	})
+	if !unusedVars {
+		return
+	}
+	seen := map[*syntax.IdentPat]bool{}
+	for _, b := range binds {
+		p := b.p
+		if seen[p] || p.Mark != 0 || strings.HasPrefix(p.Name, "_") || p.Name == "self" || mentioned[p.Name] {
+			continue
+		}
+		seen[p] = true
+		if inFormatString(strs, p.Name) || !ck.in.identIsBinding(p, ck.frame()) {
+			continue
+		}
+		if ck.lintDenied("unused_variables", extra[p]) {
+			ck.errorf(p.Pos, "", "unused variable: `%s`", p.Name)
+		}
+	}
+}
+
+// inFormatString reports whether name may be an inline format argument
+// (`{name}`, `{name:?}`) of one of the string literals.
+func inFormatString(strs []string, name string) bool {
+	for _, s := range strs {
+		if strings.Contains(s, "{"+name) {
+			return true
+		}
+	}
+	return false
+}
+
+// deadCode reports private items of the user crate whose name occurs only
+// once in the source: at their own declaration.
+func (ck *checker) deadCode(f *syntax.File) {
+	if ck.in.g.src == "" {
+		return
+	}
+	toks, err := syntax.Lex(ck.in.g.file, ck.in.g.src, ck.in.g.edition)
+	if err != nil {
+		return
+	}
+	count := map[string]int{}
+	pos := map[string]syntax.Pos{}
+	var strs []string
+	for _, t := range toks {
+		switch t.Kind {
+		case syntax.Ident:
+			count[t.Text]++
+			pos[t.Text] = t.Pos
+		case syntax.Str:
+			strs = append(strs, t.Val)
+		}
+	}
+	dead := func(name string, vis syntax.Vis) bool {
+		return !vis.Pub && !strings.HasPrefix(name, "_") && count[name] == 1 && !inFormatString(strs, name)
+	}
+	var items func(items []syntax.Item, root bool)
+	var body func(b *syntax.BlockExpr)
+	report := func(kind, name, verb string) {
+		if ck.lintDenied("dead_code") {
+			ck.errorf(pos[name], "", "%s `%s` is never %s", kind, name, verb)
+		}
+	}
+	items = func(list []syntax.Item, root bool) {
+		for _, it := range list {
+			attrs := itemAttrs(it)
+			if !ck.in.cfgAttrs(attrs) || hasAttr(attrs, "test") || hasAttr(attrs, "bench") ||
+				hasAttr(attrs, "no_mangle") || hasAttr(attrs, "export_name") || hasAttr(attrs, "used") {
+				continue
+			}
+			ck.withLintAttrs(attrs, func() {
+				switch it := it.(type) {
+				case *syntax.FnItem:
+					if dead(it.Name, it.Vis) && !(root && it.Name == "main") && it.Sig.ABI == "" {
+						report("function", it.Name, "used")
+					}
+					body(it.Body)
+				case *syntax.StructItem:
+					if dead(it.Name, it.Vis) {
+						if it.Union {
+							report("union", it.Name, "used")
+						} else {
+							report("struct", it.Name, "constructed")
+						}
+					}
+				case *syntax.EnumItem:
+					if dead(it.Name, it.Vis) {
+						report("enum", it.Name, "used")
+					}
+				case *syntax.ConstItem:
+					if dead(it.Name, it.Vis) {
+						report("constant", it.Name, "used")
+					}
+					body(blockOf(it.Value))
+				case *syntax.StaticItem:
+					if dead(it.Name, it.Vis) {
+						report("static", it.Name, "used")
+					}
+				case *syntax.TypeAliasItem:
+					if dead(it.Name, it.Vis) {
+						report("type alias", it.Name, "used")
+					}
+				case *syntax.ImplItem:
+					if it.Trait != nil {
+						return
+					}
+					for _, sub := range it.Items {
+						sa := itemAttrs(sub)
+						if !ck.in.cfgAttrs(sa) {
+							continue
+						}
+						ck.withLintAttrs(sa, func() {
+							switch m := sub.(type) {
+							case *syntax.FnItem:
+								if dead(m.Name, m.Vis) {
+									kind := "associated function"
+									if m.Sig.SelfParam != nil {
+										kind = "method"
+									}
+									report(kind, m.Name, "used")
+								}
+								body(m.Body)
+							case *syntax.ConstItem:
+								if dead(m.Name, m.Vis) {
+									report("associated constant", m.Name, "used")
+								}
+							}
+						})
+					}
+				case *syntax.ModItem:
+					if it.Inline {
+						items(it.Items, false)
+					}
+				}
+			})
+		}
+	}
+	body = func(b *syntax.BlockExpr) {
+		if b == nil {
+			return
+		}
+		visitSyntax(b, func(n any) bool {
+			if is, ok := n.(*syntax.ItemStmt); ok {
+				items([]syntax.Item{is.Item}, false)
+				return false
+			}
+			return true
+		})
+	}
+	items(f.Items, true)
+}
+
+// blockOf returns e when it is a block expression (nil otherwise).
+func blockOf(e syntax.Expr) *syntax.BlockExpr {
+	b, _ := e.(*syntax.BlockExpr)
+	return b
+}

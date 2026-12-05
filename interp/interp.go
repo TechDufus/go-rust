@@ -113,6 +113,7 @@ type Global struct {
 	std       *Crate
 	main      *Crate
 	file      string
+	src       string         // source of the user program (for lints)
 	edition   syntax.Edition // of the user program
 	Stdout    *bufio.Writer
 	Stderr    io.Writer
@@ -373,6 +374,7 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 		return nil, nil, 1
 	}
 	in.g.main = crate
+	in.g.src = src
 	return crate, f, 0
 }
 

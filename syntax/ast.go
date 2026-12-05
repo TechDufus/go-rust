@@ -416,6 +416,7 @@ type TupleStructPat struct {
 	Elems []Pat
 }
 type FieldPat struct {
+	Attrs     []Attr
 	Name      string
 	Pat       Pat
 	Shorthand bool

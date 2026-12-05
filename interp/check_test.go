@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -36,6 +37,14 @@ func TestCheckFail(t *testing.T) {
 			}
 			want := map[string]bool{}
 			for _, c := range strings.Fields(codes) {
+				if n, ok := strings.CutPrefix(c, "noncode:"); ok {
+					// rustc errors without a code (lints, region errors)
+					got := strings.Count("\n"+out.String(), "\nerror: ")
+					if strconv.Itoa(got) != n {
+						t.Errorf("%d code-less errors, want %s; output:\n%s", got, n, out.String())
+					}
+					continue
+				}
 				want[c] = true
 				if !strings.Contains(out.String(), "error["+c+"]") {
 					t.Errorf("missing %s; output:\n%s", c, out.String())

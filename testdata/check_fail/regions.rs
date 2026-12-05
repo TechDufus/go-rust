@@ -1,4 +1,4 @@
-//~ E0621
+//~ E0621 noncode:8
 fn ret_named<'a, 'b>(_x: &'a u8, y: &'b u8) -> &'a u8 { y }
 fn ret_anon_to_named<'a>(_x: &'a u8, y: &u8) -> &'a u8 { y }
 fn ret_static<'a>(x: &'a u8) -> &'static u8 { x }

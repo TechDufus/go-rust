@@ -92,7 +92,13 @@ type checker struct {
 	// implSelf is the self type of the enclosing impl as written (nil
 	// outside impls), for the region checker.
 	implSelf syntax.Type
-	errs     []CheckError
+	// crateAttrs and lintAttrs (one list per enclosing item) decide lint
+	// levels; fnUnreachable is set when the current function has
+	// unreachable code (rustc's liveness lints skip it).
+	crateAttrs    []syntax.Attr
+	lintAttrs     [][]syntax.Attr
+	fnUnreachable bool
+	errs          []CheckError
 	// div is set when an unconditionally evaluated part of the current
 	// statement diverges (has type `!`).
 	div bool
@@ -183,11 +189,12 @@ func (ck *checker) popVars(mark int) {
 
 // checkCrate statically checks the items of the user crate parsed as f.
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
-	ck := &checker{in: in, mod: c.Root}
+	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs}
 	ck.items(f.Items)
 	ck.imports()
 	ck.coherence(f.Attrs)
 	ck.featureGates(f)
+	ck.deadCode(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -315,6 +322,8 @@ func (ck *checker) item(it syntax.Item) {
 	if attrs := itemAttrs(it); !ck.in.cfgAttrs(attrs) || hasAttr(attrs, "test") || hasAttr(attrs, "bench") {
 		return // test functions are not compiled outside `--test`
 	}
+	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
+	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
 	// Items do not see the locals of an enclosing function.
 	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf
 	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf = nil, nil, nil, 0, nil
@@ -425,6 +434,8 @@ func (ck *checker) assocItem(it syntax.Item) {
 	if !ck.in.cfgAttrs(itemAttrs(it)) {
 		return
 	}
+	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
+	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		saved := ck.vars
@@ -503,6 +514,9 @@ func (ck *checker) paramMayBeCopy(name string) bool {
 }
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
+	savedUnreach := ck.fnUnreachable
+	ck.fnUnreachable = false
+	defer func() { ck.fnUnreachable = savedUnreach }()
 	ck.withGenerics(&sig.Generics, func() {
 		ck.genericsDecl(&sig.Generics)
 		if sig.SelfParam != nil {
@@ -590,6 +604,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.retTy = savedRet
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)
+		ck.fnLints(sig, body)
 	})
 }
 

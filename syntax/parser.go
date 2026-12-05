@@ -2118,7 +2118,7 @@ func (p *Parser) parseStructPat(path *Path) Pat {
 	p.expect("{")
 	sp := &StructPat{Path: path}
 	for !p.is("}") {
-		p.parseOuterAttrs()
+		attrs := p.parseOuterAttrs()
 		if p.eat("..") {
 			sp.Rest = true
 			break
@@ -2148,6 +2148,7 @@ func (p *Parser) parseStructPat(path *Path) Pat {
 				fp = FieldPat{Name: name, Pat: &IdentPat{Name: name, Pos: t.Pos, Mark: t.Mark}, Shorthand: true}
 			}
 		}
+		fp.Attrs = attrs
 		sp.Fields = append(sp.Fields, fp)
 		if !p.eat(",") {
 			break

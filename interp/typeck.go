@@ -764,6 +764,7 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 // forms: its tail expression, else `!` when a statement diverges, else ().
 func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	diverges := false
+	reportedUnreachable := false
 	var tail *Ty
 	hasTail := false
 	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts})
@@ -771,6 +772,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	for i, s := range stmts {
 		ck.flow.frames[len(ck.flow.frames)-1].i = i
 		last := i == len(stmts)-1
+		if diverges && !reportedUnreachable {
+			reportedUnreachable = ck.unreachableLint(s, last)
+		}
 		saved := ck.div
 		ck.div = false
 		switch s := s.(type) {
