@@ -156,8 +156,10 @@ type Global struct {
 	prelude       *Module
 	iteratorTrait *TraitDef
 	blanketImpls  []*Impl
-	loadingRoot   *Module
-	threads       sync.WaitGroup
+	// userImpls lists the user crate's trait impls (for coherence checks).
+	userImpls   []*Impl
+	loadingRoot *Module
+	threads     sync.WaitGroup
 }
 
 // Interp is the per-thread interpreter state.

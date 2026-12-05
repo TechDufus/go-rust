@@ -714,6 +714,9 @@ func (in *Interp) registerImpl(im *Impl) {
 		}
 		im.Trait = td
 		td.Impls = append(td.Impls, im)
+		if im.Mod.Crate.Name != "std" {
+			in.g.userImpls = append(in.g.userImpls, im)
+		}
 		if im.Mod.Crate != in.g.std {
 			for _, tr := range append([]*TraitDef{td}, in.supertraits(td)...) {
 				for name := range tr.Fns {

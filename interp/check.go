@@ -137,6 +137,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root}
 	ck.items(f.Items)
 	ck.imports()
+	ck.coherence(f.Attrs)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
