@@ -98,6 +98,8 @@ type inferer struct {
 	expandFailed bool
 	// exprTerms records the term of each expression (preInfer only).
 	exprTerms map[syntax.Expr]*term
+	// sig is the signature of the function whose body is inferred.
+	sig *syntax.FnSig
 }
 
 // litUse is an integer literal (possibly negated) and its type term.
@@ -746,7 +748,14 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 			}
 		}
 	}
-	return params, in.fromTy(r, sub), sub, true
+	ret = in.fromTy(r, sub)
+	if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque && len(names) == 0 && len(own) == 0 && sig != in.sig {
+		// The opaque type of a non-generic function: one type, equal only
+		// to itself (generic ones differ per instantiation: not judged;
+		// within its defining function it is transparent).
+		ret = &term{k: tParam, name: "impl Trait (opaque type of `" + fd.Name + "`)"}
+	}
+	return params, ret, sub, true
 }
 
 // traitBounded reports whether bs has a trait bound other than `?Sized`.

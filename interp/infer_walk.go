@@ -15,7 +15,7 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	if body == nil || sig.Async || declaresTypes(body) {
 		return nil
 	}
-	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}, exprTerms: map[syntax.Expr]*term{}}
+	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}, exprTerms: map[syntax.Expr]*term{}, sig: sig}
 	for _, g := range ck.generics {
 		in.sub[g] = &term{k: tParam, name: g}
 	}
