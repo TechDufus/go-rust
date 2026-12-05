@@ -1,6 +1,8 @@
 package interp
 
 import (
+	"strconv"
+
 	"github.com/TechDufus/go-rust/syntax"
 )
 
@@ -28,8 +30,19 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 // arguments turbo, of the call site.
 func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr, args []*Ty, turbo *syntax.GenericArgs) {
 	sig := &fd.Item.Sig
+	// `impl Trait` argument positions act as anonymous type parameters
+	// whose bounds are the written ones.
+	implBounds := map[string][]syntax.Bound{}
 	if len(sig.Generics.Params) == 0 {
-		return
+		anon := false
+		for _, p := range sig.Params {
+			if _, ok := p.Type.(*syntax.ImplTraitType); ok {
+				anon = true
+			}
+		}
+		if !anon {
+			return
+		}
 	}
 	bound := map[string]*Ty{}
 	at := map[string]syntax.Pos{}     // the argument that binds each parameter
@@ -58,13 +71,19 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			t, a = r.Elem, a.arg(0)
 		}
-		pt, ok := t.(*syntax.PathType)
-		if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
-			continue
-		}
-		name := pt.Path.Segments[0].Name
-		if !isTypeParam(&sig.Generics, name) {
-			continue
+		var name string
+		if it, ok := t.(*syntax.ImplTraitType); ok {
+			name = "impl#" + strconv.Itoa(i)
+			implBounds[name] = it.Bounds
+		} else {
+			pt, ok := t.(*syntax.PathType)
+			if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+				continue
+			}
+			name = pt.Path.Segments[0].Name
+			if !isTypeParam(&sig.Generics, name) {
+				continue
+			}
 		}
 		if _, seen := bound[name]; !seen {
 			bound[name] = a
@@ -115,7 +134,11 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		}
 	}
 	for name, a := range bound {
-		for _, b := range paramBounds(&sig.Generics, name) {
+		bs := paramBounds(&sig.Generics, name)
+		if ib, ok := implBounds[name]; ok {
+			bs = ib
+		}
+		for _, b := range bs {
 			if b.Trait == nil && b.Lifetime == "'static" && a != nil && a.K == TyParam && !ck.staticOK(a.Name, true) {
 				ck.staticErr(startPos(site), a.Name)
 				continue
@@ -229,7 +252,13 @@ func (ck *checker) certainlyNotImpl(t *Ty, tr *TraitDef) bool {
 		return false
 	}
 	for _, im := range tr.Impls {
-		if im.SelfDef == nil || im.SelfDef == t.Def {
+		if im.SelfDef == nil {
+			return false
+		}
+		if im.SelfDef == t.Def {
+			if wrapperSelf(im) && t.Def != boxDef {
+				continue // `impl Tr for &A` does not cover A
+			}
 			return false
 		}
 	}
@@ -239,6 +268,33 @@ func (ck *checker) certainlyNotImpl(t *Ty, tr *TraitDef) bool {
 		}
 	}
 	return true
+}
+
+// wrapperSelf reports whether impl im is written for a reference, a raw
+// pointer or a std Box of its registered self type (`impl Tr for &A`).
+func wrapperSelf(im *Impl) bool {
+	if im.Item == nil {
+		return false
+	}
+	st := im.Item.SelfTy
+	for {
+		p, ok := st.(*syntax.ParenType)
+		if !ok {
+			break
+		}
+		st = p.Elem
+	}
+	switch s := st.(type) {
+	case *syntax.RefType, *syntax.PtrType:
+		return true
+	case *syntax.PathType:
+		segs := s.Path.Segments
+		// std's Box<A> is registered under A; a self type itself named Box
+		// is a user type of that name.
+		return im.SelfDef != boxDef && im.SelfDef.Name != "Box" && len(segs) > 0 &&
+			segs[len(segs)-1].Name == "Box" && segs[len(segs)-1].Args != nil
+	}
+	return false
 }
 
 // derivedMethodTraits maps methods of derivable std traits to the trait.
