@@ -160,10 +160,14 @@ func (ck *checker) unpromotable(e syntax.Expr, depth int) bool {
 			}
 			return false
 		}
-		// std's #[rustc_promotable] functions: the integer types'
-		// max_value / min_value.
-		if segs := pe.Path.Segments; len(segs) == 2 && (segs[1].Name == "max_value" || segs[1].Name == "min_value") {
-			return false
+		// std's #[rustc_promotable] functions (the integer types'
+		// max_value / min_value, ptr::null / null_mut), however imported.
+		segs := pe.Path.Segments
+		switch segs[len(segs)-1].Name {
+		case "max_value", "min_value", "null", "null_mut":
+			if fd, ok := ent.(*FnDef); !ok || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main {
+				return false
+			}
 		}
 		return true // a user, const or std function
 	case *syntax.BinaryExpr:

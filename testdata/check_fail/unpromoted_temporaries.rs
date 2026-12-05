@@ -21,4 +21,13 @@ fn main() {
     let _l: &'static str = "x";
     let _m: &u8 = &bar();
     let _n: &'static u8 = &u8::max_value();
+    // std calls rustc does not promote, and the ones it does
+    let _o: &'static std::time::Duration = &std::time::Duration::from_secs(1);
+    let _p: &'static std::ptr::NonNull<u8> = &std::ptr::NonNull::dangling();
+    let _q: &'static *const u8 = &std::ptr::null();
+    let _r: &'static *mut u8 = &null_mut();
+    let _s: &'static u8 = &max_value();
+    let _t: &'static std::num::Wrapping<u8> = &std::num::Wrapping(1);
 }
+use std::ptr::null_mut;
+fn max_value() -> u8 { 1 }
