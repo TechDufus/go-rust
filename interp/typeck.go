@@ -55,7 +55,9 @@ func (ck *checker) quiet(f func()) {
 func (ck *checker) env() map[string]*Ty {
 	env := make(map[string]*Ty, len(ck.generics))
 	for _, g := range ck.generics {
-		env[g] = nil
+		// A generic parameter in scope is a type parameter, not unknown:
+		// TyParam is not known(), so checks still leave it alone.
+		env[g] = &Ty{K: TyParam, Name: g}
 	}
 	return env
 }
@@ -1041,10 +1043,10 @@ func (ck *checker) fieldTy(def *TypeDef, f *FieldDef, args []*Ty) (t *Ty) {
 	ck.quiet(func() {
 		env := map[string]*Ty{}
 		for i, g := range def.Generics {
-			if i < len(args) {
+			if i < len(args) && args[i] != nil {
 				env[g] = args[i]
 			} else {
-				env[g] = nil
+				env[g] = inferTy // unbound: unknown, not a type parameter in scope
 			}
 		}
 		isParam := func(n string) bool {
@@ -1821,7 +1823,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.access(ck.rootVar(e.L), accWrite, e.L.ExprPos())
 		ck.assignTarget(e.L, e.Op)
 		l, plain := ck.assignee(e.L)
-		e.LhsFirst = e.Op != "=" && l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef
+		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
 				ck.expect(e.R.ExprPos(), r, l, "E0308")
