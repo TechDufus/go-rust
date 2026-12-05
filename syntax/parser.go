@@ -1799,11 +1799,11 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 	case p.isKw("dyn"):
 		p.next()
 		if allowPlus {
-			return &DynTraitType{Bounds: p.parseBounds()}
+			return &DynTraitType{Pos: t.Pos, Bounds: p.parseBounds()}
 		}
-		return &DynTraitType{Bounds: []Bound{p.parseBound()}}
+		return &DynTraitType{Pos: t.Pos, Bounds: []Bound{p.parseBound()}}
 	case t.Is("?") || t.Kind == Lifetime:
-		return &DynTraitType{Bounds: p.parseBounds()}
+		return &DynTraitType{Pos: t.Pos, Bounds: p.parseBounds()}
 	case p.isKw("fn") || p.isKw("unsafe") || p.isKw("extern") || (p.isKw("for") && p.fnPtrAfterFor()):
 		return p.parseFnPtrType()
 	case p.isKw("for"):
@@ -1814,7 +1814,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		for allowPlus && p.eat("+") {
 			bounds = append(bounds, p.parseBound())
 		}
-		return &DynTraitType{Bounds: bounds}
+		return &DynTraitType{Pos: t.Pos, Bounds: bounds}
 	case t.Kind == Ident || t.Is("::") || t.Is("<") || t.Is("<<"):
 		if p.macroCallAhead() {
 			path := p.parsePath(pathMod)
@@ -1826,7 +1826,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 			for p.eat("+") {
 				bounds = append(bounds, p.parseBound())
 			}
-			return &DynTraitType{Bounds: bounds}
+			return &DynTraitType{Pos: t.Pos, Bounds: bounds}
 		}
 		return &PathType{Path: path}
 	}

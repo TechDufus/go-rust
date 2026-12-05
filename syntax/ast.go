@@ -365,7 +365,10 @@ type TupleType struct{ Elems []Type }
 type NeverType struct{}
 type InferType struct{ Pos Pos } // Pos is zero for a 2015 anonymous parameter's implied type
 type ImplTraitType struct{ Bounds []Bound }
-type DynTraitType struct{ Bounds []Bound }
+type DynTraitType struct {
+	Pos    Pos // the `dyn` keyword (or the first bound of a bare trait object)
+	Bounds []Bound
+}
 type FnPtrType struct {
 	ForLifetimes []string
 	Unsafe       bool

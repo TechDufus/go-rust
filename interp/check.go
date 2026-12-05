@@ -797,6 +797,7 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.bounds(t.Bounds)
 	case *syntax.DynTraitType:
 		ck.bounds(t.Bounds)
+		ck.dynCheck(t)
 	}
 }
 
