@@ -251,6 +251,24 @@ func (ck *checker) noteMove(e syntax.Expr) {
 	}
 }
 
+// commitMoves makes the moves noted so far in the current statement take
+// effect at once, for operands evaluated left to right (tuple, array and
+// struct-literal elements, call arguments, the operands of a by-value
+// operator): a later operand using a moved local is E0382, as in rustc
+// (`(x, x)`, `f(s, s.len())`).
+func (ck *checker) commitMoves() {
+	if ck.flow.moved == nil {
+		return
+	}
+	for _, m := range append(ck.flow.pending, ck.flow.branchMoves...) {
+		if _, ok := ck.flow.moved[m.idx]; !ok && m.idx < len(ck.vars) {
+			ck.flow.moved[m.idx] = m.pos
+		}
+	}
+	ck.flow.pending = ck.flow.pending[:0]
+	ck.flow.branchMoves = ck.flow.branchMoves[:0]
+}
+
 // moveOutOfBorrow reports E0507 when e, evaluated by value, moves a value
 // that is certainly not Copy out of a place behind a reference: `*r`,
 // `r.field` (also through `self`), `v[i]` of a Vec or slice.
@@ -1369,6 +1387,14 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					v.uninit = false
 				}
 				if mv, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
+					// A `move` closure takes the value where it is written:
+					// rustc reports the use at the outermost such closure.
+					for _, s := range ck.closureMarks {
+						if s.move && i < s.mark && s.pos.Line > 0 {
+							at = s.pos
+							break
+						}
+					}
 					ck.errorf(at, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, mv.Line, mv.Col)
 					delete(ck.flow.moved, i)
 				}
@@ -1994,6 +2020,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	for i, f := range e.Fields {
 		vals[i] = ck.expr(f.Value)
 		ck.noteMove(f.Value)
+		ck.commitMoves()
 	}
 	// `S { a, ..x }` reads only the fields of a place base not written
 	// out: its whole-value borrow conflicts are not judged. Other bases
@@ -2144,6 +2171,12 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 
 func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 	l := ck.expr(e.L)
+	if _, cmp := cmpTraits[e.Op]; !cmp && e.Op != "&&" && e.Op != "||" {
+		// Operator traits take both operands by value: the left one is
+		// moved before the right one is evaluated (`a(g) + a(g)`).
+		ck.noteMove(e.L)
+		ck.commitMoves()
+	}
 	var r *Ty
 	if e.Op == "&&" || e.Op == "||" {
 		ck.cut(func() { r = ck.expr(e.R) })
@@ -2155,8 +2188,6 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		return nil
 	}
 	if _, cmp := cmpTraits[e.Op]; !cmp && e.Op != "&&" && e.Op != "||" {
-		// Operator traits take both operands by value.
-		ck.noteMove(e.L)
 		ck.noteMove(e.R)
 	}
 	switch e.Op {
@@ -3046,6 +3077,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		for i, x := range e.Elems {
 			args[i] = ck.expr(x)
 			ck.noteMove(x)
+			ck.commitMoves()
 		}
 		return defTy(tupleDef, args...)
 	case *syntax.ParenExpr:
@@ -3055,6 +3087,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		for _, x := range e.Elems {
 			t := ck.expr(x)
 			ck.noteMove(x)
+			ck.commitMoves()
 			switch {
 			case elem == nil:
 				elem = t
@@ -3163,7 +3196,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		var t *Ty
 		ck.flow.closure++
-		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move})
+		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move, pos: e.Pos})
 		savedConst := ck.constCtx
 		ck.constCtx = "" // a closure's body runs when called, not here
 		ck.cut(func() { t = ck.expr(e.Body) })

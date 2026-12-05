@@ -723,6 +723,7 @@ func (ck *checker) callArgs(args []syntax.Expr, evalArg func(int, syntax.Expr)) 
 		if i == len(args)-1 {
 			break
 		}
+		ck.commitMoves()
 		for _, l := range ck.loansOf(a, 0) {
 			ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id})
 		}

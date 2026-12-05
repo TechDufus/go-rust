@@ -216,6 +216,7 @@ type closureScope struct {
 	mark     int  // len(vars) when the closure began
 	captures bool // the body reads a local declared outside it
 	move     bool // a `move` closure
+	pos      syntax.Pos
 	// unique is set when the body writes, mutably borrows or moves a local
 	// declared outside it, or a move closure captures a non-Copy one: the
 	// closure is then not Copy.
