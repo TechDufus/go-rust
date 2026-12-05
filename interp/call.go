@@ -1406,7 +1406,10 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	if in.ctl != ctlNone {
 		return unitV
 	}
+	savedMod := in.callerMod
+	in.callerMod = fr.mod
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	in.callerMod = savedMod
 	if m.native != nil {
 		args := in.evalArgs(e.Args, fr, nil)
 		if in.ctl != ctlNone {
@@ -1576,7 +1579,7 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 	for depth := 0; depth < 16; depth++ {
 		v := *p
 		if def := typeDefOf(v); def != nil {
-			if m := in.methodOf(def, name, v); m != nil {
+			if m := in.methodOf(def, name, v); m != nil && in.methodVisible(m) {
 				return m, p
 			}
 		}
@@ -2041,4 +2044,14 @@ func refDepth(t syntax.Type) int {
 		t = rt.Elem
 		n++
 	}
+}
+
+// methodVisible reports whether a method found during autoderef is
+// visible from the calling module: a private inherent method is skipped
+// outside its module so autoderef continues (rustc's privacy-aware probe).
+func (in *Interp) methodVisible(m *methodRef) bool {
+	if in.callerMod == nil || m.fn == nil || m.impl == nil || m.impl.Trait != nil || m.fn.Item.Vis.Pub {
+		return true
+	}
+	return in.callerMod.within(m.fn.Mod)
 }

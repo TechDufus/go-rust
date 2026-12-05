@@ -111,6 +111,8 @@ type Interp struct {
 	// mutPlace is set while evaluating a place that is borrowed or written
 	// mutably; user Deref/Index then dispatch to DerefMut/IndexMut.
 	mutPlace bool
+	// callerMod is the module of the method call being resolved (privacy).
+	callerMod *Module
 }
 
 // matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.
