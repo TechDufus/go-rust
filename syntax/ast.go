@@ -468,8 +468,9 @@ type LetStmt struct {
 	Inferred any
 }
 type ExprStmt struct {
-	Expr Expr
-	Semi bool
+	Expr  Expr
+	Semi  bool
+	Attrs []Attr // outer attributes of the statement (lint levels)
 }
 type ItemStmt struct{ Item Item }
 type EmptyStmt struct{}

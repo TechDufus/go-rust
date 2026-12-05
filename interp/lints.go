@@ -125,6 +125,9 @@ func (ck *checker) fnLints(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	if body == nil {
 		return
 	}
+	if ck.lintDenied("unused_parens") {
+		ck.parensLint(body)
+	}
 	whileTrue := ck.lintDenied("while_true")
 	unusedVars := ck.lintDenied("unused_variables") && !ck.fnUnreachable
 	if !whileTrue && !unusedVars {
@@ -237,6 +240,128 @@ func (ck *checker) fnLints(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.errorf(p.Pos, "", "unused variable: `%s`", p.Name)
 		}
 	}
+}
+
+// parensLint reports parentheses around a whole expression in positions
+// where rustc's unused_parens finds them unnecessary. Parentheses rustc
+// keeps are not judged: around a jump (`(return)`), around conditions,
+// scrutinees and iterators containing struct literals, blocks, closures,
+// macros or jumps, and around a tail expression that starts with a
+// block-like expression (`({ 0 }) + 1`). Statement attributes count.
+func (ck *checker) parensLint(body *syntax.BlockExpr) {
+	paren := func(e syntax.Expr, what string, head bool) {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok || isJump(p.X) {
+			return
+		}
+		if head {
+			keep := false
+			visitSyntax(p.X, func(n any) bool {
+				switch n.(type) {
+				case *syntax.StructExpr, *syntax.BlockExpr, *syntax.ClosureExpr, *syntax.MacroCall,
+					*syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr, *syntax.YieldExpr:
+					keep = true
+				}
+				return !keep
+			})
+			if keep {
+				return
+			}
+		}
+		ck.errorf(p.Pos, "", "unnecessary parentheses around %s", what)
+	}
+	if n := len(body.Stmts); n > 0 {
+		if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi && ck.lintDenied("unused_parens", es.Attrs) {
+			if p, ok := es.Expr.(*syntax.ParenExpr); ok && !blockLikeExpr(leftmost(p.X)) {
+				paren(es.Expr, "block return value", false)
+			}
+		}
+	}
+	visitSyntax(body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.ItemStmt, *syntax.MacroCall:
+			return false
+		case *syntax.ExprStmt:
+			return ck.lintDenied("unused_parens", n.Attrs)
+		case *syntax.MacroStmt:
+			return false
+		case *syntax.LetStmt:
+			if !ck.in.cfgAttrs(n.Attrs) || !ck.lintDenied("unused_parens", n.Attrs) {
+				return false
+			}
+			if n.Init != nil && n.Else == nil {
+				paren(n.Init, "assigned value", false)
+			}
+		case *syntax.IfExpr:
+			paren(n.Cond, "`if` condition", true)
+		case *syntax.WhileExpr:
+			paren(n.Cond, "`while` condition", true)
+		case *syntax.MatchExpr:
+			paren(n.X, "`match` scrutinee expression", true)
+		case *syntax.ForExpr:
+			paren(n.Iter, "`for` iterator expression", true)
+		case *syntax.ReturnExpr:
+			if n.X != nil {
+				paren(n.X, "`return` value", false)
+			}
+		case *syntax.CallExpr:
+			for _, a := range n.Args {
+				paren(a, "function argument", false)
+			}
+		}
+		return true
+	})
+}
+
+func isJump(e syntax.Expr) bool {
+	switch e.(type) {
+	case *syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr, *syntax.YieldExpr:
+		return true
+	}
+	return false
+}
+
+// leftmost returns the expression an expression's source text starts with.
+func leftmost(e syntax.Expr) syntax.Expr {
+	for {
+		switch x := e.(type) {
+		case *syntax.BinaryExpr:
+			e = x.L
+		case *syntax.AssignExpr:
+			e = x.L
+		case *syntax.MethodCallExpr:
+			e = x.Recv
+		case *syntax.FieldExpr:
+			e = x.X
+		case *syntax.IndexExpr:
+			e = x.X
+		case *syntax.CallExpr:
+			e = x.Fn
+		case *syntax.CastExpr:
+			e = x.X
+		case *syntax.TryExpr:
+			e = x.X
+		case *syntax.AwaitExpr:
+			e = x.X
+		case *syntax.RangeExpr:
+			if x.Lo == nil {
+				return e
+			}
+			e = x.Lo
+		default:
+			return e
+		}
+	}
+}
+
+// blockLikeExpr reports whether e is a block-like expression (one that
+// ends a statement in statement position).
+func blockLikeExpr(e syntax.Expr) bool {
+	switch e.(type) {
+	case *syntax.BlockExpr, *syntax.IfExpr, *syntax.MatchExpr, *syntax.LoopExpr, *syntax.WhileExpr, *syntax.ForExpr:
+		return true
+	}
+	return false
 }
 
 // inFormatString reports whether name may be an inline format argument

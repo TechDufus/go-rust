@@ -2289,13 +2289,13 @@ func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 	}
 	e, blockLike := p.parseStmtExpr()
 	if p.eat(";") {
-		return &ExprStmt{Expr: e, Semi: true}
+		return &ExprStmt{Expr: e, Semi: true, Attrs: attrs}
 	}
 	if p.atBlockEnd(kind, closer) {
-		return &ExprStmt{Expr: e, Semi: false}
+		return &ExprStmt{Expr: e, Semi: false, Attrs: attrs}
 	}
 	if blockLike {
-		return &ExprStmt{Expr: e, Semi: true}
+		return &ExprStmt{Expr: e, Semi: true, Attrs: attrs}
 	}
 	p.fail("expected `;`, found `%s`", p.tok().String())
 	return nil
