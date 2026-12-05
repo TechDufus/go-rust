@@ -109,7 +109,10 @@ place), `Option`/`Result`/tuples/arrays by their contents), of the `Pattern` arg
 methods (an owned `String`, a number, a bool or a `&char`: `s.contains(owned)`,
 `s.strip_suffix(b'\n')`), of conversions into user types none of whose `From` impls (nor a
 user `Into`) takes the source (`let b: Bar = foo.into();`, `Target::from(1u8)`, an `impl
-Into<Tuple>` argument), of user types' parameters where the types
+Into<Tuple>` argument), of std methods whose element type needs a comparison trait
+(`v.sort()` and `binary_search` need `Ord`, `contains` `PartialEq`, `iter().max()`/`min()`
+`Ord`; `dedup` without `PartialEq` is E0599), of radix and exponent format specs on
+non-numbers (`{:X}` of a `str`, `{:x}` of a float), of user types' parameters where the types
 are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, of
 concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`)
 the selected impl contradicts (E0271) and of `[x; n]` repeats needing `Copy`, `for` over

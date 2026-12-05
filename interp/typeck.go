@@ -2602,6 +2602,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.noteMove(a)
 	})
 	ck.patternArgs(e, recv)
+	ck.elemBounds(e, recv)
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
 		ck.recvConflicts(e, recvMut, !recvMut && ck.refSelfMethod(rb, e.Method))
@@ -3658,6 +3659,11 @@ func (ck *checker) fmtArgs(fa *syntax.FormatArgsExpr) {
 			trait = "Display"
 		case "?", "x?", "X?":
 			trait = "Debug"
+		case "x", "X", "o", "b", "e", "E":
+			if t := radixLacks(tys[p.Arg], p.Spec.Trait); t != nil {
+				ck.errorf(fa.Args[p.Arg].ExprPos(), "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(t), radixTraits[p.Spec.Trait])
+			}
+			continue
 		default:
 			continue
 		}
