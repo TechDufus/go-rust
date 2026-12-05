@@ -1,0 +1,255 @@
+package interp
+
+import (
+	"reflect"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// attrShapes checks every attribute of file f: those of nodes cfg strips
+// too for `cfg`/`cfg_attr` themselves (rustc validates them before
+// stripping), the others only where the node is kept.
+func (ck *checker) attrShapes(f *syntax.File) {
+	attrType := reflect.TypeOf([]syntax.Attr(nil))
+	visitSyntax(f, func(n any) bool {
+		v := reflect.ValueOf(n)
+		for v.Kind() == reflect.Pointer {
+			v = v.Elem()
+		}
+		if v.Kind() != reflect.Struct {
+			return true
+		}
+		for _, name := range []string{"Attrs", "InnerAttrs"} {
+			fv := v.FieldByName(name)
+			if !fv.IsValid() || fv.Type() != attrType {
+				continue
+			}
+			attrs := fv.Interface().([]syntax.Attr)
+			kept := ck.in.cfgAttrs(attrs)
+			for _, a := range attrs {
+				if kept || a.Path == "cfg" || a.Path == "cfg_attr" {
+					ck.attrShape(a)
+				}
+			}
+			if !kept {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// Malformed built-in attribute input (E0539, E0565): attributes whose
+// arguments do not have the form rustc's attribute template allows. E0565
+// is a literal where none is allowed (or any argument of a word-only
+// attribute), E0539 every other malformed input.
+
+// wordOnlyAttrs take no arguments.
+var wordOnlyAttrs = map[string]bool{"cold": true, "track_caller": true, "non_exhaustive": true, "no_mangle": true}
+
+// reprHints are the `repr` hints taking no argument.
+var reprHints = map[string]bool{
+	"C": true, "Rust": true, "transparent": true, "simd": true, "packed": true,
+	"u8": true, "u16": true, "u32": true, "u64": true, "u128": true, "usize": true,
+	"i8": true, "i16": true, "i32": true, "i64": true, "i128": true, "isize": true,
+}
+
+// attrForm splits an attribute's tokens into its form: a word (no
+// tokens), a list (the items between the parentheses, split at top-level
+// commas) or a name-value (the tokens after `=`).
+func attrForm(toks []syntax.Token) (word bool, list [][]syntax.Token, isList bool, value []syntax.Token, isValue bool) {
+	switch {
+	case len(toks) == 0:
+		return true, nil, false, nil, false
+	case toks[0].Is("=") && len(toks) > 1:
+		return false, nil, false, toks[1:], true
+	case toks[0].Is("(") && toks[len(toks)-1].Is(")"):
+		return false, splitTopCommas(toks[1 : len(toks)-1]), true, nil, false
+	}
+	return false, nil, false, nil, false
+}
+
+// splitTopCommas splits tokens at commas outside any delimiter, dropping
+// empty pieces (a trailing comma).
+func splitTopCommas(toks []syntax.Token) [][]syntax.Token {
+	var out [][]syntax.Token
+	depth, start := 0, 0
+	for i, t := range toks {
+		switch {
+		case t.Is("(") || t.Is("[") || t.Is("{"):
+			depth++
+		case t.Is(")") || t.Is("]") || t.Is("}"):
+			depth--
+		case t.Is(",") && depth == 0:
+			if i > start {
+				out = append(out, toks[start:i])
+			}
+			start = i + 1
+		}
+	}
+	if start < len(toks) {
+		out = append(out, toks[start:])
+	}
+	return out
+}
+
+// strValue reports whether an attribute value may be a string: a plain
+// string literal, or a macro call or macro fragment (`concat!(..)`,
+// `$doc`) whose expansion is not judged.
+func strValue(toks []syntax.Token) bool {
+	if len(toks) == 1 && toks[0].Kind == syntax.Interp {
+		return true
+	}
+	if len(toks) >= 2 && toks[0].Kind == syntax.Ident && toks[1].Is("!") {
+		return true
+	}
+	return len(toks) == 1 && toks[0].Kind == syntax.Str && toks[0].Suffix == ""
+}
+
+func isLit(t syntax.Token) bool { return t.IsLiteral() }
+
+// attrShape reports a malformed built-in attribute (E0539/E0565) at the
+// attribute's path, as rustc does. Only forms rustc certainly rejects are
+// judged; anything else is accepted.
+func (ck *checker) attrShape(a syntax.Attr) {
+	code := ""
+	word, list, isList, value, isValue := attrForm(a.Tokens)
+	formed := word || isList || isValue
+	switch {
+	case !formed:
+		return
+	case wordOnlyAttrs[a.Path]:
+		if !word {
+			code = "E0565"
+		}
+	case a.Path == "repr":
+		code = reprShape(list, isList)
+	case a.Path == "must_use":
+		if isList || isValue && !strValue(value) {
+			code = "E0539"
+		}
+	case a.Path == "inline":
+		if isValue || isList && !(len(list) == 1 && len(list[0]) == 1 && (list[0][0].Is("always") || list[0][0].Is("never"))) {
+			code = "E0539"
+		}
+	case a.Path == "deprecated":
+		code = deprecatedShape(list, isList, value, isValue)
+	case a.Path == "link_name" || a.Path == "crate_type" || a.Path == "recursion_limit":
+		if !isValue || !strValue(value) {
+			code = "E0539"
+		}
+	case a.Path == "windows_subsystem":
+		if !isValue || !strValue(value) || value[0].Kind == syntax.Str && value[0].Val != "console" && value[0].Val != "windows" {
+			code = "E0539"
+		}
+	case a.Path == "link":
+		if word || isValue {
+			code = "E0539"
+		}
+	case a.Path == "macro_use":
+		if isValue {
+			code = "E0539"
+		}
+	case a.Path == "cfg":
+		if !isList || len(list) != 1 {
+			code = "E0539"
+		} else {
+			code = cfgPredShape(list[0])
+		}
+	case a.Path == "cfg_attr":
+		if !isList || len(list) == 0 {
+			code = "E0539"
+		} else {
+			code = cfgPredShape(list[0])
+		}
+	}
+	if code == "" {
+		return
+	}
+	pos := a.Pos
+	pos.Col += 2 // rustc points at the name, after `#[` (or `#![`)
+	if a.Inner {
+		pos.Col++
+	}
+	ck.errorf(pos, code, "malformed `%s` attribute input", a.Path)
+}
+
+func reprShape(list [][]syntax.Token, isList bool) string {
+	if !isList || len(list) == 0 {
+		return "E0539"
+	}
+	for _, it := range list {
+		switch {
+		case isLit(it[0]):
+			return "E0565"
+		case it[0].Kind != syntax.Ident:
+			return "E0539"
+		case len(it) == 1:
+			if !reprHints[it[0].Text] {
+				return "E0539" // `align` needs its argument; unknown hints
+			}
+		case (it[0].Is("align") || it[0].Is("packed")) && len(it) == 4 && it[1].Is("(") && it[2].Kind == syntax.Int && it[3].Is(")"):
+		default:
+			return "E0539"
+		}
+	}
+	return ""
+}
+
+func deprecatedShape(list [][]syntax.Token, isList bool, value []syntax.Token, isValue bool) string {
+	switch {
+	case isValue:
+		if !strValue(value) {
+			return "E0539"
+		}
+	case isList:
+		for _, it := range list {
+			switch {
+			case isLit(it[0]):
+				return "E0565"
+			case len(it) >= 3 && it[1].Is("=") && it[0].Kind == syntax.Ident && !strValue(it[2:]):
+				return "E0539"
+			}
+		}
+	}
+	return ""
+}
+
+// cfgPredShape judges one cfg predicate: a literal or an unknown
+// predicate with arguments is E0539, a path or path keyword E0565.
+func cfgPredShape(p []syntax.Token) string {
+	if len(p) == 0 {
+		return "E0539"
+	}
+	t := p[0]
+	switch {
+	case isLit(t):
+		return "E0539"
+	case t.Kind != syntax.Ident:
+		return ""
+	case t.Is("crate") || t.Is("super") || t.Is("self") || t.Is("Self"):
+		return "E0565"
+	case len(p) > 1 && p[1].Is("::"):
+		return "E0565"
+	case len(p) > 1 && p[1].Is("("):
+		switch t.Text {
+		case "any", "all", "not":
+			if !p[len(p)-1].Is(")") {
+				return ""
+			}
+			for _, sub := range splitTopCommas(p[2 : len(p)-1]) {
+				if c := cfgPredShape(sub); c != "" {
+					return c
+				}
+			}
+			return ""
+		case "version", "target":
+			return ""
+		}
+		if !strings.HasPrefix(t.Text, "r#") {
+			return "E0539"
+		}
+	}
+	return ""
+}

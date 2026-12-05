@@ -132,7 +132,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     argument or an autoref'd receiver (`let p = id(&String::new());`, `String::from("x").as_str()`) (E0716);
   - unsafe operations outside unsafe code (E0133);
   - generic parameters in const operations (`[u8; N + 1]`), constants of non-structural
-    types in patterns, lifetime parameters declared after type parameters, unknown attributes;
+    types in patterns, lifetime parameters declared after type parameters, unknown attributes,
+    malformed input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`,
+    `deprecated`, `link`, word-only attributes, ...) (E0539, E0565);
   - lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`):
     `dead_code` for private items named only at their declaration, `unused_variables`,
     `unreachable_code`, `unreachable_patterns` (arms after a catch-all, repeated
@@ -169,7 +171,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,147 (43.8%).
+  counting a rejection only when it carries one of rustc's error codes: 3,183 (44.3%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

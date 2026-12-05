@@ -273,6 +273,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.imports()
 	ck.duplicateImports()
 	ck.duplicateDefs(f)
+	ck.attrShapes(f)
 	ck.coherence(f.Attrs)
 	ck.featureGates(f)
 	ck.sourceLints(f)

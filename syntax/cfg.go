@@ -147,8 +147,12 @@ func evalCfg(toks []Token) (bool, int) {
 }
 
 // expandCfgAttr replaces #[cfg_attr(pred, a, b)] with a and b when pred
-// holds (and drops it otherwise).
+// holds (and drops it otherwise). A cfg_attr that is not a non-empty list
+// is kept as written, for the checker to report.
 func expandCfgAttr(a Attr) []Attr {
+	if len(a.Tokens) < 3 || !a.Tokens[0].Is("(") || !a.Tokens[len(a.Tokens)-1].Is(")") {
+		return []Attr{a}
+	}
 	args := splitTopLevel(flattenInterp(unwrapParens(a.Tokens)))
 	if len(args) == 0 || !EvalCfg(args[0]) {
 		return nil
