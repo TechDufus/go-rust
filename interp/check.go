@@ -388,6 +388,7 @@ func (ck *checker) item(it syntax.Item) {
 			}
 			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.Pos)
 			ck.recursiveItem(it.Name, it, it.Pos)
+			ck.unusedParams(&it.Generics, [][]syntax.Field{it.Fields})
 		})
 	case *syntax.EnumItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -408,6 +409,7 @@ func (ck *checker) item(it syntax.Item) {
 			}
 			ck.checkDerives(it.Name, &it.Generics, lists, true, it.Pos)
 			ck.recursiveItem(it.Name, it, it.Pos)
+			ck.unusedParams(&it.Generics, lists)
 			ck.discriminants(it)
 		})
 	case *syntax.TypeAliasItem:
