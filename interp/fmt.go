@@ -106,7 +106,7 @@ func (in *Interp) fmtValue(sb *strings.Builder, v Value, trait string, st *fmtSt
 		in.fmtExp(sb, v, trait == "E", st, pos)
 	case "p":
 		d := v
-		addr := ptrAddr(d)
+		addr := in.addrOf(d)
 		pad(sb, "0x"+strconv.FormatUint(addr, 16), st, '>')
 	default:
 		fail(pos, "unknown format trait `%s`", trait)
@@ -458,7 +458,7 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 	case VFn:
 		sb.WriteString("fn")
 	case VPtr:
-		sb.WriteString("0x" + strconv.FormatUint(ptrAddr(v), 16))
+		sb.WriteString("0x" + strconv.FormatUint(in.addrOf(v), 16))
 	case VNative:
 		switch n := v.R.(type) {
 		case *Arguments:

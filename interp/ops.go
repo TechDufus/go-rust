@@ -649,7 +649,7 @@ func refTo(v Value) Value {
 // valEq implements ==.
 func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 	if a.T == VPtr && b.T == VRef || a.T == VRef && b.T == VPtr {
-		return ptrKey(a) == ptrKey(b)
+		return in.samePlace(a, b)
 	}
 	a, b = unwrapRefs(a), unwrapRefs(b)
 	if a.T == VNative || b.T == VNative {
@@ -719,7 +719,7 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 	case VFn:
 		return sameCallable(a.R.(*Callable), b.R.(*Callable))
 	case VPtr:
-		return ptrKey(a) == ptrKey(b)
+		return in.samePlace(a, b)
 	case VNative:
 		if eq, ok := in.nativeEq(a, b, pos); ok {
 			return eq
@@ -800,7 +800,7 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 		}
 		return cmpU64(a.N, b.N), true
 	case VPtr:
-		return cmpU64(ptrAddr(a), ptrAddr(b)), true
+		return cmpU64(in.addrOf(a), in.addrOf(b)), true
 	case VFloat:
 		x, y := a.Float(), b.Float()
 		switch {

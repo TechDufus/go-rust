@@ -24,6 +24,9 @@ var unionInactive = Value{T: VUnit, K: 2}
 func isInactive(v Value) bool { return v.T == VUnit && v.K == 2 }
 
 func (in *Interp) remember(v Value) uint64 {
+	if a, ok := in.zstAddr(v); ok {
+		return a
+	}
 	a := ptrAddr(v)
 	if a != 0 {
 		if in.g.mem.reg == nil {
@@ -32,6 +35,53 @@ func (in *Interp) remember(v Value) uint64 {
 		in.g.mem.reg[a] = v
 	}
 	return a
+}
+
+// zstAddr returns the address of a pointer to a zero-sized value: dangling
+// at its alignment, as rustc never allocates for ZSTs.
+func (in *Interp) zstAddr(v Value) (uint64, bool) {
+	if (v.T != VRef && v.T != VPtr) || v.R == nil {
+		return 0, false
+	}
+	p := v.Ref()
+	if p == nil || !maybeZST(*p) {
+		return 0, false
+	}
+	if l := in.layoutOfValue(*p); l.size == 0 {
+		return l.align, true
+	}
+	return 0, false
+}
+
+// addrOf is the numeric address of a pointer value.
+func (in *Interp) addrOf(v Value) uint64 {
+	if a, ok := in.zstAddr(v); ok {
+		return a
+	}
+	return ptrAddr(v)
+}
+
+// samePlace reports whether two pointers are equal.
+func (in *Interp) samePlace(a, b Value) bool {
+	if x, ok := in.zstAddr(a); ok {
+		y, ok := in.zstAddr(b)
+		return ok && x == y
+	}
+	return ptrKey(a) == ptrKey(b)
+}
+
+// maybeZST is a cheap filter for values that may be zero-sized.
+func maybeZST(v Value) bool {
+	switch v.T {
+	case VUnit:
+		return true
+	case VStruct:
+		return len(v.Struct().F) == 0 || maybeZST(v.Struct().F[0])
+	case VTuple, VArray:
+		l := v.List()
+		return len(l.E) == 0 || maybeZST(l.E[0])
+	}
+	return false
 }
 
 func putUint(buf []byte, off, size uint64, x uint64) {
