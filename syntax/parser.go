@@ -1871,7 +1871,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 				for p.eat("+") {
 					bounds = append(bounds, p.parseBound())
 				}
-				return &DynTraitType{Bounds: bounds}
+				return &DynTraitType{Bounds: bounds, Bare: true}
 			}
 			return &ParenType{Elem: first}
 		}
@@ -1948,7 +1948,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		for allowPlus && p.eat("+") {
 			bounds = append(bounds, p.parseBound())
 		}
-		return &DynTraitType{Pos: t.Pos, Bounds: bounds}
+		return &DynTraitType{Pos: t.Pos, Bounds: bounds, Bare: true}
 	case t.Kind == Ident || t.Is("::") || t.Is("<") || t.Is("<<"):
 		if p.macroCallAhead() {
 			path := p.parsePath(pathMod)
@@ -1960,7 +1960,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 			for p.eat("+") {
 				bounds = append(bounds, p.parseBound())
 			}
-			return &DynTraitType{Pos: t.Pos, Bounds: bounds}
+			return &DynTraitType{Pos: t.Pos, Bounds: bounds, Bare: true}
 		}
 		return &PathType{Path: path}
 	}

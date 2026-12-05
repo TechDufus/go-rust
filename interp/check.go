@@ -3,6 +3,7 @@ package interp
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -120,6 +121,9 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// outerGenerics are the generic parameters of the items enclosing the
+	// current one, which it cannot use (E0401).
+	outerGenerics []string
 	// escapes holds the E0373 errors of the current function, reported
 	// when it has no other errors (rustc borrow-checks only bodies that
 	// type-check).
@@ -291,8 +295,16 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	return ck.errs
 }
 
+// errorf records an error. Like rustc, an identical diagnostic (same
+// position, code and message) is reported once.
 func (ck *checker) errorf(pos syntax.Pos, code, format string, args ...any) {
-	ck.errs = append(ck.errs, CheckError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)})
+	e := CheckError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)}
+	for _, x := range ck.errs {
+		if x == e {
+			return
+		}
+	}
+	ck.errs = append(ck.errs, e)
 }
 
 // imports reports `use` paths into the user crate that resolve to nothing
@@ -417,7 +429,13 @@ func (ck *checker) item(it syntax.Item) {
 	// Items do not see the locals of an enclosing function.
 	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl, savedBlocks := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks
 	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = nil, nil, nil, 0, nil, 0
-	defer func() { ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = savedUnsafe, savedImpl, savedBlocks }()
+	// Nor its generic parameters: using one is E0401.
+	savedOuter := ck.outerGenerics
+	ck.outerGenerics = append(append([]string(nil), savedOuter...), ck.generics...)
+	ck.generics = nil
+	defer func() {
+		ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks, ck.outerGenerics = savedUnsafe, savedImpl, savedBlocks, savedOuter
+	}()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	ck.signaturePlaceholders(it, false)
 	switch it := it.(type) {
@@ -843,6 +861,7 @@ func (ck *checker) ty(t syntax.Type) {
 	case nil:
 	case *syntax.PathType:
 		ck.typePath(t.Path, false)
+		ck.bareTrait(t.Path, t.Path.Pos)
 		ck.checkTypeArgCount(t.Path)
 		ck.wfPath(t)
 	case *syntax.RefType:
@@ -873,7 +892,31 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.bounds(t.Bounds)
 	case *syntax.DynTraitType:
 		ck.bounds(t.Bounds)
+		if t.Bare && len(t.Bounds) > 0 && t.Bounds[0].Trait != nil {
+			ck.bareTrait(t.Bounds[0].Trait, t.Pos)
+		}
 		ck.dynCheck(t)
+	}
+}
+
+// bareTrait reports E0782 at pos when path, written as a type, names a
+// trait: since edition 2021 a trait object needs `dyn`.
+func (ck *checker) bareTrait(path *syntax.Path, pos syntax.Pos) {
+	if ed := ck.in.g.edition; ed != 0 && ed < syntax.Edition2021 || pos.Line == 0 || path == nil || path.QSelf != nil {
+		return
+	}
+	if len(path.Segments) == 1 && !path.Global {
+		// A generic parameter (of this item or an enclosing one) shadows
+		// a trait of the same name.
+		name := path.Segments[0].Name
+		if ck.isGeneric(name) || slices.Contains(ck.outerGenerics, name) {
+			return
+		}
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsType, ck.mod, nil) })
+	if _, ok := ent.(*TraitDef); ok {
+		ck.errorf(pos, "E0782", "expected a type, found a trait")
 	}
 }
 
@@ -907,6 +950,9 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	}
 	name := path.Segments[0].Name
 	if ck.typeNameKnown(name) {
+		return
+	}
+	if ck.outerGeneric(name, path.Pos) {
 		return
 	}
 	if trait {
@@ -1090,6 +1136,18 @@ func topMacroItems(items []syntax.Item, out map[*syntax.MacroRulesItem]bool) map
 func (ck *checker) isGeneric(name string) bool {
 	for _, g := range ck.generics {
 		if g == name {
+			return true
+		}
+	}
+	return false
+}
+
+// outerGeneric reports E0401 at pos when name is a generic parameter of
+// an item enclosing the current one, and whether it was.
+func (ck *checker) outerGeneric(name string, pos syntax.Pos) bool {
+	for _, g := range ck.outerGenerics {
+		if g == name {
+			ck.errorf(pos, "E0401", "can't use generic parameters from outer item")
 			return true
 		}
 	}

@@ -397,6 +397,7 @@ type ImplTraitType struct{ Bounds []Bound }
 type DynTraitType struct {
 	Pos    Pos // the `dyn` keyword (or the first bound of a bare trait object)
 	Bounds []Bound
+	Bare   bool // written without `dyn` (2015-style trait object)
 }
 type FnPtrType struct {
 	Pos          Pos // the first token (`for`, `unsafe`, `extern` or `fn`)

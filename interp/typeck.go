@@ -1281,6 +1281,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		case "self", "Self", "super", "crate":
 			return nil
 		}
+		if ck.outerGeneric(first.Name, path.Pos) {
+			return nil
+		}
 		if !ck.typeNameKnown(first.Name) {
 			ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first.Name)
 			return nil
