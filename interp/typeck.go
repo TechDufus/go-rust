@@ -2599,6 +2599,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.expr(a)
 		ck.noteMove(a)
 	})
+	ck.patternArgs(e, recv)
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
 		ck.recvConflicts(e, recvMut, !recvMut && ck.refSelfMethod(rb, e.Method))

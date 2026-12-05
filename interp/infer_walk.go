@@ -1313,6 +1313,9 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		}
 	}
 	base := in.autoderef(recv)
+	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && certainlyClone(base, 0) && !in.cloneBounded() {
+		return base
+	}
 	var fd *FnDef
 	if base.k == tCon {
 		var m *methodRef

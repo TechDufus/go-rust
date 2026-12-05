@@ -1,0 +1,59 @@
+package interp
+
+import "github.com/TechDufus/go-rust/syntax"
+
+// certainlyClone reports whether t is a type std certainly implements
+// Clone for (String, scalars, and std containers, tuples and arrays of
+// such types): `x.clone()` then has x's type behind any references,
+// rather than cloning a reference.
+func certainlyClone(t *term, depth int) bool {
+	t = find(t)
+	if depth > 8 {
+		return false
+	}
+	switch t.k {
+	case tVar:
+		return t.lit != litNone // an integer or float literal
+	case tTuple, tArray:
+	case tCon:
+		d := t.def
+		switch {
+		case d == stringDef || d == boolDef || d == charDef || isIntDef(d) || isFloatDef(d):
+			return true
+		case d == vecDef || d == optionDef || d == resultDef || d == boxDef:
+		case d.Kind == TDNative:
+			switch d.Name {
+			case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "Rc", "Arc":
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+	for _, a := range t.args {
+		if !certainlyClone(a, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+// cloneBounded reports whether a bound or where clause of the function
+// being inferred names Clone: `where &mut T: Clone` makes `x.clone()` on
+// a `&mut T` clone the reference itself.
+func (in *inferer) cloneBounded() bool {
+	if in.sig == nil {
+		return false
+	}
+	found := false
+	visitSyntax(&in.sig.Generics, func(n any) bool {
+		if p, ok := n.(*syntax.Path); ok && len(p.Segments) > 0 && p.Segments[len(p.Segments)-1].Name == "Clone" {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
