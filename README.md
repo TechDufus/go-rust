@@ -70,7 +70,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     E0433, E0432, E0422), including a missing middle segment of a path into a crate module
     (`m::missing::f`), a variant followed by more segments, and attribute paths whose head
     is not a tool (`#[stable::skip]`), types used as values (E0423), private items (E0603);
-  - items: generic argument counts (E0107), missing lifetime specifiers (E0106), missing
+  - items: generic and lifetime argument counts (E0107) of user items and of common std types
+    and traits (as std declares them, allocator parameters included), missing lifetime specifiers (E0106), missing
     trait items (E0046), conflicting impls (E0119), type and lifetime parameters a struct, enum or union never uses (E0392), trait objects of traits that are not dyn compatible (E0038) or that leave
     associated types unspecified (E0191), calls of functions not declared `const` in constants, statics, const blocks and
     `const fn` bodies (E0015), constants whose evaluation panics
@@ -156,7 +157,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,034 (42.3%).
+  counting a rejection only when it carries one of rustc's error codes: 3,043 (42.4%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

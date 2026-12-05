@@ -105,24 +105,99 @@ func (ck *checker) userDecl(path *syntax.Path) (kind, name string, g *syntax.Gen
 	return
 }
 
+// stdGenerics is the generic parameter list of a std type or trait as std
+// declares it (allocator and `Rhs` parameters included): gorust's own std
+// declarations differ, so arity is judged from this table.
+type stdGenerics struct {
+	kind             string
+	params, required int
+	lifetimes        int
+}
+
+var stdGenericCounts = map[string]stdGenerics{
+	"type:Vec": {"struct", 2, 1, 0}, "type:VecDeque": {"struct", 2, 1, 0},
+	"type:Box": {"struct", 2, 1, 0}, "type:Rc": {"struct", 2, 1, 0},
+	"type:Arc": {"struct", 2, 1, 0}, "type:String": {"struct", 0, 0, 0},
+	"type:Cell": {"struct", 1, 1, 0}, "type:RefCell": {"struct", 1, 1, 0},
+	"type:Mutex": {"struct", 1, 1, 0}, "type:RwLock": {"struct", 1, 1, 0},
+	"type:Option": {"enum", 1, 1, 0}, "type:Result": {"enum", 2, 2, 0},
+	"type:HashMap": {"struct", 4, 2, 0}, "type:HashSet": {"struct", 3, 1, 0},
+	"type:BTreeMap": {"struct", 3, 2, 0}, "type:BTreeSet": {"struct", 2, 1, 0},
+	"type:BinaryHeap": {"struct", 2, 1, 0},
+	"trait:Copy":      {"trait", 0, 0, 0}, "trait:Clone": {"trait", 0, 0, 0},
+	"trait:Sized": {"trait", 0, 0, 0}, "trait:Send": {"trait", 0, 0, 0},
+	"trait:Sync": {"trait", 0, 0, 0}, "trait:Default": {"trait", 0, 0, 0},
+	"trait:Debug": {"trait", 0, 0, 0}, "trait:Display": {"trait", 0, 0, 0},
+	"trait:Eq": {"trait", 0, 0, 0}, "trait:Ord": {"trait", 0, 0, 0},
+	"trait:Hash": {"trait", 0, 0, 0}, "trait:Drop": {"trait", 0, 0, 0},
+	"trait:Iterator": {"trait", 0, 0, 0}, "trait:IntoIterator": {"trait", 0, 0, 0},
+	"trait:PartialEq": {"trait", 1, 0, 0}, "trait:PartialOrd": {"trait", 1, 0, 0},
+	"trait:From": {"trait", 1, 1, 0}, "trait:Into": {"trait", 1, 1, 0},
+	"trait:AsRef": {"trait", 1, 1, 0}, "trait:AsMut": {"trait", 1, 1, 0},
+}
+
+// stdDecl resolves a type or trait path to a std declaration listed in
+// stdGenericCounts.
+func (ck *checker) stdDecl(path *syntax.Path) (name string, sg stdGenerics, ok bool) {
+	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
+		return
+	}
+	if len(path.Segments) == 1 && !path.Global && (ck.isGeneric(path.Segments[0].Name) || path.Segments[0].Name == "Self") {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsType, ck.mod, nil) })
+	var key string
+	switch d := ent.(type) {
+	case *TypeDef:
+		if d.Mod != nil && d.Mod.Crate != ck.in.g.std {
+			return
+		}
+		name, key = d.Name, "type:"+d.Name
+	case *TraitDef:
+		if d.Mod == nil || d.Mod.Crate != ck.in.g.std {
+			return
+		}
+		name, key = d.Name, "trait:"+d.Name
+	default:
+		return
+	}
+	sg, ok = stdGenericCounts[key]
+	return
+}
+
 // checkTypeArgCount reports E0107 for a type or trait path naming a user
-// declaration with the wrong number of generic arguments.
+// declaration, or a std one listed in stdGenericCounts, with the wrong
+// number of generic or lifetime arguments.
 func (ck *checker) checkTypeArgCount(path *syntax.Path) {
+	var params, required, lifetimes int
 	kind, name, g := ck.userDecl(path)
-	if g == nil {
+	if g != nil {
+		params, required, lifetimes = genericCounts(g)
+	} else if n, sg, ok := ck.stdDecl(path); ok {
+		kind, name = sg.kind, n
+		params, required, lifetimes = sg.params, sg.required, sg.lifetimes
+	} else {
 		return
 	}
 	args := path.Segments[len(path.Segments)-1].Args
 	if args != nil && args.Paren {
 		return
 	}
-	params, required, _ := genericCounts(g)
 	got := suppliedArgs(args)
+	if lts := suppliedLifetimes(args); lts > lifetimes {
+		ck.errorf(path.Pos, "E0107", "%s takes %s but %s supplied", kind, plural(lifetimes, "lifetime argument"), strings.Replace(suppliedWord(lts), "generic", "lifetime", 1))
+		return
+	}
+	atMost := ""
+	if params > required {
+		atMost = "at most "
+	}
 	switch {
 	case got == 0 && required > 0:
 		ck.errorf(path.Pos, "E0107", "missing generics for %s `%s`", kind, name)
 	case got > params:
-		ck.errorf(path.Pos, "E0107", "%s takes %s but %s supplied", kind, plural(params, "generic argument"), suppliedWord(got))
+		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atMost, plural(params, "generic argument"), suppliedWord(got))
 	case got < required:
 		atLeast := ""
 		if params > required {
@@ -130,6 +205,20 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 		}
 		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atLeast, plural(required, "generic argument"), suppliedWord(got))
 	}
+}
+
+// suppliedLifetimes counts the lifetime arguments of a generic argument list.
+func suppliedLifetimes(a *syntax.GenericArgs) int {
+	if a == nil || a.Paren {
+		return 0
+	}
+	n := 0
+	for _, g := range a.Args {
+		if g.Lifetime != "" && g.AssocName == "" {
+			n++
+		}
+	}
+	return n
 }
 
 func suppliedWord(n int) string {
