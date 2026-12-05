@@ -1159,6 +1159,19 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		}
 		return nil
 	}
+	if scalarTy(l) && (l.Def == charDef || l.Def == boolDef && e.Op != "&" && e.Op != "|" && e.Op != "^") {
+		// char has no arithmetic, bool only the logical bit operators.
+		if scalarTy(r) {
+			ck.errorf(e.Pos, "E0369", "cannot apply binary operator `%s` to type `%s`", e.Op, l)
+		}
+		return nil
+	}
+	if scalarTy(l) && r.known() && (r.Def == stringDef || r.Def == refDef && r.arg(0).known() && r.arg(0).Def == strDef) {
+		// Std has no arithmetic between primitives and strings; users cannot
+		// add impls between two foreign types.
+		ck.errorf(e.Pos, "E0277", "%s", opMismatchMsg(e.Op, l, r))
+		return nil
+	}
 	if !scalarTy(l) || !scalarTy(r) {
 		if l.known() && l.Def == stringDef && e.Op == "+" {
 			return l
@@ -1166,23 +1179,41 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		return nil
 	}
 	if ck.strictMismatch(l, r) {
-		ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		if l.Def == boolDef {
+			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+			return nil
+		}
+		if isIntDef(l.Def) && isIntDef(r.Def) && l.Def != litIntDef && r.Def != litIntDef {
+			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		}
+		ck.errorf(e.Pos, "E0277", "%s", opMismatchMsg(e.Op, l, r))
 		return nil
 	}
-	if l.Def == boolDef || l.Def == charDef {
-		switch e.Op {
-		case "&", "|", "^":
-			if l.Def == boolDef {
-				return l
-			}
-		}
-		ck.errorf(e.Pos, "E0369", "cannot apply binary operator `%s` to type `%s`", e.Op, l)
-		return nil
+	if l.Def == boolDef {
+		return l
 	}
 	if l.Def == litIntDef || l.Def == litFloatDef {
 		return r
 	}
 	return l
+}
+
+// opMismatchMsg is rustc's message for an arithmetic operator applied to
+// operand types that have no implementation.
+func opMismatchMsg(op string, l, r *Ty) string {
+	switch op {
+	case "+":
+		return "cannot add `" + r.String() + "` to `" + l.String() + "`"
+	case "-":
+		return "cannot subtract `" + r.String() + "` from `" + l.String() + "`"
+	case "*":
+		return "cannot multiply `" + l.String() + "` by `" + r.String() + "`"
+	case "/":
+		return "cannot divide `" + l.String() + "` by `" + r.String() + "`"
+	case "%":
+		return "cannot calculate the remainder of `" + l.String() + "` divided by `" + r.String() + "`"
+	}
+	return "no implementation for `" + l.String() + " " + op + " " + r.String() + "`"
 }
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
