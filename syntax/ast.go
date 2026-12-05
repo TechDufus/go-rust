@@ -534,6 +534,9 @@ type AssignExpr struct {
 	ExprBase
 	Op   string // "=", "+=", ...
 	L, R Expr
+	// RPure caches whether R is side-effect free (0 unknown, 1 no, 2 yes);
+	// set by the interpreter.
+	RPure uint8
 }
 
 type CastExpr struct {

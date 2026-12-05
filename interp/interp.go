@@ -1240,7 +1240,13 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 	op := e.Op[:len(e.Op)-1]
 	var p *Value
 	var r, old Value
-	if isSimpleOperand(e.R) {
+	if e.RPure == 0 {
+		e.RPure = 1
+		if isSimpleOperand(e.R) {
+			e.RPure = 2
+		}
+	}
+	if e.RPure == 2 {
 		// Side-effect-free RHS: evaluate the place first so a literal RHS
 		// can take the place's numeric type.
 		p = in.evalPlaceMut(e.L, fr)

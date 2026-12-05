@@ -652,7 +652,9 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 		return ptrKey(a) == ptrKey(b)
 	}
 	a, b = unwrapRefs(a), unwrapRefs(b)
-	a, b = in.settleLazy(a, b), in.settleLazy(b, a)
+	if a.T == VNative || b.T == VNative {
+		a, b = in.settleLazy(a, b), in.settleLazy(b, a)
+	}
 	if a.T != b.T {
 		if isStrLike(a) && isStrLike(b) {
 			return a.Str() == b.Str()
@@ -757,7 +759,9 @@ func (in *Interp) seqEq(a, b []Value, pos syntax.Pos) bool {
 // valCmp implements PartialOrd. ok is false for incomparable values (NaN).
 func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 	a, b = unwrapRefs(a), unwrapRefs(b)
-	a, b = in.settleLazy(a, b), in.settleLazy(b, a)
+	if a.T == VNative || b.T == VNative {
+		a, b = in.settleLazy(a, b), in.settleLazy(b, a)
+	}
 	if a.T != b.T {
 		if isStrLike(a) && isStrLike(b) {
 			return strings.Compare(a.Str(), b.Str()), true

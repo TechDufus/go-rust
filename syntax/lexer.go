@@ -41,6 +41,20 @@ type lexer struct {
 	line, col int32
 	toks      []Token
 	done      bool
+	// names interns identifier text so equal names share storage (string
+	// comparisons in name lookup then short-circuit on the pointer).
+	names map[string]string
+}
+
+func (lx *lexer) intern(s string) string {
+	if v, ok := lx.names[s]; ok {
+		return v
+	}
+	if lx.names == nil {
+		lx.names = map[string]string{}
+	}
+	lx.names[s] = s
+	return s
 }
 
 func (lx *lexer) errf(p Pos, format string, args ...any) error {
@@ -150,7 +164,7 @@ func (lx *lexer) next() error {
 	switch {
 	case r == 'r' && lx.peekByte(1) == '#' && isIdentStartAt(lx.src, lx.off+2):
 		lx.advance(2)
-		name := lx.ident()
+		name := lx.intern(lx.ident())
 		lx.emit(Token{Kind: Ident, Raw: true, Text: name, Pos: start, Joint: true})
 		return nil
 	case r == 'r' && (lx.peekByte(1) == '"' || (lx.peekByte(1) == '#' && rawStrAhead(lx.src, lx.off+1))):
@@ -172,7 +186,7 @@ func (lx *lexer) next() error {
 		lx.advance(1)
 		return lx.charLit(start, Byte, "b")
 	case isIdentStart(r):
-		name := lx.ident()
+		name := lx.intern(lx.ident())
 		lx.emit(Token{Kind: Ident, Text: name, Pos: start, Joint: true})
 		return nil
 	case '0' <= r && r <= '9':
