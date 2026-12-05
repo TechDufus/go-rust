@@ -22,6 +22,9 @@ type CheckError struct {
 }
 
 func (e CheckError) String() string {
+	if e.Code == "" { // rustc reports some errors (lints, region errors) without a code
+		return fmt.Sprintf("error: %s (at %d:%d)", e.Msg, e.Pos.Line, e.Pos.Col)
+	}
 	return fmt.Sprintf("error[%s]: %s (at %d:%d)", e.Code, e.Msg, e.Pos.Line, e.Pos.Col)
 }
 
@@ -86,7 +89,10 @@ type checker struct {
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
 	selfTy, retTy *Ty
-	errs          []CheckError
+	// implSelf is the self type of the enclosing impl as written (nil
+	// outside impls), for the region checker.
+	implSelf syntax.Type
+	errs     []CheckError
 	// div is set when an unconditionally evaluated part of the current
 	// statement diverges (has type `!`).
 	div bool
@@ -310,9 +316,9 @@ func (ck *checker) item(it syntax.Item) {
 		return // test functions are not compiled outside `--test`
 	}
 	// Items do not see the locals of an enclosing function.
-	savedVars, savedGen, savedSelf, savedRet, savedUnsafe := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx
-	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx = nil, nil, nil, 0
-	defer func() { ck.unsafeCtx = savedUnsafe }()
+	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf
+	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf = nil, nil, nil, 0, nil
+	defer func() { ck.unsafeCtx, ck.implSelf = savedUnsafe, savedImpl }()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	switch it := it.(type) {
 	case *syntax.FnItem:
@@ -359,6 +365,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.ty(it.SelfTy)
 			ck.selfTy = ck.resolve(it.SelfTy)
+			ck.implSelf = it.SelfTy
 			if it.Trait != nil {
 				ck.typePath(it.Trait, true)
 				ck.checkTypeArgCount(it.Trait)
@@ -582,6 +589,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.expect(at, got, ck.retTy, "E0308")
 		ck.retTy = savedRet
 		ck.popVars(mark)
+		ck.regionCheck(sig, body)
 	})
 }
 

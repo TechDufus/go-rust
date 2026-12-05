@@ -1,0 +1,653 @@
+package interp
+
+import (
+	"reflect"
+	"strconv"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Region checking of a function body against its signature: a reference
+// flowing into a place typed with region R (the return value, an element
+// pushed into `&mut Vec<&'R T>`, `*p = v` for `p: &mut &'R T`, a field
+// `&'R U` of a struct) must come from a region that outlives R. Regions are
+// the lifetimes of the signature (named, elided or 'static); outlives facts
+// are the declared bounds of the fn and its impl, the bounds implied by the
+// signature's reference types (`&'a &'b T` implies 'b: 'a) and 'static.
+//
+// Only values whose region is certain are judged: unshadowed parameters,
+// `*p` through a shared reference, `&*p`, and the branches of if/match and
+// block tails built from them, with a referent type of the same shape as
+// the target (so no deref coercion can change the region). A signature that
+// mentions anything whose regions the checker cannot enumerate (dyn/impl
+// types, fn pointers, projections, std types that may carry lifetimes, user
+// ADTs with several or bounded lifetime parameters) is not judged.
+
+// rty is a type of the signature with its regions made explicit.
+type rty struct {
+	ref    bool
+	mut    bool
+	region string // for references
+	elem   *rty   // referent of a reference
+	shape  string // the type without regions, for shape comparison
+	args   []*rty // type arguments of a path type
+	lts    []string
+	def    *TypeDef // user ADT of a path type, if any
+}
+
+// regions lists every region of t, outermost first.
+func (t *rty) regions() []string {
+	var out []string
+	if t.ref {
+		out = append(out, t.region)
+		return append(out, t.elem.regions()...)
+	}
+	out = append(out, t.lts...)
+	for _, a := range t.args {
+		out = append(out, a.regions()...)
+	}
+	return out
+}
+
+type regionCk struct {
+	ck       *checker
+	fresh    int
+	anon     map[string]bool   // regions introduced by elision
+	paramOf  map[string]string // anonymous top-level region -> parameter name
+	outlives map[[2]string]bool
+	vars     map[string]*rty // unshadowed parameters
+	bad      bool            // the signature mentions something not modelled
+}
+
+// noLifetimeStd are std types known to have no lifetime parameters.
+var noLifetimeStd = map[string]bool{
+	"Vec": true, "Box": true, "Option": true, "Result": true, "String": true,
+	"Rc": true, "Arc": true, "RefCell": true, "Cell": true, "HashMap": true,
+	"HashSet": true, "BTreeMap": true, "BTreeSet": true, "VecDeque": true,
+	"BinaryHeap": true,
+}
+
+func (rc *regionCk) newRegion() string {
+	rc.fresh++
+	r := "'" + strconv.Itoa(rc.fresh)
+	rc.anon[r] = true
+	return r
+}
+
+// lifetime names a written lifetime, or a fresh region when it is elided.
+func (rc *regionCk) lifetime(l string) string {
+	if l == "" || l == "'_" {
+		return rc.newRegion()
+	}
+	return l
+}
+
+func (rc *regionCk) typ(t syntax.Type, self *rty, depth int) *rty {
+	if depth > 16 {
+		rc.bad = true
+		return &rty{}
+	}
+	switch t := t.(type) {
+	case nil:
+		return &rty{shape: "()"}
+	case *syntax.ParenType:
+		return rc.typ(t.Elem, self, depth+1)
+	case *syntax.RefType:
+		e := rc.typ(t.Elem, self, depth+1)
+		return &rty{ref: true, mut: t.Mut, region: rc.lifetime(t.Lifetime), elem: e, shape: "&" + e.shape}
+	case *syntax.TupleType:
+		r := &rty{shape: "("}
+		for _, e := range t.Elems {
+			a := rc.typ(e, self, depth+1)
+			r.args = append(r.args, a)
+			r.shape += a.shape + ","
+		}
+		r.shape += ")"
+		return r
+	case *syntax.SliceType:
+		e := rc.typ(t.Elem, self, depth+1)
+		return &rty{shape: "[" + e.shape + "]", args: []*rty{e}}
+	case *syntax.ArrayType:
+		e := rc.typ(t.Elem, self, depth+1)
+		return &rty{shape: "[" + e.shape + ";_]", args: []*rty{e}}
+	case *syntax.NeverType:
+		return &rty{shape: "!"}
+	case *syntax.PathType:
+		return rc.pathType(t, self, depth)
+	}
+	rc.bad = true // dyn, impl, fn pointers, macros, inferred types
+	return &rty{}
+}
+
+func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
+	p := t.Path
+	if p.QSelf != nil || len(p.Segments) == 0 {
+		rc.bad = true
+		return &rty{}
+	}
+	last := p.Segments[len(p.Segments)-1]
+	if len(p.Segments) == 1 && !p.Global && last.Name == "Self" && last.Args == nil {
+		if self == nil {
+			return &rty{shape: "Self"} // trait: Self is a type parameter
+		}
+		return self
+	}
+	r := &rty{}
+	var lts, targs []string
+	if last.Args != nil {
+		if last.Args.Paren {
+			rc.bad = true
+			return r
+		}
+		for _, a := range last.Args.Args {
+			switch {
+			case a.AssocName != "" || a.Const != nil:
+				rc.bad = true
+				return r
+			case a.Lifetime != "":
+				lts = append(lts, rc.lifetime(a.Lifetime))
+			default:
+				at := rc.typ(a.Type, self, depth+1)
+				r.args = append(r.args, at)
+				targs = append(targs, at.shape)
+			}
+		}
+	}
+	for _, s := range p.Segments[:len(p.Segments)-1] {
+		if s.Args != nil {
+			rc.bad = true
+			return r
+		}
+	}
+	name := pathText(p)
+	r.shape = name + "<" + strings.Join(targs, ",") + ">"
+	if len(p.Segments) == 1 && (primitiveTypeNames[name] || rc.ck.isGeneric(name)) {
+		return r // a primitive or a type parameter: no regions of its own
+	}
+	var ent any
+	rc.ck.quiet(func() { ent = rc.ck.in.resolvePathIn(p, nsType, rc.ck.mod, nil) })
+	d, ok := ent.(*TypeDef)
+	if !ok {
+		rc.bad = true
+		return r
+	}
+	if d.Mod != nil && d.Mod.Crate == rc.ck.in.g.std {
+		if !noLifetimeStd[d.Name] || len(lts) > 0 {
+			rc.bad = true
+		}
+		return r
+	}
+	g := adtGenerics(d)
+	if g == nil {
+		rc.bad = true
+		return r
+	}
+	var params []syntax.GenericParam
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.LifetimeParam {
+			params = append(params, gp)
+			if len(gp.Bounds) > 0 {
+				rc.bad = true // bounds between the ADT's lifetimes are implied
+			}
+		}
+	}
+	for _, w := range g.Where {
+		if w.Lifetime != "" {
+			rc.bad = true
+		}
+	}
+	if len(params) > 1 {
+		rc.bad = true
+	}
+	switch {
+	case len(lts) == 0:
+		for range params {
+			lts = append(lts, rc.newRegion())
+		}
+	case len(lts) != len(params):
+		rc.bad = true
+	}
+	r.lts, r.def = lts, d
+	return r
+}
+
+// adtGenerics returns the generics of a user struct, enum or union.
+func adtGenerics(d *TypeDef) *syntax.Generics {
+	switch it := d.Item.(type) {
+	case *syntax.StructItem:
+		return &it.Generics
+	case *syntax.EnumItem:
+		return &it.Generics
+	}
+	return nil
+}
+
+// implied adds the bounds implied by t being well formed: everything a
+// reference points to outlives the reference.
+func (rc *regionCk) implied(t *rty) {
+	if t.ref {
+		for _, r := range t.elem.regions() {
+			rc.outlives[[2]string{r, t.region}] = true
+		}
+		rc.implied(t.elem)
+		return
+	}
+	for _, a := range t.args {
+		rc.implied(a)
+	}
+}
+
+func (rc *regionCk) declared(g *syntax.Generics) {
+	for _, p := range g.Params {
+		if p.Kind == syntax.LifetimeParam {
+			for _, b := range p.Bounds {
+				if b.Lifetime != "" {
+					rc.outlives[[2]string{p.Name, b.Lifetime}] = true
+				}
+			}
+		}
+	}
+	for _, w := range g.Where {
+		if w.Lifetime != "" && len(w.ForLifetimes) == 0 {
+			for _, b := range w.Bounds {
+				if b.Lifetime != "" {
+					rc.outlives[[2]string{w.Lifetime, b.Lifetime}] = true
+				}
+			}
+		}
+	}
+}
+
+// outlive reports whether a: b follows from the known facts.
+func (rc *regionCk) outlive(a, b string) bool {
+	if a == b || a == "'static" {
+		return true
+	}
+	seen := map[string]bool{a: true}
+	stack := []string{a}
+	for len(stack) > 0 {
+		x := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		for k := range rc.outlives {
+			if k[0] != x || seen[k[1]] {
+				continue
+			}
+			if k[1] == b || k[1] == "'static" {
+				return true
+			}
+			seen[k[1]] = true
+			stack = append(stack, k[1])
+		}
+	}
+	return false
+}
+
+// regionCheck checks the body of a function with signature sig.
+func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
+	if body == nil || sig.Async {
+		return
+	}
+	rc := &regionCk{ck: ck, anon: map[string]bool{}, paramOf: map[string]string{},
+		outlives: map[[2]string]bool{}, vars: map[string]*rty{}}
+	for _, g := range ck.genericDecls {
+		rc.declared(g)
+	}
+	// The impl's self type, converted once: its elided lifetimes are
+	// single regions of the impl, shared by every mention of Self.
+	selfTy := &rty{shape: "Self"}
+	if ck.implSelf != nil {
+		selfTy = rc.typ(ck.implSelf, nil, 0)
+		rc.implied(selfTy)
+	}
+	var self *rty
+	if sp := sig.SelfParam; sp != nil {
+		switch {
+		case sp.Type != nil:
+			rc.bad = true
+		case sp.Ref:
+			self = &rty{ref: true, mut: sp.Mut, region: rc.lifetime(sp.Lifetime), elem: selfTy, shape: "&" + selfTy.shape}
+		default:
+			self = selfTy
+		}
+	}
+	var inputs []string
+	if self != nil {
+		rc.implied(self)
+		inputs = append(inputs, self.regions()...)
+		rc.vars["self"] = self
+	}
+	for _, p := range sig.Params {
+		t := rc.typ(p.Type, selfTy, 0)
+		rc.implied(t)
+		inputs = append(inputs, t.regions()...)
+		if ip, ok := p.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
+			rc.vars[ip.Name] = t
+			if t.ref && rc.anon[t.region] {
+				rc.paramOf[t.region] = ip.Name
+			}
+		}
+	}
+	if rc.bad {
+		return
+	}
+	// Elided lifetimes of the return type.
+	elided := ""
+	switch {
+	case self != nil && self.ref:
+		elided = self.region
+	case len(inputs) == 1:
+		elided = inputs[0]
+	}
+	fresh := rc.fresh
+	ret := rc.typ(sig.Ret, selfTy, 0)
+	if rc.bad {
+		return
+	}
+	for _, r := range ret.regions() {
+		if n, err := strconv.Atoi(strings.TrimPrefix(r, "'")); err == nil && n > fresh {
+			if elided == "" {
+				return // elision fails: E0106 is reported elsewhere
+			}
+			rc.rename(ret, r, elided)
+		}
+	}
+	rc.implied(ret)
+	rc.shadowed(body)
+	if len(rc.vars) == 0 {
+		return
+	}
+	// Returned values.
+	if n := len(body.Stmts); n > 0 {
+		if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+			rc.flow(es.Expr, ret, "return", syntax.Pos{})
+		}
+	}
+	rc.walk(body, ret)
+}
+
+// rename replaces region from by to in t.
+func (rc *regionCk) rename(t *rty, from, to string) {
+	if t.ref && t.region == from {
+		t.region = to
+	}
+	for i, l := range t.lts {
+		if l == from {
+			t.lts[i] = to
+		}
+	}
+	if t.elem != nil {
+		rc.rename(t.elem, from, to)
+	}
+	for _, a := range t.args {
+		rc.rename(a, from, to)
+	}
+}
+
+// shadowed drops parameters bound again anywhere in body (patterns, or
+// identifiers inside macro invocations, which may bind them).
+func (rc *regionCk) shadowed(body *syntax.BlockExpr) {
+	visitSyntax(body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.IdentPat:
+			delete(rc.vars, n.Name)
+		case *syntax.MacroCall:
+			for _, t := range n.Tokens {
+				if t.Kind == syntax.Ident {
+					delete(rc.vars, t.Text)
+				}
+			}
+			return false
+		}
+		return true
+	})
+}
+
+// walk visits the body outside closures, nested items, macro calls and
+// async/const blocks, checking `return`s, pushes and assignments.
+func (rc *regionCk) walk(body *syntax.BlockExpr, ret *rty) {
+	visitSyntax(body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.ClosureExpr, *syntax.ItemStmt, *syntax.MacroCall:
+			return false
+		case *syntax.BlockExpr:
+			return !n.Async && !n.Const
+		case *syntax.ReturnExpr:
+			if n.X != nil {
+				rc.flow(n.X, ret, "return", syntax.Pos{})
+			}
+		case *syntax.MethodCallExpr:
+			rc.push(n)
+		case *syntax.AssignExpr:
+			if n.Op == "=" {
+				rc.assign(n)
+			}
+		}
+		return true
+	})
+}
+
+var syntaxPkg = reflect.TypeOf(syntax.Pos{}).PkgPath()
+
+// visitSyntax calls visit on every pointer node of the syntax tree under
+// root, once each, descending into a node's children when visit returns
+// true. Values of other packages (interpreter caches hung on nodes) and
+// tokens are not entered.
+func visitSyntax(root any, visit func(n any) bool) {
+	seen := map[uintptr]bool{}
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Pointer:
+			if v.IsNil() || v.Type().Elem().PkgPath() != syntaxPkg || seen[v.Pointer()] {
+				return
+			}
+			seen[v.Pointer()] = true
+			if visit(v.Interface()) {
+				walk(v.Elem())
+			}
+		case reflect.Struct:
+			if v.Type().PkgPath() != syntaxPkg || v.Type() == reflect.TypeOf(syntax.Token{}) {
+				return
+			}
+			for i := 0; i < v.NumField(); i++ {
+				if v.Type().Field(i).IsExported() {
+					walk(v.Field(i))
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(root))
+}
+
+// value returns the types (with regions) of the values e may evaluate to
+// that are certain; uncertain branches are left out.
+func (rc *regionCk) value(e syntax.Expr, out []valueAt) []valueAt {
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return rc.value(e.X, out)
+	case *syntax.PathExpr:
+		p := e.Path
+		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 && p.Segments[0].Args == nil {
+			if t, ok := rc.vars[p.Segments[0].Name]; ok {
+				return append(out, valueAt{t, e.Pos, p.Segments[0].Name})
+			}
+		}
+	case *syntax.UnaryExpr:
+		if e.Op != "*" {
+			return out
+		}
+		for _, v := range rc.value(e.X, nil) {
+			if v.t.ref && v.t.elem.ref && !v.t.elem.mut {
+				out = append(out, valueAt{v.t.elem, e.Pos, ""})
+			}
+		}
+	case *syntax.RefExpr:
+		u, ok := e.X.(*syntax.UnaryExpr)
+		if e.Raw || !ok || u.Op != "*" {
+			return out
+		}
+		for _, v := range rc.value(u.X, nil) {
+			if v.t.ref && (!e.Mut || v.t.mut) {
+				t := *v.t
+				t.mut = e.Mut
+				out = append(out, valueAt{&t, e.Pos, ""})
+			}
+		}
+	case *syntax.BlockExpr:
+		if e.Async || e.Const || e.Label != "" {
+			return out
+		}
+		if n := len(e.Stmts); n > 0 {
+			if es, ok := e.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				return rc.value(es.Expr, out)
+			}
+		}
+	case *syntax.IfExpr:
+		out = rc.value(e.Then, out)
+		if e.Else != nil {
+			out = rc.value(e.Else, out)
+		}
+	case *syntax.MatchExpr:
+		for _, a := range e.Arms {
+			if rc.ck.in.cfgAttrs(a.Attrs) {
+				out = rc.value(a.Body, out)
+			}
+		}
+	}
+	return out
+}
+
+type valueAt struct {
+	t    *rty
+	pos  syntax.Pos
+	name string // the parameter, when the value is one
+}
+
+// flow checks that e's certain values may be stored in a place of type to.
+// at, when set, is where rustc reports the error (the call or assignment).
+func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
+	if to == nil || !to.ref {
+		return
+	}
+	for _, v := range rc.value(e, nil) {
+		if !v.t.ref || v.t.elem.shape != to.elem.shape || to.mut && !v.t.mut {
+			continue
+		}
+		if rc.outlive(v.t.region, to.region) {
+			continue
+		}
+		pos := v.pos
+		if at.Line > 0 {
+			pos = at
+		}
+		if p, ok := rc.paramOf[v.t.region]; ok && !rc.anon[to.region] {
+			rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, to.region)
+			continue
+		}
+		rc.ck.errorf(pos, "", "lifetime may not live long enough: %s requires that `%s` must outlive `%s`", what, v.t.region, to.region)
+	}
+}
+
+// param returns the signature type of an unshadowed parameter path.
+func (rc *regionCk) param(e syntax.Expr) *rty {
+	for {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.X
+	}
+	pe, ok := e.(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Args != nil {
+		return nil
+	}
+	return rc.vars[pe.Path.Segments[0].Name]
+}
+
+// push checks `v.push(x)` / `v.insert(i, x)` on a `&mut Vec<&'r T>` parameter.
+func (rc *regionCk) push(m *syntax.MethodCallExpr) {
+	var arg syntax.Expr
+	switch {
+	case m.Method == "push" && len(m.Args) == 1:
+		arg = m.Args[0]
+	case m.Method == "insert" && len(m.Args) == 2:
+		arg = m.Args[1]
+	default:
+		return
+	}
+	t := rc.param(m.Recv)
+	if t == nil || !t.ref || !t.mut {
+		return
+	}
+	v := t.elem
+	if !strings.HasPrefix(v.shape, "Vec<") || len(v.args) != 1 || v.def != nil {
+		return
+	}
+	rc.flow(arg, v.args[0], "argument", startPos(m))
+}
+
+// assign checks `*p = x` for `p: &mut &'r T` and `p.f = x` for a struct
+// parameter (or `&mut` to one) whose field f has type `&'l U`, 'l being
+// the struct's lifetime parameter.
+func (rc *regionCk) assign(a *syntax.AssignExpr) {
+	switch l := a.L.(type) {
+	case *syntax.UnaryExpr:
+		if l.Op != "*" {
+			return
+		}
+		if t := rc.param(l.X); t != nil && t.ref && t.mut {
+			rc.flow(a.R, t.elem, "assignment", startPos(a.L))
+		}
+	case *syntax.FieldExpr:
+		t := rc.param(l.X)
+		if t == nil {
+			return
+		}
+		if t.ref {
+			if !t.mut {
+				return
+			}
+			t = t.elem
+		}
+		if t.def == nil || len(t.lts) != 1 {
+			return
+		}
+		st, ok := t.def.Item.(*syntax.StructItem)
+		if !ok {
+			return
+		}
+		var lt string
+		for _, gp := range st.Generics.Params {
+			if gp.Kind == syntax.LifetimeParam {
+				lt = gp.Name
+			} else {
+				return // field types may mention type parameters
+			}
+		}
+		for _, f := range st.Fields {
+			if f.Name != l.Name {
+				continue
+			}
+			rt, ok := f.Type.(*syntax.RefType)
+			if !ok || rt.Lifetime != lt {
+				return
+			}
+			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+			ft := sub.typ(f.Type, nil, 0)
+			if sub.bad || len(ft.regions()) != 1 {
+				return
+			}
+			ft.region = t.lts[0]
+			rc.flow(a.R, ft, "assignment", startPos(a.L))
+		}
+	}
+}
