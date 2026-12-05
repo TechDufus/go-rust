@@ -3163,6 +3163,13 @@ func (ck *checker) loopBody(b *syntax.BlockExpr) {
 // expression of type `!` marks the enclosing statement as diverging.
 func (ck *checker) expr(e syntax.Expr) *Ty {
 	t := ck.expr0(e)
+	if t == nil {
+		// The inference pass types std method calls the checker does not
+		// (other expressions may be coerced by context it does not model).
+		if _, ok := e.(*syntax.MethodCallExpr); ok {
+			t = ck.inferredExprs[e]
+		}
+	}
 	if t != nil {
 		if ck.exprTys == nil {
 			ck.exprTys = map[syntax.Expr]*Ty{}

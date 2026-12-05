@@ -63,8 +63,8 @@ static initializers that write a static, read themselves by value or read an ext
 Unification-based inference over function bodies (std methods typed from `interp/std_sigs.rs`,
 iterators as one `Iter<Item>` type with their producers and common adapters, ranges iterated or
 called on as iterators over their start's type; it runs first, and the other checks take the
-inferred type of each binding they cannot type themselves, such as types fixed by later uses or
-iterator chains), with mismatches in annotations, arguments,
+inferred type of each binding and method-call result they cannot type themselves, such as types
+fixed by later uses or iterator chains), with mismatches in annotations, arguments,
 returns, operators, conditions and patterns, array lengths that are not `usize`, enum
 discriminants of another type than the repr, arguments fixed by a turbofish or by the only impl
 of a bound trait (`T: Convert<U>`), or by an earlier argument of the same type parameter,

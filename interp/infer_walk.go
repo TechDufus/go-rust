@@ -15,7 +15,7 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	if body == nil || sig.Async || declaresTypes(body) {
 		return nil
 	}
-	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}}
+	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}, exprTerms: map[syntax.Expr]*term{}}
 	for _, g := range ck.generics {
 		in.sub[g] = &term{k: tParam, name: g}
 	}
@@ -51,6 +51,14 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	for p, pt := range in.patTerms {
 		if ty := toTy(pt, 0); ty != nil {
 			ck.inferredLocals[p] = ty
+		}
+	}
+	if ck.inferredExprs == nil {
+		ck.inferredExprs = map[syntax.Expr]*Ty{}
+	}
+	for e, et := range in.exprTerms {
+		if ty := toTy(et, 0); ty != nil {
+			ck.inferredExprs[e] = ty
 		}
 	}
 	return in
@@ -613,6 +621,14 @@ func (in *inferer) expr(e syntax.Expr) *term { return in.exprExp(e, nil) }
 // exprExp types e; exp (nil when none) is the type the context expects,
 // which flows into constructors, literals and closures as in rustc.
 func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
+	t := in.exprExp0(e, exp)
+	if in.exprTerms != nil && e != nil {
+		in.exprTerms[e] = t
+	}
+	return t
+}
+
+func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 	ck := in.ck
 	switch e := e.(type) {
 	case nil:

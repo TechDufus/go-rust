@@ -156,6 +156,8 @@ type checker struct {
 	// inferredLocals holds the types the inference pass (run before the
 	// checker walks a body) fixed for binding patterns.
 	inferredLocals map[*syntax.IdentPat]*Ty
+	// inferredExprs holds the types it fixed for expressions.
+	inferredExprs map[syntax.Expr]*Ty
 	// immutScrut names the local not declared mut that the `match`/`let`
 	// pattern being checked matches by value: `ref mut` bindings in it are
 	// E0596.

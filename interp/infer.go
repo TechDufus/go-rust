@@ -96,6 +96,8 @@ type inferer struct {
 	patTerms map[*syntax.IdentPat]*term
 	// expandFailed is set once a macro expansion failed (see expand).
 	expandFailed bool
+	// exprTerms records the term of each expression (preInfer only).
+	exprTerms map[syntax.Expr]*term
 }
 
 // litUse is an integer literal (possibly negated) and its type term.
