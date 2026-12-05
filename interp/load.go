@@ -409,7 +409,8 @@ type useRecord struct {
 	path   []string
 	glob   bool
 	pos    syntax.Pos
-	rename string // `as name` ("" when absent)
+	leaf   syntax.Pos // the use tree naming this import
+	rename string     // `as name` ("" when absent)
 	item   *syntax.UseItem
 }
 
@@ -428,7 +429,7 @@ func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, it *
 		path = path[:len(path)-1]
 	}
 	if len(path) > 0 {
-		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, rename: t.Rename, item: it})
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, leaf: t.Pos, rename: t.Rename, item: it})
 	}
 }
 

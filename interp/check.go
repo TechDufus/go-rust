@@ -271,6 +271,8 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
 	ck.items(f.Items)
 	ck.imports()
+	ck.duplicateImports()
+	ck.duplicateDefs(f)
 	ck.coherence(f.Attrs)
 	ck.featureGates(f)
 	ck.sourceLints(f)

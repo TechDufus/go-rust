@@ -181,6 +181,7 @@ type StructItem struct {
 
 type Variant struct {
 	Attrs        []Attr
+	Pos          Pos // the variant's name
 	Name         string
 	Kind         StructKind
 	Fields       []Field
@@ -252,6 +253,7 @@ type ModItem struct {
 }
 
 type UseTree struct {
+	Pos      Pos      // first token of this (sub)tree
 	Path     []string // prefix segments (may start with "" for global ::)
 	Glob     bool
 	Children []*UseTree // { ... }

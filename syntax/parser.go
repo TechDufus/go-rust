@@ -980,7 +980,7 @@ func (p *Parser) parseMacroRules(body []Token) []MacroRule {
 }
 
 func (p *Parser) parseUseTree() *UseTree {
-	ut := &UseTree{}
+	ut := &UseTree{Pos: p.tok().Pos}
 	if p.eat("::") {
 		ut.Path = append(ut.Path, "")
 	}
@@ -1245,6 +1245,7 @@ func (p *Parser) parseEnum(base ItemBase) *EnumItem {
 	for !p.is("}") {
 		v := Variant{Attrs: p.parseOuterAttrs()}
 		p.parseVis()
+		v.Pos = p.tok().Pos
 		v.Name = p.expectIdent()
 		switch {
 		case p.is("("):
