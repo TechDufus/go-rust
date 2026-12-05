@@ -21,6 +21,9 @@ type methodRef struct {
 	fn     *FnDef
 	impl   *Impl
 	native NativeMethod
+	// alts lists candidate impls when the type definition alone does not
+	// determine the method (resolved per value in methodOf).
+	alts []*methodRef
 }
 
 // Closure is a closure value.
@@ -743,6 +746,9 @@ func tyCompatible(pattern, t *Ty) bool {
 	if pattern.Def != t.Def {
 		return false
 	}
+	if pattern.Def == tupleDef && len(pattern.Args) != len(t.Args) {
+		return false
+	}
 	for i := range pattern.Args {
 		if i < len(t.Args) && !tyCompatible(pattern.Args[i], t.Args[i]) {
 			return false
@@ -1409,52 +1415,69 @@ func (in *Interp) userMethodOn(def *TypeDef, name string, v Value) *methodRef {
 
 // methodOf finds a method defined for values of def.
 func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
-	if def.methodCache != nil {
-		if m, ok := def.methodCache[name]; ok {
-			if m != nil {
-				return m
-			}
-			return in.dynamicMethod(def, name, v)
+	m, ok := def.methodCache[name]
+	if !ok {
+		m = in.staticMethodOf(def, name)
+		if def.methodCache == nil {
+			def.methodCache = map[string]*methodRef{}
 		}
+		def.methodCache[name] = m
 	}
-	m := in.staticMethodOf(def, name)
-	if def.methodCache == nil {
-		def.methodCache = map[string]*methodRef{}
+	if m == nil {
+		return in.dynamicMethod(def, name, v)
 	}
-	def.methodCache[name] = m
-	if m != nil {
-		return m
+	if m.alts != nil {
+		// Several impls of this type define the method (e.g. `impl Foo for
+		// Vec<i32>` and `impl Foo for Vec<u64>`): pick by the value's type.
+		t := in.valueTy(v)
+		for _, alt := range m.alts {
+			if in.implMatchesTy(alt.impl, t) {
+				return alt
+			}
+		}
+		return m.alts[0]
 	}
-	return in.dynamicMethod(def, name, v)
+	return m
 }
 
 // staticMethodOf finds methods that depend only on the type definition.
+// When several impls of def provide the method, the result lists them in
+// priority order (inherent before trait) in alts.
 func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
+	var cands []*methodRef
 	for _, im := range def.Impls {
 		if im.Trait == nil {
 			if f, ok := im.Fns[name]; ok && f.HasSelf() {
-				return &methodRef{fn: f, impl: im}
+				cands = append(cands, &methodRef{fn: f, impl: im})
 			}
 		}
 	}
 	for _, im := range def.Impls {
 		if im.Trait != nil {
 			if f, ok := im.Fns[name]; ok && f.HasSelf() {
-				return &methodRef{fn: f, impl: im}
+				cands = append(cands, &methodRef{fn: f, impl: im})
 			}
 		}
 	}
-	if nm := nativeMethodFor(def, name); nm != nil {
-		return &methodRef{native: nm}
-	}
-	for _, im := range def.Impls {
-		if im.Trait != nil {
-			if f := in.traitDefaultFn(im.Trait, name); f != nil {
-				return &methodRef{fn: f, impl: im}
+	if len(cands) == 0 {
+		if nm := nativeMethodFor(def, name); nm != nil {
+			return &methodRef{native: nm}
+		}
+		for _, im := range def.Impls {
+			if im.Trait != nil {
+				if f := in.traitDefaultFn(im.Trait, name); f != nil {
+					cands = append(cands, &methodRef{fn: f, impl: im})
+				}
 			}
 		}
 	}
-	return nil
+	switch len(cands) {
+	case 0:
+		return nil
+	case 1:
+		return cands[0]
+	}
+	return &methodRef{alts: cands}
 }
 
 // traitDefaultFn finds a provided method in a trait or its supertraits.

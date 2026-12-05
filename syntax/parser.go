@@ -349,7 +349,7 @@ func (p *Parser) parseInnerAttrs() []Attr {
 	for p.is("#") && p.isAt(1, "!") && p.isAt(2, "[") {
 		pos := p.tok().Pos
 		p.pos += 2
-		attrs = append(attrs, p.parseAttrBody(pos, true))
+		attrs = appendAttr(attrs, p.parseAttrBody(pos, true))
 	}
 	return attrs
 }
@@ -359,9 +359,23 @@ func (p *Parser) parseOuterAttrs() []Attr {
 	for p.is("#") && p.isAt(1, "[") {
 		pos := p.tok().Pos
 		p.pos++
-		attrs = append(attrs, p.parseAttrBody(pos, false))
+		attrs = appendAttr(attrs, p.parseAttrBody(pos, false))
 	}
 	return attrs
+}
+
+// appendAttr appends a, expanding cfg_attr.
+func appendAttr(attrs []Attr, a Attr) []Attr {
+	if a.Path == "cfg_attr" {
+		return append(attrs, expandCfgAttr(a)...)
+	}
+	return append(attrs, a)
+}
+
+// cfgOff parses outer attributes and reports whether a #[cfg] disables the
+// element that follows.
+func (p *Parser) cfgOff() bool {
+	return !CfgTrue(p.parseOuterAttrs())
 }
 
 func (p *Parser) parseAttrBody(pos Pos, inner bool) Attr {
@@ -942,7 +956,9 @@ func (p *Parser) parseTupleFields() []Field {
 		f := Field{Attrs: p.parseOuterAttrs()}
 		f.Vis = p.parseVis()
 		f.Type = p.parseType()
-		fs = append(fs, f)
+		if CfgTrue(f.Attrs) {
+			fs = append(fs, f)
+		}
 		if !p.eat(",") {
 			break
 		}
@@ -964,7 +980,9 @@ func (p *Parser) parseNamedFields() []Field {
 		if p.eat("=") {
 			f.Default = p.parseExpr()
 		}
-		fs = append(fs, f)
+		if CfgTrue(f.Attrs) {
+			fs = append(fs, f)
+		}
 		if !p.eat(",") {
 			break
 		}
@@ -996,7 +1014,9 @@ func (p *Parser) parseEnum(base ItemBase) *EnumItem {
 		if p.eat("=") {
 			v.Discriminant = p.parseExpr()
 		}
-		e.Variants = append(e.Variants, v)
+		if CfgTrue(v.Attrs) {
+			e.Variants = append(e.Variants, v)
+		}
 		if !p.eat(",") {
 			break
 		}
@@ -1056,7 +1076,7 @@ func (p *Parser) parseTrait(base ItemBase, unsafe, auto bool) *TraitItem {
 	}
 	p.parseWhere(&t.Generics)
 	p.expect("{")
-	p.parseInnerAttrs()
+	t.Attrs = append(t.Attrs, p.parseInnerAttrs()...)
 	for !p.is("}") {
 		t.Items = append(t.Items, p.parseAssocItem())
 	}
@@ -1132,7 +1152,7 @@ func (p *Parser) parseImpl(it *ImplItem) *ImplItem {
 	}
 	p.parseWhere(&it.Generics)
 	p.expect("{")
-	p.parseInnerAttrs()
+	it.Attrs = append(it.Attrs, p.parseInnerAttrs()...)
 	for !p.is("}") {
 		it.Items = append(it.Items, p.parseAssocItem())
 	}
@@ -1999,6 +2019,14 @@ func (p *Parser) parseStmt(kind Kind, closer string) Stmt {
 		return &EmptyStmt{}
 	}
 	attrs := p.parseOuterAttrs()
+	s := p.parseStmtBody(kind, closer, attrs)
+	if !CfgTrue(attrs) {
+		return &EmptyStmt{}
+	}
+	return s
+}
+
+func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 	t := p.tok()
 	if t.Kind == Interp {
 		switch n := t.Node.(type) {
@@ -2401,8 +2429,11 @@ func (p *Parser) parseCallArgs() []Expr {
 	p.noStruct = false
 	var args []Expr
 	for !p.is(")") {
-		p.parseOuterAttrs()
-		args = append(args, p.parseExpr())
+		off := p.cfgOff()
+		e := p.parseExpr()
+		if !off {
+			args = append(args, e)
+		}
 		if !p.eat(",") {
 			break
 		}
@@ -2504,19 +2535,23 @@ func (p *Parser) parsePrimary() Expr {
 			if p.eat(")") {
 				return &TupleExpr{ExprBase: ExprBase{pos}}
 			}
-			p.parseOuterAttrs()
-			first := p.parseExpr()
-			if p.eat(")") {
-				return &ParenExpr{ExprBase: ExprBase{pos}, X: first}
-			}
-			elems := []Expr{first}
-			for p.eat(",") {
-				if p.is(")") {
+			var elems []Expr
+			sawComma := false
+			for !p.is(")") {
+				off := p.cfgOff()
+				e := p.parseExpr()
+				if !off {
+					elems = append(elems, e)
+				}
+				if !p.eat(",") {
 					break
 				}
-				elems = append(elems, p.parseExpr())
+				sawComma = true
 			}
 			p.expect(")")
+			if len(elems) == 1 && !sawComma {
+				return &ParenExpr{ExprBase: ExprBase{pos}, X: elems[0]}
+			}
 			return &TupleExpr{ExprBase: ExprBase{pos}, Elems: elems}
 		case "[":
 			p.next()
@@ -2526,20 +2561,26 @@ func (p *Parser) parsePrimary() Expr {
 			if p.eat("]") {
 				return &ArrayExpr{ExprBase: ExprBase{pos}}
 			}
-			p.parseOuterAttrs()
+			off := p.cfgOff()
 			first := p.parseExpr()
 			if p.eat(";") {
 				n := p.parseExpr()
 				p.expect("]")
 				return &ArrayRepeatExpr{ExprBase: ExprBase{pos}, Elem: first, Len: n}
 			}
-			elems := []Expr{first}
+			var elems []Expr
+			if !off {
+				elems = append(elems, first)
+			}
 			for p.eat(",") {
 				if p.is("]") {
 					break
 				}
-				p.parseOuterAttrs()
-				elems = append(elems, p.parseExpr())
+				off := p.cfgOff()
+				e := p.parseExpr()
+				if !off {
+					elems = append(elems, e)
+				}
 			}
 			p.expect("]")
 			return &ArrayExpr{ExprBase: ExprBase{pos}, Elems: elems}
@@ -2715,7 +2756,22 @@ func (p *Parser) parseStructLit(path *Path) Expr {
 	saved := p.noStruct
 	p.noStruct = false
 	for !p.is("}") {
-		p.parseOuterAttrs()
+		off := p.cfgOff()
+		if off && !p.is("..") {
+			// Skip a disabled `name: value` / shorthand field.
+			if p.tok().Kind == Int {
+				p.next()
+			} else {
+				p.expectAnyIdent()
+			}
+			if p.eat(":") {
+				p.parseExpr()
+			}
+			if !p.eat(",") {
+				break
+			}
+			continue
+		}
 		if p.eat("..") {
 			if p.is("}") {
 				se.Rest = true
