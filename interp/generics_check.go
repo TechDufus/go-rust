@@ -504,22 +504,9 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 }
 
 // userImplements reports whether user type def has an impl, derive or
-// applicable blanket impl of the std trait named tr.
+// applicable blanket impl of the derivable std trait named tr.
 func (ck *checker) userImplements(def *TypeDef, tr string) bool {
-	if def.Derives[tr] {
-		return true
-	}
-	var td *TraitDef
-	ck.quiet(func() { td, _ = ck.in.stdModule(deriveTraitMods[tr]).Types[tr].(*TraitDef) })
-	if td == nil || ck.in.typeImplementsDirect(def, td) {
-		return true
-	}
-	for _, i := range ck.in.g.blanketImpls {
-		if i.Trait == td && i.SelfDef == nil && ck.in.blanketApplies(i, defTy(def)) {
-			return true
-		}
-	}
-	return false
+	return ck.implementsTrait(def, ck.stdTrait(deriveTraitMods[tr], tr))
 }
 
 // fieldLacks reports whether field type t certainly does not implement the
@@ -538,4 +525,42 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 		return d == stringDef || d == vecDef || d == boxDef || d == refDef && t.Mut
 	}
 	return false
+}
+
+// stdTrait returns the std trait mod::name, or nil.
+func (ck *checker) stdTrait(mod, name string) *TraitDef {
+	var td *TraitDef
+	ck.quiet(func() { td, _ = ck.in.stdModule(mod).Types[name].(*TraitDef) })
+	return td
+}
+
+// implementsTrait reports whether user type def has an impl, derive or
+// applicable blanket impl of td.
+func (ck *checker) implementsTrait(def *TypeDef, td *TraitDef) bool {
+	if td == nil || def.Derives[td.Name] || ck.in.typeImplementsDirect(def, td) {
+		return true
+	}
+	for _, i := range ck.in.g.blanketImpls {
+		if i.Trait == td && i.SelfDef == nil && ck.in.blanketApplies(i, defTy(def)) {
+			return true
+		}
+	}
+	return false
+}
+
+// notIterable reports whether a `for` loop over a value of type t cannot
+// compile: t is a primitive scalar, or a user struct, enum or union with
+// no Iterator or IntoIterator impl.
+func (ck *checker) notIterable(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef {
+		return true
+	}
+	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion {
+		return false
+	}
+	return !ck.implementsTrait(d, ck.stdTrait("iter", "Iterator")) && !ck.implementsTrait(d, ck.stdTrait("iter", "IntoIterator"))
 }

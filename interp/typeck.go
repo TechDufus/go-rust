@@ -2027,7 +2027,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.cut(func() { ck.block(e.Body) })
 		return nil
 	case *syntax.ForExpr:
-		ck.expr(e.Iter)
+		if it := ck.expr(e.Iter); ck.notIterable(it) {
+			ck.errorf(e.Iter.ExprPos(), "E0277", "`%s` is not an iterator", diagTypeName(it))
+		}
 		ck.noteMove(e.Iter)
 		ck.cut(func() {
 			mark := len(ck.vars)
