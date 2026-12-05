@@ -11,6 +11,7 @@ interpreter emulates `rustc`'s observable behaviour for a debug build on
 go build -o bin/gorust ./cmd/gorust
 bin/gorust run program.rs [args...]   # exit status and stdout/stderr as rustc's binary would produce
 bin/gorust run --edition 2015 program.rs
+bin/gorust check program.rs           # compile-time errors only, without running
 bin/gorust parse program.rs           # syntax check only
 ```
 
@@ -49,6 +50,21 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - `std::io` (stdin, stdout, `BufRead`, `Cursor`), `env`, `process`, `time`, `mem`, `ptr`,
     `alloc::Layout`, `num::NonZero`, `task` (`Poll`, `Waker`, `Context`) with futures that
     complete synchronously.
+- **Compile-time checks** (`interp/check.go`, `typeck.go`, `borrowck.go`, `sized.go`,
+  `bounds.go`): before running, gorust rejects programs with errors rustc reports, using
+  rustc's error codes. The checks are deliberately lenient (an error is reported only when it
+  is certain), so they never reject a valid program in the corpora below, but they catch only
+  part of what rustc rejects:
+  - names: unresolved values, types, traits, modules and imports (E0425, E0412, E0405,
+    E0433, E0432, E0422);
+  - types: mismatches in annotations, arguments, returns, operators, conditions and patterns
+    (E0308, E0317, E0369, E0277 for operators), missing methods (E0599), unsized values and
+    unsatisfied user-trait bounds of generic calls (E0277), argument counts (E0061), missing
+    match arms (E0004);
+  - ownership: use after move (E0382), moving out of a borrow (E0507), mutability (E0384,
+    E0594, E0596), uninitialized use (E0381), and borrow conflicts within straight-line code
+    (E0499, E0502, E0505, E0506, E0515, E0597);
+  - macro recursion limit and empty-matching repetitions.
 
   Parts of std written in Rust live in `interp/prelude.rs`; the rest are Go natives
   (`interp/std_*.go`).
@@ -66,9 +82,13 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   It parses all 15,000 files of the local crates.io cache.
 - `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour, passing each
   test's `//@ edition:` header on. On the 2,170 runnable `run-pass` tests of rustc's own
-  `tests/ui` suite that need no auxiliary crates or special flags, 2,122 (97.8%) match rustc;
+  `tests/ui` suite that need no auxiliary crates or special flags, 2,124 (97.9%) match rustc;
   so do all 47 `run-pass` tests that additionally check run results or need edition 2015/2018,
   and all 12 `run-fail` tests.
+- `paritycheck -check accept` runs `gorust check` over programs rustc accepts (the 2,170
+  run-pass tests and 1,699 `check-pass`/`build-pass` tests: 1,684 accepted, the rest need
+  syntax or std features gorust lacks), and `-check reject` over rustc's 7,180 compile-fail
+  tests, counting a rejection only when it carries one of rustc's error codes: 1,772 (24.7%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
@@ -76,10 +96,11 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
 
 ## Known gaps
 
-- **No static type checker.** Types are inferred at run time from values, expected types and
-  bounds, so a few programs whose meaning depends on purely static inference still differ.
-  Examples are a literal typed only by a later use, and evaluation order chosen by the static
-  type of a generic place.
+- **Partial static semantics.** There is no full type inference, trait solver or borrow
+  checker: types are inferred at run time from values, expected types and bounds, so a few
+  programs whose meaning depends on purely static inference still differ (a literal typed only
+  by a later use, evaluation order chosen by the static type of a generic place), and most
+  programs rustc rejects for type, trait-bound, lifetime or borrow errors still run.
 - **Programs that print memory addresses, `argv[0]` or `HashMap` iteration order** cannot
   produce rustc's byte-identical output.
 - **Not available:** inline assembly, linking against foreign C libraries, and proc-macros.
