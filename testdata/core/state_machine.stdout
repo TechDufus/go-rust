@@ -1,0 +1,10 @@
+Idle --Tick--> Idle
+Idle --Start(3)--> Running { speed: 3 }
+Running { speed: 3 } --Tick--> Running { speed: 4 }
+Running { speed: 4 } --Tick--> Running { speed: 5 }
+Running { speed: 5 } --Pause--> Paused(5)
+Paused(5) --Tick--> Paused(5)
+Paused(5) --Resume--> Running { speed: 5 }
+Running { speed: 5 } --Stop--> Done
+Done --Start(1)--> Done
+true

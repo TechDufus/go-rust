@@ -1,0 +1,26 @@
+the: 4
+quick: 3
+dog: 2
+fox: 2
+and: 1
+bark: 1
+brown: 1
+jumps: 1
+lazy: 1
+over: 1
+distinct = 10
+total = 17
+max = Some(4)
+has fox: true, has cat: false
+get the = Some(4), get cat = None
+1 -> ["and", "bark", "brown", "jumps", "lazy", "over"]
+2 -> ["dog", "fox"]
+3 -> ["quick"]
+4 -> ["the"]
+[("and", 11), ("bark", 14), ("brown", 2), ("dog", 21), ("fox", 13), ("jumps", 4), ("lazy", 7), ("over", 5), ("quick", 32), ("the", 27)]
+{"and": 1, "bark": 1, "brown": 1, "dog": 2, "fox": 2, "jumps": 1, "lazy": 1, "over": 1, "quick": 3, "the": 4}
+[10, 20, 30, 40]
+Some(4)
+None
+[("dog", 2), ("fox", 2), ("quick", 3)]
+4

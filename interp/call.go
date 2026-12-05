@@ -896,7 +896,7 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
 	}
-	if d := t.Def; d.Derives["Default"] && a.Name == "default" {
+	if a.Name == "default" && len(argExprs) == 0 {
 		return in.defaultFor(t, pos)
 	}
 	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
@@ -1057,7 +1057,7 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 		if v, ok := nativeAssocConst(t.Def, a.Name); ok {
 			return v
 		}
-		if nativeMethodFor(t.Def, a.Name) != nil || true {
+		if nativeMethodFor(t.Def, a.Name) != nil || universalTable[a.Name] != nil {
 			name := a.Name
 			return nativeClosure(name, func(in *Interp, args []Value, want *Ty) Value {
 				if len(args) == 0 {

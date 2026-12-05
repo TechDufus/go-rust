@@ -113,6 +113,9 @@ var nativeTypeSpecs = []struct {
 	{"collections", "VecDeque", []string{"T"}},
 	{"collections", "BinaryHeap", []string{"T"}},
 	{"collections", "LinkedList", []string{"T"}},
+	{"collections::hash_map", "OccupiedEntry", []string{"K", "V"}},
+	{"collections::hash_map", "VacantEntry", []string{"K", "V"}},
+	{"collections::binary_heap", "PeekMut", []string{"T"}},
 	{"rc", "Rc", []string{"T"}},
 	{"rc", "Weak", []string{"T"}},
 	{"sync", "Arc", []string{"T"}},
@@ -414,12 +417,12 @@ func (in *Interp) loadStd() error {
 	}
 	for path, fn := range freeFns {
 		i := strings.LastIndex(path, "::")
-		m := in.stdModule(path[:i])
+		m := in.stdModule(strings.TrimPrefix(path[:i], "std::"))
 		m.Values[path[i+2:]] = &nativeFnEntity{Name: path[i+2:], Fn: fn}
 	}
 	for path, mk := range freeConsts {
 		i := strings.LastIndex(path, "::")
-		m := in.stdModule(path[:i])
+		m := in.stdModule(strings.TrimPrefix(path[:i], "std::"))
 		m.Values[path[i+2:]] = &nativeConst{V: mk()}
 	}
 	optionDef = in.stdType("option", "Option")

@@ -1,0 +1,20 @@
+north [("apple", 5), ("pear", 4)]
+south [("apple", 5)]
+5
+Some(9)
+4
+23
+2
+Some("apricot")
+None
+{Key { kind: Fruit, id: 1 }: "apricot", Key { kind: Veg, id: 1 }: "kale"}
+{1: {2, 3}, 2: {3}, 3: {1}, 4: {4}}
+[(1, 2), (2, 1), (3, 1), (4, 1)]
+Some("a")
+[(1, ["b"]), (2, ["c"])]
+[2, 4, 6] [1, 3, 5]
+{3}
+[1, 2, 3]
+[] [1, 2, 3]
+false
+{"a": Some((1, 'x')), "b": None}

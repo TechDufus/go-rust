@@ -432,6 +432,10 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 		in.debugSeq(sb, "[", "]", v.List().E, st, pos, false)
 	case VStruct:
 		s := v.Struct()
+		if isRangeValue(v) {
+			in.debugRange(sb, s, st, pos)
+			return
+		}
 		if in.hasUserFmt(s.Def, "Debug") {
 			in.userFmt(sb, v, "Debug", st, pos)
 			return
@@ -459,6 +463,35 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 			return
 		}
 		fail(pos, "`%s` doesn't implement `Debug`", in.typeName(v))
+	}
+}
+
+// debugRange prints ranges the way core::ops::Range's Debug does: `1..5`.
+func (in *Interp) debugRange(sb *strings.Builder, s *Struct, st *fmtState, pos syntax.Pos) {
+	f := s.F
+	switch s.Def {
+	case rangeDefs["Range"]:
+		in.debug(sb, f[0], st, pos)
+		sb.WriteString("..")
+		in.debug(sb, f[1], st, pos)
+	case rangeDefs["RangeInclusive"]:
+		in.debug(sb, f[0], st, pos)
+		sb.WriteString("..=")
+		in.debug(sb, f[1], st, pos)
+		if f[2].N != 0 {
+			sb.WriteString(" (exhausted)")
+		}
+	case rangeDefs["RangeFrom"]:
+		in.debug(sb, f[0], st, pos)
+		sb.WriteString("..")
+	case rangeDefs["RangeTo"]:
+		sb.WriteString("..")
+		in.debug(sb, f[0], st, pos)
+	case rangeDefs["RangeToInclusive"]:
+		sb.WriteString("..=")
+		in.debug(sb, f[0], st, pos)
+	default:
+		sb.WriteString("..")
 	}
 }
 
@@ -630,3 +663,16 @@ func (*Formatter) TypeName() string { return "Formatter" }
 
 // fmtOk is Ok(()).
 func fmtOk() Value { return okV(unitV) }
+
+func init() {
+	methods("Formatter", map[string]NativeMethod{
+		"write_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			recv.R.(*Formatter).buf.WriteString(args[0].Str())
+			return fmtOk()
+		},
+		"write_fmt": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			recv.R.(*Formatter).buf.WriteString(deref(args[0]).R.(*Arguments).S)
+			return fmtOk()
+		},
+	})
+}

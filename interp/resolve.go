@@ -438,6 +438,27 @@ func (in *Interp) resolveTy(t syntax.Type, fr *Frame) *Ty {
 	return in.resolveTyFr(t, fr.mod, fr)
 }
 
+// arrayLen evaluates an array length. A const generic parameter that is not
+// bound in the current context (e.g. while computing expected types at a
+// call site) yields 0.
+func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
+	if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
+		seg := pe.Path.Segments[0]
+		if fr != nil {
+			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+				return c.Int()
+			}
+		}
+		if in.lookupName(m, seg.Name, nsValue) == nil {
+			return 0
+		}
+	}
+	if fr != nil {
+		return in.eval(e, fr, usizeTy).Int()
+	}
+	return in.evalConstExpr(e, m, usizeTy).Int()
+}
+
 func (in *Interp) resolveTyFr(t syntax.Type, m *Module, fr *Frame) *Ty {
 	if fr == nil {
 		return in.resolveTyIn(t, m, nil, nil)
@@ -468,11 +489,7 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 		return defTy(sliceDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
 	case *syntax.ArrayType:
 		r := defTy(arrayDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
-		if fr != nil {
-			r.Len = in.eval(t.Len, fr, usizeTy).Int()
-		} else {
-			r.Len = in.evalConstExpr(t.Len, m, usizeTy).Int()
-		}
+		r.Len = in.arrayLen(t.Len, m, fr)
 		return r
 	case *syntax.TupleType:
 		args := make([]*Ty, len(t.Elems))
@@ -1002,6 +1019,9 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 					*cell = in.coerce(*p, inner)
 					return refV(cell, v.K == 1)
 				}
+			}
+			if p := v.Ref(); p.T == VNative && inner.known() {
+				in.coerce(*p, inner)
 			}
 		}
 	case VBox:

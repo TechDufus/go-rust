@@ -312,26 +312,40 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 		in.declarePat(s.Pat, fr, ty)
 		return
 	}
-	v := in.eval(s.Init, fr, ty)
-	if in.ctl != ctlNone {
-		return
-	}
-	if ty != nil {
-		v = in.coerce(v, ty)
-	}
-	if s.Else != nil {
-		tmp := v
-		mark := len(fr.vars)
-		if !in.matchPat(s.Pat, &tmp, bindMove, fr) {
-			fr.vars = fr.vars[:mark]
-			in.evalBlock(s.Else, fr, nil)
-			if in.ctl == ctlNone {
-				fail(s.Pos, "let-else block did not diverge")
-			}
+	// Destructuring a place binds into it: `let (ref mut a, _) = pair;`
+	// borrows from `pair`, and by-value bindings copy out of it.
+	var place *Value
+	if ip, simple := s.Pat.(*syntax.IdentPat); (!simple || ip.ByRef) && ty == nil && isPlaceExpr(s.Init) {
+		place = in.evalPlace(s.Init, fr)
+		if in.ctl != ctlNone {
+			return
 		}
+	} else {
+		v := in.eval(s.Init, fr, ty)
+		if in.ctl != ctlNone {
+			return
+		}
+		if ty != nil {
+			v = in.coerce(v, ty)
+		}
+		if s.Else == nil {
+			in.bindPatValue(s.Pat, v, fr, s.Pos)
+			return
+		}
+		place = &v
+	}
+	mark := len(fr.vars)
+	if in.matchPat(s.Pat, place, bindMove, fr) {
 		return
 	}
-	in.bindPatValue(s.Pat, v, fr, s.Pos)
+	fr.vars = fr.vars[:mark]
+	if s.Else == nil {
+		in.panicf(s.Pos, "refutable pattern did not match")
+	}
+	in.evalBlock(s.Else, fr, nil)
+	if in.ctl == ctlNone {
+		fail(s.Pos, "let-else block did not diverge")
+	}
 }
 
 // bindPatValue binds an irrefutable pattern to a value.
@@ -1231,7 +1245,14 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 		set[i] = true
 	}
 	if e.Base != nil {
-		base := in.eval(e.Base, fr, want)
+		bt := want
+		if !bt.known() || bt.Def != def {
+			bt = selfTy
+			if bt == nil {
+				bt = defTy(def)
+			}
+		}
+		base := in.eval(e.Base, fr, bt)
 		if in.ctl != ctlNone {
 			return unitV
 		}

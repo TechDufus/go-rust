@@ -1,0 +1,14 @@
+Some(1)
+Some(3)
+Some(7)
+Some(5)
+None
+[0, 1, 2]
+popped 8
+Some(6) 2
+{Version(0, 9), Version(1, 0), Version(1, 2)}
+Some(Version(1, 0))
+Some((Version(2, 0), "two"))
+true
+2
+{{}, {1, 9}, {2, 3}}

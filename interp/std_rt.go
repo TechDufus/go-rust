@@ -304,6 +304,17 @@ func init() {
 	methods("Discriminant", map[string]NativeMethod{})
 }
 
+func init() {
+	assocFns("Box", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			if want.known() && want.Def == boxDef && needsCoerce(args[0]) {
+				return boxV(in.coerce(args[0], want.arg(0)))
+			}
+			return boxV(args[0])
+		},
+	})
+}
+
 // Discriminant is std::mem::Discriminant.
 type Discriminant struct {
 	def *TypeDef
@@ -339,6 +350,76 @@ func (in *Interp) initRanges() {
 	for _, n := range []string{"Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"} {
 		rangeDefs[n] = in.stdType("ops", n)
 	}
+	// Range, RangeInclusive and RangeFrom are iterators that advance in place.
+	for kind, n := range []string{"Range", "RangeInclusive", "RangeFrom"} {
+		d := rangeDefs[n]
+		t := map[string]NativeMethod{}
+		for name, m := range iteratorMethods {
+			t[name] = rangeIterMethod(m, kind)
+		}
+		for name, m := range rangeMethods {
+			t[name] = m
+		}
+		nativeMethods[d] = t
+	}
+	for _, n := range []string{"RangeTo", "RangeToInclusive", "RangeFull"} {
+		nativeMethods[rangeDefs[n]] = rangeMethods
+	}
+}
+
+func rangeIterMethod(m NativeMethod, kind int) NativeMethod {
+	return func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		it := iterV(&rangeIter{r: recv.Struct(), kind: kind})
+		return m(in, &it, args, c)
+	}
+}
+
+var rangeMethods = map[string]NativeMethod{
+	"contains": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		s := recv.Struct()
+		x := unwrapRefs(args[0])
+		lo, hi := true, true
+		switch s.Def {
+		case rangeDefs["Range"]:
+			lo = in.cmpLE(s.F[0], x, c.pos)
+			hi = !in.cmpLE(s.F[1], x, c.pos)
+		case rangeDefs["RangeInclusive"]:
+			lo = in.cmpLE(s.F[0], x, c.pos)
+			hi = in.cmpLE(x, s.F[1], c.pos)
+		case rangeDefs["RangeFrom"]:
+			lo = in.cmpLE(s.F[0], x, c.pos)
+		case rangeDefs["RangeTo"]:
+			hi = !in.cmpLE(s.F[0], x, c.pos)
+		case rangeDefs["RangeToInclusive"]:
+			hi = in.cmpLE(x, s.F[0], c.pos)
+		}
+		return boolV(lo && hi)
+	},
+	"is_empty": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		s := recv.Struct()
+		switch s.Def {
+		case rangeDefs["Range"]:
+			return boolV(in.cmpLE(s.F[1], s.F[0], c.pos))
+		case rangeDefs["RangeInclusive"]:
+			return boolV(s.F[2].N != 0 || !in.cmpLE(s.F[0], s.F[1], c.pos))
+		}
+		return boolV(false)
+	},
+	"start": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		return refV(&recv.Struct().F[0], false)
+	},
+	"end": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		return refV(&recv.Struct().F[1], false)
+	},
+	"into_inner": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		f := recv.Struct().F
+		return tupleV(f[0], f[1])
+	},
+}
+
+func (in *Interp) cmpLE(a, b Value, pos syntax.Pos) bool {
+	c, ok := in.valCmp(a, b, pos)
+	return ok && c <= 0
 }
 
 func makeRange(lo, hi Value, hasLo, hasHi, incl bool) Value {
@@ -501,6 +582,10 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 		return arrayV(e)
 	case d == optionDef:
 		return noneV()
+	case d == stringDef:
+		return stringV("")
+	case d == vecDef:
+		return vecV(nil)
 	}
 	if f, im, _, _ := in.findAssoc(t, "default", nil); f != nil {
 		return in.callUser(f, nil, in.implTyArgs(im, t, nil), t, t, pos)
@@ -740,6 +825,10 @@ func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 				e[i] = uintV(U8, uint64(s[i]))
 			}
 			return vecV(e)
+		case VNative:
+			if _, ok := dv.R.(intoIterer); ok {
+				return in.collectVec(in.intoIter(dv, pos), t.arg(0))
+			}
 		}
 	case d == optionDef:
 		return someV(v)

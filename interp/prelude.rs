@@ -867,17 +867,67 @@ pub mod num {
 }
 pub mod collections {
     pub mod hash_map {
-        #[derive(Debug)]
+        pub use super::HashMap;
+
         pub enum Entry<K, V> {
             Occupied(OccupiedEntry<K, V>),
             Vacant(VacantEntry<K, V>),
         }
-        pub struct OccupiedEntry<K, V> { k: K, v: V }
-        pub struct VacantEntry<K, V> { k: K, v: V }
+
+        impl<K, V> Entry<K, V> {
+            pub fn or_insert(self, default: V) -> &mut V {
+                match self {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(default),
+                }
+            }
+            pub fn or_insert_with<F: FnOnce() -> V>(self, default: F) -> &mut V {
+                match self {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(default()),
+                }
+            }
+            pub fn or_insert_with_key<F: FnOnce(&K) -> V>(self, default: F) -> &mut V {
+                match self {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let v = default(e.key());
+                        e.insert(v)
+                    }
+                }
+            }
+            pub fn or_default(self) -> &mut V {
+                match self {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert_default(),
+                }
+            }
+            pub fn and_modify<F: FnOnce(&mut V)>(self, f: F) -> Entry<K, V> {
+                match self {
+                    Entry::Occupied(mut e) => {
+                        f(e.get_mut());
+                        Entry::Occupied(e)
+                    }
+                    Entry::Vacant(e) => Entry::Vacant(e),
+                }
+            }
+            pub fn key(&self) -> &K {
+                match self {
+                    Entry::Occupied(e) => e.key(),
+                    Entry::Vacant(e) => e.key(),
+                }
+            }
+        }
     }
     pub mod btree_map {
-        pub use super::hash_map::Entry;
+        pub use super::BTreeMap;
+        pub use super::hash_map::{Entry, OccupiedEntry, VacantEntry};
     }
+    pub mod hash_set { pub use super::HashSet; }
+    pub mod btree_set { pub use super::BTreeSet; }
+    pub mod vec_deque { pub use super::VecDeque; }
+    pub mod linked_list { pub use super::LinkedList; }
+    pub mod binary_heap { pub use super::BinaryHeap; }
 }
 pub mod sync {
     pub mod atomic {

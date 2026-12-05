@@ -1,0 +1,36 @@
+built
+drop 0
+drop 1
+drop 2
+--
+replaced 20
+removing
+drop 30
+removed
+kept 10
+drop 10
+drop 20
+drop 21
+--
+drop 5
+popped
+drop 6
+drop 7
+cleared
+--
+drop 2
+retained
+drop 1
+drop 3
+--
+top 9
+drop 9
+drop 4
+drop 1
+--
+drop 100
+inserted
+drop 101
+cleared map
+drop 200
+end

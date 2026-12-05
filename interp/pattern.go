@@ -212,17 +212,24 @@ func isRest(p syntax.Pat) bool {
 // derefForPattern implements default binding modes: matching a non-reference
 // pattern against a reference dereferences it and switches to ref binding.
 func derefForPattern(place *Value, mode bindMode) (*Value, bindMode) {
-	for place.T == VRef {
-		if place.K == 1 {
-			if mode != bindRef {
-				mode = bindRefMut
+	for {
+		switch place.T {
+		case VRef:
+			if place.K == 1 {
+				if mode != bindRef {
+					mode = bindRefMut
+				}
+			} else {
+				mode = bindRef
 			}
-		} else {
-			mode = bindRef
+			place = place.Ref()
+		case VBox:
+			// Deref coercion (&Box<T> passed as &T) reaches patterns as a Box.
+			place = &place.R.(*Box).V
+		default:
+			return place, mode
 		}
-		place = place.Ref()
 	}
-	return place, mode
 }
 
 // matchSeq matches tuple/slice element patterns, handling `..` and

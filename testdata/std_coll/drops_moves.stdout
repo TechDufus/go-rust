@@ -1,0 +1,13 @@
+built 2
+consuming
+drop q1
+drop q2
+consumed 2
+holder ready
+taken 1
+drop h1
+after scope
+popped true
+end of main
+drop n1
+drop n2
