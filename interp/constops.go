@@ -103,25 +103,53 @@ func (ck *checker) anyFeature() bool {
 	return false
 }
 
-// nonStructuralConst reports a constant used as a pattern whose value is not
-// structural-match (rustc judges the evaluated value): of a user ADT type
-// without a derived PartialEq, or built from one (or from a std type such
-// as Vec) anywhere inside it, `None`-like parts excepted.
+// nonStructuralConst reports a constant used as a pattern that is not
+// structural-match. rustc judges the value first: a user ADT without a
+// derived PartialEq (or a std type such as Vec) built anywhere inside it is
+// named. Otherwise the constant's type must still implement PartialEq:
+// `None`, `Ok(1)` or `(None, 1)` of a type mentioning an ADT with no
+// PartialEq impl at all names the whole type (a hand-written impl suffices
+// for parts the value does not build, as in `None::<CustomEq>` or `&[]`).
 func (ck *checker) nonStructuralConst(pos syntax.Pos, c *ConstDef) {
 	if c.Static || c.Type == nil || c.Mod == nil || c.Mod.Crate != ck.in.g.main {
 		return
 	}
-	var t *Ty
-	ck.quiet(func() { t = ck.in.resolveTyIn(c.Type, c.Mod, nil, nil) })
-	if t.known() && t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main {
-		if d := t.Def; (d.Kind == TDStruct || d.Kind == TDEnum) && !d.Derives["PartialEq"] {
-			ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", diagTypeName(t))
-			return
-		}
-	}
 	if name := ck.nonStructuralValue(c.Expr, c.Mod, 0); name != "" {
 		ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", name)
+		return
 	}
+	var t *Ty
+	ck.quiet(func() { t = ck.in.resolveTyIn(c.Type, c.Mod, nil, nil) })
+	if ck.nonStructuralTy(t, 0) {
+		ck.errorf(pos, "", "constant of non-structural type `%s` in a pattern", diagTypeName(t))
+	}
+}
+
+// nonStructuralTy reports whether t certainly does not implement PartialEq:
+// a user struct or enum of the crate with no PartialEq impl, reached through
+// Option, Result, tuples, arrays, slices, references or the type arguments
+// of a deriving ADT (derive bounds its parameters by PartialEq). A
+// hand-written impl may have any bounds, so its arguments are not judged.
+func (ck *checker) nonStructuralTy(t *Ty, depth int) bool {
+	if !t.known() || depth > 8 {
+		return false
+	}
+	d := t.Def
+	switch {
+	case (d.Kind == TDStruct || d.Kind == TDEnum) && d.Mod != nil && d.Mod.Crate == ck.in.g.main:
+		if !d.Derives["PartialEq"] {
+			return !ck.userImplements(d, "PartialEq")
+		}
+	case d == optionDef, d == resultDef, d == tupleDef, d == arrayDef, d == sliceDef, d == refDef:
+	default:
+		return false
+	}
+	for _, a := range t.Args {
+		if ck.nonStructuralTy(a, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // nonStructuralStd are std types whose values are never structural-match.
