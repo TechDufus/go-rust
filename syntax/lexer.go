@@ -37,6 +37,63 @@ func Lex(file, src string, ed Edition) ([]Token, error) {
 	return lx.toks, nil
 }
 
+// confusables maps Unicode characters rustc reads as ASCII punctuation
+// after reporting them (a subset of its table).
+var confusables = map[rune]byte{
+	'\u037e': ';', '\u2212': '-', '\u2013': '-', '\u2014': '-', '\u201c': '"', '\u201d': '"',
+	'\u2018': '\'', '\u2019': '\'', '\uff08': '(', '\uff09': ')', '\uff1b': ';', '\uff0c': ',',
+	'\uff1a': ':', '\u00a0': ' ', '\u200b': ' ',
+}
+
+// LexRecover tokenizes like Lex, but recovers from errors rustc lexes past:
+// an unknown character is reported and skipped (read as its ASCII
+// lookalike when it has one); other errors skip the rest of their line.
+// Unterminated literals and comments (errors with a code) stay fatal.
+func LexRecover(file, src string, ed Edition) ([]Token, []*Error, error) {
+	if ed == 0 {
+		ed = Edition2021
+	}
+	lx := &lexer{file: file, src: src, line: 1, col: 1, ed: ed}
+	if strings.HasPrefix(src, "\ufeff") {
+		lx.advance(3)
+	}
+	if strings.HasPrefix(lx.src[lx.off:], "#!") {
+		if !strings.HasPrefix(skipTrivia(lx.src[lx.off+2:]), "[") {
+			for lx.off < len(lx.src) && lx.src[lx.off] != '\n' {
+				lx.advance(1)
+			}
+		}
+	}
+	var errs []*Error
+	for {
+		err := lx.next()
+		if err != nil {
+			e, ok := err.(*Error)
+			if !ok || e.Code != "" || len(errs) > 64 || lx.off >= len(lx.src) {
+				return nil, errs, err
+			}
+			errs = append(errs, e)
+			r, size := lx.peekRune()
+			if strings.HasPrefix(e.Msg, "unknown start of token") && size > 0 {
+				if c, ok := confusables[r]; ok {
+					lx.src = lx.src[:lx.off] + string(c) + lx.src[lx.off+size:]
+				} else {
+					lx.advance(size)
+				}
+				continue
+			}
+			for lx.off < len(lx.src) && lx.src[lx.off] != '\n' {
+				lx.advance(1)
+			}
+			continue
+		}
+		if lx.done {
+			break
+		}
+	}
+	return lx.toks, errs, nil
+}
+
 // skipTrivia drops leading whitespace and comments (rustc decides whether
 // `#!` starts a shebang by the next real token).
 func skipTrivia(s string) string {

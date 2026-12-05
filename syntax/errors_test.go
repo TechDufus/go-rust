@@ -91,4 +91,12 @@ func TestParseRecovery(t *testing.T) {
 	if _, errs, err := ParseFileRecover("t.rs", "fn f() { ### }\nfn main() {}\n", Edition2021); err != nil || len(errs) != 1 {
 		t.Errorf("`###`: errs %v, err %v", errs, err)
 	}
+	// An unknown character is reported and read as its ASCII lookalike.
+	f, errs, err = ParseFileRecover("t.rs", "fn main() {\n    let x = 1\u037e\n    let _y = x;\n}\n", Edition2021)
+	if err != nil || len(errs) != 1 || errs[0].Pos != (Pos{2, 14}) {
+		t.Fatalf("homoglyph: errs %v, err %v", errs, err)
+	}
+	if body := f.Items[0].(*FnItem).Body; len(body.Stmts) != 2 {
+		t.Errorf("homoglyph: %d statements, want 2", len(body.Stmts))
+	}
 }

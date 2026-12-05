@@ -101,11 +101,12 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 // (erroneous items and statements left out) with the syntax errors. err is
 // set only for lexer errors and errors it cannot recover from.
 func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err error) {
-	toks, err := Lex(name, src, ed)
+	toks, lexErrs, err := LexRecover(name, src, ed)
 	if err != nil {
-		return nil, nil, err
+		return nil, lexErrs, err
 	}
 	p := NewParser(name, toks)
+	p.errs = lexErrs
 	p.recovering = true
 	defer p.recover(&err)
 	f = &File{Name: name}
