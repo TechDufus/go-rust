@@ -994,6 +994,11 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 	if !t.known() {
 		return v
 	}
+	if v.T == VNative {
+		if _, ok := v.R.(*LazyDefault); ok {
+			return in.defaultFor(t, syntax.Pos{})
+		}
+	}
 	d := t.Def
 	switch v.T {
 	case VInt:

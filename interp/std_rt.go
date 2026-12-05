@@ -569,7 +569,8 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 		if t != nil && t.Name == "{float}" {
 			return floatV(FUnk, 0)
 		}
-		fail(pos, "type annotations needed: cannot infer type for Default::default()")
+		// The type is only known later (`let x = Default::default(); f(x)`).
+		return nativeV(&LazyDefault{})
 	}
 	d := t.Def
 	switch {

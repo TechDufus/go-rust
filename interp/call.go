@@ -1342,6 +1342,9 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 	if r.Name == "from" || r.Name == "into" {
 		return args[0]
 	}
+	if r.Name == "default" && len(args) == 0 {
+		return nativeV(&LazyDefault{})
+	}
 	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
 	return unitV
 }
@@ -1364,6 +1367,9 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 		}
 		if len(args) == 1 && (name == "from" || name == "into") {
 			return args[0]
+		}
+		if name == "default" && len(args) == 0 {
+			return nativeV(&LazyDefault{})
 		}
 		fail(pos, "type annotations needed for `%s::%s`", tr.Name, name)
 		return unitV
@@ -1911,4 +1917,30 @@ func (in *Interp) userDeref(v Value, pos syntax.Pos) *Value {
 	out := new(Value)
 	*out = r
 	return out
+}
+
+// LazyDefault is a `Default::default()` whose type was not known where it
+// was called; it becomes the type's default at its first typed use.
+type LazyDefault struct{}
+
+func (*LazyDefault) TypeName() string { return "_" }
+
+// settleLazy materializes a deferred default v to the type of other.
+func (in *Interp) settleLazy(v, other Value) Value {
+	if v.T != VNative {
+		return v
+	}
+	if _, ok := v.R.(*LazyDefault); !ok {
+		return v
+	}
+	switch {
+	case other.T == VInt && other.K == uint8(IUnk):
+		return Value{T: VInt, K: uint8(IUnk)}
+	case other.T == VFloat && other.K == FUnk:
+		return floatV(FUnk, 0)
+	}
+	if t := in.valueTy(other); t.known() {
+		return in.defaultFor(t, syntax.Pos{})
+	}
+	return v
 }
