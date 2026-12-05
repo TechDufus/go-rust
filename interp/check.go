@@ -120,6 +120,10 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// escapes holds the E0373 errors of the current function, reported
+	// when it has no other errors (rustc borrow-checks only bodies that
+	// type-check).
+	escapes []CheckError
 	// patSource names the pattern position for E0530 ("let bindings",
 	// "function parameters"; empty: "match bindings").
 	patSource string
@@ -626,6 +630,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	savedSeen := ck.autoSeen
 	ck.autoSeen = nil
 	defer func() { ck.autoSeen = savedSeen }()
+	savedEsc := ck.escapes
+	ck.escapes = nil
+	defer func() { ck.escapes = savedEsc }()
 	savedUnreach := ck.fnUnreachable
 	ck.fnUnreachable = false
 	defer func() { ck.fnUnreachable = savedUnreach }()
@@ -731,6 +738,10 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.expect(at, got, ck.retTy, "E0308")
 		ck.boxedTail(sig.Ret, body)
 		ck.inferFn(sig, body, errsBefore)
+		if len(ck.errs) == errsBefore {
+			// Borrow checking runs only on bodies that type-check.
+			ck.errs = append(ck.errs, ck.escapes...)
+		}
 		ck.retTy = savedRet
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)

@@ -993,6 +993,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			t := ck.expr(s.Expr)
 			ck.stmtTemps(s.Expr)
+			if last && !s.Semi && len(ck.flow.frames) == 1 {
+				ck.closureEscape(s.Expr) // the function's returned value
+			}
 			if !(last && !s.Semi) {
 				ck.mustUse(s, t)
 			}
@@ -1520,6 +1523,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			if cl, limit := ck.closureOf(e.Args[0]); cl != nil {
 				ck.closureAuto(cl, "Send", startPos(e.Args[0]), limit) // F: FnOnce() -> T + Send
 			}
+			ck.closureEscape(e.Args[0]) // F: 'static
 		}
 	}
 	switch d := ent.(type) {
@@ -1550,6 +1554,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.expect(startPos(e.Args[i]), args[i], params[i], "E0308")
 		}
 		ck.callBounds(d, e, args)
+		if sig.SelfParam == nil {
+			for _, i := range staticParams(d) {
+				if i < len(e.Args) {
+					ck.closureEscape(e.Args[i])
+				}
+			}
+		}
 		if p.Segments[len(p.Segments)-1].Args == nil {
 			ck.unifyArgs(d, e, args)
 		}
@@ -2990,6 +3001,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.X != nil {
 			t = ck.expr(e.X)
 			ck.noteMove(e.X)
+			ck.closureEscape(e.X)
 			if ck.flow.moved != nil {
 				ck.checkEscape(e.X)
 			}

@@ -1,0 +1,249 @@
+package interp
+
+import (
+	"fmt"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// sharedStdMethods are methods of String and Vec that take `&self`.
+var sharedStdMethods = map[string]bool{
+	"clone": true, "len": true, "is_empty": true, "iter": true, "as_str": true, "as_slice": true,
+	"contains": true, "starts_with": true, "ends_with": true, "to_string": true, "first": true,
+	"last": true, "get": true, "capacity": true,
+}
+
+// borrowingMethod reports whether calling method on an owned value of
+// type t certainly borrows it (`&self` or `&mut self`).
+func (ck *checker) borrowingMethod(t *Ty, method string) bool {
+	if !t.known() || t.Def == refDef || t.Def == ptrDef {
+		return false
+	}
+	if ck.needsMutSelf(t, method) || ck.refSelfMethod(t, method) {
+		return true
+	}
+	return (t.Def == stringDef || t.Def == vecDef) && sharedStdMethods[method] && !ck.in.g.userMethods[method]
+}
+
+// Closures that outlive the current function (E0373): a non-`move`
+// closure that borrows a local of the function, where the closure must
+// outlive it (returned from the function, directly or boxed, or passed
+// to `thread::spawn` or to a parameter bounded by `'static`). A capture
+// is judged a borrow only when certain: every use of the local in the
+// closure copies a value of a certainly-Copy type, takes `&x`/`&mut x`,
+// or is the receiver of a method that certainly takes `&mut self` on an
+// owned (non-reference) value. Locals used through fields, derefs or
+// macros are captured precisely or opaquely and are not judged.
+
+// closureEscape reports E0373 when e (a closure, a local bound to one, or
+// `Box::new` of either) borrows a local of the current function.
+func (ck *checker) closureEscape(e syntax.Expr) {
+	if len(ck.closureMarks) > 0 {
+		return // inside another closure: "the current function" differs
+	}
+	if call, ok := unparenExpr(e).(*syntax.CallExpr); ok && len(call.Args) == 1 {
+		if pe, ok := call.Fn.(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 2 &&
+			pe.Path.Segments[0].Name == "Box" && pe.Path.Segments[1].Name == "new" {
+			e = call.Args[0]
+		}
+	}
+	cl, limit := ck.closureOf(e)
+	if cl == nil || cl.Move || cl.Async || cl.Pos.Line == 0 {
+		return
+	}
+	for _, name := range ck.borrowedCaptures(cl, limit) {
+		ck.escapes = append(ck.escapes, CheckError{Pos: cl.Pos, Code: "E0373",
+			Msg: fmt.Sprintf("closure may outlive the current function, but it borrows `%s`, which is owned by the current function", name)})
+	}
+}
+
+// borrowedCaptures returns, in order of first use, the locals (among the
+// first limit) that closure cl certainly captures by reference.
+func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string {
+	type use struct{ borrow, other bool }
+	inner := map[string]bool{}
+	for _, p := range cl.Params {
+		visitSyntax(p.Pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok {
+				inner[ip.Name] = true
+			}
+			return true
+		})
+	}
+	recv := map[*syntax.PathExpr]string{} // receiver -> method
+	refd := map[*syntax.PathExpr]bool{}   // operand of & / &mut
+	opaque := map[string]bool{}           // used through a field, deref or macro
+	single := func(e syntax.Expr) *syntax.PathExpr {
+		pe, ok := unparenExpr(e).(*syntax.PathExpr)
+		if !ok || pe.Path == nil || len(pe.Path.Segments) != 1 || pe.Path.Global || pe.Path.QSelf != nil || pe.Path.Segments[0].Args != nil {
+			return nil
+		}
+		return pe
+	}
+	visitSyntax(cl.Body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.LetStmt:
+			// `let _ = x;` does not read x: the closure does not capture it.
+			if _, wild := n.Pat.(*syntax.WildPat); wild && n.Init != nil {
+				if pe := single(n.Init); pe != nil {
+					opaque[pe.Path.Segments[0].Name] = true
+				}
+			}
+		case *syntax.IdentPat:
+			inner[n.Name] = true
+		case *syntax.MethodCallExpr:
+			if pe := single(n.Recv); pe != nil {
+				recv[pe] = n.Method
+			}
+		case *syntax.RefExpr:
+			if pe := single(n.X); pe != nil && !n.Raw {
+				refd[pe] = true
+			}
+		case *syntax.UnaryExpr:
+			if pe := single(n.X); pe != nil && n.Op == "*" {
+				opaque[pe.Path.Segments[0].Name] = true
+			}
+		case *syntax.FieldExpr:
+			if pe := single(n.X); pe != nil {
+				opaque[pe.Path.Segments[0].Name] = true
+			}
+		case *syntax.IndexExpr:
+			if pe := single(n.X); pe != nil {
+				opaque[pe.Path.Segments[0].Name] = true
+			}
+		case *syntax.MacroCall:
+			for _, t := range n.Tokens {
+				if t.Kind == syntax.Ident {
+					opaque[t.Text] = true
+				}
+			}
+		case *syntax.ClosureExpr:
+			if n != cl {
+				for _, name := range closureMentions(n) {
+					opaque[name] = true
+				}
+				return false
+			}
+		}
+		return true
+	})
+	uses := map[string]*use{}
+	var order []string
+	visitSyntax(cl.Body, func(n any) bool {
+		if c, ok := n.(*syntax.ClosureExpr); ok && c != cl {
+			return false
+		}
+		pe, ok := n.(*syntax.PathExpr)
+		if !ok || single(pe) == nil {
+			return true
+		}
+		seg := pe.Path.Segments[0]
+		if inner[seg.Name] || opaque[seg.Name] {
+			return true
+		}
+		v := ck.lookupVarBelow(seg.Name, seg.Mark, limit)
+		if v == nil {
+			return true
+		}
+		u := uses[seg.Name]
+		if u == nil {
+			u = &use{}
+			uses[seg.Name] = u
+			order = append(order, seg.Name)
+		}
+		switch method, isRecv := recv[pe]; {
+		case refd[pe]:
+			u.borrow = true
+		case isRecv:
+			if ck.borrowingMethod(v.ty, method) {
+				u.borrow = true
+			} else {
+				u.other = true
+			}
+		case certainlyCopy(v.ty):
+			u.borrow = true
+		default:
+			u.other = true
+		}
+		return true
+	})
+	var out []string
+	for _, name := range order {
+		if u := uses[name]; u.borrow && !u.other && !opaque[name] {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// closureMentions returns the single-segment names a closure mentions.
+func closureMentions(cl *syntax.ClosureExpr) []string {
+	var out []string
+	visitSyntax(cl.Body, func(n any) bool {
+		if pe, ok := n.(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 {
+			out = append(out, pe.Path.Segments[0].Name)
+		}
+		return true
+	})
+	return out
+}
+
+// lookupVarBelow finds the innermost local named name (with hygiene mark)
+// among the first limit locals.
+func (ck *checker) lookupVarBelow(name string, mark uint32, limit int) *checkVar {
+	for i := min(limit, len(ck.vars)) - 1; i >= 0; i-- {
+		if v := &ck.vars[i]; v.name == name && v.mark == mark {
+			return v
+		}
+	}
+	return nil
+}
+
+// certainlyCopy reports whether values of t are certainly Copy: scalars,
+// shared references, and user types deriving Copy without arguments.
+func certainlyCopy(t *Ty) bool {
+	if !t.known() || t.K != TyDef {
+		return false
+	}
+	d := t.Def
+	switch {
+	case isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == litIntDef || d == litFloatDef:
+		return true
+	case d == refDef:
+		return !t.Mut
+	}
+	return d.Kind != TDNative && len(t.Args) == 0 && d.Derives["Copy"]
+}
+
+// staticParams returns the indices of fd's parameters whose type must be
+// 'static: a generic parameter bounded by 'static (inline or in a where
+// clause), or `impl Trait + 'static`.
+func staticParams(fd *FnDef) []int {
+	sig := &fd.Item.Sig
+	var out []int
+	hasStatic := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait == nil && b.Lifetime == "'static" {
+				return true
+			}
+		}
+		return false
+	}
+	for i, p := range sig.Params {
+		switch t := p.Type.(type) {
+		case *syntax.ImplTraitType:
+			if hasStatic(t.Bounds) {
+				out = append(out, i)
+			}
+		case *syntax.PathType:
+			if t.Path == nil || len(t.Path.Segments) != 1 || t.Path.QSelf != nil {
+				continue
+			}
+			name := t.Path.Segments[0].Name
+			if isTypeParam(&sig.Generics, name) && hasStatic(paramBounds(&sig.Generics, name)) {
+				out = append(out, i)
+			}
+		}
+	}
+	return out
+}

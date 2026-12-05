@@ -125,6 +125,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - regions: a reference returned, pushed into `&mut Vec<&'r T>` or assigned through
     `&mut` from a parameter whose lifetime does not outlive the target's (E0621 and
     rustc's "lifetime may not live long enough");
+  - closures that outlive the function but borrow its locals (E0373): a non-`move` closure,
+    returned (directly or boxed) or passed to `thread::spawn` or a `'static`-bounded parameter,
+    that certainly captures a local by reference (reported only in bodies that type-check);
   - ownership: use after move (E0382), including receivers of methods taking `self`
     (user, bound-trait and listed std methods), closures that write their captures (not `Copy`),
     values moved in a branch or in a previous
@@ -182,7 +185,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,258 (45.4%).
+  counting a rejection only when it carries one of rustc's error codes: 3,262 (45.4%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
