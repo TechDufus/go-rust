@@ -2181,6 +2181,12 @@ func (p *Parser) startsBlockLike() bool {
 		return true
 	case t.Kind == Lifetime && p.isAt(1, ":"):
 		return true
+	case t.Kind == Interp:
+		// An interpolated `$e:expr` holding `if true {}` keeps its
+		// statement boundary.
+		if e, ok := t.Node.(Expr); ok && isBlockLike(e) {
+			return true
+		}
 	}
 	return false
 }

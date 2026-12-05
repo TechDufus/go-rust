@@ -1109,6 +1109,9 @@ func (in *Interp) destructureAssign(l syntax.Expr, v Value, fr *Frame) {
 	case *syntax.ParenExpr:
 		in.destructureAssign(l.X, v, fr)
 	case *syntax.TupleExpr:
+		if len(l.Elems) == 0 { // `() = expr`
+			return
+		}
 		elems := deref(v).List().E
 		in.destructureSeq(l.Elems, elems, fr)
 	case *syntax.ArrayExpr:

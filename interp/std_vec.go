@@ -165,7 +165,12 @@ func (in *Interp) sliceIndex(e *syntax.IndexExpr, fr *Frame, mut bool) Value {
 // ---------------------------------------------------------------------------
 // Vec / slice / array methods
 
-func listOf(recv *Value) *List { return recv.R.(*List) }
+func listOf(recv *Value) *List {
+	if recv.T == VBox { // Box<[T]> receiver of a slice method
+		return listOf(&recv.R.(*Box).V)
+	}
+	return recv.R.(*List)
+}
 
 func (in *Interp) elemsOf(v Value, pos syntax.Pos) []Value {
 	v = unwrapRefs(v)
