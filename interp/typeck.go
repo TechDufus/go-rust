@@ -238,6 +238,20 @@ func (ck *checker) varIdx(e syntax.Expr) int {
 // that is certainly not Copy. Moves in conditionally evaluated code become
 // "maybe moved" (see cut) and take no part in borrow-conflict checks.
 func (ck *checker) noteMove(e syntax.Expr) {
+	// `{x}` (or `unsafe { x }`) used by value moves x. Only a block of one
+	// tail statement is looked through: it declares nothing that could
+	// shadow the outer local.
+	for {
+		b, ok := e.(*syntax.BlockExpr)
+		if !ok || b.Async || b.Const || b.Try || len(b.Stmts) != 1 {
+			break
+		}
+		es, ok := b.Stmts[0].(*syntax.ExprStmt)
+		if !ok || es.Semi {
+			break
+		}
+		e = es.Expr
+	}
 	ck.moveOutOfBorrow(e)
 	if ck.flow.moved == nil || ck.flow.partial {
 		return // a destructuring let moves only the fields it binds
@@ -1387,6 +1401,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					v.uninit = false
 				}
 				if mv, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
+					if ck.refAt.Line > 0 {
+						at = ck.refAt
+					}
 					// A `move` closure takes the value where it is written:
 					// rustc reports the use at the outermost such closure.
 					for _, s := range ck.closureMarks {
@@ -2975,7 +2992,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.Raw {
 			ck.rawDeref = rawDerefOperand(e.X)
 		}
+		// rustc reports a borrow of a moved local at the `&`.
+		savedRefAt := ck.refAt
+		if ck.varIdx(unparenExpr(e.X)) >= 0 {
+			ck.refAt = e.Pos
+		}
 		x := ck.expr(e.X)
+		ck.refAt = savedRefAt
 		if e.Mut && !e.Raw {
 			ck.indexMutConflicts(e.X)
 		}

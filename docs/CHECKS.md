@@ -132,12 +132,13 @@ Use after move (E0382), including receivers of methods taking `self` (user, boun
 listed std methods), closures that write their captures (not `Copy`), values moved in a branch,
 in a previous loop iteration, by an earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
-reported at the closure) or by an earlier call of an `FnOnce` closure, moving out of a borrow
-(E0507), moving a field out of a type implementing `Drop` (E0509), mutability (E0384, E0596,
-E0594 including writes and `&mut` borrows
-through an index of a `HashMap` or `BTreeMap`, assignments through `&` references and `*const`
-pointers and to immutable statics, E0596 including `&mut self` methods through a `&` reference
-and calls of `FnMut` closures or parameters through a binding not declared `mut`), uninitialized
+reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
+(`{x} + &x`; a borrow of a moved value is reported at the `&`), moving out of a borrow (E0507),
+moving a field out of a type implementing `Drop` (E0509), mutability (E0384, E0596, E0594
+including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
+through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
+self` methods through a `&` reference and calls of `FnMut` closures or parameters through a
+binding not declared `mut`), uninitialized
 use (E0381), and borrow conflicts within straight-line code (E0499, E0502, E0505, E0506, E0515,
 E0597, also `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {

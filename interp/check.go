@@ -150,6 +150,9 @@ type checker struct {
 	// mutClosures holds the types of closures that write or mutably borrow
 	// a captured local: they implement FnMut, not Fn.
 	mutClosures map[*Ty]bool
+	// refAt is the position of a `&x`/`&mut x` whose operand, a local, is
+	// being read: rustc reports a borrow of a moved value there.
+	refAt syntax.Pos
 	// onceClosures holds the types of closures whose body moves a captured
 	// local: they are only FnOnce, so a call moves them.
 	onceClosures map[*Ty]bool
