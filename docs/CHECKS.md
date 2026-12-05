@@ -155,7 +155,10 @@ v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `br
 is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515 for references
 returned to locals, by-value parameters and temporaries rustc does not promote: `&id(3)`,
 `&mut 4`, `&[x]` with `x` a local,
-E0597, also `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
+E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r = Some(&x)`,
+`f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
+`s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and
+used after the block, and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
 t: &c }`)), following loans through references, calls of functions returning references, and
 borrowing methods, precise per field and through dereferences, with call arguments (including

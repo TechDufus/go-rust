@@ -282,23 +282,181 @@ func (ck *checker) borrowedOwnedVar(e syntax.Expr) *checkVar {
 	return nil
 }
 
-// escapeRec is `r = &x;` assigning a borrow of local x to an outer local r.
+// escapeRec is a borrow of local target stored in the outer local ref
+// (`r = &x;`, `r = Some(&x);`, `v.push(&x);`), reported at pos.
 type escapeRec struct {
 	ref, target int
 	pos         syntax.Pos
 }
 
-// noteEscape records `r = &x` when r was declared before x.
+// noteEscape records the borrows of locals declared after r that the
+// value assigned by `r = value` stores.
 func (ck *checker) noteEscape(l, r syntax.Expr) {
-	ref := ck.varIdx(l)
-	v := ck.escapingLocal(r)
-	if ref < 0 || v == nil {
+	if ref := ck.varIdx(l); ref >= 0 {
+		ck.noteStored(ref, r)
+	}
+}
+
+// noteStored records the borrows of locals declared after the local ref
+// that value stores, now held by ref.
+func (ck *checker) noteStored(ref int, value syntax.Expr) {
+	for _, s := range ck.storedLoans(value, nil, 0) {
+		if s.target > ref {
+			ck.flow.escapes = append(ck.flow.escapes, escapeRec{ref, s.target, s.pos})
+		}
+	}
+}
+
+// storeMethods store their arguments in a std collection receiver.
+var storeMethods = map[string]bool{
+	"push": true, "push_back": true, "push_front": true, "insert": true,
+}
+
+// noteStoreCall records `v.push(&x)`: a std collection local v storing a
+// borrow of a later-declared local.
+func (ck *checker) noteStoreCall(e *syntax.MethodCallExpr) {
+	if !storeMethods[e.Method] || ck.flow.moved == nil {
 		return
 	}
-	target := ck.rootVar(r.(*syntax.RefExpr).X)
-	if target > ref {
-		ck.flow.escapes = append(ck.flow.escapes, escapeRec{ref, target, r.ExprPos()})
+	i := ck.varIdx(unparenExpr(e.Recv))
+	if i < 0 {
+		return
 	}
+	t := ck.vars[i].ty
+	for t.known() && t.Def == refDef {
+		t = t.arg(0)
+	}
+	if !t.known() || t.Def != vecDef && (t.Def.Kind != TDNative || !stdCollections[t.Def.Name]) {
+		return
+	}
+	for _, a := range e.Args {
+		ck.noteStored(i, a)
+	}
+}
+
+var stdCollections = map[string]bool{
+	"VecDeque": true, "HashMap": true, "HashSet": true, "BTreeMap": true,
+	"BTreeSet": true, "BinaryHeap": true, "LinkedList": true,
+}
+
+// storedLoan is a borrow of the local target a value stores, reported at
+// pos.
+type storedLoan struct {
+	target int
+	pos    syntax.Pos
+}
+
+// storedLoans returns the borrows of owned locals a value certainly
+// stores: `&x` (also inside tuples, arrays, struct literals and
+// constructor calls), reported at the `&`, and the value of a borrowing
+// method chain on a local (`line.split(' ').next().unwrap()`), reported
+// at the receiver.
+func (ck *checker) storedLoans(e syntax.Expr, out []storedLoan, depth int) []storedLoan {
+	if depth > 8 {
+		return out
+	}
+	switch x := unparenExpr(e).(type) {
+	case *syntax.PathExpr:
+		// A holder (`let t = &y;`) stores the borrows it was bound to.
+		if i := ck.varIdx(x); i >= 0 {
+			for _, b := range ck.flow.borrows {
+				if b.ref == i && b.pos.Line > 0 {
+					out = append(out, storedLoan{b.target, b.pos})
+				}
+			}
+		}
+	case *syntax.RefExpr:
+		if ck.escapingLocal(x) != nil {
+			out = append(out, storedLoan{ck.rootVar(x.X), x.ExprPos()})
+		}
+	case *syntax.TupleExpr:
+		for _, a := range x.Elems {
+			out = ck.storedLoans(a, out, depth+1)
+		}
+	case *syntax.ArrayExpr:
+		for _, a := range x.Elems {
+			out = ck.storedLoans(a, out, depth+1)
+		}
+	case *syntax.StructExpr:
+		for _, f := range x.Fields {
+			out = ck.storedLoans(f.Value, out, depth+1)
+		}
+	case *syntax.CallExpr:
+		pe, ok := x.Fn.(*syntax.PathExpr)
+		if !ok {
+			break
+		}
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+		switch ent.(type) {
+		case *VariantDef, *TypeDef:
+			for _, a := range x.Args {
+				out = ck.storedLoans(a, out, depth+1)
+			}
+		}
+	case *syntax.MethodCallExpr:
+		if i := ck.chainRoot(x); i >= 0 {
+			out = append(out, storedLoan{i, startPos(x)})
+		}
+	}
+	return out
+}
+
+// refItemMethods are borrowing std methods whose result's items (or
+// Option payload) still borrow the receiver.
+var refItemMethods = map[string]bool{
+	"iter": true, "iter_mut": true, "lines": true, "split_whitespace": true, "split": true,
+	"keys": true, "values": true, "values_mut": true, "windows": true, "chunks": true,
+	"chunks_mut": true, "first": true, "last": true, "get": true, "get_mut": true,
+	"first_mut": true, "last_mut": true, "front": true, "back": true,
+}
+
+// chainRoot returns the owned local whose borrow the value of a method
+// chain holds: a borrowing method of a local (`s.lines()`), optionally
+// followed by item-preserving adapters, an item-producing step and
+// `unwrap`/`expect` when the base method's items are references. It
+// returns -1 when unsure.
+func (ck *checker) chainRoot(m *syntax.MethodCallExpr) int {
+	itemsUsed := false
+	cur := m
+	for cur.Method == "unwrap" || cur.Method == "expect" {
+		r, ok := unparenExpr(cur.Recv).(*syntax.MethodCallExpr)
+		if !ok {
+			return -1
+		}
+		cur, itemsUsed = r, true
+	}
+	if r, ok := unparenExpr(cur.Recv).(*syntax.MethodCallExpr); ok {
+		switch cur.Method {
+		case "next", "next_back", "nth", "last":
+			cur, itemsUsed = r, true
+		}
+	}
+	for {
+		r, ok := unparenExpr(cur.Recv).(*syntax.MethodCallExpr)
+		if !ok {
+			break
+		}
+		switch cur.Method {
+		case "filter", "rev", "skip", "take", "step_by", "peekable", "skip_while", "take_while":
+			cur = r
+			continue
+		}
+		return -1
+	}
+	if itemsUsed && !refItemMethods[cur.Method] {
+		return -1
+	}
+	i := ck.varIdx(unparenExpr(cur.Recv))
+	if i < 0 || ck.vars[i].param || ck.flow.closure > 0 {
+		return -1
+	}
+	for _, l := range ck.methodLoans(cur, 0) {
+		if l.target == i && len(l.path) == 0 {
+			return i
+		}
+	}
+	return -1
 }
 
 // endScope reports E0597 for borrows of locals from index mark on, about
@@ -350,6 +508,9 @@ type borrowRec struct {
 	// for loop's iterator holds (iter set; the loop body is frames[frame]).
 	call int
 	iter bool
+	// pos is where the borrow of an owned local was taken, when known
+	// (`let t = &y;`): storing t elsewhere stores that borrow.
+	pos syntax.Pos
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
@@ -501,10 +662,17 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	saved := ck.vars
 	ck.vars = ck.vars[:ref]
 	loans := ck.loansOf(s.Init, 0)
+	stored := ck.storedLoans(s.Init, nil, 0)
 	ck.vars = saved
 	frame := len(ck.flow.frames) - 1
 	for _, l := range loans {
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin})
+		var pos syntax.Pos
+		for _, st := range stored {
+			if st.target == l.target {
+				pos = st.pos
+			}
+		}
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin, pos: pos})
 	}
 }
 
@@ -555,7 +723,7 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 var stdBorrowMethods = map[string]bool{
 	"iter": false, "first": false, "last": false, "get": false, "as_str": false,
 	"as_slice": false, "as_bytes": false, "keys": false, "values": false,
-	"chars": false, "bytes": false, "lines": false, "split_whitespace": false,
+	"chars": false, "bytes": false, "lines": false, "split_whitespace": false, "split": false,
 	"trim": false, "trim_start": false, "trim_end": false, "windows": false,
 	"chunks": false, "front": false, "back": false, "peek": false,
 	"iter_mut": true, "first_mut": true, "last_mut": true, "get_mut": true,

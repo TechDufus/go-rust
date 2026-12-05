@@ -2440,6 +2440,7 @@ func opMismatchMsg(op string, l, r *Ty) string {
 }
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
+	ck.noteStoreCall(e)
 	if rt, m := ck.placeMut(e.Recv); m >= 0 {
 		owned := rt.known() && rt.Def != refDef
 		viaRef := false
