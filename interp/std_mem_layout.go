@@ -448,6 +448,18 @@ func (in *Interp) layoutDepth(t *Ty, depth int) *layout {
 	}
 	switch d.Kind {
 	case TDStruct:
+		if d.Name == "NonZero" && d.Mod.Crate == in.g.std {
+			// The zero value is the niche.
+			l := in.layoutDepth(t.arg(0), depth+1)
+			if l.size > 8 {
+				return scalarLayout(l.size, niche{})
+			}
+			end := ^uint64(0)
+			if l.size < 8 {
+				end = 1<<(8*l.size) - 1
+			}
+			return scalarLayout(l.size, niche{ok: true, size: l.size, start: 1, end: end})
+		}
 		return in.structLayout(d, t, depth)
 	case TDUnion:
 		return in.unionLayout(d, t, depth)
@@ -816,16 +828,6 @@ func (in *Interp) nativeLayout(d *TypeDef, t *Ty, depth int) *layout {
 		return univariant([]*layout{scalarLayout(4, niche{}), scalarLayout(4, niche{}), scalarLayout(1, niche{}), inner(0)}, false, 0, 0, reprInfo{}, false)
 	case "Duration", "Instant", "SystemTime":
 		return &layout{size: 16, align: 8, n: niche{ok: true, off: 8, size: 4, start: 0, end: 999_999_999}}
-	case "NonZeroU8", "NonZeroI8":
-		return scalarLayout(1, niche{ok: true, size: 1, start: 1, end: 0xFF})
-	case "NonZeroU16", "NonZeroI16":
-		return scalarLayout(2, niche{ok: true, size: 2, start: 1, end: 0xFFFF})
-	case "NonZeroU32", "NonZeroI32":
-		return scalarLayout(4, niche{ok: true, size: 4, start: 1, end: 0xFFFFFFFF})
-	case "NonZeroU64", "NonZeroI64", "NonZeroUsize", "NonZeroIsize":
-		return scalarLayout(8, niche{ok: true, size: 8, start: 1, end: ^uint64(0)})
-	case "NonZeroU128", "NonZeroI128":
-		return scalarLayout(16, niche{})
 	case "AtomicBool", "AtomicU8", "AtomicI8":
 		return scalarLayout(1, niche{})
 	case "AtomicU16", "AtomicI16":

@@ -1004,6 +1004,44 @@ pub mod num {
         Subnormal,
         Normal,
     }
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct NonZero<T>(T);
+    impl<T: Copy + PartialEq + Default> NonZero<T> {
+        pub const fn new(n: T) -> Option<Self> {
+            if n == T::default() { None } else { Some(NonZero(n)) }
+        }
+        pub const unsafe fn new_unchecked(n: T) -> Self {
+            NonZero(n)
+        }
+        pub const fn get(self) -> T {
+            self.0
+        }
+    }
+    impl<T: crate::fmt::Debug> crate::fmt::Debug for NonZero<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            crate::fmt::Debug::fmt(&self.0, f)
+        }
+    }
+    impl<T: crate::fmt::Display> crate::fmt::Display for NonZero<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            crate::fmt::Display::fmt(&self.0, f)
+        }
+    }
+    impl<T> From<NonZero<T>> for u128 where T: Into<u128> {
+        fn from(n: NonZero<T>) -> u128 { n.0.into() }
+    }
+    pub type NonZeroU8 = NonZero<u8>;
+    pub type NonZeroU16 = NonZero<u16>;
+    pub type NonZeroU32 = NonZero<u32>;
+    pub type NonZeroU64 = NonZero<u64>;
+    pub type NonZeroU128 = NonZero<u128>;
+    pub type NonZeroUsize = NonZero<usize>;
+    pub type NonZeroI8 = NonZero<i8>;
+    pub type NonZeroI16 = NonZero<i16>;
+    pub type NonZeroI32 = NonZero<i32>;
+    pub type NonZeroI64 = NonZero<i64>;
+    pub type NonZeroI128 = NonZero<i128>;
+    pub type NonZeroIsize = NonZero<isize>;
 }
 pub mod collections {
     pub mod hash_map {
