@@ -1176,6 +1176,63 @@ func (ck *checker) sigTypes(fd *FnDef, turbo *syntax.GenericArgs) (params []*Ty,
 	return
 }
 
+// unifyArgs checks the arguments of a call of a free generic function
+// against the type parameters earlier arguments fixed: in
+// `fn f<T>(a: T, b: T)`, `f(&mut 7, &7)` binds T from the first argument
+// and the second mismatches it (E0308), as in rustc.
+func (ck *checker) unifyArgs(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
+	sig := &fd.Item.Sig
+	if fd.Impl != nil || fd.Trait != nil || sig.SelfParam != nil {
+		return
+	}
+	env := map[string]*Ty{}
+	var names []string
+	for _, p := range sig.Generics.Params {
+		if p.Kind == syntax.TypeParam {
+			env[p.Name] = nil
+			names = append(names, p.Name)
+		}
+	}
+	if len(names) == 0 {
+		return
+	}
+	isParam := func(n string) bool { _, ok := env[n]; return ok || n == "Self" }
+	for i, p := range sig.Params {
+		if i >= len(args) {
+			break
+		}
+		if !typeMentionsAny(p.Type, names) || hasProjection(p.Type, isParam) {
+			continue
+		}
+		allBound := true
+		for _, n := range names {
+			if typeMentions(p.Type, n) && !env[n].known() {
+				allBound = false
+			}
+		}
+		if allBound {
+			var want *Ty
+			ck.quiet(func() { want = ck.in.resolveTyIn(p.Type, fd.Mod, env, nil) })
+			ck.expectFixed(e.Args[i].ExprPos(), args[i], want)
+			continue
+		}
+		if args[i].known() {
+			ck.quiet(func() { ck.in.unifyAST(p.Type, args[i], fd.Mod, env) })
+		}
+	}
+}
+
+// expectFixed is expect (E0308) where want is a type already fixed, not a
+// coercion target: there, two closures are distinct types even when
+// neither captures (match arms instead coerce both to a fn pointer).
+func (ck *checker) expectFixed(pos syntax.Pos, got, want *Ty) {
+	if got.known() && want.known() && got.Def == closureDef && want.Def == closureDef && got != want {
+		ck.errorf(pos, "E0308", "mismatched types: expected closure, found a different closure")
+		return
+	}
+	ck.expect(pos, got, want, "E0308")
+}
+
 // fieldTys resolves the field types of a struct or variant of def, with
 // def's generic parameters bound to args (nil entries stay unknown).
 func (ck *checker) fieldTy(def *TypeDef, f *FieldDef, args []*Ty) (t *Ty) {
@@ -1242,6 +1299,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.expect(e.Args[i].ExprPos(), args[i], params[i], "E0308")
 		}
 		ck.callBounds(d, e, args)
+		if p.Segments[len(p.Segments)-1].Args == nil {
+			ck.unifyArgs(d, e, args)
+		}
 		if sig.Async {
 			return defTy(futureDef)
 		}
@@ -2122,7 +2182,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
-				ck.expect(e.R.ExprPos(), r, l, "E0308")
+				ck.expectFixed(e.R.ExprPos(), r, l)
 			}
 		} else if e.Op != "<<=" && e.Op != ">>=" && scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
 			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
