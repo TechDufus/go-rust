@@ -61,6 +61,7 @@ func (ck *checker) featureGates(f *syntax.File) {
 	}
 	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
 	g.walk(reflect.ValueOf(f), false, gateNone)
+	ck.unstableImports()
 }
 
 // gateCtx is the item context a type alias appears in.
@@ -189,6 +190,14 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		if !neverOK {
 			g.report(syntax.Pos{}, "the `!` type is experimental")
 		}
+	case *syntax.Path:
+		segs := make([]string, len(n.Segments))
+		for i, s := range n.Segments {
+			segs[i] = s.Name
+		}
+		if !n.Global && n.QSelf == nil {
+			g.ck.unstableStdPath(segs, n.Pos)
+		}
 	case *syntax.PathType:
 		if fnFamilyAngle(n.Path) {
 			g.report(n.Path.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
@@ -269,6 +278,9 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		if n.Path != nil && len(n.Path.Segments) == 1 && n.Path.Segments[0].Name == "cfg" {
 			g.cfgTokens(n.Pos, n.Tokens)
 		}
+		if p := n.Path; p != nil && len(p.Segments) == 1 && unstableMacros[p.Segments[0].Name] && g.ck.in.g.main.Root.Macros[p.Segments[0].Name] == nil {
+			g.report(p.Pos, "`%s` is not stable enough for use and is subject to change", p.Segments[0].Name)
+		}
 	}
 	return false
 }
@@ -299,6 +311,13 @@ func (g *gateWalker) attr(a syntax.Attr) {
 		g.report(a.Pos, "use of an internal attribute")
 	case gatedAttrs[a.Path]:
 		g.report(a.Pos, "the `%s` attribute is an experimental feature", a.Path)
+	case unstableAttrs[a.Path] != "":
+		pos := a.Pos
+		pos.Col += 2 // rustc points at the name, after `#[`
+		if a.Inner {
+			pos.Col++
+		}
+		g.report(pos, "use of unstable library feature `%s`", unstableAttrs[a.Path])
 	case a.Path == "repr":
 		for _, t := range a.Tokens {
 			if t.Kind == syntax.Ident && t.Text == "simd" {

@@ -190,7 +190,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     trait aliases, extern types, inherent associated types, `impl Trait` in type aliases, generic
     consts, const trait impls, `#[repr(simd)]`, `try` blocks, `yield`, box patterns, and, even
     inside `#[cfg(false)]` code as rustc does, `do yeet`, `super let`, postfix `.match`, `final`
-    trait functions, `const { }` items and `reuse` delegation (a crate that enables any feature
+    trait functions, `const { }` items and `reuse` delegation, plus unstable std items
+    (`std::intrinsics`, `mem::DropGuard`, ...), attributes (`#[bench]`, `#[test_case]`), macros
+    (`trace_macros!`) and calling closures by `Fn::call` (a crate that enables any feature
     is not judged);
   - macro recursion limit and empty-matching repetitions.
 
@@ -215,7 +217,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,418 (47.6%).
+  counting a rejection only when it carries one of rustc's error codes: 3,440 (47.9%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
