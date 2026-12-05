@@ -23,4 +23,6 @@ fn main() {
     let s = Shown;
     let _ = s.to_string();
     let _ = 5.max(3);
+    let r = &p;
+    let _: &Plain = r.clone(); // fine: clones the reference
 }
