@@ -2339,11 +2339,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.match(e)
 	case *syntax.ClosureExpr:
 		mark := len(ck.vars)
-		for _, p := range e.Params {
-			ck.ty(p.Type)
-			ck.patT(p.Pat, ck.resolve(p.Type))
-		}
-		ck.ty(e.Ret)
+		ck.withBinder(e.BinderNames, func() {
+			for _, p := range e.Params {
+				ck.ty(p.Type)
+				ck.patT(p.Pat, ck.resolve(p.Type))
+			}
+			ck.ty(e.Ret)
+		})
 		savedRet := ck.retTy
 		ck.retTy = ck.resolve(e.Ret)
 		if e.Async {

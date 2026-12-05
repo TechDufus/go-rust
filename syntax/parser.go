@@ -1037,8 +1037,9 @@ func (p *Parser) trySelfParam() *SelfParam {
 			return nil
 		}
 		lt := ""
+		var ltPos Pos
 		if p.peek(i).Kind == Lifetime {
-			lt = p.peek(i).Text
+			lt, ltPos = p.peek(i).Text, p.peek(i).Pos
 			i++
 		}
 		mut := false
@@ -1048,7 +1049,7 @@ func (p *Parser) trySelfParam() *SelfParam {
 		}
 		if p.peek(i).Is("self") && !p.peek(i+1).Is("::") {
 			p.pos += i + 1
-			return &SelfParam{Ref: true, Lifetime: lt, Mut: mut}
+			return &SelfParam{Ref: true, Lifetime: lt, LtPos: ltPos, Mut: mut}
 		}
 	}
 	return nil
@@ -1322,7 +1323,8 @@ func (p *Parser) parseGenericParams() Generics {
 			gp.Name = p.next().Text
 			if p.eat(":") {
 				for p.tok().Kind == Lifetime {
-					gp.Bounds = append(gp.Bounds, Bound{Lifetime: p.next().Text})
+					t := p.next()
+					gp.Bounds = append(gp.Bounds, Bound{Lifetime: t.Text, LtPos: t.Pos})
 					if !p.eat("+") {
 						break
 					}
@@ -1370,10 +1372,12 @@ func (p *Parser) parseWhere(g *Generics) {
 			wp.ForLifetimes = p.parseForLifetimes()
 		}
 		if p.tok().Kind == Lifetime {
-			wp.Lifetime = p.next().Text
+			t := p.next()
+			wp.Lifetime, wp.LtPos = t.Text, t.Pos
 			p.expect(":")
 			for p.tok().Kind == Lifetime {
-				wp.Bounds = append(wp.Bounds, Bound{Lifetime: p.next().Text})
+				t := p.next()
+				wp.Bounds = append(wp.Bounds, Bound{Lifetime: t.Text, LtPos: t.Pos})
 				if !p.eat("+") {
 					break
 				}
@@ -1456,7 +1460,8 @@ func isPathNode(n any) bool {
 func (p *Parser) parseBound() Bound {
 	var b Bound
 	if p.tok().Kind == Lifetime {
-		b.Lifetime = p.next().Text
+		t := p.next()
+		b.Lifetime, b.LtPos = t.Text, t.Pos
 		return b
 	}
 	if p.isKw("use") {
@@ -1598,7 +1603,8 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 		t := p.tok()
 		switch {
 		case t.Kind == Lifetime:
-			a.Lifetime = p.next().Text
+			a.Lifetime, a.LtPos = t.Text, t.Pos
+			p.next()
 		case t.Kind == Ident && t.IsPlainIdent() && (p.isAt(1, "=") || (p.isAt(1, ":") && !p.isAt(1, "::"))):
 			a.AssocName = p.next().Text
 			if p.eat("=") {
@@ -1758,7 +1764,8 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		p.next()
 		rt := &RefType{}
 		if p.tok().Kind == Lifetime {
-			rt.Lifetime = p.next().Text
+			t := p.next()
+			rt.Lifetime, rt.LtPos = t.Text, t.Pos
 		}
 		rt.Mut = p.eat("mut")
 		rt.Elem = p.parseTypeImpl(false)
@@ -2887,10 +2894,10 @@ func (p *Parser) parsePrimary() Expr {
 		case "for":
 			if p.isAt(1, "<") {
 				// for<'a> |x| closure
-				p.parseForLifetimes()
+				names := p.parseForLifetimes()
 				e := p.parsePrimary()
 				if c, ok := e.(*ClosureExpr); ok {
-					c.Binder = true
+					c.Binder, c.BinderNames = true, names
 				}
 				return e
 			}

@@ -21,6 +21,7 @@ type Vis struct {
 // constraint/binding inside angle brackets.
 type GenericArg struct {
 	Lifetime string
+	LtPos    Pos // position of Lifetime
 	Type     Type
 	Const    Expr
 	// Associated type binding (Name = Type) or constraint (Name: Bounds).
@@ -82,6 +83,7 @@ type GenericParam struct {
 type WherePredicate struct {
 	ForLifetimes []string
 	Lifetime     string // 'a: 'b + 'c
+	LtPos        Pos    // position of Lifetime
 	Type         Type
 	Bounds       []Bound
 }
@@ -89,6 +91,7 @@ type WherePredicate struct {
 // Bound is a trait bound or lifetime bound.
 type Bound struct {
 	Lifetime     string
+	LtPos        Pos  // position of Lifetime
 	Maybe        bool // ?Sized
 	Const        bool // ~const / const
 	Async        bool // async Fn() (unstable)
@@ -131,6 +134,7 @@ type FnSig struct {
 type SelfParam struct {
 	Ref      bool
 	Lifetime string
+	LtPos    Pos  // position of Lifetime
 	Mut      bool // &mut self, or mut self
 	Type     Type // self: Type
 }
@@ -343,6 +347,7 @@ type Type interface{ typeNode() }
 type PathType struct{ Path *Path }
 type RefType struct {
 	Lifetime string
+	LtPos    Pos // position of Lifetime
 	Mut      bool
 	Elem     Type
 }
@@ -722,12 +727,13 @@ type ClosureParam struct {
 
 type ClosureExpr struct {
 	ExprBase
-	Move   bool
-	Async  bool
-	Binder bool // for<'a> |x| ... (unstable)
-	Params []ClosureParam
-	Ret    Type
-	Body   Expr
+	Move        bool
+	Async       bool
+	Binder      bool     // for<'a> |x| ... (unstable)
+	BinderNames []string // the binder's parameters
+	Params      []ClosureParam
+	Ret         Type
+	Body        Expr
 }
 
 type ReturnExpr struct {

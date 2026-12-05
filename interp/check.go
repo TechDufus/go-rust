@@ -77,6 +77,8 @@ type checker struct {
 	vars []checkVar
 	// generic parameter names in scope (type and const parameters).
 	generics []string
+	// lifetimes are the lifetime parameters in scope (items, impls, binders).
+	ltScope []string
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
@@ -476,16 +478,32 @@ func (ck *checker) assocItem(it syntax.Item) {
 }
 
 func (ck *checker) withGenerics(g *syntax.Generics, f func()) {
-	saved := ck.generics
+	saved, savedLts := ck.generics, ck.ltScope
 	for _, p := range g.Params {
 		if p.Kind != syntax.LifetimeParam {
 			ck.generics = append(ck.generics, p.Name)
+		} else {
+			ck.ltScope = append(ck.ltScope, p.Name)
 		}
 	}
 	ck.genericDecls = append(ck.genericDecls, g)
 	f()
 	ck.genericDecls = ck.genericDecls[:len(ck.genericDecls)-1]
-	ck.generics = saved
+	ck.generics, ck.ltScope = saved, savedLts
+}
+
+// lifetime reports E0261 when the lifetime name used at pos is not
+// declared by an enclosing item, impl or `for<..>` binder.
+func (ck *checker) lifetime(name string, pos syntax.Pos) {
+	if name == "" || name == "'static" || name == "'_" || name == "use" || pos.Line == 0 {
+		return
+	}
+	for _, l := range ck.ltScope {
+		if l == name {
+			return
+		}
+	}
+	ck.errorf(pos, "E0261", "use of undeclared lifetime name `%s`", name)
 }
 
 // paramMayBeCopy reports whether the type parameter name in scope may be
@@ -533,6 +551,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	ck.withGenerics(&sig.Generics, func() {
 		ck.genericsDecl(&sig.Generics)
 		if sig.SelfParam != nil {
+			ck.lifetime(sig.SelfParam.Lifetime, sig.SelfParam.LtPos)
 			ck.ty(sig.SelfParam.Type)
 		}
 		for _, p := range sig.Params {
@@ -656,6 +675,7 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 	}
 	for _, w := range g.Where {
 		ck.withBinder(w.ForLifetimes, func() {
+			ck.lifetime(w.Lifetime, w.LtPos)
 			ck.ty(w.Type)
 			ck.bounds(w.Bounds)
 		})
@@ -664,6 +684,7 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 
 func (ck *checker) bounds(bs []syntax.Bound) {
 	for _, b := range bs {
+		ck.lifetime(b.Lifetime, b.LtPos)
 		if b.Trait != nil {
 			ck.withBinder(b.ForLifetimes, func() {
 				ck.typePath(b.Trait, true)
@@ -673,17 +694,18 @@ func (ck *checker) bounds(bs []syntax.Bound) {
 	}
 }
 
-// withBinder runs f with the type and const parameters of a `for<..>`
-// binder in scope (lifetimes are not tracked).
+// withBinder runs f with the parameters of a `for<..>` binder in scope.
 func (ck *checker) withBinder(names []string, f func()) {
-	saved := ck.generics
+	saved, savedLts := ck.generics, ck.ltScope
 	for _, n := range names {
-		if !strings.HasPrefix(n, "'") {
+		if strings.HasPrefix(n, "'") {
+			ck.ltScope = append(ck.ltScope, n)
+		} else {
 			ck.generics = append(ck.generics, n)
 		}
 	}
 	f()
-	ck.generics = saved
+	ck.generics, ck.ltScope = saved, savedLts
 }
 
 // ---------------------------------------------------------------------------
@@ -704,6 +726,7 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.typePath(t.Path, false)
 		ck.checkTypeArgCount(t.Path)
 	case *syntax.RefType:
+		ck.lifetime(t.Lifetime, t.LtPos)
 		ck.ty(t.Elem)
 	case *syntax.PtrType:
 		ck.ty(t.Elem)
@@ -719,10 +742,12 @@ func (ck *checker) ty(t syntax.Type) {
 			ck.ty(e)
 		}
 	case *syntax.FnPtrType:
-		for _, p := range t.Params {
-			ck.ty(p)
-		}
-		ck.ty(t.Ret)
+		ck.withBinder(t.ForLifetimes, func() {
+			for _, p := range t.Params {
+				ck.ty(p)
+			}
+			ck.ty(t.Ret)
+		})
 	case *syntax.ImplTraitType:
 		ck.bounds(t.Bounds)
 	case *syntax.DynTraitType:
@@ -769,6 +794,7 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 		return
 	}
 	for _, g := range a.Args {
+		ck.lifetime(g.Lifetime, g.LtPos)
 		ck.ty(g.Type)
 		ck.genericArgs(g.AssocArgs)
 		ck.bounds(g.AssocBound)
