@@ -50,4 +50,9 @@ impl<L> H<L> {
         self.0.speak()
     }
 }
+// fine: references implement Clone and ToOwned themselves
+fn by_ref<T: Speak>(r: &T) {
+    let _a = r.clone();
+    let _b = r.to_owned();
+}
 fn main() {}
