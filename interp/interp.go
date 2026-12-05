@@ -169,6 +169,9 @@ type Interp struct {
 	label  string
 	ctlVal Value
 	depth  int
+	// stepBudget limits loop iterations while the checker evaluates
+	// constants (0: unlimited); see step.
+	stepBudget int
 	// tyArgs holds the explicit generic arguments (turbofish) of the native
 	// function being called, e.g. T in `size_of::<T>()` / `TypeId::of::<T>()`.
 	tyArgs []*Ty
@@ -1281,6 +1284,7 @@ func (in *Interp) loopCtl(label string) (exit bool) {
 
 func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
 	for {
+		in.step()
 		tm := len(fr.temps)
 		in.evalBlock(e.Body, fr, nil)
 		if len(fr.temps) > tm {
@@ -1302,6 +1306,7 @@ func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
 
 func (in *Interp) evalWhile(e *syntax.WhileExpr, fr *Frame) Value {
 	for {
+		in.step()
 		mark := len(fr.vars)
 		dmark := len(fr.drops)
 		tmark := len(fr.temps)
@@ -1361,6 +1366,7 @@ func (in *Interp) evalFor(e *syntax.ForExpr, fr *Frame) Value {
 	}
 	drops := in.g.anyDrop
 	for {
+		in.step()
 		item, ok := it.Next(in, nil)
 		if !ok {
 			break
@@ -1402,6 +1408,22 @@ func (in *Interp) evalFor(e *syntax.ForExpr, fr *Frame) Value {
 		in.dropIter(it)
 	}
 	return unitV
+}
+
+// step counts one loop iteration against stepBudget (0: unlimited). The
+// static checker sets a budget while it evaluates constants, so a
+// constant that never finishes stops the check instead of hanging it.
+func (in *Interp) step() {
+	if in.stepBudget > 0 {
+		in.stepSlow()
+	}
+}
+
+func (in *Interp) stepSlow() {
+	in.stepBudget--
+	if in.stepBudget == 0 {
+		panic(&CompileError{Msg: "constant evaluation is taking a long time"})
+	}
 }
 
 // ---------------------------------------------------------------------------

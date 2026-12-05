@@ -2,6 +2,7 @@ package interp
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -316,4 +317,119 @@ func (ck *checker) checkFnLifetimes(sig *syntax.FnSig, pos syntax.Pos) {
 		pos = p
 	}
 	ck.errorf(pos, "E0106", "missing lifetime specifier")
+}
+
+// missingTraitItems reports E0046 for an impl of a user trait that lacks
+// a required item: a method without a default body, an associated type
+// without a default, or an associated const without a value.
+func (ck *checker) missingTraitItems(it *syntax.ImplItem) {
+	if it.Negative || it.Default {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(it.Trait, nsType, ck.mod, nil) })
+	tr, ok := ent.(*TraitDef)
+	if !ok || tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil {
+		return
+	}
+	have := map[string]bool{}
+	for _, sub := range it.Items {
+		if !ck.in.cfgAttrs(itemAttrs(sub)) {
+			continue
+		}
+		switch s := sub.(type) {
+		case *syntax.FnItem:
+			have[s.Name] = true
+		case *syntax.ConstItem:
+			have[s.Name] = true
+		case *syntax.TypeAliasItem:
+			have[s.Name] = true
+		case *syntax.MacroItem:
+			return // items produced by the expansion are not visible here
+		}
+	}
+	var missing []string
+	for _, sub := range tr.Item.Items {
+		if !ck.in.cfgAttrs(itemAttrs(sub)) {
+			continue
+		}
+		switch s := sub.(type) {
+		case *syntax.FnItem:
+			if s.Body == nil && !have[s.Name] {
+				missing = append(missing, s.Name)
+			}
+		case *syntax.ConstItem:
+			if s.Value == nil && !have[s.Name] {
+				missing = append(missing, s.Name)
+			}
+		case *syntax.TypeAliasItem:
+			if s.Type == nil && !have[s.Name] {
+				missing = append(missing, s.Name)
+			}
+		case *syntax.MacroItem:
+			return
+		}
+	}
+	if len(missing) > 0 {
+		ck.errorf(it.Pos, "E0046", "not all trait items implemented, missing: `%s`", strings.Join(missing, "`, `"))
+	}
+}
+
+// constEval evaluates the initializer of a free, non-generic const or
+// static, as rustc does at compile time, and reports a panic during the
+// evaluation (overflow, out-of-bounds index, failed assert, ...) as E0080.
+// Failures of gorust's own evaluator are not reported.
+func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos syntax.Pos) {
+	if value == nil || len(ck.generics) > 0 {
+		return
+	}
+	in := ck.in
+	var want *Ty
+	ck.quiet(func() { want = in.resolveTyIn(ty, ck.mod, nil, nil) })
+	depth := in.depth
+	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
+	var p *RustPanic
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				p, _ = r.(*RustPanic)
+				in.depth, in.ctl = depth, ctlNone
+				in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr = tracked, trackLoc, mutPlace, callerMod, callerFr
+			}
+		}()
+		in.stepBudget = 2_000_000
+		defer func() { in.stepBudget = 0 }()
+		in.evalConstExpr(value, ck.mod, want)
+	}()
+	if p == nil || !genuinePanic(p) {
+		return
+	}
+	if p.Pos.Line != 0 {
+		pos = p.Pos
+	}
+	what := "evaluation of constant value failed"
+	if static {
+		what = "could not evaluate static initializer"
+	}
+	ck.errorf(pos, "E0080", "%s: %s", what, p.Msg)
+}
+
+// genuinePanic reports whether p is a panic Rust itself would raise
+// (arithmetic overflow, an out-of-bounds index, an explicit panic or
+// failed assertion, unwrap/expect), as opposed to a limitation of
+// gorust's evaluator.
+func genuinePanic(p *RustPanic) bool {
+	if p.Payload.T != VUnit || p.Payload.R != nil {
+		return true // panic!/assert!/expect with a payload
+	}
+	for _, prefix := range []string{
+		"attempt to ", "index out of bounds", "explicit panic", "assertion",
+		"called `Option::unwrap()`", "called `Result::unwrap()`", "not yet implemented",
+		"not implemented", "internal error: entered unreachable code",
+	} {
+		if strings.HasPrefix(p.Msg, prefix) {
+			return true
+		}
+	}
+	return false
 }

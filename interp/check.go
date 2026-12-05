@@ -305,6 +305,7 @@ func (ck *checker) item(it syntax.Item) {
 			if it.Trait != nil {
 				ck.typePath(it.Trait, true)
 				ck.checkTypeArgCount(it.Trait)
+				ck.missingTraitItems(it)
 			}
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
@@ -324,11 +325,13 @@ func (ck *checker) item(it syntax.Item) {
 			ck.ty(it.Type)
 			ck.requireSized(it.Type, it.Pos)
 			ck.initExpr(it.Value, it.Type)
+			ck.constEval(it.Value, it.Type, false, it.Pos)
 		})
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
 		ck.requireSized(it.Type, it.Pos)
 		ck.initExpr(it.Value, it.Type)
+		ck.constEval(it.Value, it.Type, true, it.Pos)
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
 			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
