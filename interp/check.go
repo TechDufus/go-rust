@@ -157,6 +157,10 @@ type checker struct {
 	// inVec is set while checking the arguments of vec!: its repeat form
 	// clones the element, so the element need not be Copy.
 	inVec bool
+	// constCtx names the constant context being checked ("constants",
+	// "statics", "constant functions"; empty outside one): calls of user
+	// functions not declared const are E0015 there.
+	constCtx string
 	// exprTys caches the type the checker gave each expression.
 	exprTys map[syntax.Expr]*Ty
 	// flow tracks moves within the current function body.
@@ -462,7 +466,7 @@ func (ck *checker) item(it syntax.Item) {
 		ck.withGenerics(&it.Generics, func() {
 			ck.ty(it.Type)
 			ck.requireSized(it.Type, it.Pos)
-			ck.initExpr(it.Value, it.Type)
+			ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
 			ck.constEval(it.Value, it.Type, false, it.Pos)
 		})
 	case *syntax.StaticItem:
@@ -474,7 +478,11 @@ func (ck *checker) item(it syntax.Item) {
 				ck.autoErr(typePos(it.Type), c)
 			}
 		}
-		ck.initExpr(it.Value, it.Type)
+		if ck.threadLocal > 0 {
+			ck.initExpr(it.Value, it.Type) // thread_local! initializers run lazily
+		} else {
+			ck.inConst("statics", func() { ck.initExpr(it.Value, it.Type) })
+		}
 		ck.constEval(it.Value, it.Type, true, it.Pos)
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
@@ -521,7 +529,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 	case *syntax.ConstItem:
 		ck.ty(it.Type)
 		ck.requireSized(it.Type, it.Pos)
-		ck.initExpr(it.Value, it.Type)
+		ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
 	case *syntax.TypeAliasItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
@@ -648,7 +656,13 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if sig.Unsafe {
 			ck.unsafeCtx++
 		}
+		savedConst := ck.constCtx
+		ck.constCtx = ""
+		if sig.Const {
+			ck.constCtx = "constant functions"
+		}
 		got := ck.block(body)
+		ck.constCtx = savedConst
 		if sig.Unsafe {
 			ck.unsafeCtx--
 		}

@@ -442,7 +442,8 @@ func (ck *checker) discriminants(it *syntax.EnumItem) {
 		if v.Discriminant == nil || !ck.in.cfgAttrs(v.Attrs) {
 			continue
 		}
-		got := ck.expr(v.Discriminant)
+		var got *Ty
+		ck.inConst("constants", func() { got = ck.expr(v.Discriminant) })
 		ck.expect(startPos(v.Discriminant), got, want, "E0308")
 	}
 }
@@ -1410,6 +1411,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe {
 			ck.unsafeOp(e.Pos, "call to unsafe function `"+d.Name+"`")
 		}
+		ck.constCall(d, startPos(e.Fn))
 		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
 			return nil
@@ -1452,8 +1454,42 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		return ctorTy(d, d.Fields, args)
 	case *ConstDef:
 		ck.notCallableErr(e.Fn, ft)
+	case *assocItem:
+		if d.Trait == nil && d.Ty.known() {
+			for _, im := range d.Ty.Def.Impls {
+				if f, ok := im.Fns[d.Name]; ok && im.Trait == nil {
+					ck.constCall(f, startPos(e.Fn))
+					break
+				}
+			}
+		}
 	}
 	return nil
+}
+
+// inConst runs f with kind ("constants", "statics") as the constant context.
+func (ck *checker) inConst(kind string, f func()) {
+	saved := ck.constCtx
+	ck.constCtx = kind
+	defer func() { ck.constCtx = saved }()
+	f()
+}
+
+// constCall reports E0015 for a call of user function fd, not declared
+// const, in a constant context: a free function or an inherent associated
+// function (trait methods and foreign functions are not judged).
+func (ck *checker) constCall(fd *FnDef, pos syntax.Pos) {
+	if ck.constCtx == "" || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main || fd.Item.Sig.Const || fd.Foreign || fd.Trait != nil {
+		return
+	}
+	if fd.Impl == nil {
+		ck.errorf(pos, "E0015", "cannot call non-const function `%s` in %s", fd.Name, ck.constCtx)
+		return
+	}
+	if fd.Impl.Trait != nil || fd.Impl.SelfDef == nil {
+		return
+	}
+	ck.errorf(pos, "E0015", "cannot call non-const associated function `%s::%s` in %s", fd.Impl.SelfDef.Name, fd.Name, ck.constCtx)
 }
 
 // blockItemNamed reports whether an enclosing block declares an item named
@@ -1984,6 +2020,13 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kind, name)
 		return nil
+	}
+	if ck.constCtx != "" && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+		for _, im := range d.Impls {
+			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil && !f.Item.Sig.Const {
+				ck.errorf(e.Pos, "E0015", "cannot call non-const method `%s::%s` in %s", d.Name, e.Method, ck.constCtx)
+			}
+		}
 	}
 	native := d.Kind == TDPrim || d == stringDef || d == vecDef
 	if !native {
@@ -2546,6 +2589,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.StructExpr:
 		return ck.structLit(e)
 	case *syntax.BlockExpr:
+		if e.Const {
+			var t *Ty
+			ck.inConst("constants", func() { t = ck.block(e) })
+			return t
+		}
 		return ck.block(e)
 	case *syntax.IfExpr:
 		return ck.ifExpr(e)
@@ -2596,7 +2644,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		var t *Ty
 		ck.flow.closure++
 		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark})
+		savedConst := ck.constCtx
+		ck.constCtx = "" // a closure's body runs when called, not here
 		ck.cut(func() { t = ck.expr(e.Body) })
+		ck.constCtx = savedConst
 		captures := ck.closureMarks[len(ck.closureMarks)-1].captures
 		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
 		ck.flow.closure--
