@@ -775,6 +775,12 @@ func init() {
 		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return refV(recv, true)
 		},
+		// Futures complete synchronously (async fns run when called): poll
+		// of a pinned future or its result is immediately Ready.
+		"poll": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			v := in.await(unwrapRefs(*recv))
+			return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 0, F: []Value{v}}}
+		},
 		"hash": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			h := deref(args[0])
 			if hs, ok := h.R.(*Hasher); ok {

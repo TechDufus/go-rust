@@ -2,6 +2,55 @@
 // gorust. Runtime-native types (Vec, String, HashMap, ...) and functions are
 // installed into these modules by the Go runtime.
 
+macro_rules! pin {
+    ($e:expr) => {
+        $crate::pin::Pin::new(&mut { $e })
+    };
+}
+
+pub mod task {
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum Poll<T> {
+        Ready(T),
+        Pending,
+    }
+    impl<T> Poll<T> {
+        pub fn is_ready(&self) -> bool {
+            matches!(self, Poll::Ready(_))
+        }
+        pub fn is_pending(&self) -> bool {
+            !self.is_ready()
+        }
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Poll<U> {
+            match self {
+                Poll::Ready(t) => Poll::Ready(f(t)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+    #[derive(Debug)]
+    pub struct Waker;
+    impl Waker {
+        pub const fn noop() -> &'static Waker {
+            &Waker
+        }
+        pub fn wake(self) {}
+        pub fn wake_by_ref(&self) {}
+    }
+    #[derive(Debug)]
+    pub struct Context<'a> {
+        waker: &'a Waker,
+    }
+    impl<'a> Context<'a> {
+        pub fn from_waker(waker: &'a Waker) -> Context<'a> {
+            Context { waker }
+        }
+        pub fn waker(&self) -> &'a Waker {
+            self.waker
+        }
+    }
+}
+
 pub mod marker {
     pub trait Copy: Clone {}
     pub trait Send {}
