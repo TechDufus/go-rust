@@ -1065,8 +1065,12 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 	case VStruct:
 		// `let p: PhantomData<&()> = PhantomData;`: a fieldless generic
 		// struct remembers its type (only the type reveals the arguments).
-		if s := v.Struct(); s.Ty == nil && len(s.F) == 0 && s.Def == d && len(t.Args) > 0 {
+		s := v.Struct()
+		if s.Ty == nil && len(s.F) == 0 && s.Def == d && len(t.Args) > 0 {
 			return Value{T: VStruct, R: &Struct{Def: d, Ty: t}}
+		}
+		if s.Def == d && len(t.Args) > 0 {
+			in.coerceUntypedFields(s.F, d.Fields, d, t)
 		}
 	case VTuple:
 		if d == tupleDef {
@@ -1100,6 +1104,9 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			case resultDef:
 				en.F[0] = in.coerce(en.F[0], t.arg(en.V))
 			}
+		}
+		if d != optionDef && d != resultDef && len(en.F) > 0 {
+			in.coerceUntypedFields(en.F, d.Variants[en.V].Fields, d, t)
 		}
 		if en.Ty == nil && isConcrete(t) {
 			// Remember the declared type: a payload-less value such as
@@ -1151,6 +1158,28 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 	}
 	return v
+}
+
+// coerceUntypedFields types the untyped numeric literals stored in the
+// fields of a generic ADT value from its now-known type arguments
+// (`S3 { x: 4, .. }` matched as `S3::<u8, char>`).
+func (in *Interp) coerceUntypedFields(vals []Value, fields []FieldDef, d *TypeDef, t *Ty) {
+	var env map[string]*Ty
+	for i := range vals {
+		v := vals[i]
+		if !(v.T == VInt && v.K == uint8(IUnk) || v.T == VFloat && v.K == FUnk) || i >= len(fields) {
+			continue
+		}
+		if env == nil {
+			env = map[string]*Ty{}
+			for j, g := range d.Generics {
+				if a := t.arg(j); a != nil {
+					env[g] = a
+				}
+			}
+		}
+		vals[i] = in.coerce(v, in.resolveTyIn(fields[i].Type, d.Mod, env, nil))
+	}
 }
 
 // isConcrete reports whether t is fully known (no parameters or holes).
@@ -1363,7 +1392,9 @@ func (in *Interp) resolveStructPath(path *syntax.Path, fr *Frame) (*TypeDef, *Va
 			return d.Def, nil, d
 		}
 	case *TypeAlias:
-		t := in.resolveTyIn(d.Item.Type, d.Mod, nil, nil)
+		// `S4::<u8> { .. }` with `type S4<U> = S3<U, char>`: resolve the
+		// whole path so the alias's arguments apply.
+		t := in.resolveTy(&syntax.PathType{Path: path}, fr)
 		if t.known() {
 			return t.Def, nil, t
 		}

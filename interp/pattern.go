@@ -180,7 +180,12 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 	case *syntax.StructPat:
 		place, mode = derefForPattern(place, mode)
 		v := *place
-		def, variant, _ := in.resolveStructPath(p.Path, fr)
+		def, variant, sty := in.resolveStructPath(p.Path, fr)
+		if sty.known() && len(sty.Args) > 0 && (v.T == VStruct || v.T == VEnum) {
+			// `S4::<u8> { x, .. }` fixes the type of untyped fields.
+			*place = in.coerce(v, sty)
+			v = *place
+		}
 		var un *Struct
 		var fields []Value
 		var idx map[string]int
