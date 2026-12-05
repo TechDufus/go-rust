@@ -137,11 +137,11 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - closures that outlive the function but borrow its locals (E0373): a non-`move` closure,
     returned (directly or boxed) or passed to `thread::spawn` or a `'static`-bounded parameter,
     that certainly captures a local by reference (reported only in bodies that type-check);
-  - ownership: use after move (E0382), moves of fields out of a type implementing `Drop`
-    (E0509), including receivers of methods taking `self`
+  - ownership: use after move (E0382), including receivers of methods taking `self`
     (user, bound-trait and listed std methods), closures that write their captures (not `Copy`),
     values moved in a branch or in a previous
-    loop iteration, moving out of a borrow (E0507), mutability (E0384, E0596, E0594 including assignments through `&` references and `*const`
+    loop iteration, moving out of a borrow (E0507), moving a field out of a type implementing
+    `Drop` (E0509), mutability (E0384, E0596, E0594 including assignments through `&` references and `*const`
     pointers and to immutable statics, E0596 including `&mut self` methods
     through a `&` reference and calls of `FnMut` closures or parameters through a binding not declared `mut`),
     uninitialized use (E0381), and borrow conflicts within straight-line code (E0499, E0502,
