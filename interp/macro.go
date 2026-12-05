@@ -400,6 +400,9 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 					if len(toks) > 0 {
 						cp := append([]syntax.Token(nil), toks...)
 						cp[len(cp)-1].Joint = n.Joint
+						for k := range cp {
+							cp[k].Respace = true
+						}
 						out = append(out, cp...)
 					}
 					i++
@@ -430,7 +433,9 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 				}
 				for k := 0; k < count; k++ {
 					if k > 0 && sep != nil {
-						out = append(out, *sep)
+						s := *sep
+						s.Respace = true
+						out = append(out, s)
 					}
 					sub := make(map[string]*mmatch, len(binds))
 					for name, m := range binds {
@@ -451,6 +456,11 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 		}
 		if t.Kind == syntax.Ident || t.Kind == syntax.Lifetime {
 			t.Mark = mark
+		}
+		if i == len(body)-1 || body[i+1].Is("$") {
+			// Its source neighbour is a macro variable or a repetition
+			// boundary, not what follows in the output.
+			t.Respace = true
 		}
 		out = append(out, t)
 	}

@@ -63,6 +63,9 @@ type Token struct {
 	FragKind string
 	// Hygiene mark of identifiers introduced by a macro expansion.
 	Mark uint32
+	// Respace marks tokens whose source spacing is meaningless (produced by
+	// macro substitution); they print with rustc's space_between heuristic.
+	Respace bool
 }
 
 func (t Token) String() string {
@@ -89,12 +92,36 @@ func TokensString(toks []Token) string {
 		if t.Kind == EOF {
 			break
 		}
-		if i > 0 && !toks[i-1].Joint {
-			sb.WriteByte(' ')
+		if i > 0 {
+			prev := toks[i-1]
+			if prev.Respace && spaceBetween(prev, t) || !prev.Respace && !prev.Joint {
+				sb.WriteByte(' ')
+			}
 		}
 		sb.WriteString(t.String())
 	}
 	return sb.String()
+}
+
+// spaceBetween is rustc's pretty-printer rule for separating two tokens
+// whose source spacing is unknown.
+func spaceBetween(a, b Token) bool {
+	punct := func(t Token) bool {
+		return t.Kind == Punct && !(t.Is("(") || t.Is(")") || t.Is("[") || t.Is("]") || t.Is("{") || t.Is("}"))
+	}
+	switch {
+	case a.Is("(") || a.Is("["), b.Is(")") || b.Is("]"):
+		return false
+	case a.Is(".") && !punct(b):
+		return false
+	case (b.Is(",") || b.Is(";") || b.Is(".")) && !punct(a):
+		return false
+	case b.Is("(") && a.Kind == Ident && (a.Raw || !strictKeywords[a.Text] || a.Text == "fn" || a.Text == "Self" || a.Text == "pub"):
+		return false
+	case a.Is("#") && b.Is("["):
+		return false
+	}
+	return true
 }
 
 // Is reports whether t is the punctuation or non-raw identifier s.
