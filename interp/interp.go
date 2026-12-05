@@ -61,6 +61,11 @@ type Global struct {
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef
+	// markParent links a mark given to a token that already carried one
+	// (a macro defined by another macro's expansion) to that earlier mark;
+	// markPairs interns those composite marks.
+	markParent map[uint32]uint32
+	markPairs  map[[2]uint32]uint32
 	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
 	exports map[string]*FnDef
 	// implBodies are function bodies declaring impls, registered at load.
@@ -297,16 +302,21 @@ func (in *Interp) lookupVar(fr *Frame, name string, mark uint32) *Value {
 		}
 	}
 	if mark != 0 {
-		// Identifiers from a macro body refer to locals visible at the
-		// macro definition site: a block-local macro_rules! does not see
-		// bindings introduced after it.
+		// Identifiers from a macro body refer to the bindings visible at
+		// the macro definition site, written with the mark the tokens had
+		// there: a block-local macro_rules! does not see bindings
+		// introduced after it, and a macro defined by another macro's
+		// expansion sees that expansion's bindings.
 		lim := len(fr.vars)
-		if md := in.g.markMacro[mark]; md != nil && md.defFr == fr && md.defN < lim {
-			lim = md.defN
-		}
-		for i := lim - 1; i >= 0; i-- {
-			if fr.vars[i].name == name {
-				return fr.vars[i].cell
+		for mark != 0 {
+			if md := in.g.markMacro[mark]; md != nil && md.defFr == fr && md.defN < lim {
+				lim = md.defN
+			}
+			mark = in.g.markParent[mark]
+			for i := lim - 1; i >= 0; i-- {
+				if b := &fr.vars[i]; b.name == name && b.mark == mark {
+					return b.cell
+				}
 			}
 		}
 	}

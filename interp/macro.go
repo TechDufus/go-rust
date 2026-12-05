@@ -363,6 +363,27 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 	return nil
 }
 
+// composeMark is the mark of a token marked old that a new expansion
+// (mark m) transcribes: it resolves like m, then like old.
+func (in *Interp) composeMark(m, old uint32) uint32 {
+	k := [2]uint32{m, old}
+	if id, ok := in.g.markPairs[k]; ok {
+		return id
+	}
+	if in.g.markPairs == nil {
+		in.g.markPairs = map[[2]uint32]uint32{}
+		in.g.markParent = map[uint32]uint32{}
+	}
+	in.g.nextMark++
+	id := in.g.nextMark
+	in.g.markPairs[k] = id
+	in.g.markParent[id] = old
+	if md := in.g.markMacro[m]; md != nil {
+		in.g.markMacro[id] = md
+	}
+	return id
+}
+
 // splitAngleTokens breaks `>>`, `>=` and `>>=` into single-char puncts.
 func splitAngleTokens(toks []syntax.Token) ([]syntax.Token, bool) {
 	var out []syntax.Token
@@ -460,7 +481,12 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 			}
 		}
 		if t.Kind == syntax.Ident || t.Kind == syntax.Lifetime {
-			t.Mark = mark
+			t.Mark = in.markFor(t.Mark, mark)
+		} else if t.Kind == syntax.Interp && mark != 0 {
+			// A fragment an outer expansion substituted into this macro's
+			// body (a macro defined by a macro): its identifiers are part
+			// of this expansion too.
+			t = in.remarkInterp(t, mark)
 		}
 		// line!()/column!() in a macro body report the outermost invocation.
 		t.Site = site
@@ -472,6 +498,35 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 		out = append(out, t)
 	}
 	return out
+}
+
+// markFor is the mark a token carrying old gets in expansion mark.
+func (in *Interp) markFor(old, mark uint32) uint32 {
+	if old != 0 && mark != 0 {
+		return in.composeMark(mark, old)
+	}
+	return mark
+}
+
+// remarkInterp re-marks an interpolated fragment's tokens for expansion
+// mark and re-parses it.
+func (in *Interp) remarkInterp(t syntax.Token, mark uint32) syntax.Token {
+	orig := make([]syntax.Token, len(t.Orig))
+	for i, o := range t.Orig {
+		switch o.Kind {
+		case syntax.Ident, syntax.Lifetime:
+			o.Mark = in.markFor(o.Mark, mark)
+		case syntax.Interp:
+			o = in.remarkInterp(o, mark)
+		}
+		orig[i] = o
+	}
+	node, err := syntax.NewParser(in.g.file, orig).ParseFragment(t.FragKind)
+	if err != nil {
+		return t
+	}
+	t.Orig, t.Node = orig, node
+	return t
 }
 
 func transcribeVars(toks []syntax.Token) []string {
