@@ -1371,14 +1371,15 @@ func (ck *checker) fieldTy(def *TypeDef, f *FieldDef, args []*Ty) (t *Ty) {
 func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	pe, isPath := e.Fn.(*syntax.PathExpr)
 	if !isPath {
-		ck.expr(e.Fn)
+		ft := ck.expr(e.Fn)
+		ck.notCallableErr(e.Fn, ft)
 		ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
 			ck.expr(a)
 			ck.noteMove(a)
 		})
 		return nil
 	}
-	ck.valuePath(pe.Path)
+	ft := ck.valuePath(pe.Path)
 	args := make([]*Ty, len(e.Args))
 	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)
@@ -1386,6 +1387,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	})
 	p := pe.Path
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
+		if p.QSelf == nil && !ck.blockItemNamed(p.Segments[0].Name) {
+			ck.notCallableErr(e.Fn, ft)
+		}
 		return nil
 	}
 	if t := ck.stdCtor(p, args); t != nil {
@@ -1426,19 +1430,61 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		}
 		return ret
 	case *VariantDef:
+		if d.Kind == syntax.UnitStruct {
+			ck.errorf(startPos(e.Fn), "E0618", "expected function, found enum variant `%s::%s`", d.Def.Name, d.Name)
+			return nil
+		}
 		if d.Kind != syntax.TupleFields {
 			return nil
 		}
 		ck.ctorArgs(e, d.Def, d.Fields, args)
 		return ctorTy(d.Def, d.Fields, args)
 	case *TypeDef:
+		if d.Kind == TDStruct && d.SKind == syntax.UnitStruct && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+			ck.errorf(startPos(e.Fn), "E0618", "expected function, found struct `%s`", d.Name)
+			return nil
+		}
 		if d.Kind != TDStruct || d.SKind != syntax.TupleFields {
 			return nil
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
 		return ctorTy(d, d.Fields, args)
+	case *ConstDef:
+		ck.notCallableErr(e.Fn, ft)
 	}
 	return nil
+}
+
+// blockItemNamed reports whether an enclosing block declares an item named
+// name, which shadows a local of that name declared before the block.
+func (ck *checker) blockItemNamed(name string) bool {
+	for m := ck.mod; m != nil && m.isBlock; m = m.Parent {
+		if _, ok := m.Values[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// notCallableErr reports a call of a value whose type certainly is not
+// callable (E0618): a number, bool, char, string, collection, tuple, array
+// or user ADT (users cannot implement the Fn traits on stable), or a
+// reference to one.
+func (ck *checker) notCallableErr(callee syntax.Expr, t *Ty) {
+	u := stripRefs(t)
+	if !u.known() {
+		return
+	}
+	d := u.Def
+	switch {
+	case d == fnItemDef || d == fnPtrDef || d == closureDef || d == futureDef:
+		return
+	case scalarTy(u), d == strDef, d == stringDef, d == vecDef, d == optionDef, d == resultDef, d == tupleDef, d == arrayDef, d == sliceDef:
+	case (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion) && d.Mod != nil && d.Mod.Crate == ck.in.g.main && !ck.hasDeref(d):
+	default:
+		return
+	}
+	ck.errorf(startPos(callee), "E0618", "expected function, found `%s`", diagTypeName(t))
 }
 
 // ctorTy is the type a tuple-struct or tuple-variant constructor call
