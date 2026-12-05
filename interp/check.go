@@ -79,6 +79,8 @@ type checker struct {
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
+	// exprTys caches the type the checker gave each expression.
+	exprTys map[syntax.Expr]*Ty
 	// flow tracks moves within the current function body.
 	flow flowState
 }
@@ -92,6 +94,9 @@ type flowState struct {
 	pending []moveAt
 	// placeOnly is set while evaluating `x` in `let _ = x;`, not a use.
 	placeOnly bool
+	// partial is set while a destructuring let moves its initializer
+	// (only the bound fields move).
+	partial bool
 	// borrows are the live `let r = &[mut] x;` borrows; frames the
 	// statement lists being checked (innermost last).
 	borrows []borrowRec

@@ -1,7 +1,7 @@
 package interp
 
 import (
-	"strings"
+	"regexp"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -55,11 +55,13 @@ func (ck *checker) unsizedErr(u *Ty, t syntax.Type, pos syntax.Pos) {
 	ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
 }
 
-// diagTypeName renders a type for a compile error, as rustc does: items of
-// the user crate without the crate path.
+// diagTypeName renders a type for a compile error as rustc does: without
+// module paths (`Vec<String>`, `Rock`, `dyn Shape`).
 func diagTypeName(t *Ty) string {
-	return strings.ReplaceAll(rustTypeName(t), crateName+"::", "")
+	return modulePath.ReplaceAllString(rustTypeName(t), "")
 }
+
+var modulePath = regexp.MustCompile(`\b[a-z_][a-z0-9_]*::`)
 
 // typePos is the position of the first path in a written type, if any.
 func typePos(t syntax.Type) syntax.Pos {

@@ -182,6 +182,7 @@ func (ck *checker) varIdx(e syntax.Expr) int {
 // that is certainly not Copy. Moves in conditionally evaluated code are
 // ignored.
 func (ck *checker) noteMove(e syntax.Expr) {
+	ck.moveOutOfBorrow(e)
 	if ck.flow.cond > 0 || ck.flow.moved == nil {
 		return
 	}
@@ -189,6 +190,68 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		ck.access(i, accMove, e.ExprPos())
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
 	}
+}
+
+// moveOutOfBorrow reports E0507 when e, evaluated by value, moves a value
+// that is certainly not Copy out of a place behind a reference: `*r`,
+// `r.field` (also through `self`), `v[i]` of a Vec or slice.
+func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
+	if ck.flow.moved == nil || ck.flow.partial || !ck.movesTy(ck.exprTys[e]) {
+		return
+	}
+	for {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.X
+	}
+	if ix, ok := e.(*syntax.IndexExpr); ok {
+		xt := stripRefs(ck.exprTys[ix.X])
+		it := ck.exprTys[ix.Index]
+		if xt.known() && (xt.Def == vecDef || xt.Def == sliceDef) && it.known() && isIntDef(it.Def) {
+			ck.errorf(e.ExprPos(), "E0507", "cannot move out of index of `%s`", diagTypeName(xt))
+		}
+		return
+	}
+	if ck.behindRef(e) {
+		ck.errorf(e.ExprPos(), "E0507", "cannot move out of `%s` which is behind a reference", exprText(e))
+	}
+}
+
+// behindRef reports whether place e is certainly reached through a
+// reference (or an Rc/Arc), so its value cannot be moved out.
+func (ck *checker) behindRef(e syntax.Expr) bool {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return ck.behindRef(x.X)
+	case *syntax.UnaryExpr:
+		if x.Op != "*" {
+			return false
+		}
+		xt := ck.exprTys[x.X]
+		switch {
+		case !xt.known():
+			return false
+		case xt.Def == refDef:
+			return true
+		case xt.Def == boxDef:
+			return ck.behindRef(x.X)
+		}
+		return xt.Def.Kind == TDNative && (xt.Def.Name == "Rc" || xt.Def.Name == "Arc")
+	case *syntax.FieldExpr:
+		xt := ck.exprTys[x.X]
+		switch {
+		case !xt.known():
+			return false
+		case xt.Def == refDef:
+			return true
+		case xt.Def == boxDef || xt.Def.Kind == TDStruct || xt.Def == tupleDef:
+			return ck.behindRef(x.X)
+		}
+		return xt.Def.Kind == TDNative && (xt.Def.Name == "Rc" || xt.Def.Name == "Arc")
+	}
+	return false
 }
 
 // movesTy reports whether values of type t are certainly not Copy.
@@ -574,7 +637,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				got = ck.expr(s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
+					// A destructuring pattern moves only the fields it binds.
+					_, whole := s.Pat.(*syntax.IdentPat)
+					ck.flow.partial = !whole
 					ck.noteMove(s.Init)
+					ck.flow.partial = false
 				}
 				ck.expect(s.Init.ExprPos(), got, want, "E0308")
 			}
@@ -610,6 +677,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.div = false // the tail's own type stands for the block
 				if len(ck.flow.frames) == 1 && ck.flow.moved != nil {
 					ck.checkEscape(s.Expr) // the function body's tail
+					ck.moveOutOfBorrow(s.Expr)
 				}
 			}
 		case *syntax.ItemStmt:
@@ -1584,6 +1652,12 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 // expression of type `!` marks the enclosing statement as diverging.
 func (ck *checker) expr(e syntax.Expr) *Ty {
 	t := ck.expr0(e)
+	if t != nil {
+		if ck.exprTys == nil {
+			ck.exprTys = map[syntax.Expr]*Ty{}
+		}
+		ck.exprTys[e] = t
+	}
 	if isNever(t) {
 		ck.div = true
 	}
