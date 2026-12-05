@@ -644,6 +644,9 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 	if idx < 0 {
 		return
 	}
+	if kind == accWrite || kind == accUpdate || kind == accMut || kind == accMove {
+		ck.closureUnique(idx)
+	}
 	for bi := 0; bi < len(ck.flow.borrows); bi++ {
 		b := ck.flow.borrows[bi]
 		if b.target != idx || !b.mut && (kind == accRead || kind == accShared) || !overlaps(b.path, path) {

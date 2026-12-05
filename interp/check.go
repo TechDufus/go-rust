@@ -109,6 +109,9 @@ type checker struct {
 	closureMarks []closureScope
 	// capturing holds the types of closures that capture locals.
 	capturing map[*Ty]bool
+	// uniqueClosures holds the types of closures that are not Copy (see
+	// closureScope.unique).
+	uniqueClosures map[*Ty]bool
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -171,6 +174,11 @@ type checker struct {
 type closureScope struct {
 	mark     int  // len(vars) when the closure began
 	captures bool // the body reads a local declared outside it
+	move     bool // a `move` closure
+	// unique is set when the body writes, mutably borrows or moves a local
+	// declared outside it, or a move closure captures a non-Copy one: the
+	// closure is then not Copy.
+	unique bool
 }
 
 // flowState is the move-tracking state of one function body.

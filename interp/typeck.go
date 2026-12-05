@@ -243,6 +243,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		return // a destructuring let moves only the fields it binds
 	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
+		ck.closureUnique(i)
 		if ck.flow.cond == 0 {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
@@ -358,6 +359,17 @@ func (ck *checker) bindsByValue(p syntax.Pat) bool {
 	return true
 }
 
+// closureUnique marks every closure being checked that local idx was
+// declared outside of as not Copy: its body writes, mutably borrows or
+// moves that local.
+func (ck *checker) closureUnique(idx int) {
+	for k := range ck.closureMarks {
+		if idx < ck.closureMarks[k].mark {
+			ck.closureMarks[k].unique = true
+		}
+	}
+}
+
 func (ck *checker) movesTy(t *Ty) bool {
 	if t != nil && t.K == TyParam {
 		return !ck.paramMayBeCopy(t.Name)
@@ -369,6 +381,16 @@ func (ck *checker) movesTy(t *Ty) bool {
 	switch {
 	case d == stringDef || d == vecDef || d == boxDef:
 		return true
+	case d == closureDef:
+		return ck.uniqueClosures[t]
+	case d == optionDef || d == resultDef || d == tupleDef || d == arrayDef:
+		// Copy exactly when every component is.
+		for _, a := range t.Args {
+			if ck.movesTy(a) {
+				return true
+			}
+		}
+		return false
 	case d.Kind == TDNative:
 		switch d.Name {
 		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap",
@@ -1124,6 +1146,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 				for k := range ck.closureMarks {
 					if i < ck.closureMarks[k].mark {
 						ck.closureMarks[k].captures = true // declared outside that closure
+						if ck.closureMarks[k].move && ck.movesTy(ck.vars[i].ty) {
+							ck.closureMarks[k].unique = true // owns a non-Copy capture
+						}
 					}
 				}
 				if !ck.flow.placeOnly {
@@ -1981,6 +2006,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	recv := ck.expr(e.Recv)
 	ck.flow.borrowRead = borrowNone
+	if ck.consumesSelf(recv, e.Method) {
+		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
+	}
 	ck.genericArgs(e.Turbo)
 	ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
 		ck.expr(a)
@@ -2643,12 +2671,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		var t *Ty
 		ck.flow.closure++
-		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark})
+		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move})
 		savedConst := ck.constCtx
 		ck.constCtx = "" // a closure's body runs when called, not here
 		ck.cut(func() { t = ck.expr(e.Body) })
 		ck.constCtx = savedConst
-		captures := ck.closureMarks[len(ck.closureMarks)-1].captures
+		scope := ck.closureMarks[len(ck.closureMarks)-1]
 		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
 		ck.flow.closure--
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
@@ -2658,11 +2686,17 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			return nil
 		}
 		ct := defTy(closureDef)
-		if captures {
+		if scope.captures {
 			if ck.capturing == nil {
 				ck.capturing = map[*Ty]bool{}
 			}
 			ck.capturing[ct] = true
+		}
+		if scope.unique {
+			if ck.uniqueClosures == nil {
+				ck.uniqueClosures = map[*Ty]bool{}
+			}
+			ck.uniqueClosures[ct] = true
 		}
 		return ct
 	case *syntax.ReturnExpr:
