@@ -545,6 +545,7 @@ func (ck *checker) paramMayBeCopy(name string) bool {
 }
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
+	errsBefore := len(ck.errs)
 	savedUnreach := ck.fnUnreachable
 	ck.fnUnreachable = false
 	defer func() { ck.fnUnreachable = savedUnreach }()
@@ -634,7 +635,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		ck.expect(at, got, ck.retTy, "E0308")
-		ck.inferFn(sig, body)
+		ck.inferFn(sig, body, errsBefore)
 		ck.retTy = savedRet
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)

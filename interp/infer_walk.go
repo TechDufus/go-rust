@@ -1,12 +1,14 @@
 package interp
 
 import (
+	"strings"
+
 	"github.com/TechDufus/go-rust/syntax"
 )
 
 // inferFn runs type inference over the body of a function with signature
 // sig (generic parameters and the impl's self type are in scope).
-func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr) {
+func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore int) {
 	if body == nil || sig.Async || declaresTypes(body) {
 		return
 	}
@@ -40,15 +42,128 @@ func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			in.coerce(t, in.ret, startPos(es.Expr))
 		}
 	}
+	// rustc reports the first ambiguity of a body, and none once the body
+	// has other errors.
+	if len(ck.errs) == errsBefore {
+		for _, a := range in.ambigs {
+			if a.used || !unresolved(a.t, 0) || (a.name != "" && mentionedInMacros(body, a.name)) {
+				continue
+			}
+			switch {
+			case a.name == "" && !a.wild:
+				in.report(a.pos, "E0282", "type annotations needed")
+			case find(a.t).k == tVar:
+				in.report(a.pos, "E0282", "type annotations needed")
+			default:
+				in.report(a.pos, "E0282", "type annotations needed for `%s`", termString(a.t))
+			}
+			break
+		}
+	}
+}
+
+// ambig is a value whose type may stay ambiguous (E0282): an unannotated
+// `let` binding (or `_`), or an expression statement, whose initializer
+// takes no input that could fix its type (`Vec::new()`, `None`, a
+// zero-argument generic call). It is reported when its type still has an
+// unresolved variable at the end of the body and the binding was never
+// used (a use could fix the type in ways the inferer does not model).
+type ambig struct {
+	pos  syntax.Pos
+	t    *term
+	name string // binding name; "" for `_` and expression statements
+	wild bool   // `let _ = ...`
+	used bool
+}
+
+// ambigInit reports whether e takes no input that could fix its type.
+func (in *inferer) ambigInit(e syntax.Expr) bool {
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return in.ambigInit(e.X)
+	case *syntax.CallExpr:
+		return len(e.Args) == 0 && in.ambigInit(e.Fn)
+	case *syntax.PathExpr:
+		p := e.Path
+		if p == nil || len(p.Segments) == 0 || p.QSelf != nil {
+			return false
+		}
+		for _, s := range p.Segments {
+			if s.Args != nil {
+				return false // explicit arguments may fix const or type parameters
+			}
+		}
+		if len(p.Segments) == 1 && !p.Global {
+			for _, l := range in.locals {
+				if l.name == p.Segments[0].Name {
+					return false
+				}
+			}
+		}
+		return true
+	case *syntax.ArrayExpr:
+		for _, x := range e.Elems {
+			if !in.ambigInit(x) {
+				return false
+			}
+		}
+		return len(e.Elems) > 0
+	}
+	return false
+}
+
+// unresolved reports whether t contains an unbound variable instantiating
+// a generic parameter.
+func unresolved(t *term, depth int) bool {
+	t = find(t)
+	if depth > 16 {
+		return false
+	}
+	if t.k == tVar {
+		return t.gen && t.lit == litNone
+	}
+	if t.k == tFn {
+		return false
+	}
+	for _, a := range t.args {
+		if unresolved(a, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+// mentionedInMacros reports whether name appears in the tokens of a macro
+// call in body, as an identifier or inside a string (inline format
+// arguments).
+func mentionedInMacros(body *syntax.BlockExpr, name string) bool {
+	found := false
+	visitSyntax(body, func(n any) bool {
+		if found {
+			return false
+		}
+		if m, ok := n.(*syntax.MacroCall); ok {
+			for _, t := range m.Tokens {
+				if t.Kind == syntax.Ident && t.Text == name || t.IsLiteral() && strings.Contains(t.Val, name) {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
 }
 
 func (in *inferer) declare(name string, mark uint32, t *term) {
-	in.locals = append(in.locals, inferLocal{name, mark, t})
+	in.locals = append(in.locals, inferLocal{name: name, mark: mark, t: t})
 }
 
 func (in *inferer) lookup(name string, mark uint32) *term {
 	for i := len(in.locals) - 1; i >= 0; i-- {
 		if l := in.locals[i]; l.name == name && l.mark == mark {
+			if l.amb != nil {
+				l.amb.used = true
+			}
 			return l.t
 		}
 	}
@@ -280,6 +395,7 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			if s.Type != nil {
 				t = in.resolve(s.Type)
 			}
+			ambInit := s.Init != nil && in.ambigInit(s.Init)
 			if s.Init != nil {
 				it := in.exprExp(s.Init, t)
 				if find(it).k == tNever {
@@ -298,8 +414,24 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 				in.block(s.Else)
 			}
 			in.pat(s.Pat, t, ibVal)
+			if s.Type == nil && s.Else == nil && ambInit {
+				switch p := s.Pat.(type) {
+				case *syntax.IdentPat:
+					if p.Sub == nil && !p.ByRef && len(in.locals) > 0 {
+						a := &ambig{pos: p.Pos, t: t, name: p.Name}
+						in.ambigs = append(in.ambigs, a)
+						in.locals[len(in.locals)-1].amb = a
+					}
+				case *syntax.WildPat:
+					in.ambigs = append(in.ambigs, &ambig{pos: p.Pos, t: t, wild: true})
+				}
+			}
 		case *syntax.ExprStmt:
+			amb := s.Semi && in.ambigInit(s.Expr)
 			t := in.exprExp(s.Expr, exp)
+			if amb {
+				in.ambigs = append(in.ambigs, &ambig{pos: startPos(s.Expr), t: t})
+			}
 			if last && !s.Semi {
 				return t
 			}

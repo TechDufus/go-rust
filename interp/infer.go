@@ -51,6 +51,7 @@ type term struct {
 	n    int    // tArray length (-1 unknown)
 	name string // tParam
 	id   any    // tFn: the fn item or closure (nil: fn pointer)
+	gen  bool   // tVar: instantiates a generic parameter
 }
 
 var errT = &term{k: tErr}
@@ -77,12 +78,14 @@ type inferer struct {
 	ret    *term
 	loops  []*inferLoop
 	sub    map[string]*term // rigid generic parameters in scope
+	ambigs []*ambig         // values whose type may stay ambiguous (E0282)
 }
 
 type inferLocal struct {
 	name string
 	mark uint32
 	t    *term
+	amb  *ambig // the binding's E0282 candidate, if any
 }
 
 type inferLoop struct {
@@ -504,11 +507,13 @@ func (in *inferer) fromTy(t *Ty, sub map[string]*term) *term {
 	return con(t.Def, args...)
 }
 
-// fresh returns a substitution binding each name to a new variable.
+// fresh returns a substitution binding each name to a new variable (an
+// instantiated generic parameter: the only kind of variable whose staying
+// unresolved is reported as E0282).
 func fresh(names []string) map[string]*term {
 	sub := make(map[string]*term, len(names))
 	for _, n := range names {
-		sub[n] = newVar(litNone)
+		sub[n] = &term{k: tVar, gen: true}
 	}
 	return sub
 }

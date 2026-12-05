@@ -67,14 +67,16 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - items: generic argument counts (E0107), missing lifetime specifiers (E0106), missing
     trait items (E0046), conflicting impls (E0119), constants whose evaluation panics
     (E0080), derives over fields that lack the trait (E0277, E0369, E0204);
-  - types: mismatches in annotations, arguments, returns, operators, conditions and patterns,
-    including arguments fixed by a turbofish or by an earlier argument of the same type
-    parameter, distinct closure types, and closures that capture locals where
-    a fn pointer is expected
+  - types: unification-based inference over function bodies (std methods typed from
+    `interp/std_sigs.rs`), with mismatches in annotations, arguments, returns, operators,
+    conditions and patterns, including arguments fixed by a turbofish or by an earlier
+    argument of the same type parameter, distinct closure types, and closures that capture
+    locals where a fn pointer is expected
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
     (E0369), missing methods and associated items (E0599), unsized values, unsatisfied user-trait bounds of
     generic calls and `for` over non-iterables (E0277), argument counts (E0061), missing
-    match arms (E0004, by pattern-matrix usefulness) and refutable bindings (E0005);
+    match arms (E0004, by pattern-matrix usefulness) and refutable bindings (E0005), and
+    values whose type nothing can fix, such as an unused `let v = Vec::new();` (E0282);
   - regions: a reference returned, pushed into `&mut Vec<&'r T>` or assigned through
     `&mut` from a parameter whose lifetime does not outlive the target's (E0621 and
     rustc's "lifetime may not live long enough");
@@ -120,7 +122,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,644 (36.8%).
+  counting a rejection only when it carries one of rustc's error codes: 2,649 (36.9%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
