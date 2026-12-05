@@ -1214,6 +1214,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.noteMove(a)
 	}
 	b := derefBase(recv)
+	e.DynRecv = b != nil && b.K == TyDyn
 	if !b.known() {
 		return nil
 	}

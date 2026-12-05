@@ -1706,6 +1706,16 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	} else if fn.Trait != nil || (m.impl != nil && m.impl.SelfDef == nil) {
 		selfTy = in.valueTy(*selfPlace)
 	}
+	if e.DynRecv && fn.Impl != nil && fn.Impl.Trait != nil && hasTrackCaller(fn.Item.Attrs) && !fn.traitDeclTracked() {
+		// Through a vtable only the trait declaration's #[track_caller]
+		// counts: the impl's own attribute makes Location::caller() its
+		// declaration, as for a call through a fn pointer.
+		prevT := in.tracked
+		in.tracked = false
+		v := in.callUser(fn, all, tyArgs, selfTy, want, fn.Item.ItemPos())
+		in.tracked = prevT
+		return v
+	}
 	return in.callUser(fn, all, tyArgs, selfTy, want, e.Pos)
 }
 

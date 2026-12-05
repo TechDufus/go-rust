@@ -569,6 +569,9 @@ type MethodCallExpr struct {
 	Method string
 	Turbo  *GenericArgs
 	Args   []Expr
+	// DynRecv is set by the static checker when the receiver is known to
+	// be a trait object (after autoderef), e.g. `&dyn Tr` or `Box<dyn Tr>`.
+	DynRecv bool
 }
 
 type FieldExpr struct {

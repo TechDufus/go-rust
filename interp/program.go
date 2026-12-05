@@ -158,6 +158,16 @@ func (f *FnDef) trackCaller() bool {
 	return f.track == 2
 }
 
+// traitDeclTracked reports whether the trait method declaration f
+// implements is #[track_caller].
+func (f *FnDef) traitDeclTracked() bool {
+	if f.Impl == nil || f.Impl.Trait == nil {
+		return false
+	}
+	tf, ok := f.Impl.Trait.Fns[f.Name]
+	return ok && hasTrackCaller(tf.Item.Attrs)
+}
+
 func hasTrackCaller(attrs []syntax.Attr) bool {
 	for _, a := range attrs {
 		if a.Path == "track_caller" {
