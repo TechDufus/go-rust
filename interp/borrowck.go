@@ -10,8 +10,8 @@ import (
 
 // escapingLocal returns the local whose data e borrows when e is `&x`,
 // `&x.f` or `&x[i]` of an owned local of the current function (not a
-// parameter), or nil.
-func (ck *checker) escapingLocal(e syntax.Expr) *checkVar {
+// parameter, unless params is set), or nil.
+func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 	for {
 		p, ok := e.(*syntax.ParenExpr)
 		if !ok {
@@ -28,7 +28,7 @@ func (ck *checker) escapingLocal(e syntax.Expr) *checkVar {
 		return nil
 	}
 	v := &ck.vars[i]
-	if v.param || !v.ty.known() || v.ty.Def == refDef || v.ty.Def == ptrDef {
+	if v.param && len(params) == 0 || !v.ty.known() || v.ty.Def == refDef || v.ty.Def == ptrDef {
 		return nil
 	}
 	// `&x.f` where a field step derefs a reference is not local data.
@@ -59,14 +59,71 @@ func (ck *checker) escapingLocal(e syntax.Expr) *checkVar {
 }
 
 // checkEscape reports E0515 when a function returns a reference to one of
-// its own locals.
+// its own locals or by-value parameters, or to a temporary rustc does not
+// promote to a static.
 func (ck *checker) checkEscape(e syntax.Expr) {
 	if r := ck.retTy; !r.known() || r.Def != refDef {
 		return // e.g. a coercion to a raw pointer
 	}
-	if v := ck.escapingLocal(e); v != nil {
-		ck.errorf(e.ExprPos(), "E0515", "cannot return reference to local variable `%s`", v.name)
+	if v := ck.escapingLocal(e, true); v != nil {
+		if v.param {
+			ck.errorf(e.ExprPos(), "E0515", "cannot return reference to function parameter `%s`", v.name)
+		} else {
+			ck.errorf(e.ExprPos(), "E0515", "cannot return reference to local variable `%s`", v.name)
+		}
+		return
 	}
+	if ck.returnedTemp(e) {
+		ck.errorf(e.ExprPos(), "E0515", "cannot return reference to temporary value")
+	}
+}
+
+// returnedTemp reports whether e is `&t` (or `&mut t`) of a temporary
+// rustc does not promote: a non-promotable call or macro, `&mut` of an
+// rvalue (literal, call, constructor; `&mut []` excepted), or a literal
+// tuple, array or struct built from a local value (`&[x]`).
+func (ck *checker) returnedTemp(e syntax.Expr) bool {
+	re, ok := unparenExpr(e).(*syntax.RefExpr)
+	if !ok || re.Raw || ck.flow.closure > 0 {
+		return false
+	}
+	x := unparenExpr(re.X)
+	if ck.unpromotable(x, 0) {
+		return true
+	}
+	switch y := x.(type) {
+	case *syntax.LitExpr, *syntax.BinaryExpr:
+		return re.Mut
+	case *syntax.TupleExpr:
+		return len(y.Elems) > 0 && (re.Mut || ck.mentionsLocal(y))
+	case *syntax.ArrayExpr:
+		return len(y.Elems) > 0 && (re.Mut || ck.mentionsLocal(y))
+	case *syntax.StructExpr, *syntax.CallExpr:
+		return re.Mut || ck.mentionsLocal(y)
+	}
+	return false
+}
+
+// mentionsLocal reports whether e reads a local variable or parameter
+// (outside closures), which keeps a value built from it from being
+// promoted to a static.
+func (ck *checker) mentionsLocal(e syntax.Expr) bool {
+	found := false
+	visitSyntax(e, func(n any) bool {
+		if found {
+			return false
+		}
+		switch p := n.(type) {
+		case *syntax.ClosureExpr, *syntax.MacroExpr:
+			return false
+		case *syntax.PathExpr:
+			if pa := p.Path; pa.QSelf == nil && !pa.Global && len(pa.Segments) == 1 && ck.hasVar(pa.Segments[0].Name) {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // checkStaticBorrow reports E0597 when a borrow of a local (`&x`) is given
