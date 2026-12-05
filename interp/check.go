@@ -92,6 +92,11 @@ type checker struct {
 	// implSelf is the self type of the enclosing impl as written (nil
 	// outside impls), for the region checker.
 	implSelf syntax.Type
+	// recursiveDone holds the types already reported as recursive (E0072).
+	recursiveDone map[*TypeDef]bool
+	// recursiveSeen and recursiveSteps bound one root's walk.
+	recursiveSeen  map[*TypeDef]bool
+	recursiveSteps int
 	// crateAttrs and lintAttrs (one list per enclosing item) decide lint
 	// levels; fnUnreachable is set when the current function has
 	// unreachable code (rustc's liveness lints skip it).
@@ -345,6 +350,7 @@ func (ck *checker) item(it syntax.Item) {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
 			}
 			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.Pos)
+			ck.recursiveItem(it.Name, it, it.Pos)
 		})
 	case *syntax.EnumItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -364,6 +370,7 @@ func (ck *checker) item(it syntax.Item) {
 				}
 			}
 			ck.checkDerives(it.Name, &it.Generics, lists, true, it.Pos)
+			ck.recursiveItem(it.Name, it, it.Pos)
 		})
 	case *syntax.TypeAliasItem:
 		ck.noWF = true
