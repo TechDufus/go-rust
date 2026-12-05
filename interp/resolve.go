@@ -709,7 +709,7 @@ func (in *Interp) implEnvFor(im *Impl, t *Ty) map[string]*Ty {
 // unifyAST binds generic parameters (keys of env with nil values) by
 // structurally matching the AST type against a runtime type.
 func (in *Interp) unifyAST(ast syntax.Type, t *Ty, m *Module, env map[string]*Ty) {
-	if t == nil || t.K == TyInfer {
+	if t == nil || t.K == TyInfer && t.Const == nil {
 		return
 	}
 	switch a := ast.(type) {
@@ -897,6 +897,9 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		return defTy(boxDef, in.valueTyDepth(v.R.(*Box).V, depth+1))
 	case VStruct:
 		s := v.Struct()
+		if s.Ty != nil {
+			return s.Ty
+		}
 		return in.adtValueTy(s.Def, s.Def.Fields, s.F, depth)
 	case VEnum:
 		en := v.Enum()
@@ -1160,6 +1163,11 @@ func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, p
 		if d.Const != nil {
 			return *d.Const
 		}
+		if len(path.Segments) == 1 {
+			if v, ok := in.implConstParam(path.Segments[0].Name, fr); ok {
+				return v
+			}
+		}
 	}
 	fail(pos, "expected value, found %s `%s`", describeEntity(ent), pathText(path))
 	return unitV
@@ -1247,6 +1255,10 @@ func (in *Interp) resolveStructPath(path *syntax.Path, fr *Frame) (*TypeDef, *Va
 	ent := in.resolvePath(path, nsType, fr)
 	switch d := ent.(type) {
 	case *TypeDef:
+		if args := path.Segments[len(path.Segments)-1].Args; args != nil && !args.Paren {
+			// `FooType::<3> { .. }`: keep the explicit arguments.
+			return d, nil, in.resolveTy(&syntax.PathType{Path: path}, fr)
+		}
 		return d, nil, nil
 	case *VariantDef:
 		return d.Def, d, nil

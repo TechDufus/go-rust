@@ -535,7 +535,7 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		for i, x := range s.F {
 			f[i] = in.cloneValue(x, pos)
 		}
-		return Value{T: VStruct, R: &Struct{Def: s.Def, F: f}}
+		return Value{T: VStruct, R: &Struct{Def: s.Def, F: f, Ty: s.Ty}}
 	case VEnum:
 		en := v.Enum()
 		if m := in.userTraitMethod(en.Def, "Clone", "clone"); m != nil {

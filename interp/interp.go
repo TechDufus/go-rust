@@ -1396,7 +1396,26 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 	if variant != nil {
 		return Value{T: VEnum, R: &Enum{Def: def, V: variant.Idx, F: vals}}
 	}
-	return Value{T: VStruct, R: &Struct{Def: def, F: vals}}
+	s := &Struct{Def: def, F: vals}
+	if t := constArgTy(selfTy, want, def); t != nil {
+		s.Ty = t
+	}
+	return Value{T: VStruct, R: s}
+}
+
+// constArgTy returns the explicit or expected type of a struct literal of
+// def when it carries const generic arguments, else nil.
+func constArgTy(selfTy, want *Ty, def *TypeDef) *Ty {
+	for _, t := range [2]*Ty{selfTy, want} {
+		if t.known() && t.Def == def {
+			for _, a := range t.Args {
+				if a != nil && a.Const != nil {
+					return t
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (in *Interp) evalRange(e *syntax.RangeExpr, fr *Frame, want *Ty) Value {

@@ -232,6 +232,166 @@ func constLenFrom(t syntax.Type, name string, v Value) (int, bool) {
 	return 0, false
 }
 
+// implConstParam computes an impl-level const generic parameter
+// (`impl<const N: usize> S<N>`) from the call's self type, the receiver
+// value, or the self type's declared default (`struct S<const N: usize = 3>`).
+func (in *Interp) implConstParam(name string, fr *Frame) (Value, bool) {
+	fn := fr.fn
+	if fn == nil {
+		return Value{}, false
+	}
+	if fn.Impl == nil || fn.Impl.Item == nil {
+		if fn.Trait != nil {
+			return in.traitConstParam(fn, name, fr)
+		}
+		return Value{}, false
+	}
+	var gp *syntax.GenericParam
+	for i := range fn.Impl.Item.Generics.Params {
+		if p := &fn.Impl.Item.Generics.Params[i]; p.Kind == syntax.ConstParam && p.Name == name {
+			gp = p
+		}
+	}
+	if gp == nil {
+		return Value{}, false
+	}
+	ty := in.resolveTy(gp.Type, fr)
+	env := map[string]*Ty{name: nil}
+	if fr.selfTy.known() {
+		in.unifyAST(fn.Impl.SelfAST, fr.selfTy, fn.Mod, env)
+	}
+	if t := env[name]; (t == nil || t.Const == nil) && fn.Item.Sig.SelfParam != nil && len(fr.args) > 0 {
+		env[name] = nil
+		in.unifyAST(fn.Impl.SelfAST, in.valueTy(deref(fr.args[0])), fn.Mod, env)
+	}
+	if t := env[name]; t != nil && t.Const != nil {
+		return in.coerce(*t.Const, ty), true
+	}
+	if d := in.selfConstDefault(fn.Impl, name); d != nil {
+		return in.coerce(in.evalConstExpr(d, fn.Impl.SelfDef.Mod, ty), ty), true
+	}
+	return Value{}, false
+}
+
+// traitConstParam computes a trait-level const parameter inside a provided
+// method (`trait Print<const N: usize> { fn f(&self) -> usize { N } }`) from
+// the receiver type's impl (`impl Print<L> for Printer`).
+func (in *Interp) traitConstParam(fn *FnDef, name string, fr *Frame) (Value, bool) {
+	tr := fn.Trait
+	idx := -1
+	var gp *syntax.GenericParam
+	n := 0
+	for i := range tr.Item.Generics.Params {
+		p := &tr.Item.Generics.Params[i]
+		if p.Kind == syntax.LifetimeParam {
+			continue
+		}
+		if p.Kind == syntax.ConstParam && p.Name == name {
+			idx, gp = n, p
+		}
+		n++
+	}
+	if gp == nil {
+		return Value{}, false
+	}
+	var def *TypeDef
+	if fn.Item.Sig.SelfParam != nil && len(fr.args) > 0 {
+		def = typeDefOf(deref(fr.args[0]))
+	} else if fr.selfTy.known() {
+		def = fr.selfTy.Def
+	}
+	if def == nil {
+		return Value{}, false
+	}
+	ty := in.resolveTy(gp.Type, fr)
+	for _, im := range def.Impls {
+		if im.Trait != tr || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+			continue
+		}
+		var e syntax.Expr
+		if args := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args; args != nil {
+			i := 0
+			for _, a := range args.Args {
+				if a.Lifetime != "" || a.AssocName != "" {
+					continue
+				}
+				if i == idx {
+					e = a.Const
+					if pt, ok := a.Type.(*syntax.PathType); ok && e == nil {
+						e = &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pt.Path.Pos}, Path: pt.Path}
+					}
+					break
+				}
+				i++
+			}
+		}
+		if e != nil {
+			return in.coerce(in.evalConstExpr(e, im.Mod, ty), ty), true
+		}
+		// Omitted argument: the trait's declared default, which may name an
+		// earlier parameter (`trait T<const N: u8 = 1, const M: u8 = N>`).
+		d := gp.ConstDefault
+		if d == nil {
+			return Value{}, false
+		}
+		if pe, ok := d.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name != name {
+			if v, ok := in.traitConstParam(fn, pe.Path.Segments[0].Name, fr); ok {
+				return in.coerce(v, ty), true
+			}
+		}
+		return in.coerce(in.evalConstExpr(d, tr.Mod, ty), ty), true
+	}
+	return Value{}, false
+}
+
+// selfConstDefault finds the declared default of the self type's generic
+// parameter that the impl names `name` (`impl<const N: usize> S<N>`).
+func (in *Interp) selfConstDefault(im *Impl, name string) syntax.Expr {
+	pt, ok := im.SelfAST.(*syntax.PathType)
+	if !ok || im.SelfDef == nil || len(pt.Path.Segments) == 0 {
+		return nil
+	}
+	args := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	var params []syntax.GenericParam
+	switch it := im.SelfDef.Item.(type) {
+	case *syntax.StructItem:
+		params = it.Generics.Params
+	case *syntax.EnumItem:
+		params = it.Generics.Params
+	}
+	var typeParams []syntax.GenericParam
+	for _, p := range params {
+		if p.Kind != syntax.LifetimeParam {
+			typeParams = append(typeParams, p)
+		}
+	}
+	if args == nil {
+		return nil
+	}
+	i := 0
+	for _, a := range args.Args {
+		if a.Lifetime != "" || a.AssocName != "" {
+			continue
+		}
+		if i < len(typeParams) && argNames(a, name) {
+			return typeParams[i].ConstDefault
+		}
+		i++
+	}
+	return nil
+}
+
+// argNames reports whether a generic argument is the bare name `name`.
+func argNames(a syntax.GenericArg, name string) bool {
+	if pt, ok := a.Type.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
+		return pt.Path.Segments[0].Name == name
+	}
+	if pe, ok := a.Const.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 {
+		return pe.Path.Segments[0].Name == name
+	}
+	return false
+}
+
 // implSelfTy computes the impl's self type with its parameters bound in fr.
 func (in *Interp) implSelfTy(im *Impl, fr *Frame) *Ty {
 	t := defTy(im.SelfDef)

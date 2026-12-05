@@ -112,6 +112,9 @@ type StrBuf struct {
 type Struct struct {
 	Def *TypeDef
 	F   []Value
+	// Ty is the full type when it carries generic arguments the fields cannot
+	// reveal (const generics: `FooType::<3> {}`).
+	Ty *Ty
 }
 
 // Enum is an enum value.
@@ -303,7 +306,7 @@ func copyVal(v Value) Value {
 		for i, x := range s.F {
 			f[i] = copyVal(x)
 		}
-		v.R = &Struct{Def: s.Def, F: f}
+		v.R = &Struct{Def: s.Def, F: f, Ty: s.Ty}
 	case VEnum:
 		en := v.R.(*Enum)
 		if len(en.F) == 0 {
