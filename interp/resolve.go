@@ -641,6 +641,17 @@ func (in *Interp) boundsTy(bounds []syntax.Bound, m *Module, fr *Frame, env map[
 	return r
 }
 
+// shadowsPrim reports whether name, a primitive type's name, is declared or
+// imported in m as a type. A module of that name (`use std::i8;`) does not
+// shadow the primitive, as in rustc.
+func (in *Interp) shadowsPrim(m *Module, name string) bool {
+	if _, ok := m.Types[name]; !ok {
+		return false
+	}
+	_, isMod := in.lookupName(m, name, nsType).(*Module)
+	return !isMod
+}
+
 func (in *Interp) resolvePathType(path *syntax.Path, m *Module, fr *Frame, env map[string]*Ty, self *Ty) *Ty {
 	segs := path.Segments
 	if path.QSelf == nil && !path.Global {
@@ -669,10 +680,8 @@ func (in *Interp) resolvePathType(path *syntax.Path, m *Module, fr *Frame, env m
 			return base
 		}
 		if len(segs) == 1 {
-			if _, shadowed := m.Types[first]; !shadowed {
-				if mk, ok := primNames[first]; ok {
-					return defTy(mk())
-				}
+			if mk, ok := primNames[first]; ok && !in.shadowsPrim(m, first) {
+				return defTy(mk())
 			}
 		}
 	}

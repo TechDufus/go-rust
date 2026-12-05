@@ -54,8 +54,9 @@ alternatives not binding the same names (E0408), type and lifetime parameters a 
 union never uses (E0392), trait objects of traits that are not dyn compatible (E0038) or that
 leave associated types unspecified (E0191), calls of functions not declared `const` in
 constants, statics, const blocks and `const fn` bodies (E0015), constants, statics, enum
-discriminants and array lengths whose evaluation panics (E0080), derives over fields that lack
-the trait (E0277, E0369, E0204).
+discriminants and array lengths whose evaluation panics or recurses without end (E0080),
+static initializers that write a static, read themselves by value or read an extern static
+(E0080), derives over fields that lack the trait (E0277, E0369, E0204).
 
 ## Types
 

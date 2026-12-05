@@ -501,6 +501,11 @@ func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
 		defer func() {
 			if r := recover(); r != nil {
 				p, _ = r.(*RustPanic)
+				if x, ok := r.(*ExitError); ok && x.Code == 134 {
+					// gorust's call depth limit: rustc's evaluator stops at
+					// its frame limit, reported at the first call of value.
+					p = &RustPanic{Msg: "reached the configured maximum number of stack frames", Explicit: true, Pos: firstCall(value)}
+				}
 				in.depth, in.ctl = depth, ctlNone
 				in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr = tracked, trackLoc, mutPlace, callerMod, callerFr
 			}
@@ -513,6 +518,24 @@ func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
 		return nil
 	}
 	return p
+}
+
+// firstCall returns the start of the first call expression in e, or the
+// start of e.
+func firstCall(e syntax.Expr) syntax.Pos {
+	pos := leftmost(e).ExprPos()
+	found := false
+	visitSyntax(e, func(n any) bool {
+		if found {
+			return false
+		}
+		switch c := n.(type) {
+		case *syntax.CallExpr, *syntax.MethodCallExpr:
+			pos, found = leftmost(c.(syntax.Expr)).ExprPos(), true
+		}
+		return !found
+	})
+	return pos
 }
 
 // panicSite is where rustc reports a panic raised at pos while evaluating

@@ -566,6 +566,7 @@ func (ck *checker) item(it syntax.Item) {
 		} else {
 			ck.inConst("statics", func() { ck.initExpr(it.Value, it.Type) })
 			ck.constEval(it.Value, it.Type, true, it.Pos)
+			ck.staticInit(it)
 		}
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
