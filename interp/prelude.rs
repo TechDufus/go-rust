@@ -9,6 +9,17 @@ pub mod marker {
     pub trait Sized {}
     pub trait Unpin {}
     pub trait Unsize<T> {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+    pub struct PhantomData<T: ?Sized>;
+
+    impl<T: ?Sized> crate::fmt::Debug for PhantomData<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            write!(f, "PhantomData<{}>", crate::any::type_name::<T>())
+        }
+    }
+
+    pub struct PhantomPinned;
 }
 
 pub mod clone {
@@ -753,6 +764,104 @@ pub mod borrow {
     pub trait Borrow<T> { fn borrow(&self) -> &T; }
     pub trait BorrowMut<T> { fn borrow_mut(&mut self) -> &mut T; }
     pub trait ToOwned { type Owned; fn to_owned(&self) -> Self::Owned; }
+
+    pub enum Cow<'a, B: ?Sized + 'a> {
+        Borrowed(&'a B),
+        Owned(<B as ToOwned>::Owned),
+    }
+
+    pub use self::Cow::{Borrowed, Owned};
+
+    impl<'a, B: ?Sized + ToOwned> Cow<'a, B> {
+        pub fn into_owned(self) -> <B as ToOwned>::Owned {
+            match self {
+                Cow::Borrowed(b) => b.to_owned(),
+                Cow::Owned(o) => o,
+            }
+        }
+        pub fn to_mut(&mut self) -> &mut <B as ToOwned>::Owned {
+            if let Cow::Borrowed(b) = *self {
+                *self = Cow::Owned(b.to_owned());
+            }
+            match self {
+                Cow::Owned(o) => o,
+                Cow::Borrowed(_) => unreachable!(),
+            }
+        }
+        pub fn is_borrowed(&self) -> bool {
+            matches!(self, Cow::Borrowed(_))
+        }
+        pub fn is_owned(&self) -> bool {
+            matches!(self, Cow::Owned(_))
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> crate::ops::Deref for Cow<'a, B> {
+        type Target = B;
+        fn deref(&self) -> &B {
+            match self {
+                Cow::Borrowed(b) => b,
+                Cow::Owned(o) => o,
+            }
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> Clone for Cow<'a, B> {
+        fn clone(&self) -> Self {
+            match self {
+                Cow::Borrowed(b) => Cow::Borrowed(b),
+                Cow::Owned(o) => Cow::Owned(o.clone()),
+            }
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> crate::fmt::Display for Cow<'a, B> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                Cow::Borrowed(b) => crate::fmt::Display::fmt(b, f),
+                Cow::Owned(o) => crate::fmt::Display::fmt(o, f),
+            }
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> crate::fmt::Debug for Cow<'a, B> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                Cow::Borrowed(b) => crate::fmt::Debug::fmt(b, f),
+                Cow::Owned(o) => crate::fmt::Debug::fmt(o, f),
+            }
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned, C> PartialEq<C> for Cow<'a, B> {
+        fn eq(&self, other: &C) -> bool {
+            **self == *other
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> PartialOrd for Cow<'a, B> {
+        fn partial_cmp(&self, other: &Self) -> Option<crate::cmp::Ordering> {
+            (**self).partial_cmp(&**other)
+        }
+    }
+
+    impl<'a, B: ?Sized + ToOwned> crate::hash::Hash for Cow<'a, B> {
+        fn hash<H: crate::hash::Hasher>(&self, state: &mut H) {
+            (**self).hash(state)
+        }
+    }
+
+    impl<'a> From<&'a str> for Cow<'a, str> {
+        fn from(s: &'a str) -> Cow<'a, str> {
+            Cow::Borrowed(s)
+        }
+    }
+
+    impl<'a> From<String> for Cow<'a, str> {
+        fn from(s: String) -> Cow<'a, str> {
+            Cow::Owned(s)
+        }
+    }
 }
 
 pub mod iter {

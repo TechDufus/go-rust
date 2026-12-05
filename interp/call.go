@@ -565,7 +565,10 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		return d.Fn(in, args, want)
+		in.tyArgs = in.nativeTyArgs(path.Segments[len(path.Segments)-1].Args, fr)
+		v := d.Fn(in, args, want)
+		in.tyArgs = nil
+		return v
 	case *ConstDef:
 		f := in.entityValue(d, path, fr, nil, pos)
 		args := in.evalArgs(argExprs, fr, nil)
@@ -834,6 +837,9 @@ func (in *Interp) typeImplements(t *Ty, tr *TraitDef) bool {
 // callAssoc calls Type::name(args).
 func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, want *Ty, pos syntax.Pos) Value {
 	t := a.Ty
+	if v := enumVariant(t, a.Name); v != nil {
+		return in.callEntity(v, &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: a.Name}}}, argExprs, fr, want, pos)
+	}
 	if !t.known() {
 		// Generic parameter or unknown type: dispatch on the first argument
 		// for methods, else on the expected type.
@@ -887,7 +893,10 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		return native(in, args, in.assocWant(t, a, want, fr))
+		in.tyArgs = in.nativeTyArgs(a.Args, fr)
+		v := native(in, args, in.assocWant(t, a, want, fr))
+		in.tyArgs = nil
+		return v
 	}
 	// Methods used as functions: Type::method(recv, args...)
 	if len(argExprs) > 0 {
@@ -1029,6 +1038,9 @@ func adaptSelf(fn *FnDef, v Value) Value {
 // assocValue evaluates Type::NAME or Type::function used as a value.
 func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) Value {
 	t := a.Ty
+	if v := enumVariant(t, a.Name); v != nil {
+		return in.entityValue(v, &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: a.Name}}}, fr, want, pos)
+	}
 	if !t.known() && want.known() && !(want.Def == fnPtrDef) {
 		t = want
 	}
@@ -1084,6 +1096,16 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 	}
 	fail(pos, "no associated item named `%s` found for `%s`", a.Name, t)
 	return unitV
+}
+
+// enumVariant returns the named variant when t is an enum type.
+func enumVariant(t *Ty, name string) *VariantDef {
+	if t.known() && t.Def.Kind == TDEnum {
+		if i, ok := t.Def.VariantIdx[name]; ok {
+			return t.Def.Variants[i]
+		}
+	}
+	return nil
 }
 
 // callTraitItem calls Trait::name(args) (e.g. Default::default(), From::from(x),

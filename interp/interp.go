@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -78,6 +80,9 @@ type Interp struct {
 	label  string
 	ctlVal Value
 	depth  int
+	// tyArgs holds the explicit generic arguments (turbofish) of the native
+	// function being called, e.g. T in `size_of::<T>()` / `TypeId::of::<T>()`.
+	tyArgs []*Ty
 	moves  []*Value // by-move pattern bindings pending commit (see commitMoves)
 	// Lock guards created by the current statement that no binding owns yet
 	// (see tempGuard); claiming is set while a binding takes ownership.
@@ -146,6 +151,7 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 			fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
 			return 3
 		}
+		crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
 		f, err := syntax.ParseFile(file, src)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
@@ -163,11 +169,17 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 			return 1
 		}
 		ret := in.callFn(&Callable{Kind: CUser, Fn: mainFn}, nil, nil, syntax.Pos{})
-		// main may return Result<(), E>
-		if ret.T == VEnum && ret.Enum().Def == resultDef && ret.Enum().V == 1 {
-			g.Stdout.Flush()
-			fmt.Fprintf(stderr, "Error: %s\n", in.debugString(ret.Enum().F[0]))
-			return 1
+		// main may return Result<(), E> or ExitCode.
+		if ret.T == VEnum && ret.Enum().Def == resultDef {
+			if ret.Enum().V == 1 {
+				g.Stdout.Flush()
+				fmt.Fprintf(stderr, "Error: %s\n", in.debugString(ret.Enum().F[0]))
+				return 1
+			}
+			ret = ret.Enum().F[0]
+		}
+		if ec, ok := ret.R.(*ExitCode); ok && ret.T == VNative {
+			return ec.Code
 		}
 		return 0
 	})

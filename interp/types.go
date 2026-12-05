@@ -169,14 +169,13 @@ var nativeTypeSpecs = []struct {
 	{"ffi", "CStr", nil},
 	{"num", "Wrapping", []string{"T"}},
 	{"any", "TypeId", nil},
-	{"marker", "PhantomData", []string{"T"}},
 	{"pin", "Pin", []string{"T"}},
 	{"future", "Future", nil},
-	{"borrow", "Cow", []string{"B"}},
 	{"path", "Path", nil},
 	{"path", "PathBuf", nil},
 	{"fs", "File", nil},
 	{"process", "Command", nil},
+	{"process", "ExitCode", nil},
 	{"num", "NonZeroUsize", nil},
 	{"num", "NonZeroU32", nil},
 	{"num", "NonZeroU64", nil},
@@ -428,6 +427,7 @@ func (in *Interp) loadStd() error {
 		m := in.stdModule(strings.TrimPrefix(path[:i], "std::"))
 		m.Values[path[i+2:]] = &nativeConst{V: mk()}
 	}
+	in.stdModule("hash").Types["SipHasher"] = nativeDefs["DefaultHasher"]
 	optionDef = in.stdType("option", "Option")
 	resultDef = in.stdType("result", "Result")
 	orderingDef = in.stdType("cmp", "Ordering")

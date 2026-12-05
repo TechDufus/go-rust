@@ -1,0 +1,372 @@
+package interp
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// nativeTyArgs resolves explicit generic arguments for a native call.
+func (in *Interp) nativeTyArgs(args *syntax.GenericArgs, fr *Frame) []*Ty {
+	if args == nil || fr == nil {
+		return nil
+	}
+	var out []*Ty
+	for _, a := range args.Args {
+		if a.Type != nil && a.AssocName == "" {
+			out = append(out, in.resolveTy(a.Type, fr))
+		}
+	}
+	return out
+}
+
+// tyArg returns the i-th explicit generic argument of the current native
+// call, or want when absent.
+func (in *Interp) tyArg(i int, want *Ty) *Ty {
+	if i < len(in.tyArgs) {
+		return in.tyArgs[i]
+	}
+	return want
+}
+
+// rustTypeName renders a type the way std::any::type_name does.
+func rustTypeName(t *Ty) string {
+	if t == nil {
+		return "_"
+	}
+	switch t.K {
+	case TyParam:
+		return t.Name
+	case TyInfer:
+		return "_"
+	case TyNever:
+		return "!"
+	case TyDyn:
+		var names []string
+		for _, tr := range t.Traits {
+			names = append(names, typePathPrefix(tr.Mod)+tr.Name)
+		}
+		return "dyn " + strings.Join(names, " + ")
+	}
+	d := t.Def
+	switch d {
+	case refDef:
+		if t.Mut {
+			return "&mut " + rustTypeName(t.arg(0))
+		}
+		return "&" + rustTypeName(t.arg(0))
+	case ptrDef:
+		if t.Mut {
+			return "*mut " + rustTypeName(t.arg(0))
+		}
+		return "*const " + rustTypeName(t.arg(0))
+	case sliceDef:
+		return "[" + rustTypeName(t.arg(0)) + "]"
+	case arrayDef:
+		return "[" + rustTypeName(t.arg(0)) + "; " + itoa(t.Len) + "]"
+	case tupleDef:
+		var parts []string
+		for _, a := range t.Args {
+			parts = append(parts, rustTypeName(a))
+		}
+		if len(parts) == 1 {
+			return "(" + parts[0] + ",)"
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	}
+	name := d.Name
+	if d.Kind != TDPrim {
+		name = stdTypePath(d) + d.Name
+	}
+	if len(t.Args) == 0 {
+		return name
+	}
+	var parts []string
+	for _, a := range t.Args {
+		parts = append(parts, rustTypeName(a))
+	}
+	return name + "<" + strings.Join(parts, ", ") + ">"
+}
+
+// stdPaths are the defining paths std types report through type_name.
+var stdPaths = map[string]string{
+	"String": "alloc::string::", "Vec": "alloc::vec::", "Box": "alloc::boxed::",
+	"Rc": "alloc::rc::", "Arc": "alloc::sync::", "HashMap": "std::collections::hash::map::",
+	"HashSet": "std::collections::hash::set::", "BTreeMap": "alloc::collections::btree::map::",
+	"Option": "core::option::", "Result": "core::result::", "RefCell": "core::cell::",
+	"Cell": "core::cell::",
+}
+
+func stdTypePath(d *TypeDef) string {
+	if p, ok := stdPaths[d.Name]; ok && (d.Mod == nil || d.Kind == TDNative || d.Mod.Crate.Name == "std") {
+		return p
+	}
+	return typePathPrefix(d.Mod)
+}
+
+// typePathPrefix renders a module path as `crate_name::a::b::`.
+func typePathPrefix(m *Module) string {
+	if m == nil {
+		return ""
+	}
+	m = realModule(m)
+	var parts []string
+	for ; m != nil; m = m.Parent {
+		if m.Parent == nil {
+			if m.Crate.Name == "std" {
+				parts = append(parts, "core")
+			} else {
+				parts = append(parts, crateName)
+			}
+			break
+		}
+		parts = append(parts, m.Name)
+	}
+	var sb strings.Builder
+	for i := len(parts) - 1; i >= 0; i-- {
+		sb.WriteString(parts[i])
+		sb.WriteString("::")
+	}
+	return sb.String()
+}
+
+// crateName is the name rustc gives a single-file crate (the file stem).
+var crateName = "main"
+
+func init() {
+	freeFns["std::any::type_name"] = func(in *Interp, args []Value, want *Ty) Value {
+		return strV(rustTypeName(in.tyArg(0, nil)))
+	}
+	freeFns["std::any::type_name_of_val"] = func(in *Interp, args []Value, want *Ty) Value {
+		return strV(rustTypeName(in.valueTy(deref(args[0]))))
+	}
+	assocFns("TypeId", map[string]NativeFn{
+		"of": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&TypeID{name: rustTypeName(in.tyArg(0, nil))})
+		},
+	})
+
+	// std::iter free functions
+	freeFns["std::iter::once"] = func(in *Interp, args []Value, want *Ty) Value {
+		return iterV(newSliceIter([]Value{args[0]}, iterValue))
+	}
+	freeFns["std::iter::once_with"] = func(in *Interp, args []Value, want *Ty) Value {
+		f, done := args[0], false
+		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
+			if done {
+				return Value{}, false
+			}
+			done = true
+			return in.callValue(f, nil, want, syntax.Pos{}), true
+		}})
+	}
+	freeFns["std::iter::empty"] = func(in *Interp, args []Value, want *Ty) Value {
+		return iterV(newSliceIter(nil, iterValue))
+	}
+	freeFns["std::iter::repeat"] = func(in *Interp, args []Value, want *Ty) Value {
+		v := args[0]
+		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
+			return in.cloneValue(v, syntax.Pos{}), true
+		}})
+	}
+	freeFns["std::iter::repeat_n"] = func(in *Interp, args []Value, want *Ty) Value {
+		v, n := args[0], args[1].Int()
+		items := make([]Value, n)
+		for i := range items {
+			items[i] = in.cloneValue(v, syntax.Pos{})
+		}
+		return iterV(newSliceIter(items, iterValue))
+	}
+	freeFns["std::iter::repeat_with"] = func(in *Interp, args []Value, want *Ty) Value {
+		f := args[0]
+		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
+			return in.callValue(f, nil, want, syntax.Pos{}), true
+		}})
+	}
+	freeFns["std::iter::from_fn"] = func(in *Interp, args []Value, want *Ty) Value {
+		f := args[0]
+		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
+			var w *Ty
+			if want != nil {
+				w = defTy(optionDef, want)
+			}
+			return isSome(in.callValue(f, nil, w, syntax.Pos{}))
+		}})
+	}
+	freeFns["std::iter::successors"] = func(in *Interp, args []Value, want *Ty) Value {
+		next, ok := isSome(args[0])
+		f := args[1]
+		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
+			if !ok {
+				return Value{}, false
+			}
+			cur := next
+			next, ok = isSome(in.callValue(f, []Value{refTo(cur)}, nil, syntax.Pos{}))
+			return cur, true
+		}})
+	}
+	freeFns["std::iter::zip"] = func(in *Interp, args []Value, want *Ty) Value {
+		return iterV(&zipIter{a: in.intoIter(args[0], syntax.Pos{}), b: in.intoIter(args[1], syntax.Pos{})})
+	}
+
+	assocFns("Box", map[string]NativeFn{
+		"from": func(in *Interp, args []Value, want *Ty) Value {
+			if !want.known() || want.Def != boxDef {
+				want = defTy(boxDef, inferTy)
+			}
+			return in.convertFrom(args[0], want, syntax.Pos{})
+		},
+	})
+
+	// std::process::ExitCode
+	assocConstTables["ExitCode"] = func() map[string]Value {
+		return map[string]Value{
+			"SUCCESS": nativeV(&ExitCode{Code: 0}),
+			"FAILURE": nativeV(&ExitCode{Code: 1}),
+		}
+	}
+	assocFns("ExitCode", map[string]NativeFn{
+		"from": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&ExitCode{Code: int(uint8(args[0].Int64()))})
+		},
+	})
+
+	// std::path::Path / PathBuf (paths as strings)
+	pathNew := func(in *Interp, args []Value, want *Ty) Value {
+		return nativeV(&PathObj{S: deref(args[0]).Str(), owned: false})
+	}
+	assocFns("Path", map[string]NativeFn{"new": pathNew})
+	assocFns("PathBuf", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value { return nativeV(&PathObj{owned: true}) },
+		"from": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&PathObj{S: deref(args[0]).Str(), owned: true})
+		},
+	})
+	pathMethods := map[string]NativeMethod{
+		"to_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return someV(strV(recv.R.(*PathObj).S))
+		},
+		"to_string_lossy": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strV(recv.R.(*PathObj).S)
+		},
+		"display": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"to_path_buf": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nativeV(&PathObj{S: recv.R.(*PathObj).S, owned: true})
+		},
+		"as_path": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nativeV(&PathObj{S: recv.R.(*PathObj).S})
+		},
+		"join": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nativeV(&PathObj{S: joinPath(recv.R.(*PathObj).S, pathArg(args[0])), owned: true})
+		},
+		"push": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			p := recv.R.(*PathObj)
+			p.S = joinPath(p.S, pathArg(args[0]))
+			return unitV
+		},
+		"file_name": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			s := strings.TrimRight(recv.R.(*PathObj).S, "/")
+			if s == "" || strings.HasSuffix(s, "..") {
+				return noneV()
+			}
+			return someV(strV(filepath.Base(s)))
+		},
+		"extension": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			base := filepath.Base(recv.R.(*PathObj).S)
+			i := strings.LastIndexByte(base, '.')
+			if i <= 0 {
+				return noneV()
+			}
+			return someV(strV(base[i+1:]))
+		},
+		"parent": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			s := recv.R.(*PathObj).S
+			if s == "" || s == "/" {
+				return noneV()
+			}
+			d := filepath.Dir(strings.TrimRight(s, "/"))
+			if d == "." && !strings.HasPrefix(s, ".") {
+				d = ""
+			}
+			return someV(nativeV(&PathObj{S: d}))
+		},
+		"is_absolute": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(strings.HasPrefix(recv.R.(*PathObj).S, "/"))
+		},
+	}
+	methods("Path", pathMethods)
+	methods("PathBuf", pathMethods)
+}
+
+func pathArg(v Value) string {
+	v = deref(v)
+	if p, ok := v.R.(*PathObj); ok && v.T == VNative {
+		return p.S
+	}
+	return v.Str()
+}
+
+func joinPath(a, b string) string {
+	if strings.HasPrefix(b, "/") || a == "" {
+		return b
+	}
+	if strings.HasSuffix(a, "/") {
+		return a + b
+	}
+	return a + "/" + b
+}
+
+// ExitCode is std::process::ExitCode.
+type ExitCode struct{ Code int }
+
+func (*ExitCode) TypeName() string { return "ExitCode" }
+
+func (e *ExitCode) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("ExitCode(unix_exit_status(" + itoa(e.Code) + "))")
+}
+
+// PathObj is a std::path::Path (owned=false) or PathBuf.
+type PathObj struct {
+	S     string
+	owned bool
+}
+
+func (p *PathObj) TypeName() string {
+	if p.owned {
+		return "PathBuf"
+	}
+	return "Path"
+}
+
+func (p *PathObj) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	pad(sb, p.S, st, '<')
+}
+
+func (p *PathObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString(quoteStr(p.S))
+}
+
+func (p *PathObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	other = deref(other)
+	if o, ok := other.R.(*PathObj); ok && other.T == VNative {
+		return p.S == o.S, true
+	}
+	if isStrLike(other) {
+		return p.S == other.Str(), true
+	}
+	return false, true
+}
+
+func (p *PathObj) cmp(in *Interp, other Value, pos syntax.Pos) (int, bool) {
+	return strings.Compare(p.S, pathArg(other)), true
+}
+
+func (p *PathObj) hashKey(in *Interp, sb *strings.Builder) {
+	sb.WriteString("path:")
+	sb.WriteString(p.S)
+}
+
+func (p *PathObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&PathObj{S: p.S, owned: p.owned})
+}
