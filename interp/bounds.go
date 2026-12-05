@@ -1,0 +1,124 @@
+package interp
+
+import (
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Trait bounds of generic function calls (E0277, "the trait bound `X: Tr`
+// is not satisfied"): a free function's type parameter bound by a trait of
+// the user crate, bound in turn to a primitive or user type by an argument,
+// when that type certainly has no impl of the trait.
+
+// callBounds checks the user-trait bounds of fd's type parameters against
+// the argument types.
+func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
+	sig := &fd.Item.Sig
+	if fd.Impl != nil || fd.Trait != nil || len(sig.Generics.Params) == 0 {
+		return
+	}
+	bound := map[string]*Ty{}
+	for i, p := range sig.Params {
+		if i >= len(args) {
+			break
+		}
+		t, a := p.Type, args[i]
+		for {
+			r, ok := t.(*syntax.RefType)
+			if !ok || !a.known() || a.Def != refDef {
+				break
+			}
+			t, a = r.Elem, a.arg(0)
+		}
+		pt, ok := t.(*syntax.PathType)
+		if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+			continue
+		}
+		name := pt.Path.Segments[0].Name
+		if !isTypeParam(&sig.Generics, name) {
+			continue
+		}
+		if _, seen := bound[name]; !seen {
+			bound[name] = a
+		}
+	}
+	for name, a := range bound {
+		if !ck.concreteForBounds(a) {
+			continue
+		}
+		for _, b := range paramBounds(&sig.Generics, name) {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
+			if tr != nil && ck.certainlyNotImpl(a, tr) {
+				ck.errorf(e.Pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
+			}
+		}
+	}
+}
+
+func isTypeParam(g *syntax.Generics, name string) bool {
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam && p.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// paramBounds collects the bounds of type parameter name, inline and from
+// where clauses.
+func paramBounds(g *syntax.Generics, name string) []syntax.Bound {
+	var out []syntax.Bound
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam && p.Name == name {
+			out = append(out, p.Bounds...)
+		}
+	}
+	for _, w := range g.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name && len(w.ForLifetimes) == 0 {
+			out = append(out, w.Bounds...)
+		}
+	}
+	return out
+}
+
+// concreteForBounds reports whether t is a type whose trait impls the
+// checker can enumerate: a primitive (not an untyped literal) or an ADT of
+// the user crate.
+func (ck *checker) concreteForBounds(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	switch {
+	case d == litIntDef || d == litFloatDef:
+		return false
+	case d.Kind == TDPrim:
+		return isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == strDef
+	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
+		return d.Mod != nil && d.Mod.Crate == ck.in.g.main
+	}
+	return false
+}
+
+// certainlyNotImpl reports whether user trait tr certainly has no impl for
+// t: no impl names t's type, no impl has a generic or blanket self type,
+// and the trait is not an auto trait.
+func (ck *checker) certainlyNotImpl(t *Ty, tr *TraitDef) bool {
+	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
+		return false
+	}
+	for _, im := range tr.Impls {
+		if im.SelfDef == nil || im.SelfDef == t.Def {
+			return false
+		}
+	}
+	for _, bi := range ck.in.g.blanketImpls {
+		if bi.Trait == tr {
+			return false
+		}
+	}
+	return true
+}

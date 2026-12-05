@@ -950,6 +950,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		for i := range min(len(params), len(args)) {
 			ck.expect(e.Args[i].ExprPos(), args[i], params[i], "E0308")
 		}
+		ck.callBounds(d, e, args)
 		if sig.Async {
 			return defTy(futureDef)
 		}

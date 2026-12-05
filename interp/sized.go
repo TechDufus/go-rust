@@ -1,6 +1,8 @@
 package interp
 
 import (
+	"strings"
+
 	"github.com/TechDufus/go-rust/syntax"
 )
 
@@ -50,7 +52,13 @@ func (ck *checker) unsizedErr(u *Ty, t syntax.Type, pos syntax.Pos) {
 	if p := typePos(t); p.Line != 0 {
 		pos = p
 	}
-	ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", rustTypeName(u))
+	ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+}
+
+// diagTypeName renders a type for a compile error, as rustc does: items of
+// the user crate without the crate path.
+func diagTypeName(t *Ty) string {
+	return strings.ReplaceAll(rustTypeName(t), crateName+"::", "")
 }
 
 // typePos is the position of the first path in a written type, if any.
