@@ -239,19 +239,26 @@ func (in *inferer) stdCall(args []syntax.Expr, base *term, cands []stdSig) *term
 // stdPath types `Type::function` naming an associated function of a std
 // type (`Vec::new`, `HashMap::with_capacity`), or returns nil.
 func (in *inferer) stdPath(p *syntax.Path) *term {
-	if len(p.Segments) != 2 || p.Global || p.QSelf != nil || p.Segments[1].Args != nil {
+	n := len(p.Segments)
+	if n < 2 || p.QSelf != nil || p.Segments[n-1].Args != nil {
 		return nil
 	}
+	for _, s := range p.Segments[:n-2] {
+		if s.Args != nil {
+			return nil
+		}
+	}
+	// The type may be named through its module path (`std::vec::Vec`).
 	var ent any
 	in.ck.quiet(func() {
-		ent = in.ck.in.resolvePathIn(&syntax.Path{Pos: p.Pos, Segments: p.Segments[:1]}, nsType, in.ck.mod, nil)
+		ent = in.ck.in.resolvePathIn(&syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:n-1]}, nsType, in.ck.mod, nil)
 	})
 	d, ok := ent.(*TypeDef)
 	if !ok {
 		return nil
 	}
 	key := stdKey(con(d))
-	cands := stdSigs()[key+"::"+p.Segments[1].Name]
+	cands := stdSigs()[key+"::"+p.Segments[n-1].Name]
 	var pick *stdSig
 	for i := range cands {
 		if cands[i].fn.Sig.SelfParam == nil {
@@ -265,6 +272,6 @@ func (in *inferer) stdPath(p *syntax.Path) *term {
 		return nil
 	}
 	self, params, ret := in.stdInstance(*pick)
-	in.typeArgs(self, p.Segments[0].Args)
+	in.typeArgs(self, p.Segments[n-2].Args)
 	return &term{k: tFn, args: append(params, ret), id: pick.fn}
 }

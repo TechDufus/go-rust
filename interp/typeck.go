@@ -1106,6 +1106,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	reportedUnreachable := false
 	var tail *Ty
 	hasTail := false
+	mark := len(ck.vars) // the block's own locals are declared from here
 	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts})
 	defer func() { ck.flow.frames = ck.flow.frames[:len(ck.flow.frames)-1] }()
 	for i, s := range stmts {
@@ -1223,6 +1224,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			if last && !s.Semi {
 				tail, hasTail = t, true
+				ck.tailTemps(s.Expr, mark)
 				ck.div = false // the tail's own type stands for the block
 				if len(ck.flow.frames) == 1 && ck.flow.moved != nil {
 					ck.checkEscape(s.Expr) // the function body's tail
@@ -1982,14 +1984,25 @@ func ctorTy(d *TypeDef, fields []FieldDef, args []*Ty) *Ty {
 // stdCtor types a few constructors of runtime-native std types
 // (`String::from`, `Vec::new`, `Box::new`, ...).
 func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
-	if p.Global || len(p.Segments) != 2 || p.Segments[0].Args != nil {
+	n := len(p.Segments)
+	if n < 2 || p.QSelf != nil {
 		return nil
 	}
-	d, _ := ck.in.lookupName(ck.mod, p.Segments[0].Name, nsType).(*TypeDef)
+	for _, s := range p.Segments[:n-1] {
+		if s.Args != nil {
+			return nil
+		}
+	}
+	// The type may be named through its module path (`std::cell::RefCell`).
+	var ent any
+	ck.quiet(func() {
+		ent = ck.in.resolvePathIn(&syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:n-1]}, nsType, ck.mod, nil)
+	})
+	d, _ := ent.(*TypeDef)
 	if d == nil {
 		return nil
 	}
-	switch name := p.Segments[1].Name; {
+	switch name := p.Segments[n-1].Name; {
 	case d == stringDef && (name == "new" || name == "from" || name == "with_capacity"):
 		return stringTy
 	case d == vecDef && (name == "new" || name == "with_capacity"):
