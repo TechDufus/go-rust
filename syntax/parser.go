@@ -1178,6 +1178,7 @@ func (p *Parser) trySelfParam() *SelfParam {
 
 func (p *Parser) parseStruct(base ItemBase, union bool) *StructItem {
 	s := &StructItem{ItemBase: base, Union: union}
+	s.NamePos = p.tok().Pos
 	s.Name = p.expectIdent()
 	s.Generics = p.parseGenericParams()
 	p.parseWhere(&s.Generics)
@@ -1201,6 +1202,7 @@ func (p *Parser) parseTupleFields() []Field {
 	var fs []Field
 	for !p.is(")") {
 		f := Field{Attrs: p.parseOuterAttrs()}
+		f.Start = p.tok().Pos
 		f.Vis = p.parseVis()
 		f.Type = p.parseType()
 		if CfgTrue(f.Attrs) {
@@ -1219,6 +1221,7 @@ func (p *Parser) parseNamedFields() []Field {
 	var fs []Field
 	for !p.is("}") {
 		f := Field{Attrs: p.parseOuterAttrs()}
+		f.Start = p.tok().Pos
 		f.Vis = p.parseVis()
 		p.eat("unsafe")
 		f.Pos = p.tok().Pos
@@ -1241,6 +1244,7 @@ func (p *Parser) parseNamedFields() []Field {
 
 func (p *Parser) parseEnum(base ItemBase) *EnumItem {
 	e := &EnumItem{ItemBase: base}
+	e.NamePos = p.tok().Pos
 	e.Name = p.expectIdent()
 	e.Generics = p.parseGenericParams()
 	p.parseWhere(&e.Generics)

@@ -568,9 +568,9 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 					continue
 				}
 				ft := diagTypeName(t)
-				at := pos
-				if p := typePos(f.Type); p.Line != 0 {
-					at = p
+				at := pos // rustc points at the field
+				if f.Start.Line != 0 {
+					at = f.Start
 				}
 				switch tr {
 				case "Copy":
@@ -617,13 +617,14 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 	}
 	// std containers implement a derivable trait exactly when their
 	// contents do (Option, Result, tuples and arrays for all of them; Vec
-	// and Box for all but Copy and Default; Default is not judged for
-	// Result and arrays, whose rules differ).
+	// and Box for all but Copy and Default). Default is not judged for
+	// Result and arrays, whose rules differ, and Option is Default for any
+	// content.
 	structural := false
 	switch {
-	case d == optionDef || d == tupleDef:
+	case d == tupleDef:
 		structural = true
-	case d == resultDef || d == arrayDef:
+	case d == optionDef || d == resultDef || d == arrayDef:
 		structural = tr != "Default"
 	case d == vecDef || d == boxDef:
 		structural = tr != "Default" && tr != "Copy"

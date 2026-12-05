@@ -423,7 +423,7 @@ func (ck *checker) item(it syntax.Item) {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
 				ck.staticRefs(f.Type, false)
 			}
-			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.Pos)
+			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.NamePos)
 			ck.recursiveItem(it.Name, it, it.Pos)
 			ck.unusedParams(&it.Generics, [][]syntax.Field{it.Fields})
 		})
@@ -445,7 +445,7 @@ func (ck *checker) item(it syntax.Item) {
 					lists = append(lists, v.Fields)
 				}
 			}
-			ck.checkDerives(it.Name, &it.Generics, lists, true, it.Pos)
+			ck.checkDerives(it.Name, &it.Generics, lists, true, it.NamePos)
 			ck.recursiveItem(it.Name, it, it.Pos)
 			ck.unusedParams(&it.Generics, lists)
 			ck.discriminants(it)

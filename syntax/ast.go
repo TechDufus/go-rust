@@ -167,6 +167,7 @@ const (
 type Field struct {
 	Attrs   []Attr
 	Vis     Vis
+	Start   Pos    // the field's first token after its attributes (visibility, name or type)
 	Pos     Pos    // the field's name (zero for tuple fields)
 	Name    string // empty for tuple fields
 	Type    Type
@@ -175,6 +176,7 @@ type Field struct {
 
 type StructItem struct {
 	ItemBase
+	NamePos  Pos
 	Name     string
 	Generics Generics
 	Kind     StructKind
@@ -193,6 +195,7 @@ type Variant struct {
 
 type EnumItem struct {
 	ItemBase
+	NamePos  Pos
 	Name     string
 	Generics Generics
 	Variants []Variant

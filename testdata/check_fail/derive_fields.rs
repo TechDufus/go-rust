@@ -28,5 +28,10 @@ struct Fine<T> {
     v: Vec<T>,
     n: i32,
 }
+// fine: Option<T> is Default for any T
+#[derive(Default)]
+struct Opt {
+    o: Option<Plain>,
+}
 
 fn main() {}
