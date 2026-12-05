@@ -722,7 +722,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
-		if ck.patKindErr(p.Path, ent, true) {
+		if ck.patKindErr(p.Path, ent, true) || ck.ctorPrivacy(p.Path, ent, true) {
 			ent = nil
 		}
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
@@ -1209,6 +1209,11 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	first := path.Segments[0]
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+		if ck.ctorPrivacy(path, ent, false) {
+			return nil
+		}
 	}
 	if len(path.Segments) == 1 && !path.Global {
 		if first.Mark != 0 && first.Name != "self" && ck.hasVar(first.Name) && !ck.hasMarkedVar(first.Name, first.Mark) && ck.moduleMacroMark(first.Mark) {

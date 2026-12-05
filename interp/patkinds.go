@@ -98,3 +98,39 @@ func (ck *checker) shadowErr(p *syntax.IdentPat) bool {
 	ck.errorf(p.Pos, "E0530", "%s cannot shadow %s", src, what)
 	return true
 }
+
+// ctorPrivacy reports a tuple struct constructor used, in an expression
+// or a pattern, outside the module that can see all of its fields: E0603
+// through a path (at its last segment), else E0423 (expression) or E0532
+// (pattern) for a bare imported name. It reports whether it did.
+func (ck *checker) ctorPrivacy(path *syntax.Path, ent any, pattern bool) bool {
+	d, ok := ent.(*TypeDef)
+	if !ok || path == nil || path.QSelf != nil || d.Kind != TDStruct || d.SKind != syntax.TupleFields ||
+		d.Mod == nil || d.Mod.Crate != ck.in.g.main || ck.mod.within(d.Mod) {
+		return false
+	}
+	private := false
+	for _, f := range d.Fields {
+		if f.Private {
+			private = true
+		}
+	}
+	if !private {
+		return false
+	}
+	segs := path.Segments
+	switch last := segs[len(segs)-1]; {
+	case len(segs) > 1 || path.Global:
+		if last.Pos.Line == 0 {
+			return false
+		}
+		ck.errorf(last.Pos, "E0603", "tuple struct constructor `%s` is private", last.Name)
+	case path.Pos.Line == 0:
+		return false
+	case pattern:
+		ck.errorf(path.Pos, "E0532", "cannot match against a tuple struct which contains private fields")
+	default:
+		ck.errorf(path.Pos, "E0423", "cannot initialize a tuple struct which contains private fields")
+	}
+	return true
+}
