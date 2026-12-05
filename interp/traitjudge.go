@@ -1,0 +1,323 @@
+package interp
+
+import "github.com/TechDufus/go-rust/syntax"
+
+// Trait-bound judgement (E0277) shared by the static checks: whether a type
+// certainly does not implement a trait. Concrete types are judged as the
+// other bound checks do (user traits by their impls, derivable std traits
+// by derives and field types). A type parameter in scope lacks a trait when
+// none of its bounds (inline or in a where clause of an enclosing item) is
+// the trait or has it as a supertrait, and no blanket impl could supply it;
+// only user traits and derivable std traits are judged for parameters, as
+// std's blanket impls (From, Into, ToString, ...) are not all modelled.
+
+// lacksTrait reports whether t certainly does not implement tr.
+func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
+	if t == nil || tr == nil {
+		return false
+	}
+	userTrait := tr.Mod != nil && tr.Mod.Crate == ck.in.g.main
+	derivable := tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && deriveTraitMods[tr.Name] != ""
+	if t.K == TyParam {
+		return (userTrait || derivable) && !ck.paramMayHave(t.Name, tr)
+	}
+	switch {
+	case derivable:
+		return ck.fieldLacks(t, tr.Name)
+	case userTrait && t.known():
+		// Any type with a known head: impls are matched by their self
+		// type's definition. Untyped literals and opaque fn, closure and
+		// future types are not judged.
+		// Impls on `&T`, `Box<T>` and pointers are registered under T (for
+		// dispatch), so those heads are not judged either.
+		switch t.Def {
+		case litIntDef, litFloatDef, fnItemDef, closureDef, futureDef, refDef, boxDef, ptrDef:
+			return false
+		}
+		return ck.certainlyNotImpl(t, tr)
+	}
+	return false
+}
+
+// paramMayHave reports whether the type parameter name in scope may
+// implement tr. Parameters the checker does not know may.
+func (ck *checker) paramMayHave(name string, tr *TraitDef) bool {
+	for _, bi := range ck.in.g.blanketImpls {
+		if bi.Trait == tr {
+			return true
+		}
+	}
+	if name == "Self" {
+		// `Self` inside a trait definition has the trait and its supertraits.
+		st := ck.scopeTrait
+		if st == nil || ck.selfTy == nil || ck.selfTy.K != TyParam {
+			return true
+		}
+		if st == tr || ck.inherits(st, tr) {
+			return true
+		}
+	} else {
+		declared := false
+		for _, g := range ck.genericDecls {
+			if isTypeParam(g, name) {
+				declared = true
+			}
+		}
+		if !declared {
+			return true
+		}
+	}
+	may := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait == nil || b.Maybe {
+				continue // lifetimes, ?Sized
+			}
+			var bt *TraitDef
+			ck.quiet(func() { bt, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if bt == nil || bt == tr || ck.inherits(bt, tr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, g := range ck.genericDecls {
+		for _, p := range g.Params {
+			if p.Kind == syntax.TypeParam && p.Name == name && may(p.Bounds) {
+				return true
+			}
+		}
+		// Where clauses on the parameter (higher-ranked ones included), and
+		// those on other types (projections such as `<I as Int>::T: Tr`,
+		// which may name the parameter through an associated type binding).
+		for _, w := range g.Where {
+			pt, simple := w.Type.(*syntax.PathType)
+			simple = simple && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Args == nil
+			if (!simple || pt.Path.Segments[0].Name == name) && may(w.Bounds) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inherits reports whether tr has super among its (resolved) supertraits.
+func (ck *checker) inherits(tr, super *TraitDef) bool {
+	for _, s := range ck.in.supertraits(tr) {
+		if s == super {
+			return true
+		}
+	}
+	return false
+}
+
+// boundErr reports E0277 for t not implementing tr at pos.
+func (ck *checker) boundErr(pos syntax.Pos, t *Ty, tr *TraitDef) {
+	ck.errorf(pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(t), tr.Name)
+}
+
+// boundTraits resolves the trait bounds bs in module m: the bounds without
+// generic arguments (whose meaning would depend on them), user traits first
+// as rustc reports them.
+func (ck *checker) boundTraits(bs []syntax.Bound, m *Module) []*TraitDef {
+	var user, std []*TraitDef
+	for _, b := range bs {
+		if b.Trait == nil || b.Maybe || len(b.ForLifetimes) > 0 || b.Const || b.Async {
+			continue
+		}
+		if b.Trait.Segments[len(b.Trait.Segments)-1].Args != nil {
+			continue
+		}
+		var tr *TraitDef
+		ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, m, nil).(*TraitDef) })
+		switch {
+		case tr == nil:
+		case tr.Mod != nil && tr.Mod.Crate == ck.in.g.main:
+			user = append(user, tr)
+		default:
+			std = append(std, tr)
+		}
+	}
+	return append(user, std...)
+}
+
+// implTraitBounds checks an impl of user trait td: its self type must meet
+// td's supertraits, and each associated type value the bounds td declares
+// on it (`type U: Clone;`, or `where Self::U: Clone`).
+func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
+	if td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main || it.Negative {
+		return
+	}
+	if it.SelfTy != nil {
+		self := ck.resolve(it.SelfTy)
+		for _, s := range ck.boundTraits(td.Item.Supertraits, td.Mod) {
+			if !ck.isMarker(s) && ck.lacksTrait(self, s) {
+				ck.boundErr(typePos(it.SelfTy), self, s)
+			}
+		}
+	}
+	for _, sub := range it.Items {
+		ta, ok := sub.(*syntax.TypeAliasItem)
+		if !ok || ta.Type == nil || len(ta.Generics.Params) > 0 {
+			continue
+		}
+		decl := assocTypeDecl(td, ta.Name)
+		if decl == nil {
+			continue
+		}
+		bs := append([]syntax.Bound(nil), decl.Bounds...)
+		for _, w := range td.Item.Generics.Where {
+			if len(w.ForLifetimes) == 0 && selfAssocType(w.Type, ta.Name, td.Name) {
+				bs = append(bs, w.Bounds...)
+			}
+		}
+		if len(bs) == 0 {
+			continue
+		}
+		t := ck.resolve(ta.Type)
+		for _, tr := range ck.boundTraits(bs, td.Mod) {
+			if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
+				ck.boundErr(typePos(ta.Type), t, tr)
+			}
+		}
+	}
+}
+
+// assocTypeDecl returns the declaration of associated type name in td.
+func assocTypeDecl(td *TraitDef, name string) *syntax.TypeAliasItem {
+	for _, it := range td.Item.Items {
+		if ta, ok := it.(*syntax.TypeAliasItem); ok && ta.Name == name {
+			return ta
+		}
+	}
+	return nil
+}
+
+// selfAssocType reports whether t names associated type name of the trait
+// being defined: `Self::name` or `<Self as Trait>::name`.
+func selfAssocType(t syntax.Type, name, trait string) bool {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil {
+		return false
+	}
+	p := pt.Path
+	if p.QSelf != nil {
+		q, ok := p.QSelf.(*syntax.PathType)
+		return ok && q.Path != nil && len(q.Path.Segments) == 1 && q.Path.Segments[0].Name == "Self" &&
+			p.QTrait != nil && len(p.QTrait.Segments) == 1 && p.QTrait.Segments[0].Name == trait &&
+			len(p.Segments) == 1 && p.Segments[0].Name == name
+	}
+	return len(p.Segments) == 2 && p.Segments[0].Name == "Self" && p.Segments[1].Name == name
+}
+
+// projectionBound checks `<T as Tr>::X` where T is a type parameter (or
+// `Self` in a trait definition): T must implement Tr.
+func (ck *checker) projectionBound(p *syntax.Path) {
+	if ck.noWF || p.QSelf == nil || p.QTrait == nil {
+		return
+	}
+	q, ok := p.QSelf.(*syntax.PathType)
+	if !ok || q.Path == nil || len(q.Path.Segments) != 1 || q.Path.Segments[0].Args != nil || q.Path.QSelf != nil {
+		return
+	}
+	t := ck.resolve(p.QSelf)
+	if t == nil || t.K != TyParam {
+		return
+	}
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(p.QTrait, nsType, ck.mod, nil).(*TraitDef) })
+	if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
+		ck.boundErr(p.Pos, t, tr) // rustc points at the `<`
+	}
+}
+
+// wfPath checks that a path type naming a user struct, enum or union meets
+// the trait bounds the type declares on its parameters
+// (`struct MustBeCopy<T: Copy>` used as `MustBeCopy<String>`).
+func (ck *checker) wfPath(pt *syntax.PathType) {
+	if ck.noWF || pt.Path == nil || pt.Path.QSelf != nil {
+		return
+	}
+	segs := pt.Path.Segments
+	ga := segs[len(segs)-1].Args
+	if ga == nil || ga.Paren {
+		return
+	}
+	var d *TypeDef
+	ck.quiet(func() { d, _ = ck.in.resolvePathIn(pt.Path, nsType, ck.mod, nil).(*TypeDef) })
+	if d == nil || d.Mod == nil || d.Mod.Crate != ck.in.g.main {
+		return
+	}
+	g := adtGenerics(d)
+	if g == nil {
+		return
+	}
+	var args []syntax.Type
+	for _, a := range ga.Args {
+		if a.Lifetime == "" && a.AssocName == "" && a.Type != nil {
+			args = append(args, a.Type)
+		}
+	}
+	k := 0
+	for _, p := range g.Params {
+		if p.Kind == syntax.LifetimeParam {
+			continue
+		}
+		if k >= len(args) {
+			break
+		}
+		at := args[k]
+		k++
+		if p.Kind != syntax.TypeParam {
+			continue
+		}
+		trs := ck.boundTraits(paramBounds(g, p.Name), d.Mod)
+		if len(trs) == 0 {
+			continue
+		}
+		t := ck.resolve(at)
+		for _, tr := range trs {
+			if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
+				ck.boundErr(pt.Path.Pos, t, tr)
+			}
+		}
+	}
+}
+
+// repeatCopy checks an array repeat `[x; n]`: unless the element is a
+// constant (a const item, a variant, a const block), n is 0, 1 or inferred
+// (`_`), or the repeat is `vec![x; n]` (which clones), its type must be
+// Copy.
+func (ck *checker) repeatCopy(e *syntax.ArrayRepeatExpr, elem *Ty) {
+	if ck.inVec {
+		return
+	}
+	switch l := e.Len.(type) {
+	case *syntax.LitExpr:
+		if l.Kind == syntax.LitInt && l.UOK && l.U <= 1 {
+			return
+		}
+	case *syntax.UnderscoreExpr:
+		return
+	}
+	switch x := e.Elem.(type) {
+	case *syntax.BlockExpr:
+		if x.Const {
+			return
+		}
+	case *syntax.PathExpr:
+		p := x.Path
+		local := len(p.Segments) == 1 && !p.Global && p.QSelf == nil && ck.hasVar(p.Segments[0].Name)
+		if !local {
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+			td, ok := ent.(*TypeDef)
+			if !ok || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+				return // constants, variants, statics, functions
+			}
+		}
+	}
+	copyTr := ck.stdTrait("marker", "Copy")
+	if ck.lacksTrait(elem, copyTr) {
+		ck.boundErr(startPos(e.Elem), elem, copyTr)
+	}
+}

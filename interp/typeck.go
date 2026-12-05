@@ -2329,9 +2329,12 @@ func strconvBool(b bool) string {
 
 func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	args := make([]*Ty, len(e.Args))
+	savedVec := ck.inVec
+	ck.inVec = e.Name == "vec" // vec![x; n] clones x: no Copy needed
 	for i, a := range e.Args {
 		args[i] = ck.expr(a)
 	}
+	ck.inVec = savedVec
 	if e.Fmt != nil {
 		ck.fmtArgs(e.Fmt)
 	}
@@ -2531,6 +2534,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ArrayRepeatExpr:
 		elem := ck.expr(e.Elem)
 		ck.expr(e.Len)
+		ck.repeatCopy(e, elem)
 		ck.constOperand(e.Len, false)
 		ck.arrayLen(e.Len)
 		a := defTy(arrayDef, elem)

@@ -105,12 +105,10 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 					ck.autoErr(pos, c)
 				}
 				continue
-			case tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && deriveTraitMods[tr.Name] != "":
-				// A derivable std trait: a user type without impl or derive,
-				// a float for Eq/Ord/Hash, an owning type for Copy.
-				lacks = ck.fieldLacks(a, tr.Name)
-			case ck.concreteForBounds(a):
-				lacks = ck.certainlyNotImpl(a, tr)
+			default:
+				// Derivable std traits by derives and field types; user traits by
+				// their impls; type parameters by their declared bounds.
+				lacks = ck.lacksTrait(a, tr)
 			}
 			if lacks {
 				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)

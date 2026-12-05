@@ -522,7 +522,9 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 	case d == f32Def || d == f64Def || d == litFloatDef:
 		return tr == "Eq" || tr == "Ord" || tr == "Hash"
 	case tr == "Copy":
-		return d == stringDef || d == vecDef || d == boxDef || d == refDef && t.Mut
+		return d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut
+	case tr == "Clone":
+		return d == strDef || d == sliceDef // unsized
 	}
 	return false
 }

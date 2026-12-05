@@ -154,6 +154,9 @@ type checker struct {
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
+	// inVec is set while checking the arguments of vec!: its repeat form
+	// clones the element, so the element need not be Copy.
+	inVec bool
 	// exprTys caches the type the checker gave each expression.
 	exprTys map[syntax.Expr]*Ty
 	// flow tracks moves within the current function body.
@@ -433,6 +436,9 @@ func (ck *checker) item(it syntax.Item) {
 				ck.checkTypeArgCount(it.Trait)
 				ck.missingTraitItems(it)
 				ck.implAutoSupertraits(it)
+				if ck.scopeTrait != nil {
+					ck.implTraitBounds(it, ck.scopeTrait)
+				}
 			}
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
@@ -560,41 +566,9 @@ func (ck *checker) lifetime(name string, pos syntax.Pos) {
 }
 
 // paramMayBeCopy reports whether the type parameter name in scope may be
-// Copy: one of its bounds (inline or in a where clause of any enclosing
-// item) is Copy, has Copy as a supertrait, or cannot be resolved.
-// Parameters it does not know (`Self`) may be Copy.
+// Copy (see paramMayHave).
 func (ck *checker) paramMayBeCopy(name string) bool {
-	declared := false
-	for _, g := range ck.genericDecls {
-		if isTypeParam(g, name) {
-			declared = true
-		}
-	}
-	if !declared {
-		return true
-	}
-	for _, g := range ck.genericDecls {
-		for _, b := range paramBounds(g, name) {
-			if b.Trait == nil || b.Maybe {
-				continue // lifetimes, ?Sized
-			}
-			segs := b.Trait.Segments
-			if segs[len(segs)-1].Name == "Copy" {
-				return true
-			}
-			var tr *TraitDef
-			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
-			if tr == nil {
-				return true
-			}
-			for _, s := range ck.in.supertraits(tr) {
-				if s.Name == "Copy" {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return ck.paramMayHave(name, ck.stdTrait("marker", "Copy"))
 }
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
@@ -729,13 +703,21 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 			ck.errorf(p.Pos, "", "lifetime parameters must be declared prior to type and const parameters")
 		}
 		ck.bounds(p.Bounds)
+		// rustc does not check defaults and where-clause types for
+		// well-formedness here.
+		savedWF := ck.noWF
+		ck.noWF = true
 		ck.ty(p.Default)
+		ck.noWF = savedWF
 		ck.ty(p.Type)
 	}
 	for _, w := range g.Where {
 		ck.withBinder(w.ForLifetimes, func() {
 			ck.lifetime(w.Lifetime, w.LtPos)
+			savedWF := ck.noWF
+			ck.noWF = true
 			ck.ty(w.Type)
+			ck.noWF = savedWF
 			ck.bounds(w.Bounds)
 		})
 	}
@@ -784,6 +766,7 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.PathType:
 		ck.typePath(t.Path, false)
 		ck.checkTypeArgCount(t.Path)
+		ck.wfPath(t)
 	case *syntax.RefType:
 		ck.lifetime(t.Lifetime, t.LtPos)
 		ck.ty(t.Elem)
@@ -825,6 +808,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {
 			ck.typePath(path.QTrait, true)
+			ck.projectionBound(path)
 		}
 	}
 	for i := range path.Segments {
