@@ -957,9 +957,27 @@ pub mod borrow {
         }
     }
 
-    impl<'a, B: ?Sized + ToOwned, C> PartialEq<C> for Cow<'a, B> {
-        fn eq(&self, other: &C) -> bool {
+    impl<'a, 'b, B: ?Sized + ToOwned, C: ?Sized + ToOwned> PartialEq<Cow<'b, C>> for Cow<'a, B> {
+        fn eq(&self, other: &Cow<'b, C>) -> bool {
+            **self == **other
+        }
+    }
+
+    impl<'a, 'b> PartialEq<&'b str> for Cow<'a, str> {
+        fn eq(&self, other: &&'b str) -> bool {
+            **self == **other
+        }
+    }
+
+    impl<'a> PartialEq<str> for Cow<'a, str> {
+        fn eq(&self, other: &str) -> bool {
             **self == *other
+        }
+    }
+
+    impl<'a> PartialEq<String> for Cow<'a, str> {
+        fn eq(&self, other: &String) -> bool {
+            **self == **other
         }
     }
 

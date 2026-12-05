@@ -765,6 +765,47 @@ func (in *Interp) evalArgs(exprs []syntax.Expr, fr *Frame, wants []*Ty) []Value 
 	return args
 }
 
+// evalArgsUnify evaluates the arguments of a call to user function fn.
+// A parameter declared as a bare type parameter (`y: T`) whose expected
+// type is still that parameter takes the type of an earlier argument
+// bound to it (`eq(C(x), Rand::rand(x))` with `fn eq<T>(a: T, b: T)`), so
+// calls typed only by their expected type (`Default::default()`,
+// `Trait::new()`) resolve as rustc infers them.
+func (in *Interp) evalArgsUnify(fn *FnDef, exprs []syntax.Expr, fr *Frame, wants []*Ty) []Value {
+	params := fn.Item.Sig.Params
+	if len(fn.Item.Sig.Generics.Params) == 0 || len(exprs) < 2 {
+		return in.evalArgs(exprs, fr, wants)
+	}
+	bound := map[string]*Ty{}
+	args := make([]Value, len(exprs))
+	for i, a := range exprs {
+		var w *Ty
+		if i < len(wants) {
+			w = wants[i]
+		}
+		g := ""
+		if i < len(params) {
+			if pt, ok := params[i].Type.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Args == nil {
+				g = pt.Path.Segments[0].Name
+			}
+		}
+		if g != "" && (w == nil || w.K == TyParam && w.Name == g) && bound[g] != nil {
+			w = bound[g]
+		}
+		args[i] = in.eval(a, fr, w)
+		if in.ctl != ctlNone {
+			in.dropPartial(args[:i])
+			return nil
+		}
+		if g != "" && bound[g] == nil {
+			if t := in.valueTy(args[i]); t.known() && !(t.Def.Kind == TDPrim && t.Def.IntK == IUnk && isIntDef(t.Def)) {
+				bound[g] = t
+			}
+		}
+	}
+	return args
+}
+
 func (in *Interp) evalCall(e *syntax.CallExpr, fr *Frame, want *Ty) Value {
 	if pe, ok := e.Fn.(*syntax.PathExpr); ok {
 		path := pe.Path
@@ -819,7 +860,7 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 		if args := path.Segments[len(path.Segments)-1].Args; args != nil {
 			tyArgs = in.turbofish(d.Item.Sig.Generics, args, fr)
 		}
-		args := in.evalArgs(argExprs, fr, in.paramWants(d, fr, tyArgs))
+		args := in.evalArgsUnify(d, argExprs, fr, in.paramWants(d, fr, tyArgs))
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -1673,7 +1714,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
-		args := in.evalArgs(e.Args, fr, nil)
+		args := in.evalArgs(e.Args, fr, nativeArgWants(selfPlace, e.Method, len(e.Args)))
 		if in.ctl != ctlNone {
 			return unitV
 		}

@@ -553,7 +553,45 @@ func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
 	if selfTy != nil {
 		return selfTy
 	}
-	return def.plain()
+	if len(def.Generics) == 0 {
+		return def.plain()
+	}
+	// `let Y { y: X { x } } = Default::default();`: a field declared as a
+	// bare type parameter takes its argument from the sub-pattern's hint.
+	sub := map[string]syntax.Pat{}
+	switch p := p.(type) {
+	case *syntax.TupleStructPat:
+		for i, e := range p.Elems {
+			if i < len(def.Fields) {
+				sub[def.Fields[i].Name] = e
+			}
+		}
+	case *syntax.StructPat:
+		for _, f := range p.Fields {
+			sub[f.Name] = f.Pat
+		}
+	}
+	bound := map[string]*Ty{}
+	for _, f := range def.Fields {
+		pt, ok := f.Type.(*syntax.PathType)
+		sp := sub[f.Name]
+		if !ok || sp == nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+			continue
+		}
+		if h := in.patTyHint(sp, fr); h != nil {
+			bound[pt.Path.Segments[0].Name] = h
+		}
+	}
+	if len(bound) == 0 {
+		return def.plain()
+	}
+	args := make([]*Ty, len(def.Generics))
+	for i, g := range def.Generics {
+		if args[i] = bound[g]; args[i] == nil {
+			args[i] = inferTy
+		}
+	}
+	return defTy(def, args...)
 }
 
 func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {

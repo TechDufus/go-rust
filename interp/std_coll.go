@@ -37,6 +37,52 @@ func newColl(name string) *CollObj {
 
 func collOf(recv *Value) *CollObj { return recv.R.(*CollObj) }
 
+// nativeArgWants gives the expected argument types of a native method that
+// stores elements, from the receiver's declared element types: `m.insert(
+// K, V)`, `s.insert(T)`, `v.push(T)`, `v.insert(i, T)`. Arguments such as
+// `Named::new(..)` (returning Self) are typed by them.
+func nativeArgWants(recv *Value, method string, n int) []*Ty {
+	v := unwrapRefs(*recv)
+	switch v.T {
+	case VVec:
+		el := v.List().Elem
+		if el == nil {
+			return nil
+		}
+		switch {
+		case n == 1 && (method == "push" || method == "push_back" || method == "push_front"):
+			return []*Ty{el}
+		case n == 2 && method == "insert":
+			return []*Ty{nil, el}
+		}
+	case VNative:
+		switch o := v.R.(type) {
+		case *DequeObj:
+			switch {
+			case n == 1 && (method == "push_back" || method == "push_front") && o.et.known():
+				return []*Ty{o.et}
+			case n == 2 && method == "insert" && o.et.known():
+				return []*Ty{nil, o.et}
+			}
+		case *HeapObj:
+			if n == 1 && method == "push" && o.et.known() {
+				return []*Ty{o.et}
+			}
+		case *CollObj:
+			if method != "insert" {
+				return nil
+			}
+			if o.isSet() && n == 1 && o.kt.known() {
+				return []*Ty{o.kt}
+			}
+			if !o.isSet() && n == 2 && (o.kt.known() || o.vt.known()) {
+				return []*Ty{o.kt, o.vt}
+			}
+		}
+	}
+	return nil
+}
+
 // setTy records the element types announced by an expected type.
 func (c *CollObj) setTy(want *Ty) {
 	if !want.known() || want.Def.Name != c.name {
