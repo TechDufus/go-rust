@@ -2690,6 +2690,12 @@ func (in *Interp) settleLazy(v, other Value) Value {
 	if v.T != VNative {
 		return v
 	}
+	if lr, ok := v.R.(*LazyRepeat); ok {
+		if o := unwrapRefs(other); o.T == VArray {
+			return arrayV(in.repeatValue(lr.elem, len(o.List().E), lr.pos))
+		}
+		return v
+	}
 	if _, ok := v.R.(*LazyDefault); !ok {
 		return v
 	}
@@ -2703,6 +2709,24 @@ func (in *Interp) settleLazy(v, other Value) Value {
 		return in.defaultFor(t, syntax.Pos{})
 	}
 	return v
+}
+
+// LazyRepeat is an array repeat `[elem; _]` whose length was not known
+// where it was evaluated; it becomes an array at its first use with a
+// known length (a typed binding, a return, a comparison).
+type LazyRepeat struct {
+	elem Value
+	pos  syntax.Pos
+}
+
+func (*LazyRepeat) TypeName() string { return "[_; _]" }
+
+func (*LazyRepeat) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fail(pos, "type annotations needed: cannot infer the length of an array repeat")
+}
+
+func (*LazyRepeat) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fail(pos, "type annotations needed: cannot infer the length of an array repeat")
 }
 
 // refStepMethod resolves a method at an autoderef step whose receiver is a

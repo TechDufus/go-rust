@@ -608,6 +608,9 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 		}
 		return tupleV(e...)
 	case d == arrayDef:
+		if t.Len < 0 {
+			return nativeV(&LazyDefault{}) // `[T; _]`: the length is not known yet
+		}
 		e := make([]Value, t.Len)
 		for i := range e {
 			e[i] = in.defaultFor(t.arg(0), pos)

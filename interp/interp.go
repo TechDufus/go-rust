@@ -835,6 +835,14 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 		if et != nil {
 			elem = in.coerce(elem, et)
 		}
+		if _, infer := e.Len.(*syntax.UnderscoreExpr); infer {
+			// `[e; _]`: the length comes from the expected type, or from the
+			// first typed use (see LazyRepeat).
+			if want.known() && want.Def == arrayDef && want.Len >= 0 {
+				return arrayV(in.repeatValue(elem, want.Len, e.Pos))
+			}
+			return nativeV(&LazyRepeat{elem: elem, pos: e.Pos})
+		}
 		n := in.eval(e.Len, fr, usizeTy)
 		if in.ctl != ctlNone {
 			return unitV

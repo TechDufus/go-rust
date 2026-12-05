@@ -464,6 +464,9 @@ func (in *Interp) resolveTy(t syntax.Type, fr *Frame) *Ty {
 // bound in the current context (e.g. while computing expected types at a
 // call site) yields 0.
 func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
+	if _, infer := e.(*syntax.UnderscoreExpr); infer {
+		return -1 // `[T; _]`: inferred from the value
+	}
 	if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
 		seg := pe.Path.Segments[0]
 		if fr != nil {
@@ -1077,8 +1080,14 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		return v
 	}
 	if v.T == VNative {
-		if _, ok := v.R.(*LazyDefault); ok {
+		switch r := v.R.(type) {
+		case *LazyDefault:
 			return in.defaultFor(t, syntax.Pos{})
+		case *LazyRepeat:
+			if t.Def == arrayDef && t.Len >= 0 {
+				return arrayV(in.repeatValue(in.coerce(r.elem, t.arg(0)), t.Len, r.pos))
+			}
+			return v
 		}
 	}
 	d := t.Def
