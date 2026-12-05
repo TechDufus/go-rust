@@ -19,6 +19,11 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 	bound := map[string]*Ty{}
 	at := map[string]syntax.Pos{}     // the argument that binds each parameter
 	refArg := map[string]syntax.Pos{} // a `&x` argument binding it: where x starts
+	type closureRef struct {
+		cl    *syntax.ClosureExpr
+		limit int
+	}
+	clArg := map[string]closureRef{}
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -44,6 +49,11 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 			at[name] = startPos(e.Args[i])
 			if r, ok := e.Args[i].(*syntax.RefExpr); ok {
 				refArg[name] = startPos(r.X) // rustc points past the `&`
+			}
+			if t == p.Type {
+				if cl, limit := ck.closureOf(e.Args[i]); cl != nil {
+					clArg[name] = closureRef{cl, limit}
+				}
 			}
 		}
 	}
@@ -83,6 +93,9 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 			}
 			lacks := false
 			switch {
+			case ck.isMarker(tr) && clArg[name].cl != nil:
+				ck.closureAuto(clArg[name].cl, tr.Name, at[name], clArg[name].limit)
+				continue
 			case ck.isMarker(tr):
 				if c := ck.autoCulprit(a, tr.Name); c != nil {
 					pos := at[name]

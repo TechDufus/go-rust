@@ -2851,7 +2851,7 @@ func (p *Parser) parsePrimary() Expr {
 		case "{":
 			return p.parseBlock()
 		case "|", "||":
-			return p.parseClosure(false, false)
+			return p.parseClosure(Pos{}, false, false)
 		case "::", "<", "<<":
 			return p.parsePathStart()
 		case "..", "..=":
@@ -2928,9 +2928,10 @@ func (p *Parser) parsePrimary() Expr {
 				b.Move = mv
 				return b
 			}
+			start := p.tok().Pos
 			p.next()
 			mv := p.eat("move")
-			return p.parseClosure(mv, true)
+			return p.parseClosure(start, mv, true)
 		case "try":
 			if p.blockAt(1) {
 				p.next()
@@ -2939,8 +2940,9 @@ func (p *Parser) parsePrimary() Expr {
 				return b
 			}
 		case "move":
+			start := p.tok().Pos
 			p.next()
-			return p.parseClosure(true, false)
+			return p.parseClosure(start, true, false)
 		case "return":
 			p.next()
 			r := &ReturnExpr{ExprBase: ExprBase{pos}}
@@ -3080,8 +3082,14 @@ func (p *Parser) parseStructLit(path *Path) Expr {
 	return se
 }
 
-func (p *Parser) parseClosure(move, async bool) Expr {
-	pos := p.tok().Pos
+// parseClosure parses a closure whose `|` is the current token; start is
+// the position of a leading `move`/`async` (zero: the `|`), where rustc's
+// span of the closure begins.
+func (p *Parser) parseClosure(start Pos, move, async bool) Expr {
+	pos := start
+	if pos.Line == 0 {
+		pos = p.tok().Pos
+	}
 	c := &ClosureExpr{ExprBase: ExprBase{pos}, Move: move, Async: async}
 	if p.eat("||") {
 		// no params

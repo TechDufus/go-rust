@@ -1,6 +1,10 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // isThreadLocal reports a `thread_local!` invocation: its statics are per
 // thread, so they need not be Sync.
@@ -197,4 +201,114 @@ func (ck *checker) autoErr(pos syntax.Pos, c *culprit) {
 		verb = "shared"
 	}
 	ck.errorf(pos, "E0277", "`%s` cannot be %s between threads safely", diagTypeName(c.t), verb)
+}
+
+// closureCulprit returns the culprit making closure cl not implement auto
+// trait tr through a captured local of the enclosing function, or nil. A
+// `move` closure owns its captures (each must be tr); a non-move closure
+// may capture by reference or by value, so for Send it is reported only
+// when the type is neither Send nor Sync (the Sync culprit: by reference
+// is the usual mode). A local used only through field paths is captured
+// precisely (Rust 2021) and is not judged.
+func (ck *checker) closureCulprit(cl *syntax.ClosureExpr, tr string, limit int) *culprit {
+	inner := map[string]bool{}
+	field := map[string]bool{}
+	type ref struct {
+		name string
+		mark uint32
+	}
+	var refs []ref
+	for _, p := range cl.Params {
+		visitSyntax(p.Pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok {
+				inner[ip.Name] = true
+			}
+			return true
+		})
+	}
+	visitSyntax(cl.Body, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.IdentPat:
+			inner[n.Name] = true
+		case *syntax.FieldExpr:
+			if pe, ok := n.X.(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 {
+				field[pe.Path.Segments[0].Name] = true
+			}
+		case *syntax.PathExpr:
+			if p := n.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil && p.Segments[0].Args == nil {
+				refs = append(refs, ref{p.Segments[0].Name, p.Segments[0].Mark})
+			}
+		case *syntax.MacroCall:
+			for _, t := range n.Tokens {
+				if t.Kind == syntax.Ident {
+					refs = append(refs, ref{t.Text, t.Mark})
+				}
+			}
+		}
+		return true
+	})
+	for _, r := range refs {
+		if inner[r.name] || field[r.name] {
+			continue
+		}
+		var t *Ty
+		for i := min(limit, len(ck.vars)) - 1; i >= 0; i-- {
+			if v := &ck.vars[i]; v.name == r.name && v.mark == r.mark {
+				t = v.ty
+				break
+			}
+		}
+		if t == nil {
+			continue
+		}
+		switch {
+		case cl.Move || tr == "Sync":
+			if c := ck.autoCulprit(t, tr); c != nil {
+				return c
+			}
+		default:
+			if ck.autoCulprit(t, "Send") != nil {
+				if c := ck.autoCulprit(t, "Sync"); c != nil {
+					return c
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// closureAuto reports E0277 at pos when closure cl, whose captures see the
+// first limit locals, cannot implement auto trait tr. Like rustc, a
+// predicate (`Rc<i32>: Send`, literal types after their fallback: rustc
+// judges captures once the body is typed) is reported once per function.
+func (ck *checker) closureAuto(cl *syntax.ClosureExpr, tr string, pos syntax.Pos, limit int) {
+	c := ck.closureCulprit(cl, tr, limit)
+	if c == nil {
+		return
+	}
+	key := c.trait + " " + literalFallback.Replace(rustTypeName(c.t))
+	if ck.autoSeen[key] {
+		return
+	}
+	if ck.autoSeen == nil {
+		ck.autoSeen = map[string]bool{}
+	}
+	ck.autoSeen[key] = true
+	ck.autoErr(pos, c)
+}
+
+var literalFallback = strings.NewReplacer("{integer}", "i32", "{float}", "f64")
+
+// closureArg returns e as a closure expression (through parentheses).
+func closureArg(e syntax.Expr) *syntax.ClosureExpr {
+	for {
+		switch x := e.(type) {
+		case *syntax.ParenExpr:
+			e = x.X
+		case *syntax.ClosureExpr:
+			return x
+		default:
+			return nil
+		}
+	}
 }

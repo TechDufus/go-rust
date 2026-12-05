@@ -69,6 +69,28 @@ type checkVar struct {
 	// pending is the unannotated `let` that bound this local to a Vec whose
 	// element type a later push may fix.
 	pending *syntax.LetStmt
+	// closure is the closure expression this local was bound to, if any.
+	closure *syntax.ClosureExpr
+}
+
+// closureOf returns the closure expression e is, directly or through a
+// local bound to one, and the number of locals visible to that closure's
+// captures (those declared before it); nil when e is neither.
+func (ck *checker) closureOf(e syntax.Expr) (*syntax.ClosureExpr, int) {
+	if cl := closureArg(e); cl != nil {
+		return cl, len(ck.vars)
+	}
+	pe, ok := e.(*syntax.PathExpr)
+	if !ok || pe.Path == nil || len(pe.Path.Segments) != 1 || pe.Path.Global || pe.Path.QSelf != nil {
+		return nil, 0
+	}
+	s := pe.Path.Segments[0]
+	for i := len(ck.vars) - 1; i >= 0; i-- {
+		if v := &ck.vars[i]; v.name == s.Name && v.mark == s.Mark {
+			return v.closure, i
+		}
+	}
+	return nil, 0
 }
 
 type checker struct {
@@ -119,8 +141,11 @@ type checker struct {
 	unsafeBlocks int
 	// threadLocal is set while checking the items of a `thread_local!`.
 	threadLocal int
-	rawBorrow   bool
-	rawDeref    *syntax.UnaryExpr
+	// autoSeen holds the auto-trait culprits already reported for captures
+	// in the current function (rustc reports each predicate once).
+	autoSeen  map[string]bool
+	rawBorrow bool
+	rawDeref  *syntax.UnaryExpr
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
@@ -559,6 +584,9 @@ func (ck *checker) paramMayBeCopy(name string) bool {
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	errsBefore := len(ck.errs)
+	savedSeen := ck.autoSeen
+	ck.autoSeen = nil
+	defer func() { ck.autoSeen = savedSeen }()
 	savedUnreach := ck.fnUnreachable
 	ck.fnUnreachable = false
 	defer func() { ck.fnUnreachable = savedUnreach }()

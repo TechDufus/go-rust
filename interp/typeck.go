@@ -826,6 +826,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && bt.known() && bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
 				ck.vars[mark].pending = s
 			}
+			if cl := closureArg(s.Init); cl != nil && len(ck.vars) == mark+1 {
+				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
+					ck.vars[mark].closure = cl
+				}
+			}
 			if s.Init == nil {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
@@ -1328,6 +1333,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	if ne, ok := ent.(*nativeFnEntity); ok && len(e.Args) == 1 && ne.Name == "spawn" {
+		if m := ck.in.stdModule("thread"); m != nil && m.Values["spawn"] == any(ne) {
+			if cl, limit := ck.closureOf(e.Args[0]); cl != nil {
+				ck.closureAuto(cl, "Send", startPos(e.Args[0]), limit) // F: FnOnce() -> T + Send
+			}
+		}
+	}
 	switch d := ent.(type) {
 	case *FnDef:
 		if d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe {
