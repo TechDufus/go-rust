@@ -55,7 +55,7 @@ func (ck *checker) featureGates(f *syntax.File) {
 			return
 		}
 	}
-	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}}
+	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
 	g.walk(reflect.ValueOf(f), false, gateNone)
 }
 
@@ -73,6 +73,8 @@ type gateWalker struct {
 	ck   *checker
 	seen map[uintptr]bool
 	pos  syntax.Pos // nearest enclosing node position
+	// exprAttrs are the attributes written in gated expression positions.
+	exprAttrs map[syntax.Expr]syntax.Pos
 }
 
 func (g *gateWalker) report(pos syntax.Pos, format string, args ...any) {
@@ -137,6 +139,14 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 					g.report(x.Trait.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
 				}
 			}
+			if f := v.FieldByName("ForLifetimes"); f.IsValid() && f.Type() == reflect.TypeOf([]string(nil)) {
+				for _, name := range f.Interface().([]string) {
+					if !strings.HasPrefix(name, "'") {
+						g.report(syntax.Pos{}, "only lifetime parameters can be used in this context")
+						break
+					}
+				}
+			}
 		}
 		if f := v.FieldByName("Attrs"); f.IsValid() && f.Type() == reflect.TypeOf([]syntax.Attr(nil)) && !g.ck.in.cfgAttrs(f.Interface().([]syntax.Attr)) {
 			return // stripped by cfg: feature gates apply after expansion
@@ -165,6 +175,11 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 // node checks one AST node; it returns true when its children were walked
 // already (with a changed context).
 func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
+	if e, ok := n.(syntax.Expr); ok {
+		if pos, ok := g.exprAttrs[e]; ok {
+			g.report(pos, "attributes on expressions are experimental")
+		}
+	}
 	switch n := n.(type) {
 	case *syntax.NeverType:
 		if !neverOK {

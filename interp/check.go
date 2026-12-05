@@ -609,18 +609,35 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		ck.ty(p.Type)
 	}
 	for _, w := range g.Where {
-		ck.ty(w.Type)
-		ck.bounds(w.Bounds)
+		ck.withBinder(w.ForLifetimes, func() {
+			ck.ty(w.Type)
+			ck.bounds(w.Bounds)
+		})
 	}
 }
 
 func (ck *checker) bounds(bs []syntax.Bound) {
 	for _, b := range bs {
 		if b.Trait != nil {
-			ck.typePath(b.Trait, true)
-			ck.checkTypeArgCount(b.Trait)
+			ck.withBinder(b.ForLifetimes, func() {
+				ck.typePath(b.Trait, true)
+				ck.checkTypeArgCount(b.Trait)
+			})
 		}
 	}
+}
+
+// withBinder runs f with the type and const parameters of a `for<..>`
+// binder in scope (lifetimes are not tracked).
+func (ck *checker) withBinder(names []string, f func()) {
+	saved := ck.generics
+	for _, n := range names {
+		if !strings.HasPrefix(n, "'") {
+			ck.generics = append(ck.generics, n)
+		}
+	}
+	f()
+	ck.generics = saved
 }
 
 // ---------------------------------------------------------------------------

@@ -16,6 +16,8 @@ type Parser struct {
 	splits   int  // number of compound tokens split so far
 	noStruct bool // struct literals forbidden (if/while/match/for heads)
 	guard    bool // parsing a match guard: `let` scrutinees may be struct literals
+	// exprAttrs records attributes in gated expression positions (File.ExprAttrs).
+	exprAttrs map[Expr]Pos
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -80,6 +82,7 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 	for !p.atEOF() {
 		f.Items = append(f.Items, p.parseItem())
 	}
+	f.ExprAttrs = p.exprAttrs
 	return f, nil
 }
 
@@ -2823,8 +2826,15 @@ func (p *Parser) parsePrimary() Expr {
 			if p.isAt(1, "!") {
 				p.fail("an inner attribute is not permitted in this context")
 			}
-			p.parseOuterAttrs()
-			return p.parsePrimary()
+			attrs := p.parseOuterAttrs()
+			e := p.parsePrimary()
+			if len(attrs) > 0 {
+				if p.exprAttrs == nil {
+					p.exprAttrs = map[Expr]Pos{}
+				}
+				p.exprAttrs[e] = attrs[0].Pos
+			}
+			return e
 		}
 	case Ident:
 		if t.Raw {

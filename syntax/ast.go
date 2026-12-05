@@ -328,6 +328,10 @@ type File struct {
 	Name  string
 	Attrs []Attr // inner attributes
 	Items []Item
+	// ExprAttrs maps expressions to the position of the outer attribute
+	// written before them where rustc does not allow one on stable
+	// (`let x = #[a] e;`): not a statement, list element, arm or field.
+	ExprAttrs map[Expr]Pos
 }
 
 // ---------------------------------------------------------------------------
