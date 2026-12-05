@@ -401,6 +401,27 @@ func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
 	}
 }
 
+// discriminants checks the explicit discriminants of an enum against its
+// representation type (`#[repr(u8)]`, else isize), as rustc types them.
+func (ck *checker) discriminants(it *syntax.EnumItem) {
+	d, _ := ck.in.lookupName(ck.mod, it.Name, nsType).(*TypeDef)
+	if d == nil || d.Item != syntax.Item(it) {
+		return
+	}
+	k := d.ReprInt
+	if k == IUnk {
+		k = Isize
+	}
+	want := defTy(intDefs[k])
+	for _, v := range it.Variants {
+		if v.Discriminant == nil || !ck.in.cfgAttrs(v.Attrs) {
+			continue
+		}
+		got := ck.expr(v.Discriminant)
+		ck.expect(startPos(v.Discriminant), got, want, "E0308")
+	}
+}
+
 // initExpr checks a const/static initializer against its declared type.
 func (ck *checker) initExpr(e syntax.Expr, t syntax.Type) {
 	if e == nil {

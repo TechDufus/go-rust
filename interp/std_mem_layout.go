@@ -168,19 +168,20 @@ func reprOf(def *TypeDef) reprInfo {
 		if a.Path != "repr" {
 			continue
 		}
-		for i, t := range a.Tokens {
+		toks := reprTokens(a)
+		for i, t := range toks {
 			switch t.Text {
 			case "C":
 				rp.c = true
 			case "transparent":
 				rp.transparent = true
 			case "packed":
-				rp.packed = attrNum(a.Tokens, i)
+				rp.packed = attrNum(toks, i)
 				if rp.packed == 0 {
 					rp.packed = 1
 				}
 			case "align":
-				if n := attrNum(a.Tokens, i); n > rp.align {
+				if n := attrNum(toks, i); n > rp.align {
 					rp.align = n
 				}
 			default:
@@ -191,6 +192,20 @@ func reprOf(def *TypeDef) reprInfo {
 		}
 	}
 	return rp
+}
+
+// reprTokens returns the tokens of a repr attribute with interpolated
+// fragments (`#[repr($t)]` in a macro) spelled out.
+func reprTokens(a syntax.Attr) []syntax.Token {
+	var out []syntax.Token
+	for _, t := range a.Tokens {
+		if t.Kind == syntax.Interp {
+			out = append(out, t.Orig...)
+		} else {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func alignUp(n, a uint64) uint64 {

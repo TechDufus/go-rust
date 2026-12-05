@@ -493,7 +493,7 @@ func (in *Interp) newEnumDef(m *Module, it *syntax.EnumItem) *TypeDef {
 	def.ReprInt = IUnk
 	for _, a := range it.Attrs {
 		if a.Path == "repr" {
-			for _, t := range a.Tokens {
+			for _, t := range reprTokens(a) {
 				if k, ok := intKindByName(t.Text); ok {
 					def.ReprInt = k
 				}

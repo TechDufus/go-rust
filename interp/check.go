@@ -403,6 +403,7 @@ func (ck *checker) item(it syntax.Item) {
 			}
 			ck.checkDerives(it.Name, &it.Generics, lists, true, it.Pos)
 			ck.recursiveItem(it.Name, it, it.Pos)
+			ck.discriminants(it)
 		})
 	case *syntax.TypeAliasItem:
 		ck.noWF = true
