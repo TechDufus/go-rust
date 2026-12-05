@@ -106,8 +106,12 @@ type checker struct {
 	// rawBorrow is set while checking the operand of `&raw const/mut`, and
 	// rawDeref is the `*p` that operand is (its deref is safe).
 	unsafeCtx int
-	rawBorrow bool
-	rawDeref  *syntax.UnaryExpr
+	// unsafeBlocks counts the enclosing unsafe blocks alone: an unsafe
+	// operation directly in an unsafe fn body is linted by
+	// unsafe_op_in_unsafe_fn.
+	unsafeBlocks int
+	rawBorrow    bool
+	rawDeref     *syntax.UnaryExpr
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
@@ -325,9 +329,9 @@ func (ck *checker) item(it syntax.Item) {
 	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
 	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
 	// Items do not see the locals of an enclosing function.
-	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf
-	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf = nil, nil, nil, 0, nil
-	defer func() { ck.unsafeCtx, ck.implSelf = savedUnsafe, savedImpl }()
+	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl, savedBlocks := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks
+	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = nil, nil, nil, 0, nil, 0
+	defer func() { ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = savedUnsafe, savedImpl, savedBlocks }()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	switch it := it.(type) {
 	case *syntax.FnItem:

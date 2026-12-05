@@ -742,10 +742,12 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 	savedUnreachable := ck.flow.unreachable
 	if b.Unsafe {
 		ck.unsafeCtx++
+		ck.unsafeBlocks++
 	}
 	t := ck.stmts(b.Stmts)
 	if b.Unsafe {
 		ck.unsafeCtx--
+		ck.unsafeBlocks--
 	}
 	ck.flow.unreachable = savedUnreachable
 	ck.popVars(mark)
@@ -1099,8 +1101,8 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if fd, ok := ent.(*FnDef); ok && fd.Impl == nil && fd.Trait == nil {
 		ck.checkFnTurbofish(path, fd)
 	}
-	if cd, ok := ent.(*ConstDef); ok && cd.Static && cd.Mut && ck.unsafeCtx == 0 && !ck.rawBorrow {
-		ck.errorf(path.Pos, "E0133", "use of mutable static is unsafe and requires unsafe function or block")
+	if cd, ok := ent.(*ConstDef); ok && cd.Static && cd.Mut && !ck.rawBorrow {
+		ck.unsafeOp(path.Pos, "use of mutable static")
 	}
 	return t
 }
@@ -1287,8 +1289,8 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
 	switch d := ent.(type) {
 	case *FnDef:
-		if (d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe) && ck.unsafeCtx == 0 {
-			ck.errorf(e.Pos, "E0133", "call to unsafe function `%s` is unsafe and requires unsafe function or block", d.Name)
+		if d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe {
+			ck.unsafeOp(e.Pos, "call to unsafe function `"+d.Name+"`")
 		}
 		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
@@ -1562,8 +1564,8 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 			return x
 		}
 	case "*":
-		if d == ptrDef && ck.unsafeCtx == 0 && !exempt {
-			ck.errorf(e.Pos, "E0133", "dereference of raw pointer is unsafe and requires unsafe function or block")
+		if d == ptrDef && !exempt {
+			ck.unsafeOp(e.Pos, "dereference of raw pointer")
 		}
 		if d == refDef || d == boxDef || d == ptrDef {
 			return x.arg(0)
@@ -2751,5 +2753,17 @@ func rawDerefOperand(x syntax.Expr) *syntax.UnaryExpr {
 		default:
 			return nil
 		}
+	}
+}
+
+// unsafeOp reports an unsafe operation outside unsafe code (E0133), and
+// one directly in an unsafe fn body when unsafe_op_in_unsafe_fn is denied
+// (rustc reports that lint with the same code).
+func (ck *checker) unsafeOp(pos syntax.Pos, what string) {
+	switch {
+	case ck.unsafeCtx == 0:
+		ck.errorf(pos, "E0133", "%s is unsafe and requires unsafe function or block", what)
+	case ck.unsafeBlocks == 0 && ck.lintDenied("unsafe_op_in_unsafe_fn"):
+		ck.errorf(pos, "E0133", "%s is unsafe and requires unsafe block", what)
 	}
 }
