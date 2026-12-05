@@ -265,6 +265,15 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 		}
 		e = p.X
 	}
+	if b, ok := e.(*syntax.BlockExpr); ok && !b.Const && !b.Async && b.Label == "" {
+		// `{ *r }` moves its tail out.
+		if n := len(b.Stmts); n > 0 {
+			if es, ok := b.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				ck.moveOutOfBorrow(es.Expr)
+			}
+		}
+		return
+	}
 	if ix, ok := e.(*syntax.IndexExpr); ok {
 		xt := stripRefs(ck.exprTys[ix.X])
 		it := ck.exprTys[ix.Index]
@@ -1831,6 +1840,9 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 		if d == refDef || d == boxDef || d == ptrDef {
 			return x.arg(0)
 		}
+		if d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc") && d.Mod != nil && d.Mod.Crate == ck.in.g.std {
+			return x.arg(0)
+		}
 		if scalarTy(x) {
 			ck.errorf(e.Pos, "E0614", "type `%s` cannot be dereferenced", x)
 		}
@@ -2008,6 +2020,21 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.flow.borrowRead = borrowNone
 	if ck.consumesSelf(recv, e.Method) {
 		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
+	} else if recv.known() && recv.Def == refDef && ck.flow.moved != nil {
+		// Autoderef to a `self` method through a reference moves out of it.
+		inner := recv.arg(0)
+		judged := inner.known() && inner.K != TyParam && e.Method != "into_iter" && !inner.Def.hasRefImpls
+		if judged && ck.consumesSelf(inner, e.Method) && ck.movesTy(inner) {
+			kind := "shared"
+			if recv.Mut {
+				kind = "mutable"
+			}
+			if _, ok := e.Recv.(*syntax.PathExpr); ok {
+				ck.errorf(startPos(e.Recv), "E0507", "cannot move out of `*%s` which is behind a %s reference", exprText(e.Recv), kind)
+			} else {
+				ck.errorf(startPos(e.Recv), "E0507", "cannot move out of a %s reference", kind)
+			}
+		}
 	}
 	ck.genericArgs(e.Turbo)
 	ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
