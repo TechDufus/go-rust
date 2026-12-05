@@ -1109,6 +1109,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {
 			ck.typePath(path.QTrait, true)
+			ck.projectionBound(path, true)
 		}
 		return nil
 	}

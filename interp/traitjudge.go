@@ -21,6 +21,9 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 	if t.K == TyParam {
 		return (userTrait || derivable) && !ck.paramMayHave(t.Name, tr)
 	}
+	if ck.whereNames(tr) {
+		return false // a where clause may assert it (`Wrap<'a>: Associate`)
+	}
 	switch {
 	case derivable:
 		return ck.fieldLacks(t, tr.Name)
@@ -110,6 +113,29 @@ func (ck *checker) inherits(tr, super *TraitDef) bool {
 	return false
 }
 
+// whereNames reports whether a where clause in scope bounds a type other
+// than a plain parameter by tr (or by a trait the checker cannot resolve).
+func (ck *checker) whereNames(tr *TraitDef) bool {
+	for _, g := range ck.genericDecls {
+		for _, w := range g.Where {
+			if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Args == nil && isTypeParam(g, pt.Path.Segments[0].Name) {
+				continue
+			}
+			for _, b := range w.Bounds {
+				if b.Trait == nil || b.Maybe {
+					continue
+				}
+				var bt *TraitDef
+				ck.quiet(func() { bt, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+				if bt == nil || bt == tr || ck.inherits(bt, tr) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // boundErr reports E0277 for t not implementing tr at pos.
 func (ck *checker) boundErr(pos syntax.Pos, t *Ty, tr *TraitDef) {
 	ck.errorf(pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(t), tr.Name)
@@ -166,7 +192,8 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 		}
 		bs := append([]syntax.Bound(nil), decl.Bounds...)
 		for _, w := range td.Item.Generics.Where {
-			if len(w.ForLifetimes) == 0 && selfAssocType(w.Type, ta.Name, td.Name) {
+			// Higher-ranked clauses count too: their binders are lifetimes.
+			if selfAssocType(w.Type, ta.Name, td.Name) {
 				bs = append(bs, w.Bounds...)
 			}
 		}
@@ -209,24 +236,28 @@ func selfAssocType(t syntax.Type, name, trait string) bool {
 	return len(p.Segments) == 2 && p.Segments[0].Name == "Self" && p.Segments[1].Name == name
 }
 
-// projectionBound checks `<T as Tr>::X` where T is a type parameter (or
-// `Self` in a trait definition): T must implement Tr.
-func (ck *checker) projectionBound(p *syntax.Path) {
+// projectionBound checks `<T as Tr>::X` (in a type or a value path): T, a
+// type parameter, `Self` in a trait definition or a concrete type, must
+// implement Tr.
+func (ck *checker) projectionBound(p *syntax.Path, value bool) {
 	if ck.noWF || p.QSelf == nil || p.QTrait == nil {
 		return
 	}
-	q, ok := p.QSelf.(*syntax.PathType)
-	if !ok || q.Path == nil || len(q.Path.Segments) != 1 || q.Path.Segments[0].Args != nil || q.Path.QSelf != nil {
+	t := ck.resolve(p.QSelf)
+	if t == nil {
 		return
 	}
-	t := ck.resolve(p.QSelf)
-	if t == nil || t.K != TyParam {
+	if q, ok := p.QSelf.(*syntax.PathType); t.K == TyParam && (!ok || q.Path == nil || len(q.Path.Segments) != 1) {
 		return
 	}
 	var tr *TraitDef
 	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(p.QTrait, nsType, ck.mod, nil).(*TraitDef) })
 	if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
-		ck.boundErr(p.Pos, t, tr) // rustc points at the `<`
+		pos := p.Pos // a type: rustc points at the `<`
+		if value {
+			pos = typePos(p.QSelf) // a value: at the self type
+		}
+		ck.boundErr(pos, t, tr)
 	}
 }
 

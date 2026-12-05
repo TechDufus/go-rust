@@ -808,7 +808,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {
 			ck.typePath(path.QTrait, true)
-			ck.projectionBound(path)
+			ck.projectionBound(path, false)
 		}
 	}
 	for i := range path.Segments {
