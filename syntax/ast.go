@@ -499,6 +499,11 @@ type LitExpr struct {
 	Val    string // decoded content (strings, chars)
 	Bool   bool
 	Suffix string
+	// Precomputed numeric values (set by the parser).
+	U   uint64  // integer literal value when it fits in 64 bits
+	UOK bool
+	F   float64 // float literal value (as f64)
+	FOK bool
 }
 
 type PathExpr struct {

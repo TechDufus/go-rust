@@ -65,9 +65,18 @@ type TypeDef struct {
 	isCopy   int8 // 0 unknown, 1 yes, -1 no
 	hasDrop  int8 // 0 unknown, 1 yes, -1 no
 	methodCache map[string]*methodRef
+	plainTy     *Ty
 }
 
 func (d *TypeDef) String() string { return d.Name }
+
+// plain returns a shared argument-less type for d. Callers must not mutate it.
+func (d *TypeDef) plain() *Ty {
+	if d.plainTy == nil {
+		d.plainTy = &Ty{K: TyDef, Def: d}
+	}
+	return d.plainTy
+}
 
 // Impl is an `impl` block.
 type Impl struct {

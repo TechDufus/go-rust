@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
+	"runtime/debug"
 	"strconv"
 	"sync"
 
@@ -110,6 +112,11 @@ func fail(pos syntax.Pos, format string, args ...any) {
 // Run loads and executes a Rust program, returning the process exit code.
 func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	runMu.Lock()
+	if os.Getenv("GOGC") == "" {
+		// Interpreted values are small and short-lived; trade memory for
+		// fewer collections.
+		defer debug.SetGCPercent(debug.SetGCPercent(400))
+	}
 	defer runMu.Unlock()
 	g := &Global{
 		file:        file,
@@ -603,6 +610,20 @@ func (in *Interp) evalLit(e *syntax.LitExpr, want *Ty) Value {
 }
 
 func (in *Interp) intLiteral(e *syntax.LitExpr, want *Ty) Value {
+	if e.UOK && e.Suffix == "" {
+		if want.known() {
+			if k := want.Def.IntK; k != IUnk {
+				return truncInt(k, e.U)
+			}
+			if want.Def.FloatK != 0 {
+				return floatV(want.Def.FloatK, e.F)
+			}
+		}
+		if e.U > 1<<63-1 {
+			return uintV(U64, e.U)
+		}
+		return Value{T: VInt, K: uint8(IUnk), N: e.U}
+	}
 	text := e.Text
 	base := 10
 	digits := text
@@ -670,6 +691,13 @@ func (in *Interp) intLiteral(e *syntax.LitExpr, want *Ty) Value {
 }
 
 func (in *Interp) floatLiteral(e *syntax.LitExpr, want *Ty) Value {
+	if e.FOK && e.Suffix == "" && !(want.known() && want.Def.FloatK == F32) {
+		k := FUnk
+		if want.known() && want.Def.FloatK == F64 {
+			k = F64
+		}
+		return floatV(k, e.F)
+	}
 	clean := make([]byte, 0, len(e.Text))
 	for i := 0; i < len(e.Text); i++ {
 		if e.Text[i] != '_' {

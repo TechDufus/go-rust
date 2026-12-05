@@ -2407,8 +2407,14 @@ func (p *Parser) parseLiteral() *LitExpr {
 	switch t.Kind {
 	case Int:
 		l.Kind = LitInt
+		l.U, l.UOK = ParseIntLit(t.Text)
+		if l.UOK {
+			l.F = float64(l.U)
+			l.FOK = true
+		}
 	case Float:
 		l.Kind = LitFloat
+		l.F, l.FOK = parseFloatLit(t.Text)
 	case Char:
 		l.Kind = LitChar
 	case Byte:

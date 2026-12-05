@@ -943,19 +943,28 @@ func (in *Interp) adtValueTy(def *TypeDef, fields []FieldDef, vals []Value, dept
 // combine with v.
 func (in *Interp) typeHintOf(v Value) *Ty {
 	switch v.T {
+	case VInt, VFloat:
+		return numHint(v)
+	case VEnum, VStruct, VVec, VTuple, VArray:
+		return in.valueTy(v)
+	}
+	return nil
+}
+
+// numHint returns the (shared, read-only) type of a typed number, or nil.
+func numHint(v Value) *Ty {
+	switch v.T {
 	case VInt:
 		if v.K != uint8(IUnk) {
-			return defTy(intDefs[v.K])
+			return intDefs[v.K].plain()
 		}
 	case VFloat:
 		if v.K == F32 {
-			return defTy(f32Def)
+			return f32Def.plain()
 		}
 		if v.K == F64 {
-			return defTy(f64Def)
+			return f64Def.plain()
 		}
-	case VEnum, VStruct, VVec, VTuple, VArray:
-		return in.valueTy(v)
 	}
 	return nil
 }
