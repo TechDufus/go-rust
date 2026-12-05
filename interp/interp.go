@@ -78,7 +78,7 @@ type Global struct {
 	tyCache    map[syntax.Type]*Ty
 	statics    map[*ConstDef]*Value
 	anyDrop    bool
-	extended   map[syntax.Expr]bool // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement
+	extended   map[syntax.Expr]*syntax.LetStmt // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement, by the let they extend into
 	extScanned map[*syntax.LetStmt]bool
 	mem        memState
 
@@ -99,6 +99,9 @@ type Interp struct {
 	// tyArgs holds the explicit generic arguments (turbofish) of the native
 	// function being called, e.g. T in `size_of::<T>()` / `TypeId::of::<T>()`.
 	tyArgs []*Ty
+	// curLet is the let statement whose initializer is being evaluated
+	// (its temporary-extension marks apply).
+	curLet *syntax.LetStmt
 	moves  []moveRec // by-move pattern bindings pending commit (see commitMoves)
 	// Lock guards created by the current statement that no binding owns yet
 	// (see tempGuard); claiming is set while a binding takes ownership.
@@ -461,9 +464,14 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	}
 	tm := len(fr.temps)
 	ext0 := len(fr.ext)
+	dm := len(fr.drops)
 	if in.g.anyDrop {
 		in.scanExtended(s)
 	}
+	// Extension marks apply to this let only: a macro fragment's node can
+	// appear in several statements.
+	savedLet := in.curLet
+	in.curLet = s
 	// Destructuring a place binds into it: `let (ref mut a, _) = pair;`
 	// borrows from `pair`, and by-value bindings copy out of it.
 	var place *Value
@@ -473,12 +481,14 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 		} else {
 			place = in.evalPlace(s.Init, fr)
 		}
+		in.curLet = savedLet
 		if in.ctl != ctlNone {
 			in.flushExt(fr, ext0)
 			return
 		}
 	} else {
 		v := in.eval(s.Init, fr, ty)
+		in.curLet = savedLet
 		if in.ctl != ctlNone {
 			in.flushExt(fr, ext0)
 			return
@@ -516,8 +526,13 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	if s.Else == nil {
 		in.panicf(s.Pos, "refutable pattern did not match")
 	}
+	// Temporaries of a failed let-else, extended ones included, are
+	// dropped before the else block runs.
 	if len(fr.temps) > tm {
 		in.dropTemps(fr, tm)
+	}
+	if len(fr.drops) > dm {
+		in.runDrops(fr, dm)
 	}
 	in.evalBlock(s.Else, fr, nil)
 	if in.ctl == ctlNone {
@@ -1468,7 +1483,7 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	cell := new(Value)
 	*cell = v
 	if in.g.anyDrop && v.T != VRef && in.needsDrop(v, 0) {
-		if in.g.extended[e] {
+		if in.curLet != nil && in.g.extended[e] == in.curLet {
 			// `let x = &temp();` extends the temporary to the enclosing block.
 			fr.ext = append(fr.ext, dropEntry{cell: cell})
 		} else {
@@ -1536,7 +1551,7 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 	in.mutPlace = false
 	v := in.eval(e, fr, nil)
 	in.mutPlace = saved
-	if in.g.anyDrop && in.g.extended[e] {
+	if in.g.anyDrop && in.curLet != nil && in.g.extended[e] == in.curLet {
 		cell := new(Value)
 		*cell = v
 		if v.T != VRef && in.needsDrop(v, 0) {

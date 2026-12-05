@@ -387,21 +387,21 @@ func (in *Interp) scanExtended(s *syntax.LetStmt) {
 	}
 	if g.extScanned == nil {
 		g.extScanned = map[*syntax.LetStmt]bool{}
-		g.extended = map[syntax.Expr]bool{}
+		g.extended = map[syntax.Expr]*syntax.LetStmt{}
 	}
 	g.extScanned[s] = true
-	g.markExtended(s.Init)
+	g.markExtended(s.Init, s)
 }
 
-func (g *Global) markExtended(e syntax.Expr) {
+func (g *Global) markExtended(e syntax.Expr, s *syntax.LetStmt) {
 	switch e := e.(type) {
 	case *syntax.RefExpr:
 		if e.Raw {
 			return
 		}
 		if !isPlaceExpr(e.X) {
-			g.extended[e] = true
-			g.markExtended(e.X)
+			g.extended[e] = s
+			g.markExtended(e.X, s)
 			return
 		}
 		// `&temp().field` / `&[temp()][0]`: the base temporary is extended.
@@ -420,29 +420,29 @@ func (g *Global) markExtended(e syntax.Expr) {
 			}
 		}
 		if !isPlaceExpr(b) {
-			g.extended[b] = true
-			g.markExtended(b)
+			g.extended[b] = s
+			g.markExtended(b, s)
 		}
 	case *syntax.ParenExpr:
-		g.markExtended(e.X)
+		g.markExtended(e.X, s)
 	case *syntax.CastExpr:
-		g.markExtended(e.X)
+		g.markExtended(e.X, s)
 	case *syntax.TupleExpr:
 		for _, x := range e.Elems {
-			g.markExtended(x)
+			g.markExtended(x, s)
 		}
 	case *syntax.ArrayExpr:
 		for _, x := range e.Elems {
-			g.markExtended(x)
+			g.markExtended(x, s)
 		}
 	case *syntax.StructExpr:
 		for _, f := range e.Fields {
-			g.markExtended(f.Value)
+			g.markExtended(f.Value, s)
 		}
 	case *syntax.BlockExpr:
 		if n := len(e.Stmts); n > 0 {
 			if st, ok := e.Stmts[n-1].(*syntax.ExprStmt); ok && !st.Semi {
-				g.markExtended(st.Expr)
+				g.markExtended(st.Expr, s)
 			}
 		}
 	}
