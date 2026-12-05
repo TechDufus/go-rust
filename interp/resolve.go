@@ -1058,6 +1058,12 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		if v.K == FUnk && d.FloatK != 0 {
 			return floatV(d.FloatK, v.Float())
 		}
+	case VStruct:
+		// `let p: PhantomData<&()> = PhantomData;`: a fieldless generic
+		// struct remembers its type (only the type reveals the arguments).
+		if s := v.Struct(); s.Ty == nil && len(s.F) == 0 && s.Def == d && len(t.Args) > 0 {
+			return Value{T: VStruct, R: &Struct{Def: d, Ty: t}}
+		}
 	case VTuple:
 		if d == tupleDef {
 			l := v.List()
@@ -1195,7 +1201,12 @@ func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, p
 		return fnV(&Callable{Kind: CCtor, Ctor: d.Def, Variant: d.Idx, Name: d.Name})
 	case *TypeDef:
 		if d.Kind == TDStruct && d.SKind == syntax.UnitStruct {
-			return Value{T: VStruct, R: &Struct{Def: d}}
+			s := &Struct{Def: d}
+			if args := path.Segments[len(path.Segments)-1].Args; args != nil && len(d.Generics) > 0 {
+				// `PhantomData::<Vec<i32>>`
+				s.Ty = in.resolveTy(&syntax.PathType{Path: path}, fr)
+			}
+			return Value{T: VStruct, R: s}
 		}
 		if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
 			return fnV(&Callable{Kind: CCtor, Ctor: d, Variant: -1, Name: d.Name})

@@ -94,6 +94,9 @@ func needsCoerce(v Value) bool {
 		return v.K == FUnk
 	case VTuple, VArray, VVec, VEnum, VRef, VBox, VNative:
 		return true
+	case VStruct:
+		s := v.Struct()
+		return s.Ty == nil && len(s.F) == 0 && len(s.Def.Generics) > 0
 	}
 	return false
 }

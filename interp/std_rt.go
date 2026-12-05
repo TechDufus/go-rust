@@ -307,7 +307,6 @@ func init() {
 	}
 	freeFns["std::ptr::null"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
 	freeFns["std::ptr::null_mut"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
-	freeFns["std::any::type_name"] = func(in *Interp, args []Value, want *Ty) Value { return strV("?") }
 
 	methods("Discriminant", map[string]NativeMethod{})
 }
