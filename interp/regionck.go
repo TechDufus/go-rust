@@ -584,6 +584,15 @@ func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
 		rc.structFlow(s, to, what, at)
 		return
 	}
+	if c, ok := unparenExpr(e).(*syntax.CallExpr); ok {
+		if fields, lt := rc.ctorFields(c, to); fields != nil {
+			if at.Line == 0 {
+				at = startPos(e)
+			}
+			rc.fieldsFlow(fields, lt, c.Args, to, what, at)
+			return
+		}
+	}
 	for _, v := range rc.value(e, nil) {
 		if v.t.shape != to.shape || to.ref && to.mut && !v.t.mut {
 			continue
@@ -623,33 +632,91 @@ func (rc *regionCk) structFlow(s *syntax.StructExpr, to *rty, what string, at sy
 	} else {
 		rc.ck.quiet(func() { d, _ = rc.ck.in.resolvePathIn(s.Path, nsType, rc.ck.mod, nil).(*TypeDef) })
 	}
-	st, ok := to.def.Item.(*syntax.StructItem)
-	if d != to.def || !ok {
+	if d != to.def || d.Kind != TDStruct {
 		return
 	}
-	lt := ""
-	for _, gp := range st.Generics.Params {
-		if gp.Kind != syntax.LifetimeParam {
-			return
-		}
-		lt = gp.Name
+	lt := soleLifetime(d)
+	if lt == "" {
+		return
 	}
+	var fields []FieldDef
+	var values []syntax.Expr
+	for _, fi := range s.Fields {
+		if j, ok := d.FieldIdx[fi.Name]; ok {
+			fields = append(fields, d.Fields[j])
+			values = append(values, fi.Value)
+		}
+	}
+	rc.fieldsFlow(fields, lt, values, to, what, at)
+}
+
+// ctorFields returns the fields of the tuple struct or tuple variant a
+// call constructs when it is a value of to's user type with one lifetime
+// parameter (and no type parameters), and that lifetime's name.
+func (rc *regionCk) ctorFields(c *syntax.CallExpr, to *rty) ([]FieldDef, string) {
+	if to.ref || to.def == nil || len(to.lts) != 1 || len(to.args) != 0 {
+		return nil, ""
+	}
+	pe, ok := c.Fn.(*syntax.PathExpr)
+	if !ok {
+		return nil, ""
+	}
+	var ent any
+	rc.ck.quiet(func() { ent = rc.ck.in.resolvePathIn(pe.Path, nsValue, rc.ck.mod, nil) })
+	var fields []FieldDef
+	switch d := ent.(type) {
+	case *VariantDef:
+		if d.Def != to.def || d.Kind != syntax.TupleFields {
+			return nil, ""
+		}
+		fields = d.Fields
+	case *TypeDef:
+		if d != to.def || d.Kind != TDStruct || d.SKind != syntax.TupleFields {
+			return nil, ""
+		}
+		fields = d.Fields
+	default:
+		return nil, ""
+	}
+	if len(fields) != len(c.Args) {
+		return nil, ""
+	}
+	lt := soleLifetime(to.def)
+	if lt == "" {
+		return nil, ""
+	}
+	return fields, lt
+}
+
+// soleLifetime returns the name of the only generic parameter of user
+// type d when it is a lifetime, or "".
+func soleLifetime(d *TypeDef) string {
+	g := adtGenerics(d)
+	if g == nil || len(g.Params) != 1 || g.Params[0].Kind != syntax.LifetimeParam {
+		return ""
+	}
+	return g.Params[0].Name
+}
+
+// fieldsFlow checks values flowing into the fields of a value of type to,
+// a user type whose lifetime parameter lt is to's region: each must fit its
+// field type with lt replaced. rustc reports such errors at the
+// constructor, without E0621's parameter wording.
+func (rc *regionCk) fieldsFlow(fields []FieldDef, lt string, values []syntax.Expr, to *rty, what string, at syntax.Pos) {
 	saved := rc.noE0621
 	rc.noE0621 = true
 	defer func() { rc.noE0621 = saved }()
-	for _, fi := range s.Fields {
-		for _, f := range st.Fields {
-			if f.Name != fi.Name || !mentionsLifetime(f.Type, lt) {
-				continue
-			}
-			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
-			ft := sub.typ(f.Type, nil, 0)
-			if sub.bad {
-				continue
-			}
-			rc.rename(ft, lt, to.lts[0])
-			rc.flow(fi.Value, ft, what, at)
+	for i, f := range fields {
+		if i >= len(values) || !mentionsLifetime(f.Type, lt) {
+			continue
 		}
+		sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+		ft := sub.typ(f.Type, nil, 0)
+		if sub.bad {
+			continue
+		}
+		rc.rename(ft, lt, to.lts[0])
+		rc.flow(values[i], ft, what, at)
 	}
 }
 

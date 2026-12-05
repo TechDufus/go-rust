@@ -126,7 +126,8 @@ A reference returned, pushed into `&mut Vec<&'r T>` or assigned through `&mut` f
 whose lifetime does not outlive the target's (E0621 and rustc's "lifetime may not live long
 enough"). Returned values are compared structurally: through tuples (also tuple expressions),
 covariant std containers (`Option<&'a T>`), user types with one lifetime parameter (its variance
-computed from the fields) and struct literals of such types, including `Self { .. }`. Elided
+computed from the fields), struct literals and tuple-struct or variant constructors of such
+types, including `Self { .. }`. Elided
 result lifetimes of methods are the receiver's when it holds a reference to `Self` (`&self`,
 `self: &S`, `Box<&S>`, `Pin<&S>`), also in `async fn`s.
 
