@@ -305,10 +305,10 @@ func (in *Interp) evalAwait(e *syntax.AwaitExpr, fr *Frame, want *Ty) Value {
 	if in.ctl != ctlNone {
 		return unitV
 	}
-	return in.await(v)
+	return in.await(v, e.Pos)
 }
 
-func (in *Interp) await(v Value) Value {
+func (in *Interp) await(v Value, pos syntax.Pos) Value {
 	v = deref(v)
 	for v.T == VBox {
 		v = deref(v.R.(*Box).V)
@@ -327,7 +327,9 @@ func (in *Interp) await(v Value) Value {
 		pollFn, _ := in.stdModule("future").Values["__gorust_poll"].(*FnDef)
 		cell := new(Value)
 		*cell = v
-		for {
+		// There is no executor: a future still pending after this many
+		// polls is waiting on a waker that will never fire.
+		for range 1 << 20 {
 			r := in.callFn(&Callable{Kind: CUser, Fn: pollFn}, []Value{refV(cell, true)}, nil, syntax.Pos{})
 			if in.ctl != ctlNone {
 				return unitV
@@ -336,6 +338,7 @@ func (in *Interp) await(v Value) Value {
 				return en.F[0]
 			}
 		}
+		fail(pos, "future never completed: gorust has no executor to wake a pending future")
 	}
 	return v
 }

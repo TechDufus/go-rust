@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -62,9 +63,50 @@ type mmatch struct {
 func (in *Interp) newMacroDef(name string, rules []syntax.MacroRule, m *Module) *MacroDef {
 	md := &MacroDef{Name: name, mod: m}
 	for _, r := range rules {
-		md.rules = append(md.rules, &macroRule{matcher: parseMatcher(r.Matcher), body: r.Body})
+		matcher := parseMatcher(r.Matcher)
+		if emptyRep(matcher) {
+			pos := syntax.Pos{}
+			if len(r.Matcher) > 0 {
+				pos = r.Matcher[0].Pos
+			}
+			fail(pos, "repetition matches empty token tree")
+		}
+		md.rules = append(md.rules, &macroRule{matcher: matcher, body: r.Body})
 	}
 	return md
+}
+
+// emptyRep reports whether a matcher holds a separator-less repetition
+// whose contents can match no tokens, which rustc rejects (matching it
+// would never terminate).
+func emptyRep(nodes []*mnode) bool {
+	for _, n := range nodes {
+		switch n.kind {
+		case mRep:
+			if n.sep == nil && canMatchEmpty(n.sub) || emptyRep(n.sub) {
+				return true
+			}
+		case mGroup:
+			if emptyRep(n.sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// canMatchEmpty reports whether every node of a matcher sequence may match
+// zero tokens (`$(..)*`, `$(..)?`, `$v:vis`, or an empty sequence).
+func canMatchEmpty(nodes []*mnode) bool {
+	for _, n := range nodes {
+		switch {
+		case n.kind == mRep && (n.op == '*' || n.op == '?' || canMatchEmpty(n.sub)):
+		case n.kind == mFrag && n.frag == "vis":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func closeOf(open string) string {
@@ -352,7 +394,18 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 		for _, r := range md.rules {
 			binds := map[string]*mmatch{}
 			if mm.matchNodes(r.matcher, toks, 0, len(toks), binds) == len(toks) {
+				depth := 1
+				if segs := mac.Path.Segments; len(segs) > 0 {
+					depth = in.g.markDepth[segs[0].Mark] + 1
+				}
+				if depth > 128 {
+					panic(&CompileError{Pos: mac.Pos, Msg: fmt.Sprintf("recursion limit reached while expanding `%s!`", md.Name), Fatal: true})
+				}
 				in.g.nextMark++
+				if in.g.markDepth == nil {
+					in.g.markDepth = map[uint32]int{}
+				}
+				in.g.markDepth[in.g.nextMark] = depth
 				if md.item != nil {
 					if in.g.markMacro == nil {
 						in.g.markMacro = map[uint32]*MacroDef{}
@@ -397,6 +450,9 @@ func (in *Interp) composeMark(m, old uint32) uint32 {
 	id := in.g.nextMark
 	in.g.markPairs[k] = id
 	in.g.markParent[id] = old
+	if d, ok := in.g.markDepth[m]; ok {
+		in.g.markDepth[id] = d
+	}
 	if md := in.g.markMacro[m]; md != nil {
 		in.g.markMacro[id] = md
 	}

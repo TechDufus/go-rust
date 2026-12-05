@@ -139,6 +139,21 @@ func checkStatic(bin, file, mode string, timeout time.Duration) result {
 		// A crash of gorust itself is never a correct rejection.
 		return result{name: name, status: "fail", reason: "crash: " + firstErrorLine(errOut.String())}
 	}
+	codes, _ := os.ReadFile(strings.TrimSuffix(file, ".rs") + ".errors")
+	if mode == "reject" && rejected {
+		// A rejection counts only when it carries one of rustc's error
+		// codes (tests whose rustc errors have no code accept any error).
+		want := strings.Fields(string(codes))
+		if len(want) == 0 || want[0] == "noncode" {
+			return result{name: name, status: "pass"}
+		}
+		for _, c := range want {
+			if strings.Contains(errOut.String(), "error["+c+"]") {
+				return result{name: name, status: "pass"}
+			}
+		}
+		return result{name: name, status: "fail", reason: "wrong code (rustc: " + strings.TrimSpace(string(codes)) + "): " + firstErrorLine(errOut.String())}
+	}
 	if rejected == (mode == "reject") {
 		return result{name: name, status: "pass"}
 	}
@@ -146,7 +161,6 @@ func checkStatic(bin, file, mode string, timeout time.Duration) result {
 		return result{name: name, status: "fail", reason: firstErrorLine(errOut.String())}
 	}
 	// Missed rejection: report rustc's error codes for the test.
-	codes, _ := os.ReadFile(strings.TrimSuffix(file, ".rs") + ".errors")
 	return result{name: name, status: "fail", reason: "rustc: " + strings.TrimSpace(string(codes))}
 }
 

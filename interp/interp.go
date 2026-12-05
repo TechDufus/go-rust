@@ -42,6 +42,9 @@ func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code
 type CompileError struct {
 	Pos syntax.Pos
 	Msg string
+	// Fatal errors (the macro recursion limit) stop the whole check, as
+	// rustc aborts expansion; guards must not swallow them.
+	Fatal bool
 }
 
 func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
@@ -70,7 +73,10 @@ type Global struct {
 	// (a macro defined by another macro's expansion) to that earlier mark;
 	// markPairs interns those composite marks.
 	markParent map[uint32]uint32
-	markPairs  map[[2]uint32]uint32
+	// markDepth is the macro-expansion nesting depth of each mark
+	// (rustc's recursion limit is 128).
+	markDepth map[uint32]int
+	markPairs map[[2]uint32]uint32
 	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
 	exports map[string]*FnDef
 	// implBodies are function bodies declaring impls, registered at load.

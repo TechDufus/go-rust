@@ -220,7 +220,7 @@ func (ck *checker) macroDefined(root *Module, name string) bool {
 func (ck *checker) guard(f func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			if e, ok := r.(*CompileError); ok {
+			if e, ok := r.(*CompileError); ok && !e.Fatal {
 				ck.errorf(e.Pos, "E0000", "%s", e.Msg)
 				return
 			}

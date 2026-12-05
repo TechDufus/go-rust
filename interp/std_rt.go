@@ -778,7 +778,7 @@ func init() {
 		// Futures complete synchronously (async fns run when called): poll
 		// of a pinned future or its result is immediately Ready.
 		"poll": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			v := in.await(unwrapRefs(*recv))
+			v := in.await(unwrapRefs(*recv), c.pos)
 			return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 0, F: []Value{v}}}
 		},
 		"hash": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {

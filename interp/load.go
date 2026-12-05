@@ -87,7 +87,9 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 		in.g.deferring = true
 	}
 	in.collectItems(root, f.Items)
-	for progress := true; progress && len(in.g.deferred) > 0; {
+	// A deferred macro may expand into more deferred macros; bound the
+	// rounds so mutually deferring macros cannot loop forever.
+	for round, progress := 0, true; progress && len(in.g.deferred) > 0 && round < 64; round++ {
 		progress = false
 		pending := in.g.deferred
 		in.g.deferred = nil
@@ -631,8 +633,11 @@ func (in *Interp) registerImpl(im *Impl) {
 		t := in.resolvePathIn(im.TraitPath, nsType, im.Mod, nil)
 		td, ok := t.(*TraitDef)
 		if !ok {
+			if p := im.TraitPath; t == nil && !p.Global && len(p.Segments) == 1 {
+				return // unresolved single name: the static checker reports E0405
+			}
 			if t == nil {
-				return // unresolved: the static checker reports E0405
+				fail(im.TraitPath.Pos, "E0405: cannot find trait `%s`", pathText(im.TraitPath))
 			}
 			fail(im.TraitPath.Pos, "E0404: expected trait, found %s", describeEntity(t))
 		}
