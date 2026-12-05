@@ -68,7 +68,7 @@ var noLifetimeStd = map[string]bool{
 	"Vec": true, "Box": true, "Option": true, "Result": true, "String": true,
 	"Rc": true, "Arc": true, "RefCell": true, "Cell": true, "HashMap": true,
 	"HashSet": true, "BTreeMap": true, "BTreeSet": true, "VecDeque": true,
-	"BinaryHeap": true,
+	"BinaryHeap": true, "Pin": true,
 }
 
 func (rc *regionCk) newRegion() string {
@@ -288,7 +288,9 @@ func (rc *regionCk) outlive(a, b string) bool {
 
 // regionCheck checks the body of a function with signature sig.
 func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
-	if body == nil || sig.Async {
+	// An async fn's returned values are its future's output, checked
+	// against the written return type as for a plain fn.
+	if body == nil {
 		return
 	}
 	rc := &regionCk{ck: ck, anon: map[string]bool{}, paramOf: map[string]string{},
@@ -307,7 +309,7 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	if sp := sig.SelfParam; sp != nil {
 		switch {
 		case sp.Type != nil:
-			rc.bad = true
+			self = rc.typ(sp.Type, selfTy, 0)
 		case sp.Ref:
 			self = &rty{ref: true, mut: sp.Mut, region: rc.lifetime(sp.Lifetime), elem: selfTy, shape: "&" + selfTy.shape}
 		default:
@@ -337,8 +339,10 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	// Elided lifetimes of the return type.
 	elided := ""
 	switch {
-	case self != nil && self.ref:
-		elided = self.region
+	case self != nil && selfRefRegion(self, selfTy.shape) != "":
+		// `&self`, `self: &Self`, `Box<&Self>`, `Pin<&mut Self>`, ...:
+		// elided lifetimes of the result are the receiver's.
+		elided = selfRefRegion(self, selfTy.shape)
 	case len(inputs) == 1:
 		elided = inputs[0]
 	}
@@ -385,6 +389,26 @@ func (rc *regionCk) rename(t *rty, from, to string) {
 	for _, a := range t.args {
 		rc.rename(a, from, to)
 	}
+}
+
+// selfRefRegion returns the region of the first reference to the impl's
+// self type (of shape selfShape, or Self) in a receiver type t, or "".
+func selfRefRegion(t *rty, selfShape string) string {
+	if t == nil {
+		return ""
+	}
+	if t.ref && t.elem != nil && (t.elem.shape == selfShape || t.elem.shape == "Self") {
+		return t.region
+	}
+	if t.ref {
+		return selfRefRegion(t.elem, selfShape)
+	}
+	for _, a := range t.args {
+		if r := selfRefRegion(a, selfShape); r != "" {
+			return r
+		}
+	}
+	return ""
 }
 
 // shadowed drops parameters bound again anywhere in body (patterns, or
