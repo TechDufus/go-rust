@@ -1025,3 +1025,87 @@ func (ck *checker) refSelfMethod(t *Ty, name string) bool {
 	}
 	return found
 }
+
+// indexMutConflicts reports E0502 for a place used mutably (assigned,
+// borrowed &mut, or the receiver of a &mut self method) that indexes a
+// local through IndexMut (a Vec, VecDeque, String or map) with an index
+// expression reading the same local: IndexMut borrows the container
+// mutably before the index is evaluated, without a two-phase exception.
+func (ck *checker) indexMutConflicts(place syntax.Expr) {
+	if ck.flow.moved == nil {
+		return
+	}
+	for {
+		switch x := place.(type) {
+		case *syntax.ParenExpr:
+			place = x.X
+			continue
+		case *syntax.FieldExpr:
+			place = x.X
+			continue
+		case *syntax.UnaryExpr:
+			if x.Op != "*" {
+				return
+			}
+			place = x.X
+			continue
+		case *syntax.IndexExpr:
+			if bt := derefBase(ck.exprTys[x.X]); overloadedIndex(bt) {
+				if i, p := ck.placePath(x.X); i >= 0 {
+					if r := ck.readOf(x.Index, i, p); r != nil {
+						ck.errorf(startPos(r), "E0502", "cannot borrow `%s` as immutable because it is also borrowed as mutable", ck.vars[i].name)
+						return
+					}
+				}
+			}
+			place = x.X
+			continue
+		}
+		return
+	}
+}
+
+// overloadedIndex reports whether indexing t goes through Index/IndexMut.
+func overloadedIndex(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	switch d := t.Def; {
+	case d == vecDef || d == stringDef:
+		return true
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "VecDeque", "HashMap", "BTreeMap":
+			return true
+		}
+	}
+	return false
+}
+
+// readOf returns the first read in e (outside closures) of a place rooted
+// at local i overlapping path p, or nil.
+func (ck *checker) readOf(e syntax.Expr, i int, p []string) syntax.Expr {
+	var found syntax.Expr
+	visitSyntax(e, func(n any) bool {
+		if found != nil {
+			return false
+		}
+		switch x := n.(type) {
+		case *syntax.ClosureExpr:
+			return false
+		case *syntax.PathExpr, *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
+			ex := x.(syntax.Expr)
+			if j, q := ck.placePath(ex); j >= 0 {
+				// The outermost place expression names what is read.
+				if j == i && overlaps(p, q) {
+					found = ex
+				}
+				if _, isIdx := x.(*syntax.IndexExpr); !isIdx {
+					return false
+				}
+			}
+		}
+		return found == nil
+	})
+	return found
+}

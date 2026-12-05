@@ -2107,6 +2107,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
 		ck.recvConflicts(e, recvMut, !recvMut && ck.refSelfMethod(rb, e.Method))
+		if recvMut || e.Method == "clone_from" {
+			ck.indexMutConflicts(e.Recv)
+		}
 	}
 	if e.Method == "push" && len(e.Args) == 1 {
 		if i := ck.varIdx(e.Recv); i >= 0 && ck.vars[i].pending != nil {
@@ -2601,6 +2604,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.rawDeref = rawDerefOperand(e.X)
 		}
 		x := ck.expr(e.X)
+		if e.Mut && !e.Raw {
+			ck.indexMutConflicts(e.X)
+		}
 		ck.rawBorrow, ck.rawDeref = savedRaw, savedDeref
 		if e.Raw {
 			return nil
@@ -2641,6 +2647,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		l, plain := ck.assignee(e.L)
 		ck.flow.placeOnly = savedPlace
+		ck.indexMutConflicts(e.L)
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
