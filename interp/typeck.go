@@ -2308,6 +2308,10 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		ck.errorf(e.Pos, "E0369", "binary operation `%s` cannot be applied to type `%s`", e.Op, t)
 		return nil
 	}
+	if _, cmp := cmpTraits[e.Op]; !cmp && opTraits[e.Op][0] != "" && ck.stdOpLacks(e.Op, l, r) {
+		ck.errorf(e.Pos, "E0369", "%s", opMismatchMsg(e.Op, l, r))
+		return nil
+	}
 	if _, cmp := cmpTraits[e.Op]; !cmp && e.Op != "&&" && e.Op != "||" {
 		ck.noteMove(e.R)
 	}
@@ -2398,6 +2402,14 @@ func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
 	if name == "" {
 		return ""
 	}
+	if cmp := cmpTraits[op] != ""; cmp && l.known() && r.known() {
+		switch d := l.Def; {
+		case d == fnItemDef || d == closureDef:
+			return diagTypeName(l) // fn items and closures are never comparable
+		case (d == arrayDef || d == sliceDef || d == vecDef || d == tupleDef || d == optionDef) && r.Def == d && ck.fieldLacks(l, name):
+			return diagTypeName(l)
+		}
+	}
 	if !l.known() || l.Def.Mod == nil || l.Def.Mod.Crate != ck.in.g.main {
 		return ""
 	}
@@ -2417,6 +2429,52 @@ func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
 		}
 	}
 	return diagTypeName(l)
+}
+
+// stdOpLacks reports whether the arithmetic or bit operator op certainly
+// has no implementation for a left operand of std type l: std gives none
+// to `()`, tuples, arrays, slices, Vec, Option, Result, Box, fn items,
+// closures, raw pointers, to String except `+`, nor to references of these,
+// of strings or of references to numbers (`&&i32 % 2`). A user crate may
+// only add one with a local type as the right operand (or inside a `Box` or
+// reference on the left), which is not judged.
+func (ck *checker) stdOpLacks(op string, l, r *Ty) bool {
+	if !l.known() || !r.known() || ck.localHead(r) {
+		return false
+	}
+	d := l.Def
+	switch {
+	case d == refDef:
+		in := l.arg(0)
+		if !in.known() || ck.localHead(in) {
+			return false
+		}
+		switch in.Def {
+		case refDef:
+			x := in.arg(0)
+			return x.known() && scalarTy(x) && in.Def == refDef
+		case strDef, stringDef, vecDef, tupleDef, arrayDef, sliceDef, optionDef, resultDef:
+			return true
+		}
+		return false
+	case d == stringDef:
+		return op != "+"
+	case d == boxDef:
+		return !ck.localHead(l.arg(0))
+	case d == tupleDef, d == arrayDef, d == sliceDef, d == vecDef, d == optionDef, d == resultDef,
+		d == fnItemDef, d == closureDef, d == ptrDef:
+		return true
+	}
+	return false
+}
+
+// localHead reports whether t, through references, is a type of the user
+// crate or not known (either may carry user operator impls).
+func (ck *checker) localHead(t *Ty) bool {
+	for t.known() && t.Def == refDef {
+		t = t.arg(0)
+	}
+	return !t.known() || t.K == TyParam || t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main
 }
 
 // opMismatchMsg is rustc's message for an arithmetic operator applied to
