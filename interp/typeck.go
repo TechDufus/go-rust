@@ -746,7 +746,8 @@ func (ck *checker) patEntity(pos syntax.Pos, ent any, t *Ty) (*TypeDef, []FieldD
 	return d, fields
 }
 
-// litPat checks a literal pattern against a primitive or string scrutinee.
+// litPat checks a literal pattern against a primitive or string scrutinee,
+// or a structured one (an ADT, Box, Vec, tuple) no literal can match.
 func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
 	e := p.Lit
 	if u, ok := e.(*syntax.UnaryExpr); ok && u.Op == "-" {
@@ -757,7 +758,16 @@ func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
 		return
 	}
 	u, l := stripRefs(t), stripRefs(ck.litTy(lit))
-	if !u.known() || !l.known() || !(scalarTy(u) || u.Def == strDef || u.Def == stringDef) {
+	if !u.known() || !l.known() {
+		return
+	}
+	d := u.Def
+	structured := d == boxDef || d == vecDef || d == optionDef || d == resultDef || d == tupleDef || (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion) && d.Mod != nil && d.Mod.Crate == ck.in.g.main
+	if structured {
+		ck.errorf(lit.Pos, "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(u), diagTypeName(l))
+		return
+	}
+	if !(scalarTy(u) || d == strDef || d == stringDef) {
 		return
 	}
 	if ck.strictMismatch(l, u) {
@@ -2369,6 +2379,17 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.binary(e)
 	case *syntax.AssignExpr:
 		r := ck.expr(e.R)
+		if lt, ok := unparenExpr(e.L).(*syntax.TupleExpr); ok && e.Op == "=" && r.known() && r.Def == tupleDef && len(r.Args) != len(lt.Elems) {
+			rest := false
+			for _, x := range lt.Elems {
+				if rx, ok := x.(*syntax.RangeExpr); ok && rx.Lo == nil && rx.Hi == nil {
+					rest = true // `(a, ..) = t`
+				}
+			}
+			if !rest {
+				ck.errorf(startPos(e.L), "E0308", "mismatched types: expected a tuple with %d elements, found one with %d elements", len(r.Args), len(lt.Elems))
+			}
+		}
 		if e.Op == "=" {
 			ck.noteMove(e.R)
 			ck.noteEscape(e.L, e.R)
