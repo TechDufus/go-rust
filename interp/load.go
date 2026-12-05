@@ -631,7 +631,10 @@ func (in *Interp) registerImpl(im *Impl) {
 		t := in.resolvePathIn(im.TraitPath, nsType, im.Mod, nil)
 		td, ok := t.(*TraitDef)
 		if !ok {
-			fail(im.TraitPath.Pos, "expected trait, found %s", describeEntity(t))
+			if t == nil {
+				return // unresolved: the static checker reports E0405
+			}
+			fail(im.TraitPath.Pos, "E0404: expected trait, found %s", describeEntity(t))
 		}
 		im.Trait = td
 		td.Impls = append(td.Impls, im)

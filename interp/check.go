@@ -54,6 +54,9 @@ type checkVar struct {
 	name string
 	mark uint32
 	ty   *Ty // nil when unknown
+	// immut marks a binding declared without `mut`; lateInit one declared
+	// without an initializer (`let x;`), which may be assigned once.
+	immut, lateInit bool
 }
 
 type checker struct {
@@ -348,7 +351,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			default:
 				st = ck.selfTy
 			}
-			ck.bindT("self", 0, st)
+			ck.bindVar("self", 0, st, sp.Ref || !sp.Mut)
 		}
 		for _, p := range sig.Params {
 			ck.patT(p.Pat, ck.resolve(p.Type))
@@ -527,19 +530,34 @@ var preludeExtras = map[string]bool{"AsyncFn": true, "AsyncFnMut": true, "AsyncF
 // Scopes
 
 func (ck *checker) bindT(name string, mark uint32, t *Ty) {
-	ck.vars = append(ck.vars, checkVar{name, mark, t})
+	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, ty: t})
+}
+
+// bindVar binds a local whose mutability is known: immut marks a binding
+// declared without `mut`.
+func (ck *checker) bindVar(name string, mark uint32, t *Ty, immut bool) {
+	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, ty: t, immut: immut})
+}
+
+// lookupVar returns the innermost local named name with the given hygiene
+// mark (nil when only another mark's binding, or none, exists).
+func (ck *checker) lookupVar(name string, mark uint32) *checkVar {
+	for i := len(ck.vars) - 1; i >= 0; i-- {
+		if v := &ck.vars[i]; v.name == name {
+			if v.mark != mark {
+				return nil
+			}
+			return v
+		}
+	}
+	return nil
 }
 
 // varTy returns the type of the innermost local named name with the given
 // hygiene mark (nil when unknown or when only another mark's binding exists).
 func (ck *checker) varTy(name string, mark uint32) *Ty {
-	for i := len(ck.vars) - 1; i >= 0; i-- {
-		if v := ck.vars[i]; v.name == name {
-			if v.mark != mark {
-				return nil
-			}
-			return v.ty
-		}
+	if v := ck.lookupVar(name, mark); v != nil {
+		return v.ty
 	}
 	return nil
 }

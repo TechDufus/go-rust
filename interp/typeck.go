@@ -318,7 +318,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			if p.ByRef || p.Sub != nil {
 				bt = nil
 			}
-			ck.bindT(p.Name, p.Mark, bt)
+			ck.bindVar(p.Name, p.Mark, bt, !p.Mut)
 		}
 		if p.Sub != nil {
 			ck.patT(p.Sub, nil)
@@ -458,7 +458,13 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Else != nil {
 				bt = nil
 			}
+			mark := len(ck.vars)
 			ck.patT(s.Pat, bt)
+			if s.Init == nil {
+				for i := mark; i < len(ck.vars); i++ {
+					ck.vars[i].lateInit = true
+				}
+			}
 		case *syntax.ExprStmt:
 			t := ck.expr(s.Expr)
 			if last && !s.Semi {
@@ -965,6 +971,23 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 }
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
+	if rt, m := ck.placeMut(e.Recv); m >= 0 {
+		// Autoderef through references: the last one decides.
+		for range 8 {
+			if !rt.known() || rt.Def != refDef {
+				break
+			}
+			if rt.Mut {
+				m = 1
+			} else {
+				m = 0
+			}
+			rt = rt.arg(0)
+		}
+		if m == 0 && ck.needsMutSelf(rt, e.Method) {
+			ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
+		}
+	}
 	recv := ck.expr(e.Recv)
 	ck.genericArgs(e.Turbo)
 	ck.exprs(e.Args)
@@ -1138,6 +1161,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.UnaryExpr:
 		return ck.unary(e)
 	case *syntax.RefExpr:
+		if e.Mut && !e.Raw {
+			if _, m := ck.placeMut(e.X); m == 0 {
+				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
+			}
+		}
 		x := ck.expr(e.X)
 		if e.Raw {
 			return nil
@@ -1149,6 +1177,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.binary(e)
 	case *syntax.AssignExpr:
 		r := ck.expr(e.R)
+		ck.assignTarget(e.L)
 		l, plain := ck.assignee(e.L)
 		if e.Op == "=" {
 			if plain {
@@ -1419,4 +1448,192 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 		return false
 	}
 	return true
+}
+
+// placeMut describes a place expression: its type (nil when unknown) and
+// whether it may be mutated (1), certainly may not (0), or is unknown (-1).
+// It is pure: no errors are reported.
+func (ck *checker) placeMut(e syntax.Expr) (*Ty, int) {
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return ck.placeMut(e.X)
+	case *syntax.PathExpr:
+		p := e.Path
+		if p.QSelf != nil || p.Global || len(p.Segments) != 1 {
+			return nil, -1
+		}
+		v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark)
+		if v == nil {
+			return nil, -1
+		}
+		if v.immut && !v.lateInit {
+			return v.ty, 0
+		}
+		return v.ty, 1
+	case *syntax.UnaryExpr:
+		if e.Op != "*" {
+			return nil, -1
+		}
+		t, m := ck.placeMut(e.X)
+		switch {
+		case !t.known():
+			return nil, -1
+		case t.Def == refDef:
+			if t.Mut {
+				return t.arg(0), 1
+			}
+			return t.arg(0), 0
+		case t.Def == boxDef:
+			return t.arg(0), m
+		}
+		return nil, -1
+	case *syntax.FieldExpr, *syntax.IndexExpr:
+		var base syntax.Expr
+		if f, ok := e.(*syntax.FieldExpr); ok {
+			base = f.X
+		} else {
+			base = e.(*syntax.IndexExpr).X
+		}
+		t, m := ck.placeMut(base)
+		if m < 0 {
+			return nil, -1
+		}
+		for range 8 {
+			if !t.known() {
+				return nil, -1
+			}
+			if t.Def == refDef {
+				if t.Mut {
+					m = 1
+				} else {
+					m = 0
+				}
+				t = t.arg(0)
+				continue
+			}
+			if t.Def == boxDef {
+				t = t.arg(0)
+				continue
+			}
+			break
+		}
+		d := t.Def
+		if f, ok := e.(*syntax.FieldExpr); ok {
+			switch {
+			case d == tupleDef:
+				i := 0
+				for _, c := range f.Name {
+					if c < '0' || c > '9' {
+						return nil, -1
+					}
+					i = i*10 + int(c-'0')
+				}
+				return t.arg(i), m
+			case d.Kind == TDStruct || d.Kind == TDUnion:
+				i, ok := d.FieldIdx[f.Name]
+				if !ok || ck.hasDeref(d) {
+					return nil, -1
+				}
+				return ck.fieldTy(d, &d.Fields[i], t.Args), m
+			}
+			return nil, -1
+		}
+		switch d {
+		case arrayDef, sliceDef, vecDef:
+			return t.arg(0), m
+		}
+		return nil, -1
+	}
+	return nil, -1
+}
+
+// assignTarget checks that the left side of an assignment may be written:
+// E0384 for a second assignment to an immutable local, E0594 for a field
+// or element of an immutable place.
+func (ck *checker) assignTarget(e syntax.Expr) {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		ck.assignTarget(x.X)
+		return
+	case *syntax.PathExpr:
+		p := x.Path
+		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 {
+			if v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark); v != nil && v.immut && !v.lateInit {
+				ck.errorf(p.Pos, "E0384", "cannot assign twice to immutable variable `%s`", v.name)
+			}
+		}
+		return
+	case *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
+		if _, m := ck.placeMut(e); m == 0 {
+			ck.errorf(e.ExprPos(), "E0594", "cannot assign to `%s`, as it is not declared as mutable", exprText(e))
+		}
+	}
+}
+
+// mutatingNatives lists runtime-provided methods taking `&mut self`.
+var mutatingNatives = map[string]bool{
+	"push": true, "push_str": true, "pop": true, "insert": true, "remove": true, "clear": true,
+	"truncate": true, "sort": true, "sort_by": true, "sort_by_key": true, "sort_unstable": true,
+	"dedup": true, "reverse": true, "retain": true, "extend": true, "append": true, "drain": true,
+	"push_back": true, "push_front": true, "pop_back": true, "pop_front": true, "iter_mut": true,
+	"get_mut": true, "resize": true, "fill": true, "swap": true, "entry": true, "swap_remove": true,
+}
+
+// needsMutSelf reports whether calling method name on a value of type t
+// certainly takes `&mut self`.
+func (ck *checker) needsMutSelf(t *Ty, name string) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	switch {
+	case d == vecDef || d == stringDef:
+		return mutatingNatives[name]
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "VecDeque", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "BinaryHeap":
+			return mutatingNatives[name]
+		}
+		return false
+	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
+		if d.Mod != nil && d.Mod.Crate == ck.in.g.std {
+			return false
+		}
+		found := false
+		for _, im := range d.Impls {
+			if im.Trait != nil {
+				continue
+			}
+			f, ok := im.Fns[name]
+			if !ok || !f.HasSelf() {
+				continue
+			}
+			sp := f.Item.Sig.SelfParam
+			if !(sp.Ref && sp.Mut) || sp.Type != nil {
+				return false
+			}
+			found = true
+		}
+		return found
+	}
+	return false
+}
+
+// exprText renders a place expression for messages.
+func exprText(e syntax.Expr) string {
+	switch e := e.(type) {
+	case *syntax.PathExpr:
+		if len(e.Path.Segments) > 0 {
+			return e.Path.Segments[len(e.Path.Segments)-1].Name
+		}
+	case *syntax.FieldExpr:
+		return exprText(e.X) + "." + e.Name
+	case *syntax.IndexExpr:
+		return exprText(e.X) + "[..]"
+	case *syntax.UnaryExpr:
+		return e.Op + exprText(e.X)
+	case *syntax.ParenExpr:
+		return exprText(e.X)
+	}
+	return "_"
 }
