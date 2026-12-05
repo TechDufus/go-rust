@@ -54,7 +54,7 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 				msg = "Box<dyn Any>"
 			}
 		}
-		panic(&RustPanic{Msg: msg, Pos: in.callerPos(e.Pos), Payload: payload})
+		panic(&RustPanic{Msg: msg, Pos: in.callerPos(e.Pos), Payload: payload, Explicit: true})
 	case "assert":
 		c := in.eval(e.Args[0], fr, boolTy)
 		if in.ctl != ctlNone {

@@ -526,6 +526,14 @@ func (ck *checker) arrayLen(e syntax.Expr) {
 		}
 		return !macro
 	})
+	if len(ck.generics) == 0 && !ck.noWF {
+		// rustc evaluates every array length, also one written by a macro,
+		// except in type alias bodies, which it does not check.
+		if p := ck.evalPanic(e, usizeTy); p != nil {
+			ck.errorf(panicSite(e, p.Pos), "E0080", "evaluation of constant value failed: %s", p.Msg)
+			return
+		}
+	}
 	if macro {
 		return
 	}
@@ -553,6 +561,9 @@ func (ck *checker) discriminants(it *syntax.EnumItem) {
 		var got *Ty
 		ck.inConst("constants", func() { got = ck.expr(v.Discriminant) })
 		ck.expect(startPos(v.Discriminant), got, want, "E0308")
+		if vd := d.Variants[d.VariantIdx[v.Name]]; vd.discPanic != nil && genuinePanic(vd.discPanic) {
+			ck.errorf(panicSite(v.Discriminant, vd.discPanic.Pos), "E0080", "evaluation of constant value failed: %s", vd.discPanic.Msg)
+		}
 	}
 }
 

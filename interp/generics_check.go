@@ -473,9 +473,27 @@ func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos
 	if value == nil || len(ck.generics) > 0 {
 		return
 	}
-	in := ck.in
 	var want *Ty
-	ck.quiet(func() { want = in.resolveTyIn(ty, ck.mod, nil, nil) })
+	ck.quiet(func() { want = ck.in.resolveTyIn(ty, ck.mod, nil, nil) })
+	p := ck.evalPanic(value, want)
+	if p == nil {
+		return
+	}
+	if p.Pos.Line != 0 {
+		pos = panicSite(value, p.Pos)
+	}
+	what := "evaluation of constant value failed"
+	if static {
+		what = "could not evaluate static initializer"
+	}
+	ck.errorf(pos, "E0080", "%s: %s", what, p.Msg)
+}
+
+// evalPanic evaluates the constant expression value (of type want, when
+// known) and returns the panic Rust itself would raise evaluating it, or nil
+// (also when gorust's evaluator cannot evaluate it).
+func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
+	in := ck.in
 	depth := in.depth
 	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
 	var p *RustPanic
@@ -492,16 +510,41 @@ func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos
 		in.evalConstExpr(value, ck.mod, want)
 	}()
 	if p == nil || !genuinePanic(p) {
-		return
+		return nil
 	}
-	if p.Pos.Line != 0 {
-		pos = p.Pos
+	return p
+}
+
+// panicSite is where rustc reports a panic raised at pos while evaluating
+// e: an overflowing or dividing operator is reported at the start of its
+// whole expression (outermost parentheses included), anything else at pos.
+func panicSite(e syntax.Expr, pos syntax.Pos) syntax.Pos {
+	var op syntax.Expr
+	visitSyntax(e, func(n any) bool {
+		switch x := n.(type) {
+		case *syntax.BinaryExpr:
+			if x.ExprPos() == pos {
+				op = x
+			}
+		case *syntax.UnaryExpr:
+			if x.ExprPos() == pos {
+				op = x
+			}
+		}
+		return op == nil
+	})
+	if op == nil {
+		return pos
 	}
-	what := "evaluation of constant value failed"
-	if static {
-		what = "could not evaluate static initializer"
-	}
-	ck.errorf(pos, "E0080", "%s: %s", what, p.Msg)
+	site := leftmost(op).ExprPos()
+	found := false
+	visitSyntax(e, func(n any) bool {
+		if p, ok := n.(*syntax.ParenExpr); ok && !found && unparenExpr(p) == op {
+			site, found = p.ExprPos(), true
+		}
+		return !found
+	})
+	return site
 }
 
 // genuinePanic reports whether p is a panic Rust itself would raise
@@ -509,7 +552,7 @@ func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos
 // failed assertion, unwrap/expect), as opposed to a limitation of
 // gorust's evaluator.
 func genuinePanic(p *RustPanic) bool {
-	if p.Payload.T != VUnit || p.Payload.R != nil {
+	if p.Explicit || p.Payload.T != VUnit || p.Payload.R != nil {
 		return true // panic!/assert!/expect with a payload
 	}
 	for _, prefix := range []string{

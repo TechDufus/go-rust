@@ -99,8 +99,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
     alternatives not binding the same names (E0408), type and lifetime parameters a struct, enum or union never uses (E0392), trait objects of traits that are not dyn compatible (E0038) or that leave
     associated types unspecified (E0191), calls of functions not declared `const` in constants, statics, const blocks and
-    `const fn` bodies (E0015), constants whose evaluation panics
-    (E0080), derives over fields that lack the trait (E0277, E0369, E0204);
+    `const fn` bodies (E0015), constants, statics, enum discriminants and array lengths whose
+    evaluation panics (E0080), derives over fields that lack the trait (E0277, E0369, E0204);
   - types: unification-based inference over function bodies (std methods typed from
     `interp/std_sigs.rs`, iterators as one `Iter<Item>` type with their producers and common
     adapters, ranges iterated or called on as iterators over their start's type), with
@@ -215,7 +215,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,407 (47.5%).
+  counting a rejection only when it carries one of rustc's error codes: 3,418 (47.6%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

@@ -569,9 +569,31 @@ func (in *Interp) settleModule(m *Module) {
 	m.pendingEnums = nil
 	for _, def := range enums {
 		for _, vd := range def.Variants {
-			in.discOf(vd)
+			if in.g.recoverParse && m.Crate != in.g.std {
+				in.discOfRecover(vd)
+			} else {
+				in.discOf(vd)
+			}
 		}
 	}
+}
+
+// discOfRecover is discOf for `gorust check`: a Rust panic while evaluating
+// the discriminant (overflow, division by zero, panic!) is recorded on the
+// variant for the checker to report, and the load goes on.
+func (in *Interp) discOfRecover(vd *VariantDef) {
+	depth := in.depth
+	defer func() {
+		if r := recover(); r != nil {
+			p, ok := r.(*RustPanic)
+			if !ok {
+				panic(r)
+			}
+			in.depth, in.ctl = depth, ctlNone
+			vd.discPanic, vd.Disc, vd.discState = p, 0, discKnown
+		}
+	}()
+	in.discOf(vd)
 }
 
 // Variant discriminant states.

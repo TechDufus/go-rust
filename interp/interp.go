@@ -28,6 +28,9 @@ type RustPanic struct {
 	Msg     string
 	Pos     syntax.Pos
 	Payload Value
+	// Explicit is set for a panic raised by `panic!` itself (never by a
+	// limitation of gorust's evaluator).
+	Explicit bool
 }
 
 func (p *RustPanic) Error() string { return p.Msg }

@@ -48,6 +48,9 @@ type VariantDef struct {
 	// items or variants declared later); see discOf for discState.
 	discExpr  syntax.Expr
 	discState uint8
+	// discPanic is the Rust panic raised evaluating discExpr while loading
+	// for `gorust check`, reported by the checker as E0080.
+	discPanic *RustPanic
 	unit      *Enum // shared value for unit variants
 }
 
