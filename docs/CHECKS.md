@@ -74,7 +74,10 @@ bodies whose tail has a value, literal const generic arguments of the wrong type
 another length, or-pattern alternatives binding a name at different types, and an `if` without
 `else` whose block has a value (E0317 or E0308 by position, as rustc decides) (E0308,
 E0317, E0369, E0277 for operators), `sum`/`product` into a number from items that are not that
-number or a reference to it (E0277), operators on user types without the trait (E0369), missing
+number or a reference to it, `?` on an `Option` in a function returning `Result` (or the reverse),
+`{}` and `Display` bounds on types without `Display` (`()`, `Vec`, `Option`, maps, `RefCell`, ...),
+and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types without the trait
+(E0369), missing
 methods and associated items (also on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), methods whose explicit self
 type (`self: Box<Self>`, `self: &&A`)

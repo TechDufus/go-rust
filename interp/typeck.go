@@ -2874,6 +2874,16 @@ func (ck *checker) traitInScope(td *TraitDef) bool {
 
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 	x, i := derefBase(ck.projBase(e, e.X)), ck.expr(e.Index)
+	if _, ok := unparenExpr(e.Index).(*syntax.RangeExpr); ok && x.known() {
+		// `v[a..b]` is the unsized `[T]` (or `str`) the range selects.
+		switch x.Def {
+		case arrayDef, sliceDef, vecDef:
+			return defTy(sliceDef, x.arg(0))
+		case strDef, stringDef:
+			return defTy(strDef)
+		}
+		return nil
+	}
 	if !x.known() || !i.known() || !isIntDef(i.Def) {
 		return nil
 	}
@@ -3187,6 +3197,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
 			if r := ck.retTy; r.known() && (scalarTy(r) || r.Def == tupleDef || r.Def == stringDef) {
 				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used in a function that returns `Result` or `Option`")
+			} else if r.known() && x.Def == optionDef && r.Def == resultDef {
+				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used on `Result`s, not `Option`s, in a function that returns `Result`")
+			} else if r.known() && x.Def == resultDef && r.Def == optionDef {
+				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used on `Option`s, not `Result`s, in a function that returns `Option`")
 			}
 			return x.arg(0)
 		}
@@ -3288,7 +3302,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ForExpr:
 		it := ck.expr(e.Iter)
 		if ck.notIterable(it) {
-			ck.errorf(e.Iter.ExprPos(), "E0277", "`%s` is not an iterator", diagTypeName(it))
+			ck.errorf(startPos(e.Iter), "E0277", "`%s` is not an iterator", diagTypeName(it))
 		} else if rx, ok := unparenExpr(e.Iter).(*syntax.RangeExpr); ok && rx.Lo == nil {
 			// `..n`, `..=n` and `..` have no start to count from.
 			ck.errorf(startPos(e.Iter), "E0277", "range without a start is not an iterator")
@@ -3529,6 +3543,12 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 			}
 		}
 		return true
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "Rc", "Arc", "Ref", "RefMut", "MutexGuard", "Pin", "Wrapping":
+			return ck.implsFmt(t.arg(0), trait, depth+1)
+		}
+		return debug || !nativeNoDisplay[d.Name]
 	case d.Mod != nil && d.Mod.Crate == ck.in.g.std:
 		return true // prelude types get Debug natively
 	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
@@ -3548,6 +3568,19 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 		return false
 	}
 	return true
+}
+
+// nativeNoDisplay lists runtime-native std types that implement Debug but
+// not Display.
+var nativeNoDisplay = map[string]bool{
+	"HashMap": true, "HashSet": true, "BTreeMap": true, "BTreeSet": true, "VecDeque": true,
+	"BinaryHeap": true, "LinkedList": true, "RefCell": true, "Cell": true, "OnceCell": true,
+	"Mutex": true, "RwLock": true, "Weak": true, "Sender": true, "SyncSender": true,
+	"Receiver": true, "JoinHandle": true, "Instant": true, "Duration": true, "SystemTime": true,
+	"Path": true, "PathBuf": true, "File": true, "Command": true, "TypeId": true, "CString": true,
+	"CStr": true, "Stdin": true, "Stdout": true, "Stderr": true, "AtomicUsize": true,
+	"AtomicIsize": true, "AtomicU64": true, "AtomicI64": true, "AtomicU32": true,
+	"AtomicI32": true, "AtomicBool": true,
 }
 
 // placeMut describes a place expression: its type (nil when unknown) and

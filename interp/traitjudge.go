@@ -27,6 +27,8 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 	switch {
 	case derivable:
 		return ck.fieldLacks(t, tr.Name)
+	case tr.Name == "Display" && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std:
+		return t.known() && !ck.implsFmt(t, "Display", 0)
 	case userTrait && t.known():
 		// Any type with a known head: impls are matched by their self
 		// type's definition. Untyped literals and opaque fn, closure and

@@ -728,16 +728,17 @@ func (ck *checker) implementsTrait(def *TypeDef, td *TraitDef) bool {
 
 // notIterable reports whether a `for` loop over a value of type t cannot
 // compile: t is a primitive scalar, a string (`str`, `String` or a reference
-// to one: no crate may give them IntoIterator), a reference to a reference
-// to a std vector, array, slice or string (std iterates neither), or a user
-// struct, enum or union with no Iterator or IntoIterator impl.
+// to one: no crate may give them IntoIterator), an unsized slice by value, a
+// reference to a reference to a std vector, array, slice or string (std
+// iterates neither), or a user struct, enum or union with no Iterator or
+// IntoIterator impl.
 func (ck *checker) notIterable(t *Ty) bool {
 	if !t.known() {
 		return false
 	}
 	d := t.Def
-	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef || d == stringDef {
-		return true
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef || d == stringDef || d == sliceDef {
+		return true // a `[T]` by value (`v[1..]`) is unsized: not IntoIterator
 	}
 	if d == refDef {
 		in := t.arg(0)
