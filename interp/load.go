@@ -570,7 +570,7 @@ func (in *Interp) settleModule(m *Module) {
 	for _, def := range enums {
 		for _, vd := range def.Variants {
 			if in.g.recoverParse && m.Crate != in.g.std {
-				in.discOfRecover(vd)
+				in.discOfRecover(vd, enums)
 			} else {
 				in.discOf(vd)
 			}
@@ -579,21 +579,54 @@ func (in *Interp) settleModule(m *Module) {
 }
 
 // discOfRecover is discOf for `gorust check`: a Rust panic while evaluating
-// the discriminant (overflow, division by zero, panic!) is recorded on the
-// variant for the checker to report, and the load goes on.
-func (in *Interp) discOfRecover(vd *VariantDef) {
+// the discriminant (overflow, division by zero, panic!) is recorded for the
+// checker to report, and the load goes on. A discriminant may evaluate
+// others of enums (`B = E::A as isize + 1`): every variant of enums left
+// mid-evaluation is settled, and the panic is recorded on the variants whose
+// expression raised it (else on vd), so no bogus E0391 cycle follows.
+func (in *Interp) discOfRecover(vd *VariantDef, enums []*TypeDef) {
 	depth := in.depth
+	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
 	defer func() {
-		if r := recover(); r != nil {
-			p, ok := r.(*RustPanic)
-			if !ok {
-				panic(r)
+		r := recover()
+		if r == nil {
+			return
+		}
+		p, ok := r.(*RustPanic)
+		if !ok {
+			panic(r)
+		}
+		in.depth, in.ctl = depth, ctlNone
+		in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr = tracked, trackLoc, mutPlace, callerMod, callerFr
+		recorded := false
+		for _, def := range enums {
+			for _, v := range def.Variants {
+				if v.discState != discEvaluating {
+					continue
+				}
+				v.Disc, v.discState = 0, discKnown
+				if v.discExpr != nil && syntaxHasPos(v.discExpr, p.Pos) {
+					v.discPanic, recorded = p, true
+				}
 			}
-			in.depth, in.ctl = depth, ctlNone
-			vd.discPanic, vd.Disc, vd.discState = p, 0, discKnown
+		}
+		if !recorded {
+			vd.discPanic = p
 		}
 	}()
 	in.discOf(vd)
+}
+
+// syntaxHasPos reports whether a node under root starts at pos.
+func syntaxHasPos(root syntax.Expr, pos syntax.Pos) bool {
+	found := false
+	visitSyntax(root, func(n any) bool {
+		if e, ok := n.(syntax.Expr); ok && e.ExprPos() == pos {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // Variant discriminant states.

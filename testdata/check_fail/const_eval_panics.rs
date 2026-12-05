@@ -35,3 +35,14 @@ enum Fine {
     A = 1 + 2,
     B = 255,
 }
+// the panicking discriminant is reported once, where it panics, also when a
+// variant declared before it reads it
+#[allow(dead_code)]
+enum Nested {
+    B = Nested::A as isize + 1,
+    A = 1 / 0,
+}
+// fine: thread_local! initializers run lazily, at run time
+thread_local! {
+    static LAZY: u8 = None::<u8>.unwrap();
+}

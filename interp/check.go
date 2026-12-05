@@ -565,8 +565,8 @@ func (ck *checker) item(it syntax.Item) {
 			ck.initExpr(it.Value, it.Type) // thread_local! initializers run lazily
 		} else {
 			ck.inConst("statics", func() { ck.initExpr(it.Value, it.Type) })
+			ck.constEval(it.Value, it.Type, true, it.Pos)
 		}
-		ck.constEval(it.Value, it.Type, true, it.Pos)
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
 			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
