@@ -1448,6 +1448,22 @@ func derefBase(t *Ty) *Ty {
 	return nil
 }
 
+// tailPos is where rustc points for the value of e: the tail expression of
+// a block (recursively), else the start of e.
+func tailPos(e syntax.Expr) syntax.Pos {
+	for {
+		b, ok := e.(*syntax.BlockExpr)
+		if !ok || len(b.Stmts) == 0 {
+			return startPos(e)
+		}
+		es, ok := b.Stmts[len(b.Stmts)-1].(*syntax.ExprStmt)
+		if !ok || es.Semi {
+			return startPos(e)
+		}
+		e = es.Expr
+	}
+}
+
 // startPos returns the position of the first token of a place or call
 // chain (`s.a[i]`, `v.iter().x`), where rustc reports accesses to it.
 func startPos(e syntax.Expr) syntax.Pos {
@@ -2027,7 +2043,7 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	}
 	ck.cut(func() { el = ck.expr(e.Else) })
 	if ck.strictMismatch(th, el) {
-		ck.errorf(e.Else.ExprPos(), "E0308", "`if` and `else` have incompatible types: `%s` and `%s`", th, el)
+		ck.errorf(tailPos(e.Else), "E0308", "`if` and `else` have incompatible types: `%s` and `%s`", th, el)
 		return nil
 	}
 	return join(th, el)

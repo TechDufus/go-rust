@@ -1,0 +1,595 @@
+package interp
+
+import (
+	"strconv"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Static type inference for the checker: a unification pass over each
+// function body. Every expression gets a term; terms are inference
+// variables (union-find with an undo log), nominal types, references,
+// tuples, arrays, slices, function types, rigid generic parameters, `!`, or
+// "unknown" for anything not modelled, which unifies with everything.
+//
+// Errors (E0308) are reported only where rustc checks a type against an
+// expectation (annotated lets, arguments, returns, struct fields, array
+// elements, branch joins) and only when the two types certainly clash:
+// coercions (deref, unsizing, `!`, function items, smart pointers) are
+// accepted whenever they could apply.
+
+type tk uint8
+
+const (
+	tVar tk = iota
+	tErr
+	tCon
+	tRef
+	tPtr
+	tTuple
+	tArray
+	tSlice
+	tFn
+	tNever
+	tParam
+)
+
+const (
+	litNone uint8 = iota
+	litInt
+	litFloat
+)
+
+type term struct {
+	k    tk
+	link *term // tVar: bound to
+	lit  uint8 // tVar: integer or float literal variable
+	def  *TypeDef
+	args []*term // tCon type arguments; tRef/tPtr/tArray/tSlice element; tFn params then return
+	mut  bool
+	n    int    // tArray length (-1 unknown)
+	name string // tParam
+	id   any    // tFn: the fn item or closure (nil: fn pointer)
+}
+
+var errT = &term{k: tErr}
+
+func newVar(lit uint8) *term { return &term{k: tVar, lit: lit} }
+
+func con(d *TypeDef, args ...*term) *term { return &term{k: tCon, def: d, args: args} }
+
+func refT(t *term, mut bool) *term { return &term{k: tRef, args: []*term{t}, mut: mut} }
+
+var unitT = &term{k: tTuple}
+
+func find(t *term) *term {
+	for t.k == tVar && t.link != nil {
+		t = t.link
+	}
+	return t
+}
+
+type inferer struct {
+	ck     *checker
+	undo   []*term
+	locals []inferLocal
+	ret    *term
+	loops  []*inferLoop
+	sub    map[string]*term // rigid generic parameters in scope
+}
+
+type inferLocal struct {
+	name string
+	mark uint32
+	t    *term
+}
+
+type inferLoop struct {
+	label string
+	t     *term // break value type (nil for while/for)
+	brk   bool
+	block bool // a labeled block: only a labeled break targets it
+}
+
+func (in *inferer) bind(v, t *term) {
+	v.link = t
+	in.undo = append(in.undo, v)
+}
+
+func (in *inferer) snapshot() int { return len(in.undo) }
+
+func (in *inferer) rollback(s int) {
+	for _, v := range in.undo[s:] {
+		v.link = nil
+	}
+	in.undo = in.undo[:s]
+}
+
+// try unifies a and b, undoing any binding when they do not unify.
+func (in *inferer) try(a, b *term) bool {
+	s := in.snapshot()
+	if in.unify(a, b) {
+		return true
+	}
+	in.rollback(s)
+	return false
+}
+
+func isIntCon(t *term) bool   { return t.k == tCon && isIntDef(t.def) }
+func isFloatCon(t *term) bool { return t.k == tCon && isFloatDef(t.def) }
+
+func (in *inferer) unify(a, b *term) bool {
+	a, b = find(a), find(b)
+	if a == b || a.k == tErr || b.k == tErr {
+		return true
+	}
+	if a.k == tVar {
+		return in.bindVar(a, b)
+	}
+	if b.k == tVar {
+		return in.bindVar(b, a)
+	}
+	if a.k == tNever || b.k == tNever {
+		return true
+	}
+	if a.k != b.k {
+		return false
+	}
+	switch a.k {
+	case tCon:
+		if a.def != b.def {
+			return false
+		}
+		for i := 0; i < len(a.args) && i < len(b.args); i++ {
+			if !in.unify(a.args[i], b.args[i]) {
+				return false
+			}
+		}
+		return true
+	case tRef, tPtr:
+		return a.mut == b.mut && in.unify(a.args[0], b.args[0])
+	case tArray:
+		if a.n >= 0 && b.n >= 0 && a.n != b.n {
+			return false
+		}
+		return in.unify(a.args[0], b.args[0])
+	case tSlice:
+		return in.unify(a.args[0], b.args[0])
+	case tTuple:
+		if len(a.args) != len(b.args) {
+			return false
+		}
+		for i := range a.args {
+			if !in.unify(a.args[i], b.args[i]) {
+				return false
+			}
+		}
+		return true
+	case tFn:
+		// Distinct fn items and closures meet as fn pointers; only the
+		// shapes must agree.
+		if len(a.args) == len(b.args) {
+			for i := range a.args {
+				in.try(a.args[i], b.args[i])
+			}
+		}
+		return true
+	case tParam:
+		return a.name == b.name
+	}
+	return true
+}
+
+func (in *inferer) bindVar(v, t *term) bool {
+	if t.k == tVar {
+		if v.lit != litNone && t.lit != litNone && v.lit != t.lit {
+			return false
+		}
+		if t.lit == litNone {
+			in.bind(t, v) // keep the literal kind of v
+		} else {
+			in.bind(v, t)
+		}
+		return true
+	}
+	switch v.lit {
+	case litInt:
+		if !isIntCon(t) && t.k != tNever {
+			return false
+		}
+	case litFloat:
+		if !isFloatCon(t) && t.k != tNever {
+			return false
+		}
+	}
+	if in.occurs(v, t) {
+		return true // recursive: leave unbound rather than guess
+	}
+	in.bind(v, t)
+	return true
+}
+
+func (in *inferer) occurs(v, t *term) bool {
+	t = find(t)
+	if t == v {
+		return true
+	}
+	for _, a := range t.args {
+		if in.occurs(v, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Coercion and joins
+
+// smartPtr reports std pointer types that unsize (`Box<[T; N]>` to
+// `Box<[T]>`, `Rc<T>` to `Rc<dyn Tr>`).
+// (Matched by name: a user type of the same name is only judged less.)
+func smartPtr(t *term) bool {
+	if t.k != tCon {
+		return false
+	}
+	switch t.def.Name {
+	case "Box", "Rc", "Arc", "Pin", "Weak":
+		return true
+	}
+	return false
+}
+
+// rigid reports a resolved type whose top constructor no coercion changes.
+func rigid(t *term) bool {
+	switch t.k {
+	case tCon:
+		return !smartPtr(t)
+	case tTuple, tArray, tSlice, tParam:
+		return true
+	case tVar:
+		return t.lit != litNone && t.link == nil
+	}
+	return false
+}
+
+// derefTo reports whether a reference to from may deref-coerce to some
+// other type (a Deref impl, a smart pointer, an array unsizing, `&&T`).
+func (in *inferer) derefTo(from *term) bool {
+	from = find(from)
+	switch from.k {
+	case tRef, tArray, tVar, tErr, tParam:
+		return true
+	case tCon:
+		if isIntDef(from.def) || isFloatDef(from.def) || from.def == boolDef || from.def == charDef || from.def == strDef {
+			return false
+		}
+		if from.def.Mod == nil || from.def.Kind == TDNative || from.def == stringDef || from.def == vecDef || from.def == boxDef {
+			return true
+		}
+		if from.def.Mod.Crate != in.ck.in.g.main {
+			return true // std types gorust may not model fully
+		}
+		return in.ck.hasDeref(from.def)
+	}
+	return false
+}
+
+// coerce checks found against expected at a coercion site, reporting
+// E0308 at pos when no coercion could reconcile them.
+func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
+	f, e := find(found), find(expected)
+	switch {
+	case f.k == tNever || f.k == tErr || e.k == tErr:
+		return
+	case e.k == tRef && f.k == tRef:
+		if e.mut && !f.mut {
+			in.mismatch(pos, e, f)
+			return
+		}
+		if !in.try(f.args[0], e.args[0]) && !in.derefTo(f.args[0]) && !in.unsizes(f.args[0], e.args[0]) {
+			if rigid(find(e.args[0])) && rigid(find(f.args[0])) {
+				in.mismatch(pos, e, f)
+			}
+		}
+		return
+	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
+		in.try(f, e)
+		return
+	}
+	if !in.try(f, e) && !in.unsizes(f, e) && (rigid(f) || f.k == tRef) && (rigid(e) || e.k == tRef) {
+		in.mismatch(pos, e, f)
+	}
+}
+
+// unsizes reports whether from may unsize to to (CoerceUnsized): an
+// array to a slice, or a struct whose last field mentions a type
+// parameter (`Foo<[T; N]>` to `Foo<[T]>`, also through projections).
+func (in *inferer) unsizes(from, to *term) bool {
+	f, t := find(from), find(to)
+	switch {
+	case f.k == tArray && t.k == tSlice:
+		return true
+	case f.k == tCon && t.k == tCon && f.def == t.def:
+		d := f.def
+		if d.Kind != TDStruct || len(d.Fields) == 0 || len(d.Generics) == 0 {
+			return smartPtr(f)
+		}
+		last := d.Fields[len(d.Fields)-1].Type
+		mentions := false
+		visitSyntax(last, func(n any) bool {
+			if p, ok := n.(*syntax.PathType); ok && p.Path != nil && len(p.Path.Segments) > 0 {
+				for _, g := range d.Generics {
+					if p.Path.Segments[0].Name == g {
+						mentions = true
+					}
+				}
+			}
+			return !mentions
+		})
+		return mentions
+	}
+	return false
+}
+
+// join is the type of a branch with type b where an earlier branch has a
+// (if/else, match arms). rustc reports a clash at the later branch.
+func (in *inferer) join(a, b *term, pos syntax.Pos, what string) *term {
+	x, y := find(a), find(b)
+	switch {
+	case x.k == tNever:
+		return b
+	case y.k == tNever:
+		return a
+	case x.k == tErr || y.k == tErr:
+		return errT
+	}
+	if in.try(x, y) {
+		return a
+	}
+	if rigid(x) && rigid(y) {
+		in.report(pos, "E0308", "%s have incompatible types: expected `%s`, found `%s`", what, termString(x), termString(y))
+	}
+	return errT
+}
+
+func (in *inferer) mismatch(pos syntax.Pos, expected, found *term) {
+	in.report(pos, "E0308", "mismatched types: expected `%s`, found `%s`", termString(expected), termString(found))
+}
+
+// report records an error unless the checker already reported one at pos.
+func (in *inferer) report(pos syntax.Pos, code, format string, args ...any) {
+	if pos.Line == 0 {
+		return
+	}
+	for _, e := range in.ck.errs {
+		if e.Pos == pos {
+			return
+		}
+	}
+	in.ck.errorf(pos, code, format, args...)
+}
+
+func termString(t *term) string {
+	t = find(t)
+	join := func(ts []*term) string {
+		parts := make([]string, len(ts))
+		for i, a := range ts {
+			parts[i] = termString(a)
+		}
+		return strings.Join(parts, ", ")
+	}
+	switch t.k {
+	case tVar:
+		switch t.lit {
+		case litInt:
+			return "{integer}"
+		case litFloat:
+			return "{float}"
+		}
+		return "_"
+	case tCon:
+		if len(t.args) == 0 {
+			return t.def.Name
+		}
+		return t.def.Name + "<" + join(t.args) + ">"
+	case tRef:
+		if t.mut {
+			return "&mut " + termString(t.args[0])
+		}
+		return "&" + termString(t.args[0])
+	case tPtr:
+		if t.mut {
+			return "*mut " + termString(t.args[0])
+		}
+		return "*const " + termString(t.args[0])
+	case tTuple:
+		if len(t.args) == 1 {
+			return "(" + termString(t.args[0]) + ",)"
+		}
+		return "(" + join(t.args) + ")"
+	case tArray:
+		if t.n >= 0 {
+			return "[" + termString(t.args[0]) + "; " + strconv.Itoa(t.n) + "]"
+		}
+		return "[" + termString(t.args[0]) + "; _]"
+	case tSlice:
+		return "[" + termString(t.args[0]) + "]"
+	case tFn:
+		return "fn"
+	case tNever:
+		return "!"
+	case tParam:
+		return t.name
+	}
+	return "_"
+}
+
+// ---------------------------------------------------------------------------
+// From checker types
+
+// fromTy converts a checker type; generic parameters named in sub become
+// those terms, other parameters rigid ones.
+func (in *inferer) fromTy(t *Ty, sub map[string]*term) *term {
+	if t == nil {
+		return errT
+	}
+	switch t.K {
+	case TyInfer:
+		return newVar(litNone)
+	case TyNever:
+		return &term{k: tNever}
+	case TyParam:
+		if s, ok := sub[t.Name]; ok {
+			return s
+		}
+		if s, ok := in.sub[t.Name]; ok {
+			return s
+		}
+		return errT
+	case TyDef:
+	default:
+		return errT
+	}
+	conv := func(i int) *term { return in.fromTy(t.arg(i), sub) }
+	switch t.Def {
+	case nil, closureDef, fnItemDef, futureDef:
+		return errT
+	case litIntDef:
+		return newVar(litInt)
+	case litFloatDef:
+		return newVar(litFloat)
+	case refDef:
+		return refT(conv(0), t.Mut)
+	case ptrDef:
+		return &term{k: tPtr, args: []*term{conv(0)}, mut: t.Mut}
+	case tupleDef:
+		args := make([]*term, len(t.Args))
+		for i := range t.Args {
+			args[i] = conv(i)
+		}
+		return &term{k: tTuple, args: args}
+	case arrayDef:
+		return &term{k: tArray, args: []*term{conv(0)}, n: t.Len}
+	case sliceDef:
+		return &term{k: tSlice, args: []*term{conv(0)}}
+	case fnPtrDef:
+		args := make([]*term, 0, len(t.Args)+1)
+		for i := range t.Args {
+			args = append(args, conv(i))
+		}
+		return &term{k: tFn, args: append(args, in.fromTy(t.Assoc["Output"], sub))}
+	}
+	if t.Const != nil {
+		return errT
+	}
+	args := make([]*term, 0, len(t.Def.Generics))
+	for i := range t.Args {
+		args = append(args, conv(i))
+	}
+	for len(args) < len(t.Def.Generics) {
+		args = append(args, newVar(litNone))
+	}
+	return con(t.Def, args...)
+}
+
+// fresh returns a substitution binding each name to a new variable.
+func fresh(names []string) map[string]*term {
+	sub := make(map[string]*term, len(names))
+	for _, n := range names {
+		sub[n] = newVar(litNone)
+	}
+	return sub
+}
+
+// instance returns a new instance of def's type with fresh arguments.
+func instance(def *TypeDef) (*term, map[string]*term) {
+	sub := fresh(def.Generics)
+	args := make([]*term, len(def.Generics))
+	for i, g := range def.Generics {
+		args[i] = sub[g]
+	}
+	return con(def, args...), sub
+}
+
+// fieldTerm returns the type of field f of def under sub (def's generics).
+func (in *inferer) fieldTerm(def *TypeDef, f *FieldDef, sub map[string]*term) *term {
+	var t *Ty
+	in.ck.quiet(func() {
+		env := map[string]*Ty{}
+		for _, g := range def.Generics {
+			env[g] = nil
+		}
+		isParam := func(n string) bool {
+			_, ok := env[n]
+			return ok || n == "Self"
+		}
+		if !hasProjection(f.Type, isParam) {
+			t = in.ck.in.resolveTyIn(f.Type, def.Mod, env, nil)
+		}
+	})
+	return in.fromTy(t, sub)
+}
+
+// fnInstance returns a new instance of the signature of fd: its own
+// generics and its impl's bound to fresh variables (or turbofish
+// arguments), and the substitution used.
+func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*term, ret *term, sub map[string]*term, ok bool) {
+	ps, r, ok := in.ck.sigTypes(fd, nil)
+	if !ok {
+		return nil, nil, nil, false
+	}
+	var names []string
+	if fd.Impl != nil {
+		names = append(names, fd.Impl.Params...)
+	}
+	var own []string
+	for _, p := range fd.Item.Sig.Generics.Params {
+		if p.Kind != syntax.LifetimeParam {
+			own = append(own, p.Name)
+		}
+	}
+	sub = fresh(append(names, own...))
+	if turbo != nil && !turbo.Paren {
+		k := 0
+		for _, a := range turbo.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if k < len(own) && a.Type != nil {
+				in.unify(sub[own[k]], in.fromTy(in.ck.resolve(a.Type), nil))
+			}
+			k++
+		}
+	}
+	for _, p := range ps {
+		params = append(params, in.fromTy(p, sub))
+	}
+	return params, in.fromTy(r, sub), sub, true
+}
+
+// implSelf returns the self type of fd's impl under sub.
+func (in *inferer) implSelf(fd *FnDef, sub map[string]*term) *term {
+	if fd.Impl == nil || fd.Impl.SelfAST == nil {
+		return errT
+	}
+	var t *Ty
+	in.ck.quiet(func() {
+		env := map[string]*Ty{}
+		for _, p := range fd.Impl.Params {
+			env[p] = nil
+		}
+		t = in.ck.in.resolveTyIn(fd.Impl.SelfAST, fd.Impl.Mod, env, nil)
+	})
+	return in.fromTy(t, sub)
+}
+
+func (in *inferer) resolve(t syntax.Type) *term {
+	if t == nil {
+		return errT
+	}
+	if _, ok := t.(*syntax.InferType); ok {
+		return newVar(litNone)
+	}
+	return in.fromTy(in.ck.resolve(t), nil)
+}

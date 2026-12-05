@@ -634,6 +634,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		ck.expect(at, got, ck.retTy, "E0308")
+		ck.inferFn(sig, body)
 		ck.retTy = savedRet
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)
