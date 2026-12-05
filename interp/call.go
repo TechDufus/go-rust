@@ -192,6 +192,14 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		}
 		in.bindPatValue(params[j].Pat, v, fr, pos)
 	}
+	if sig.VarArgs != nil {
+		// `mut ap: ...`: the remaining arguments, C-promoted.
+		var rest []Value
+		for _, a := range args[i+len(params):] {
+			rest = append(rest, cPromote(a))
+		}
+		in.bindPatValue(sig.VarArgs, nativeV(&VaList{args: rest}), fr, pos)
+	}
 	v := in.evalBlock(fn.Item.Body, fr, fr.retTy)
 	if in.ctl == ctlReturn {
 		v = in.ctlVal
@@ -2116,4 +2124,47 @@ func (in *Interp) methodVisible(m *methodRef) bool {
 		return true
 	}
 	return in.callerMod.within(m.fn.Mod)
+}
+
+// VaList is core::ffi::VaList over a C-variadic call's extra arguments.
+type VaList struct {
+	args []Value
+	next int
+}
+
+func (*VaList) TypeName() string { return "VaList" }
+
+// cPromote applies C default argument promotion to an untyped literal.
+func cPromote(v Value) Value {
+	switch {
+	case v.T == VInt && v.K == uint8(IUnk):
+		return castInt(v, I32)
+	case v.T == VFloat && v.K == FUnk:
+		return floatV(F64, v.Float())
+	}
+	return v
+}
+
+func init() {
+	nextArg := func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		va := recv.R.(*VaList)
+		if va.next >= len(va.args) {
+			in.panicf(c.pos, "VaList::next_arg: no more arguments")
+		}
+		v := va.args[va.next]
+		va.next++
+		want := c.want
+		if c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil {
+			want = in.resolveTy(c.turbo.Args[0].Type, c.fr)
+		}
+		return in.coerce(v, want)
+	}
+	methods("VaList", map[string]NativeMethod{
+		"next_arg": nextArg,
+		"arg":      nextArg,
+		"clone": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			va := *recv.R.(*VaList)
+			return nativeV(&va)
+		},
+	})
 }

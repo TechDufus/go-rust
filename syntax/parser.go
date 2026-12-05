@@ -874,6 +874,7 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 			if p.is("...") {
 				p.next()
 				sig.Variadic = true
+				sig.VarArgs = prm.Pat
 				p.eat(",")
 				break
 			}

@@ -120,6 +120,8 @@ type FnSig struct {
 	SelfParam *SelfParam
 	Params   []Param
 	Variadic bool
+	// VarArgs is the binding of a C-variadic definition (`mut ap: ...`).
+	VarArgs Pat
 	Ret      Type // nil means ()
 }
 

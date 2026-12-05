@@ -60,6 +60,8 @@ type Global struct {
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef
+	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
+	exports map[string]*FnDef
 	// armAlts caches guarded match arms' or-pattern expansions.
 	armAlts map[*syntax.MatchArm][]syntax.Pat
 

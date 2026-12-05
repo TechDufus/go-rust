@@ -1042,7 +1042,12 @@ func (e *StringError) debug(in *Interp, sb *strings.Builder, st *fmtState, pos s
 
 // callExtern handles `extern` function declarations without bodies.
 func (in *Interp) callExtern(fn *FnDef, args []Value, pos syntax.Pos) Value {
+	if f := in.g.exports[fn.Name]; f != nil {
+		return in.callUser(f, args, nil, nil, nil, pos)
+	}
 	switch fn.Name {
+	case "free":
+		return unitV
 	case "abs":
 		return intV(I32, absI64(args[0].Int64()))
 	case "putchar":

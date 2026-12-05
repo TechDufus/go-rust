@@ -177,6 +177,7 @@ var nativeTypeSpecs = []struct {
 	{"process", "Command", nil},
 	{"process", "ExitCode", nil},
 	{"panic", "Location", nil},
+	{"ffi", "VaList", nil},
 	{"num", "NonZeroUsize", nil},
 	{"num", "NonZeroU32", nil},
 	{"num", "NonZeroU64", nil},

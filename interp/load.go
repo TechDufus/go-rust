@@ -102,7 +102,25 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	}
 	switch it := it.(type) {
 	case *syntax.FnItem:
-		m.Values[it.Name] = &FnDef{Name: it.Name, Item: it, Mod: m}
+		fd := &FnDef{Name: it.Name, Item: it, Mod: m}
+		m.Values[it.Name] = fd
+		if it.Body != nil {
+			// `#[no_mangle]` / `#[export_name = ".."]` define a symbol that
+			// `extern` declarations in the program link against.
+			sym := ""
+			if hasAttr(it.Attrs, "no_mangle") {
+				sym = it.Name
+			}
+			if s := attrString(it.Attrs, "export_name"); s != "" {
+				sym = s
+			}
+			if sym != "" {
+				if in.g.exports == nil {
+					in.g.exports = map[string]*FnDef{}
+				}
+				in.g.exports[sym] = fd
+			}
+		}
 	case *syntax.StructItem:
 		def := in.newStructDef(m, it)
 		m.Types[it.Name] = def
