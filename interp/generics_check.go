@@ -771,6 +771,12 @@ func (ck *checker) missingAssoc(t *Ty, name string) string {
 		return ""
 	}
 	d := t.Def
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef {
+		if d != litIntDef && d != litFloatDef && !primAssocConsts[name] && ck.stdMissingMethod(d, name) {
+			return "associated function or constant"
+		}
+		return ""
+	}
 	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion {
 		return ""
 	}
@@ -795,6 +801,74 @@ func (ck *checker) missingAssoc(t *Ty, name string) string {
 		return "variant, associated function, or constant"
 	}
 	return "associated function or constant"
+}
+
+// primAssocConsts are the associated constants of the primitive types.
+var primAssocConsts = map[string]bool{
+	"MIN": true, "MAX": true, "BITS": true, "EPSILON": true, "NAN": true, "INFINITY": true,
+	"NEG_INFINITY": true, "MIN_POSITIVE": true, "RADIX": true, "DIGITS": true,
+	"MANTISSA_DIGITS": true, "MIN_EXP": true, "MAX_EXP": true, "MIN_10_EXP": true,
+	"MAX_10_EXP": true, "REPLACEMENT_CHARACTER": true, "UNICODE_VERSION": true,
+}
+
+// assocTypeWord names the type of `Type::name` in an E0599 message as
+// rustc does ("type `u32`", "struct `Foo`").
+func assocTypeWord(t *Ty) string {
+	d := t.Def
+	if d.Mod == nil || d.Kind == TDPrim {
+		return "type `" + diagTypeName(t) + "`"
+	}
+	return kindWord(d) + " `" + d.Name + "`"
+}
+
+// patAssocMissing reports E0599 for a pattern path `Type::name` (a path,
+// tuple-struct or struct pattern) whose type has no variant, associated
+// constant or function of that name; struct patterns on an enum report
+// a missing variant. It returns whether it reported.
+func (ck *checker) patAssocMissing(path *syntax.Path, structPat bool) bool {
+	if path == nil || path.QSelf != nil || len(path.Segments) < 2 {
+		return false
+	}
+	segs := path.Segments
+	last := segs[len(segs)-1]
+	var ent any
+	ck.quiet(func() {
+		ent = ck.in.resolvePathIn(&syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:len(segs)-1]}, nsType, ck.mod, nil)
+	})
+	var t *Ty
+	switch d := ent.(type) {
+	case *TypeDef:
+		t = defTy(d)
+	default:
+		return false
+	}
+	if structPat && t.Def.Kind == TDEnum && t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main {
+		if _, ok := t.Def.VariantIdx[last.Name]; !ok {
+			ck.errorf(last.Pos, "E0599", "no variant named `%s` found for enum `%s`", last.Name, t.Def.Name)
+			return true
+		}
+		return false
+	}
+	if kind := ck.missingAssoc(t, last.Name); kind != "" {
+		ck.errorf(last.Pos, "E0599", "no %s named `%s` found for %s in the current scope", kind, last.Name, assocTypeWord(t))
+		return true
+	}
+	return false
+}
+
+// paramAssocMissing reports E0599 for a value path `T::name` on a type
+// parameter none of whose bounds provides a function or constant name
+// (`T::Item` naming an associated type).
+func (ck *checker) paramAssocMissing(path *syntax.Path) bool {
+	if path == nil || path.QSelf != nil || path.Global || len(path.Segments) != 2 {
+		return false
+	}
+	p, last := path.Segments[0], path.Segments[1]
+	if p.Args != nil || !ck.isGeneric(p.Name) || ck.hasVar(p.Name) || !ck.paramLacksMethod(p.Name, last.Name) {
+		return false
+	}
+	ck.errorf(last.Pos, "E0599", "no associated function or constant named `%s` found for type parameter `%s` in the current scope", last.Name, p.Name)
+	return true
 }
 
 // anyTraitItemImplemented reports whether some trait that def implements

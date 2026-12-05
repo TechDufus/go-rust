@@ -881,6 +881,8 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
 		if ck.patKindErr(p.Path, ent, true) || ck.ctorPrivacy(p.Path, ent, true) {
 			ent = nil
+		} else if _, ai := ent.(*assocItem); (ent == nil || ai) && ck.patAssocMissing(p.Path, false) {
+			ent = nil
 		}
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
 		rest := false
@@ -911,6 +913,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 				ent = d
 			}
 		})
+		if ent == nil {
+			ck.patAssocMissing(p.Path, true)
+		}
 		ck.patEntity(p.Path.Pos, ent, t)
 		for _, f := range p.Fields {
 			ck.patT(f.Pat, nil)
@@ -923,6 +928,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		if _, ai := ent.(*assocItem); (ent == nil || ai) && ck.patAssocMissing(p.Path, false) {
+			break
+		}
 		if !ck.patKindErr(p.Path, ent, false) {
 			ck.patEntity(p.Path.Pos, ent, t)
 		}
@@ -1408,6 +1416,15 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		if path.QTrait != nil {
 			ck.typePath(path.QTrait, true)
 			ck.projectionBound(path, true)
+		} else if len(path.Segments) == 1 {
+			// `<i32>::ID`
+			var qt *Ty
+			ck.quiet(func() { qt = ck.resolve(path.QSelf) })
+			if qt.known() && qt.Def.Kind == TDPrim {
+				if kind := ck.missingAssoc(qt, path.Segments[0].Name); kind != "" {
+					ck.errorf(path.Segments[0].Pos, "E0599", "no %s named `%s` found for %s in the current scope", kind, path.Segments[0].Name, assocTypeWord(qt))
+				}
+			}
 		}
 		return nil
 	}
@@ -1416,6 +1433,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	ck.ambiguousAssoc(path, true)
 	ck.noImplTraitArgs(path)
 	ck.fnTurbofish(path)
+	if ck.paramAssocMissing(path) {
+		return nil
+	}
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)
 		var ent any
@@ -1521,7 +1541,11 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
 	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil && path.QSelf == nil {
 		if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
-			ck.errorf(path.Pos, "E0599", "no %s named `%s` found for %s `%s` in the current scope", kind, ai.Name, kindWord(ai.Ty.Def), ai.Ty.Def.Name)
+			at := path.Pos
+			if ai.Ty.Def.Kind == TDPrim {
+				at = path.Segments[len(path.Segments)-1].Pos // rustc points at the name
+			}
+			ck.errorf(at, "E0599", "no %s named `%s` found for %s in the current scope", kind, ai.Name, assocTypeWord(ai.Ty))
 			return nil
 		}
 	}

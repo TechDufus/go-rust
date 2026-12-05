@@ -793,11 +793,17 @@ func (in *Interp) registerImpl(im *Impl) {
 				for name := range tr.Fns {
 					in.g.noteUserMethod(name)
 				}
+				for name := range tr.Consts {
+					in.g.noteUserMethod(name) // `i32::ID` through a user trait
+				}
 			}
 		}
 	}
 	if im.Mod.Crate != in.g.std {
 		for name := range im.Fns {
+			in.g.noteUserMethod(name)
+		}
+		for name := range im.Consts {
 			in.g.noteUserMethod(name)
 		}
 	}

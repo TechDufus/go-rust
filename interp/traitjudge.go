@@ -519,7 +519,7 @@ func (ck *checker) paramLacksMethod(name, m string) bool {
 		}
 	}
 	switch m {
-	case "into", "try_into", "borrow", "borrow_mut", "type_id", "from":
+	case "into", "try_into", "borrow", "borrow_mut", "type_id", "from", "try_from":
 		return false
 	}
 	declared := false
@@ -559,6 +559,9 @@ func (ck *checker) paramLacksMethod(name, m string) bool {
 					continue
 				}
 				if _, ok := t.Fns[m]; ok {
+					return false
+				}
+				if _, ok := t.Consts[m]; ok {
 					return false
 				}
 			}

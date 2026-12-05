@@ -75,7 +75,9 @@ another length, or-pattern alternatives binding a name at different types, and a
 `else` whose block has a value (E0317 or E0308 by position, as rustc decides) (E0308,
 E0317, E0369, E0277 for operators), `sum`/`product` into a number from items that are not that
 number or a reference to it (E0277), operators on user types without the trait (E0369), missing
-methods and associated items, methods whose explicit self type (`self: Box<Self>`, `self: &&A`)
+methods and associated items (also on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
+`T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), methods whose explicit self
+type (`self: Box<Self>`, `self: &&A`)
 the receiver cannot reach, trait methods whose trait is not in scope, methods none of a type
 parameter's crate-trait bounds provide, and derived or inherent methods whose derive or impl
 bounds the receiver's type arguments break, `cloned`/`copied` on an `Option`/`Result` of a
