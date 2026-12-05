@@ -83,7 +83,8 @@ func (ck *checker) checkStaticBorrow(t syntax.Type, e syntax.Expr) {
 	if !ok || rt.Lifetime != "'static" {
 		return
 	}
-	if v := ck.escapingLocal(e); v != nil {
+	if v := ck.escapingLocal(e); v != nil && !v.shortLived {
+		v.shortLived = true
 		ck.errorf(e.ExprPos(), "E0597", "`%s` does not live long enough", v.name)
 	}
 }

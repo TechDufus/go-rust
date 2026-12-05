@@ -60,6 +60,9 @@ type checkVar struct {
 	// uninit marks a `let x;` not yet assigned anywhere; param a function
 	// parameter (its data outlives the body).
 	uninit, param bool
+	// shortLived is set once E0597 was reported for this local: rustc
+	// reports a local that does not live long enough once.
+	shortLived bool
 	// pending is the unannotated `let` that bound this local to a Vec whose
 	// element type a later push may fix.
 	pending *syntax.LetStmt
