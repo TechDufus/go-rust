@@ -982,6 +982,17 @@ func (in *Interp) blanketApplies(im *Impl, t *Ty) bool {
 	if selfParam == "" {
 		return false
 	}
+	if _, isRef := im.SelfAST.(*syntax.RefType); isRef {
+		// `impl<T: Tr> X for &T` applies only to references, and its
+		// bounds apply to the referent.
+		if t.Def != refDef {
+			return false
+		}
+		t = t.arg(0)
+		if !t.known() {
+			return false
+		}
+	}
 	check := func(bounds []syntax.Bound) bool {
 		for _, b := range bounds {
 			if b.Trait == nil || b.Maybe {
@@ -1353,6 +1364,10 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 	if in.ctl != ctlNone {
 		return unitV
 	}
+	if t := in.selfArgTy(tf, args); t != nil {
+		// `Equal::isEq(&a, &b)` with `fn isEq(a: &Self, b: &Self)`.
+		return in.callAssocValues(&assocItem{Ty: t, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
+	}
 	if want.known() {
 		return in.callAssocValues(&assocItem{Ty: want, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
 	}
@@ -1384,6 +1399,9 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 				return in.invokeMethod(m, args[0], args[1:], w, pos)
 			}
 		}
+		if t := in.selfArgTy(tr.Fns[name], args); t != nil {
+			return in.callAssocValues(&assocItem{Ty: t, Name: name, Trait: tr}, args, fr, w, pos)
+		}
 		if w.known() {
 			return in.callAssocValues(&assocItem{Ty: w, Name: name, Trait: tr}, args, fr, w, pos)
 		}
@@ -1396,6 +1414,29 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 		fail(pos, "type annotations needed for `%s::%s`", tr.Name, name)
 		return unitV
 	})
+}
+
+// selfArgTy returns the Self type of a trait function call from the first
+// argument whose declared type is Self, &Self or &mut Self.
+func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
+	if tf == nil || tf.HasSelf() {
+		return nil
+	}
+	for i, p := range tf.Item.Sig.Params {
+		if i >= len(args) {
+			break
+		}
+		pt := p.Type
+		if rt, ok := pt.(*syntax.RefType); ok {
+			pt = rt.Elem
+		}
+		if path, ok := pt.(*syntax.PathType); ok && path.Path.QSelf == nil && len(path.Path.Segments) == 1 && path.Path.Segments[0].Name == "Self" {
+			if t := in.valueTy(unwrapRefs(args[i])); t.known() {
+				return t
+			}
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
