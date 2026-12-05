@@ -3409,6 +3409,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.MatchExpr:
 		return ck.match(e)
 	case *syntax.ClosureExpr:
+		ck.captureAccess(e)
 		mark := len(ck.vars)
 		savedLoop := ck.loop
 		ck.loop = loopState{ctx: "closure"}
@@ -4020,4 +4021,26 @@ func (ck *checker) immutPlaceName(e syntax.Expr) string {
 		return ck.vars[i].name
 	}
 	return ""
+}
+
+// captureAccess checks the by-reference captures of a non-move closure as
+// borrows taken where the closure is written: a capture conflicting with a
+// live loan is reported at the closure, as in rustc.
+func (ck *checker) captureAccess(cl *syntax.ClosureExpr) {
+	if cl.Move || cl.Async || cl.Pos.Line == 0 || ck.flow.moved == nil || ck.flow.closure > 0 {
+		return
+	}
+	names, muts := ck.captureBorrows(cl, len(ck.vars))
+	for _, n := range names {
+		for i := len(ck.vars) - 1; i >= 0; i-- {
+			if ck.vars[i].name == n {
+				kind := accShared
+				if muts[n] {
+					kind = accMut
+				}
+				ck.access(i, nil, kind, cl.Pos)
+				break
+			}
+		}
+	}
 }

@@ -60,7 +60,17 @@ func (ck *checker) closureEscape(e syntax.Expr) {
 // borrowedCaptures returns, in order of first use, the locals (among the
 // first limit) that closure cl certainly captures by reference.
 func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string {
+	names, _ := ck.captureBorrows(cl, limit)
+	return names
+}
+
+// captureBorrows is borrowedCaptures with, per local, whether the capture
+// is a mutable borrow (the closure assigns it, takes `&mut` of it or calls
+// a `&mut self` method on it).
+func (ck *checker) captureBorrows(cl *syntax.ClosureExpr, limit int) ([]string, map[string]bool) {
 	type use struct{ borrow, other bool }
+	mutUse := map[*syntax.PathExpr]bool{}
+	muts := map[string]bool{}
 	inner := map[string]bool{}
 	for _, p := range cl.Params {
 		visitSyntax(p.Pat, func(n any) bool {
@@ -91,6 +101,10 @@ func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string 
 			}
 		case *syntax.IdentPat:
 			inner[n.Name] = true
+		case *syntax.AssignExpr:
+			if pe := single(n.L); pe != nil {
+				mutUse[pe] = true
+			}
 		case *syntax.MethodCallExpr:
 			if pe := single(n.Recv); pe != nil {
 				recv[pe] = n.Method
@@ -98,6 +112,9 @@ func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string 
 		case *syntax.RefExpr:
 			if pe := single(n.X); pe != nil && !n.Raw {
 				refd[pe] = true
+				if n.Mut {
+					mutUse[pe] = true
+				}
 			}
 		case *syntax.UnaryExpr:
 			if pe := single(n.X); pe != nil && n.Op == "*" {
@@ -157,6 +174,9 @@ func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string 
 		case isRecv:
 			if ck.borrowingMethod(v.ty, method) {
 				u.borrow = true
+				if ck.needsMutSelf(v.ty, method) {
+					mutUse[pe] = true
+				}
 			} else {
 				u.other = true
 			}
@@ -164,6 +184,9 @@ func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string 
 			u.borrow = true
 		default:
 			u.other = true
+		}
+		if mutUse[pe] {
+			muts[seg.Name] = true
 		}
 		return true
 	})
@@ -173,7 +196,7 @@ func (ck *checker) borrowedCaptures(cl *syntax.ClosureExpr, limit int) []string 
 			out = append(out, name)
 		}
 	}
-	return out
+	return out, muts
 }
 
 // closureMentions returns the single-segment names a closure mentions.

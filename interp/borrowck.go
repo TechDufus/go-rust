@@ -713,6 +713,24 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 		return ck.callLoans(x, depth)
 	case *syntax.MethodCallExpr:
 		return ck.methodLoans(x, depth)
+	case *syntax.ClosureExpr:
+		// A non-move closure holds loans of the locals it certainly
+		// captures by reference (mutable when it writes them).
+		if x.Move || x.Async || x.Pos.Line == 0 {
+			return nil
+		}
+		names, muts := ck.captureBorrows(x, len(ck.vars))
+		var out []loan
+		for _, n := range names {
+			for i := len(ck.vars) - 1; i >= 0; i-- {
+				if ck.vars[i].name == n {
+					ck.flow.origins++
+					out = append(out, loan{target: i, mut: muts[n], origin: ck.flow.origins})
+					break
+				}
+			}
+		}
+		return out
 	case *syntax.TupleExpr:
 		var out []loan
 		for _, a := range x.Elems {
