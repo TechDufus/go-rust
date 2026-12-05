@@ -474,6 +474,16 @@ func (in *Interp) resolveTy(t syntax.Type, fr *Frame) *Ty {
 // bound in the current context (e.g. while computing expected types at a
 // call site) yields 0.
 func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
+	in.g.mem.lenDepth++
+	defer func() {
+		in.g.mem.lenDepth--
+		if r := recover(); r != nil {
+			if _, cyc := r.(layoutCycle); cyc {
+				failCode(startPos(e), "E0391", "cycle detected when evaluating type-level constant")
+			}
+			panic(r)
+		}
+	}()
 	if _, infer := e.(*syntax.UnderscoreExpr); infer {
 		return -1 // `[T; _]`: inferred from the value
 	}

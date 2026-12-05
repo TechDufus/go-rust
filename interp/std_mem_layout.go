@@ -494,6 +494,30 @@ func (in *Interp) fieldLayouts(def *TypeDef, fields []FieldDef, t *Ty, depth int
 	return fs
 }
 
+// layoutCycle is raised when computing an ADT's layout needs that same
+// layout (`struct Foo { b: [u8; size_of::<Foo>()] }`); arrayLen reports it
+// as rustc's E0391 at the length expression.
+type layoutCycle struct{}
+
+// layoutGuard marks the layout of def (instantiated as t) as being
+// computed, raising layoutCycle on re-entry; call the returned func when
+// done. A cycle always passes through an array length, so the guard is
+// only active while one is being evaluated (it costs nothing otherwise).
+func (in *Interp) layoutGuard(def *TypeDef, t *Ty) func() {
+	if in.g.mem.lenDepth == 0 {
+		return func() {}
+	}
+	if in.g.mem.busy == nil {
+		in.g.mem.busy = map[string]bool{}
+	}
+	key := def.Path + "|" + t.String()
+	if in.g.mem.busy[key] {
+		panic(layoutCycle{})
+	}
+	in.g.mem.busy[key] = true
+	return func() { delete(in.g.mem.busy, key) }
+}
+
 func (in *Interp) cachedAdt(def *TypeDef, t *Ty) (*layout, bool) {
 	if len(def.Generics) != 0 {
 		return nil, false
@@ -516,6 +540,7 @@ func (in *Interp) structLayout(def *TypeDef, t *Ty, depth int) *layout {
 	if l, ok := in.cachedAdt(def, t); ok {
 		return l
 	}
+	defer in.layoutGuard(def, t)()
 	fs := in.fieldLayouts(def, def.Fields, t, depth)
 	rp := reprOf(def)
 	rp.tailFixed = tailMaybeUnsized(def)
@@ -533,6 +558,7 @@ func (in *Interp) unionLayout(def *TypeDef, t *Ty, depth int) *layout {
 	if l, ok := in.cachedAdt(def, t); ok {
 		return l
 	}
+	defer in.layoutGuard(def, t)()
 	fs := in.fieldLayouts(def, def.Fields, t, depth)
 	rp := reprOf(def)
 	l := &layout{align: 1, offs: make([]uint64, len(fs))}
@@ -601,6 +627,7 @@ func (in *Interp) enumLayout(def *TypeDef, t *Ty, depth int) *layout {
 	if l, ok := in.cachedAdt(def, t); ok {
 		return l
 	}
+	defer in.layoutGuard(def, t)()
 	return in.storeAdt(def, in.enumLayout1(def, t, depth))
 }
 

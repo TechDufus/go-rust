@@ -501,6 +501,10 @@ func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
 		defer func() {
 			if r := recover(); r != nil {
 				p, _ = r.(*RustPanic)
+				if ce, ok := r.(*CompileError); ok && ce.Code == "E0391" {
+					// A layout cycle (`[u8; size_of::<Self>()]` in a field).
+					ck.errorf(ce.Pos, ce.Code, "%s", ce.Msg)
+				}
 				if x, ok := r.(*ExitError); ok && x.Code == 134 {
 					// gorust's call depth limit: rustc's evaluator stops at
 					// its frame limit, reported at the first call of value.

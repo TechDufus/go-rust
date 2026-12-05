@@ -19,6 +19,8 @@ type memState struct {
 	// dangAddr is the address each dangling pointer's place stands for.
 	dangAddr map[*Value]uint64
 	lay      map[*TypeDef]*layout
+	busy     map[string]bool // ADT layouts being computed (cycle guard)
+	lenDepth int             // array length evaluations in progress
 	reg      map[uint64]Value
 	strs     map[any]*List // u8 views of str data (see strBytes)
 }
