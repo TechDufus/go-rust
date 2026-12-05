@@ -153,6 +153,10 @@ type checker struct {
 	// refAt is the position of a `&x`/`&mut x` whose operand, a local, is
 	// being read: rustc reports a borrow of a moved value there.
 	refAt syntax.Pos
+	// immutScrut names the local not declared mut that the `match`/`let`
+	// pattern being checked matches by value: `ref mut` bindings in it are
+	// E0596.
+	immutScrut string
 	// refPatOn is set while checking the pattern of a let, a for loop or a
 	// fn parameter, where `&x` binding a non-Copy referent by value is
 	// E0507, reported at refPatSite (the matched expression; zero for a

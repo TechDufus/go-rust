@@ -794,6 +794,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			ck.globAmbiguity(&syntax.Path{Pos: p.Pos, Segments: []syntax.PathSegment{{Pos: p.Pos, Name: p.Name, Mark: p.Mark}}}, nsValue)
 			ck.shadowErr(p)
 		}
+		if p.ByRef && p.Mut && ck.immutScrut != "" && ck.in.identIsBinding(p, ck.frame()) {
+			ck.errorf(p.Pos, "E0596", "cannot borrow `%s` as mutable, as `%s` is not declared as mutable", ck.immutScrut, ck.immutScrut)
+		}
 		if ck.in.identIsBinding(p, ck.frame()) {
 			bt := t
 			if p.ByRef || p.Sub != nil {
@@ -829,7 +832,10 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 				ck.errorf(at, "E0507", "cannot move out of a shared reference")
 			}
 		}
+		saved := ck.immutScrut
+		ck.immutScrut = "" // a `&mut` reached through the pattern may be borrowed mutably
 		ck.patT(p.Elem, inner)
+		ck.immutScrut = saved
 	case *syntax.RangePat:
 		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
 			if x != nil {
@@ -1162,7 +1168,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Init != nil {
 				ck.refPatOn, ck.refPatSite = true, startPos(s.Init)
 			}
+			ck.immutScrut = ck.immutPlaceName(s.Init)
 			ck.patT(s.Pat, bt)
+			ck.immutScrut = ""
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patSource = ""
 			ck.patNames(s.Pat)
@@ -3022,7 +3030,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			continue
 		}
 		mark := len(ck.vars)
+		ck.immutScrut = ck.immutPlaceName(e.X)
 		ck.patT(arm.Pat, x)
+		ck.immutScrut = ""
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
@@ -3665,7 +3675,16 @@ const (
 	mutBehindPtr                  // through a `*const` pointer
 	mutStatic                     // an immutable static item
 	mutMapIndex                   // an index of a HashMap or BTreeMap (no IndexMut)
+	mutRc                         // through an `Rc` or `Arc` (no DerefMut)
 )
+
+// rcName returns "Rc" or "Arc" when t is one of them, else "".
+func rcName(t *Ty) string {
+	if t.known() && t.Def.Kind == TDNative && (t.Def.Name == "Rc" || t.Def.Name == "Arc") && nativeDefs[t.Def.Name] == t.Def {
+		return t.Def.Name
+	}
+	return ""
+}
 
 // placeMutWhy is placeMut with the reason an immutable place (m == 0) is
 // immutable. A `&mut` reached through a `&` reference stays immutable.
@@ -3710,6 +3729,8 @@ func (ck *checker) placeMutWhy(e syntax.Expr) (*Ty, int, mutReason) {
 			return t.arg(0), 1, mutBinding
 		case t.Def == boxDef:
 			return t.arg(0), m, why
+		case rcName(t) != "":
+			return t.arg(0), 0, mutRc
 		case t.Def == ptrDef:
 			if t.Mut {
 				return t.arg(0), 1, mutBinding
@@ -3742,6 +3763,11 @@ func (ck *checker) placeMutWhy(e syntax.Expr) (*Ty, int, mutReason) {
 				continue
 			}
 			if t.Def == boxDef {
+				t = t.arg(0)
+				continue
+			}
+			if rcName(t) != "" {
+				m, why = 0, mutRc
 				t = t.arg(0)
 				continue
 			}
@@ -3975,4 +4001,21 @@ func (ck *checker) unionAccess(pos syntax.Pos) {
 		return
 	}
 	ck.deferred = append(ck.deferred, CheckError{Pos: pos, Code: "E0133", Msg: msg})
+}
+
+// immutPlaceName returns the local a `match`/`let` scrutinee names when it
+// is a place of a non-reference type rooted at a local not declared mut
+// (a `ref mut` binding in the pattern then cannot borrow it), else "".
+func (ck *checker) immutPlaceName(e syntax.Expr) string {
+	if e == nil {
+		return ""
+	}
+	t, m, why := ck.placeMutWhy(e)
+	if m != 0 || why != mutBinding || !t.known() || t.Def == refDef || t.Def == ptrDef {
+		return ""
+	}
+	if i := ck.rootVar(e); i >= 0 {
+		return ck.vars[i].name
+	}
+	return ""
 }
