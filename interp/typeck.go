@@ -1637,7 +1637,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 		}
 	}
-	ck.flow.borrowRead = borrowUnlessScalar // autoref; Copy scalars are used by value
+	if i, _ := ck.placePath(e.Recv); i >= 0 {
+		ck.flow.borrowRead = borrowUnlessScalar // autoref; Copy scalars are used by value
+	}
 	recv := ck.expr(e.Recv)
 	ck.flow.borrowRead = borrowNone
 	ck.genericArgs(e.Turbo)
@@ -2313,7 +2315,9 @@ func unparenExpr(e syntax.Expr) syntax.Expr {
 func (ck *checker) fmtArgs(fa *syntax.FormatArgsExpr) {
 	tys := make([]*Ty, len(fa.Args))
 	for i, a := range fa.Args {
-		ck.flow.borrowRead = borrowAlways // format macros take references
+		if i, _ := ck.placePath(a); i >= 0 {
+			ck.flow.borrowRead = borrowAlways // format macros take references to places
+		}
 		tys[i] = ck.expr(a)
 		ck.flow.borrowRead = borrowNone
 	}
