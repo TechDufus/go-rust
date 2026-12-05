@@ -836,6 +836,7 @@ func initEnv() {
 		}
 		return iterV(newSliceIter(vals, iterValue))
 	}
+	freeFns["std::env::vars_os"] = freeFns["std::env::vars"]
 }
 
 // ---------------------------------------------------------------------------

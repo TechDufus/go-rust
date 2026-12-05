@@ -2,6 +2,7 @@ package interp
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -785,6 +786,29 @@ func init() {
 type TypeID struct{ name string }
 
 func (*TypeID) TypeName() string { return "TypeId" }
+
+func (t *TypeID) eq(in *Interp, b Value, pos syntax.Pos) (bool, bool) {
+	o, ok := unwrapRefs(b).R.(*TypeID)
+	return ok && o.name == t.name, true
+}
+
+func (t *TypeID) cmp(in *Interp, b Value, pos syntax.Pos) (int, bool) {
+	if o, ok := unwrapRefs(b).R.(*TypeID); ok {
+		return strings.Compare(t.name, o.name), true
+	}
+	return 0, false
+}
+
+func (t *TypeID) hashKey(in *Interp, sb *strings.Builder) {
+	sb.WriteString("tid:")
+	sb.WriteString(t.name)
+}
+
+func (t *TypeID) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	h := fnv.New64a()
+	h.Write([]byte(t.name))
+	fmt.Fprintf(sb, "TypeId(%#034x)", h.Sum64())
+}
 
 // convertFrom implements From/Into conversion of v to type t.
 func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {

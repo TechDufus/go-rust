@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -298,6 +299,38 @@ func init() {
 	}
 	methods("Path", pathMethods)
 	methods("PathBuf", pathMethods)
+
+	cstrBytes := func(recv *Value, nul bool) Value {
+		s := recv.R.(*CStrObj).S
+		if nul {
+			s += "\x00"
+		}
+		return sliceV(strBytesList(s), false)
+	}
+	methods("CStr", map[string]NativeMethod{
+		"to_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return cstrBytes(recv, false)
+		},
+		"to_bytes_with_nul": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return cstrBytes(recv, true)
+		},
+		"count_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return usizeV(len(recv.R.(*CStrObj).S))
+		},
+		"is_empty": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.R.(*CStrObj).S == "")
+		},
+		"to_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			s := recv.R.(*CStrObj).S
+			if !utf8.ValidString(s) {
+				return errV2(nativeV(&Utf8Error{}))
+			}
+			return okV(strV(s))
+		},
+		"to_string_lossy": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return stringV(strings.ToValidUTF8(recv.R.(*CStrObj).S, "\uFFFD"))
+		},
+	})
 
 	// std::panic::Location
 	assocFns("Location", map[string]NativeFn{
