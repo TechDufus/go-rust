@@ -132,10 +132,14 @@ type checker struct {
 	// outerGenerics are the generic parameters of the items enclosing the
 	// current one, which it cannot use (E0401).
 	outerGenerics []string
-	// escapes holds the E0373 errors of the current function, reported
-	// when it has no other errors (rustc borrow-checks only bodies that
-	// type-check).
-	escapes []CheckError
+	// deferred holds the errors of the current function that rustc reports
+	// only when the body has no other errors (it borrow-checks and
+	// unsafety-checks only bodies that type-check): E0373, and E0133 for
+	// union fields.
+	deferred []CheckError
+	// unionWrite is set while checking the target of a plain `=`, which may
+	// write a union field without unsafe.
+	unionWrite bool
 	// patSource names the pattern position for E0530 ("let bindings",
 	// "function parameters"; empty: "match bindings").
 	patSource string
@@ -665,9 +669,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	savedSeen := ck.autoSeen
 	ck.autoSeen = nil
 	defer func() { ck.autoSeen = savedSeen }()
-	savedEsc := ck.escapes
-	ck.escapes = nil
-	defer func() { ck.escapes = savedEsc }()
+	savedDeferred := ck.deferred
+	ck.deferred = nil
+	defer func() { ck.deferred = savedDeferred }()
 	savedUnreach := ck.fnUnreachable
 	ck.fnUnreachable = false
 	defer func() { ck.fnUnreachable = savedUnreach }()
@@ -774,8 +778,8 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.boxedTail(sig.Ret, body)
 		ck.inferFn(sig, body, errsBefore)
 		if len(ck.errs) == errsBefore {
-			// Borrow checking runs only on bodies that type-check.
-			ck.errs = append(ck.errs, ck.escapes...)
+			// Borrow and unsafety checking run only on bodies that type-check.
+			ck.errs = append(ck.errs, ck.deferred...)
 		}
 		ck.retTy = savedRet
 		ck.popVars(mark)

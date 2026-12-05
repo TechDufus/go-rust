@@ -72,7 +72,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     is not a tool (`#[stable::skip]`), types used as values (E0423), private items (E0603),
     generic parameters of an enclosing item used in a nested one (E0401), traits written as
     types without `dyn` since edition 2021 (E0782), private fields read outside their module
-    (E0616), `break`/`continue` outside a loop or inside a closure (E0268, E0267),
+    (E0616), fields named on raw pointers, `str`, arrays and slices (E0609, or E0615 for a std
+    method name), `break`/`continue` outside a loop or inside a closure (E0268, E0267),
     tuple struct constructors with private fields used outside their module (E0603, E0423, E0532),
     names that two glob imports provide with different items of the crate, used in a path,
     pattern, struct literal or import (E0659);
@@ -154,7 +155,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     `TypeId::of::<T>()`, a `'static`-bounded call, `Box::new(v)` returned as `Box<dyn Trait>`) (E0310);
     temporaries a later-used binding, assignment or pushed element still borrows through a call
     argument or an autoref'd receiver (`let p = id(&String::new());`, `String::from("x").as_str()`) (E0716);
-  - unsafe operations outside unsafe code (E0133);
+  - unsafe operations outside unsafe code (E0133), including reads of union fields (field
+    expressions other than a plain `=` target or `&raw` operand, and patterns that bind or test a
+    union field), reported, as rustc does, only in bodies that type-check;
   - generic parameters in const operations (`[u8; N + 1]`), constants of non-structural
     types in patterns, lifetime parameters declared after type parameters, unknown attributes,
     malformed input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`,
@@ -195,7 +198,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,341 (46.5%).
+  counting a rejection only when it carries one of rustc's error codes: 3,356 (46.7%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

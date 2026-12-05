@@ -812,6 +812,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.patEntity(p.Path.Pos, ent, t)
 		for _, f := range p.Fields {
 			ck.patT(f.Pat, nil)
+			if d, ok := ent.(*TypeDef); ok && d.Kind == TDUnion && !wildOnly(f.Pat) {
+				ck.unionAccess(patStart(f.Pat)) // matching reads the field
+			}
 		}
 	case *syntax.PathPat:
 		ck.pathPrefixIfQualified(p.Path)
@@ -1190,6 +1193,13 @@ func wildOnly(p syntax.Pat) bool {
 	case *syntax.TuplePat:
 		for _, e := range p.Elems {
 			if !wildOnly(e) {
+				return false
+			}
+		}
+		return true
+	case *syntax.OrPat:
+		for _, a := range p.Alts {
+			if !wildOnly(a) {
 				return false
 			}
 		}
@@ -1885,6 +1895,16 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 		ck.errorf(e.Pos, "E0610", "`%s` is a primitive type and therefore doesn't have fields", diagTypeName(x))
 		return nil
 	}
+	// Raw pointers are not auto-dereferenced for fields; str, arrays and
+	// slices have no fields (a std method name gets E0615).
+	if d == ptrDef || d == strDef || d == arrayDef || d == sliceDef {
+		if d != ptrDef && realStdMethods[stdMethodKey(d)][e.Name] {
+			ck.errorf(e.Pos, "E0615", "attempted to take value of method `%s` on type `%s`", e.Name, diagTypeName(written))
+		} else {
+			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
+		}
+		return nil
+	}
 	user := d.Mod != nil && d.Mod.Crate == ck.in.g.main
 	if d.Kind == TDEnum && user && !ck.hasDeref(d) {
 		ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
@@ -1903,6 +1923,9 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 			}
 		}
 		return nil
+	}
+	if d.Kind == TDUnion && !ck.rawBorrow && !ck.unionWrite {
+		ck.unionAccess(startPos(e))
 	}
 	if f := &d.Fields[i]; f.Private && user && !ck.mod.within(d.Mod) {
 		kind := "struct"
@@ -2878,7 +2901,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if _, bare := unparenExpr(e.L).(*syntax.PathExpr); bare && e.Op == "=" {
 			ck.flow.placeOnly = true
 		}
+		ck.unionWrite = e.Op == "="
 		l, plain := ck.assignee(e.L)
+		ck.unionWrite = false
 		ck.flow.placeOnly = savedPlace
 		ck.indexMutConflicts(e.L)
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
@@ -3550,4 +3575,18 @@ func (ck *checker) unsafeOp(pos syntax.Pos, what string) {
 	case ck.unsafeBlocks == 0 && ck.lintDenied("unsafe_op_in_unsafe_fn"):
 		ck.errorf(pos, "E0133", "%s is unsafe and requires unsafe block", what)
 	}
+}
+
+// unionAccess records a read of a union field outside unsafe code
+// (E0133), reported once the function body type-checks.
+func (ck *checker) unionAccess(pos syntax.Pos) {
+	msg := "access to union field is unsafe and requires unsafe function or block"
+	switch {
+	case ck.unsafeCtx == 0:
+	case ck.unsafeBlocks == 0 && ck.lintDenied("unsafe_op_in_unsafe_fn"):
+		msg = "access to union field is unsafe and requires unsafe block"
+	default:
+		return
+	}
+	ck.deferred = append(ck.deferred, CheckError{Pos: pos, Code: "E0133", Msg: msg})
 }

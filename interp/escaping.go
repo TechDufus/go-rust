@@ -52,7 +52,7 @@ func (ck *checker) closureEscape(e syntax.Expr) {
 		return
 	}
 	for _, name := range ck.borrowedCaptures(cl, limit) {
-		ck.escapes = append(ck.escapes, CheckError{Pos: cl.Pos, Code: "E0373",
+		ck.deferred = append(ck.deferred, CheckError{Pos: cl.Pos, Code: "E0373",
 			Msg: fmt.Sprintf("closure may outlive the current function, but it borrows `%s`, which is owned by the current function", name)})
 	}
 }
