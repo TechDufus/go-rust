@@ -74,6 +74,9 @@ type checker struct {
 	vars []checkVar
 	// generic parameter names in scope (type and const parameters).
 	generics []string
+	// genericDecls are the generic parameter lists in scope (outermost
+	// first), for their bounds.
+	genericDecls []*syntax.Generics
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -120,6 +123,8 @@ type flowState struct {
 	borrows []borrowRec
 	// origins numbers the loans created so far (borrowRec.origin).
 	origins int
+	// calls numbers the calls whose argument loans are being tracked.
+	calls int
 	// readSet marks that the next read of local readRoot is the root of
 	// a field/index chain reading only readPath (see projBase).
 	readSet  bool
@@ -430,8 +435,48 @@ func (ck *checker) withGenerics(g *syntax.Generics, f func()) {
 			ck.generics = append(ck.generics, p.Name)
 		}
 	}
+	ck.genericDecls = append(ck.genericDecls, g)
 	f()
+	ck.genericDecls = ck.genericDecls[:len(ck.genericDecls)-1]
 	ck.generics = saved
+}
+
+// paramMayBeCopy reports whether the type parameter name in scope may be
+// Copy: one of its bounds (inline or in a where clause of any enclosing
+// item) is Copy, has Copy as a supertrait, or cannot be resolved.
+// Parameters it does not know (`Self`) may be Copy.
+func (ck *checker) paramMayBeCopy(name string) bool {
+	declared := false
+	for _, g := range ck.genericDecls {
+		if isTypeParam(g, name) {
+			declared = true
+		}
+	}
+	if !declared {
+		return true
+	}
+	for _, g := range ck.genericDecls {
+		for _, b := range paramBounds(g, name) {
+			if b.Trait == nil || b.Maybe {
+				continue // lifetimes, ?Sized
+			}
+			segs := b.Trait.Segments
+			if segs[len(segs)-1].Name == "Copy" {
+				return true
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if tr == nil {
+				return true
+			}
+			for _, s := range ck.in.supertraits(tr) {
+				if s.Name == "Copy" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {

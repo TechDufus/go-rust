@@ -152,6 +152,9 @@ type borrowRec struct {
 	mut         bool
 	frame       int // index in flow.frames of the block that declared ref
 	origin      int
+	// call is non-zero for a loan an argument of a call holds while the
+	// call's later arguments are evaluated (ref is then -1).
+	call int
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
@@ -646,9 +649,43 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 	}
 }
 
+// callArgs evaluates the arguments of a call with eval, keeping the loans
+// each argument holds (`&x`, `&mut *a`, a reference local, ...) live while
+// the later arguments are evaluated: `f(&*a, g(&mut a))` and `f(&*a, a)`
+// conflict, as in rustc (plain arguments are not two-phase borrows).
+func (ck *checker) callArgs(args []syntax.Expr, eval func(int, syntax.Expr)) {
+	if ck.flow.moved == nil || len(args) < 2 {
+		for i, a := range args {
+			eval(i, a)
+		}
+		return
+	}
+	ck.flow.calls++
+	id := ck.flow.calls
+	for i, a := range args {
+		eval(i, a)
+		if i == len(args)-1 {
+			break
+		}
+		for _, l := range ck.loansOf(a, 0) {
+			ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id})
+		}
+	}
+	kept := ck.flow.borrows[:0]
+	for _, b := range ck.flow.borrows {
+		if b.call != id {
+			kept = append(kept, b)
+		}
+	}
+	ck.flow.borrows = kept
+}
+
 // borrowLive reports whether the reference of b is certainly used by a
 // statement after the current one (up to the block that declared it).
 func (ck *checker) borrowLive(b borrowRec) bool {
+	if b.call != 0 {
+		return true
+	}
 	name := ck.vars[b.ref].name
 	for f := len(ck.flow.frames) - 1; f >= b.frame && f >= 0; f-- {
 		fr := ck.flow.frames[f]

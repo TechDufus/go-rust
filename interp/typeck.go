@@ -359,6 +359,9 @@ func (ck *checker) bindsByValue(p syntax.Pat) bool {
 }
 
 func (ck *checker) movesTy(t *Ty) bool {
+	if t != nil && t.K == TyParam {
+		return !ck.paramMayBeCopy(t.Name)
+	}
 	if !t.known() {
 		return false
 	}
@@ -1168,18 +1171,18 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	pe, isPath := e.Fn.(*syntax.PathExpr)
 	if !isPath {
 		ck.expr(e.Fn)
-		for _, a := range e.Args {
+		ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
 			ck.expr(a)
 			ck.noteMove(a)
-		}
+		})
 		return nil
 	}
 	ck.valuePath(pe.Path)
 	args := make([]*Ty, len(e.Args))
-	for i, a := range e.Args {
+	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
-	}
+	})
 	p := pe.Path
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
 		return nil
@@ -1638,10 +1641,10 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	recv := ck.expr(e.Recv)
 	ck.flow.borrowRead = borrowNone
 	ck.genericArgs(e.Turbo)
-	for _, a := range e.Args {
+	ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
 		ck.expr(a)
 		ck.noteMove(a)
-	}
+	})
 	if e.Method == "push" && len(e.Args) == 1 {
 		if i := ck.varIdx(e.Recv); i >= 0 && ck.vars[i].pending != nil {
 			// `let mut x = Vec::new(); ...; x.push(v)`: v's type is x's
@@ -2037,17 +2040,15 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.UnaryExpr:
 		return ck.unary(e)
 	case *syntax.RefExpr:
-		if !e.Raw {
-			if e.Mut {
-				if _, m := ck.placeMut(e.X); m == 0 {
-					ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
-				}
-				i, p := ck.placePath(e.X)
-				ck.access(i, p, accMut, e.Pos)
-			} else {
-				i, p := ck.placePath(e.X)
-				ck.access(i, p, accShared, e.Pos)
+		if e.Mut {
+			if _, m := ck.placeMut(e.X); m == 0 && !e.Raw {
+				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
 			}
+			i, p := ck.placePath(e.X)
+			ck.access(i, p, accMut, e.Pos)
+		} else {
+			i, p := ck.placePath(e.X)
+			ck.access(i, p, accShared, e.Pos)
 		}
 		savedRaw, savedDeref := ck.rawBorrow, ck.rawDeref
 		ck.rawBorrow, ck.rawDeref = e.Raw, nil
