@@ -2071,7 +2071,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.noteEscape(e.L, e.R)
 		}
 		li, lp := ck.placePath(e.L)
-		ck.access(li, lp, accWrite, startPos(e.L))
+		wk := accWrite
+		if e.Op != "=" {
+			wk = accUpdate
+		}
+		ck.access(li, lp, wk, startPos(e.L))
 		ck.assignTarget(e.L, e.Op)
 		// `x = v` writes x without reading it (compound `x += v` reads).
 		savedPlace := ck.flow.placeOnly

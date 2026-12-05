@@ -275,12 +275,16 @@ const (
 	accMut
 	accWrite
 	accMove
+	accUpdate // compound assignment (x += v): reads, then writes
 )
 
 // noteBorrow records the loans held by the reference bound by `let r =
 // init;` (r is the last local).
 func (ck *checker) noteBorrow(s *syntax.LetStmt) {
-	if ck.flow.cond > 0 || ck.flow.moved == nil || len(ck.flow.frames) == 0 {
+	// Borrows declared inside a branch, loop body or closure are tracked
+	// too: their holder is scoped to that body, and liveness only scans
+	// the statements after them in it.
+	if ck.flow.moved == nil || len(ck.flow.frames) == 0 {
 		return
 	}
 	ip, ok := s.Pat.(*syntax.IdentPat)
@@ -617,7 +621,9 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		switch {
 		case kind == accMut && b.mut:
 			ck.errorf(pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
-		case kind == accWrite:
+		case kind == accUpdate && b.mut:
+			ck.errorf(pos, "E0503", "cannot use `%s` because it was mutably borrowed", name)
+		case kind == accWrite || kind == accUpdate:
 			ck.errorf(pos, "E0506", "cannot assign to `%s` because it is borrowed", name)
 		case kind == accMove:
 			ck.errorf(pos, "E0505", "cannot move out of `%s` because it is borrowed", name)
