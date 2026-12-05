@@ -50,11 +50,14 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - `std::io` (stdin, stdout, `BufRead`, `Cursor`), `env`, `process`, `time`, `mem`, `ptr`,
     `alloc::Layout`, `num::NonZero`, `task` (`Poll`, `Waker`, `Context`) with futures that
     complete synchronously.
+
+  Parts of std written in Rust live in `interp/prelude.rs`; the rest are Go natives
+  (`interp/std_*.go`).
 - **Compile-time checks** (`interp/check.go`, `typeck.go`, `borrowck.go`, `sized.go`,
   `bounds.go`): before running, gorust rejects programs with errors rustc reports, using
   rustc's error codes. The checks are deliberately lenient (an error is reported only when it
-  is certain), so they never reject a valid program in the corpora below, but they catch only
-  part of what rustc rejects:
+  is certain): none of them rejects a program of the accept corpora below, but they catch
+  only part of what rustc rejects:
   - names: unresolved values, types, traits, modules and imports (E0425, E0412, E0405,
     E0433, E0432, E0422);
   - types: mismatches in annotations, arguments, returns, operators, conditions and patterns
@@ -65,9 +68,6 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     E0594, E0596), uninitialized use (E0381), and borrow conflicts within straight-line code
     (E0499, E0502, E0505, E0506, E0515, E0597);
   - macro recursion limit and empty-matching repetitions.
-
-  Parts of std written in Rust live in `interp/prelude.rs`; the rest are Go natives
-  (`interp/std_*.go`).
 
 ## Verification
 
