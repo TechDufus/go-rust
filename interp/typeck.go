@@ -2118,6 +2118,10 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	b := derefBase(recv)
+	if b != nil && b.K == TyParam && ck.paramLacksMethod(b.Name, e.Method) {
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for type parameter `%s` in the current scope", e.Method, b.Name)
+		return nil
+	}
 	e.DynRecv = b != nil && b.K == TyDyn
 	if !b.known() {
 		return nil

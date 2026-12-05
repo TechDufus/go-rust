@@ -415,3 +415,101 @@ func (ck *checker) assocBindings(b syntax.Bound, tr *TraitDef, a *Ty, pos syntax
 		}
 	}
 }
+
+// paramLacksMethod reports whether a method named m certainly cannot be
+// called on the type parameter name: all its bounds are crate traits (or
+// Sized and lifetimes), none of which nor their supertraits declares m,
+// and no blanket impl (user or std) provides m.
+func (ck *checker) paramLacksMethod(name, m string) bool {
+	if name == "Self" {
+		return false
+	}
+	for _, bi := range ck.in.g.blanketImpls {
+		if _, ok := bi.Fns[m]; ok {
+			return false
+		}
+		if bi.Trait != nil {
+			if _, ok := bi.Trait.Fns[m]; ok {
+				return false
+			}
+		}
+	}
+	switch m {
+	case "into", "try_into", "borrow", "borrow_mut", "type_id", "from":
+		return false
+	}
+	declared := false
+	for _, g := range ck.genericDecls {
+		if isTypeParam(g, name) {
+			declared = true
+		}
+		for _, w := range g.Where {
+			// Clauses on other types that mention the parameter may
+			// still supply methods through projections or impls.
+			if pt, ok := w.Type.(*syntax.PathType); !ok || bareParam(pt) != name {
+				if mentionsName(w.Type, name) {
+					return false
+				}
+			}
+		}
+		for _, b := range paramBounds(g, name) {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var td *TraitDef
+			ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if td == nil {
+				return false
+			}
+			if td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+				if td.Name == "Sized" {
+					continue
+				}
+				return false
+			}
+			for _, t := range ck.allSupertraits(td) {
+				if t.Mod == nil || t.Mod.Crate != ck.in.g.main {
+					if t.Name != "Sized" {
+						return false
+					}
+					continue
+				}
+				if _, ok := t.Fns[m]; ok {
+					return false
+				}
+			}
+		}
+	}
+	return declared
+}
+
+// allSupertraits returns td and its supertraits, transitively.
+func (ck *checker) allSupertraits(td *TraitDef) []*TraitDef {
+	out := []*TraitDef{td}
+	seen := map[*TraitDef]bool{td: true}
+	for i := 0; i < len(out) && i < 64; i++ {
+		for _, s := range ck.in.supertraits(out[i]) {
+			if !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// mentionsName reports whether a written type names the identifier name.
+func mentionsName(t syntax.Type, name string) bool {
+	found := false
+	visitSyntax(t, func(n any) bool {
+		if pt, ok := n.(*syntax.PathType); ok && pt.Path != nil {
+			for _, s := range pt.Path.Segments {
+				if s.Name == name {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
