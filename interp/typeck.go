@@ -2190,9 +2190,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 			ck.errorf(e.Path.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(ck.exprTys[f.Value]))
 		}
 		ck.expect(startPos(f.Value), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
-		if forced != nil {
-			ck.forcedBorrow(forced, fields[j].Type, f.Value)
-		}
+		ck.forcedBorrow(forced, fields[j].Type, f.Value)
 	}
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {

@@ -1292,10 +1292,14 @@ func (ck *checker) forcedOuterRefs(names []string, ga *syntax.GenericArgs) map[s
 }
 
 // forcedBorrow reports E0597 when value, passed where the declared type is
-// a type parameter forced to an outer-lifetime reference, borrows a local.
+// a type parameter forced to an outer-lifetime reference or a `&'static`
+// reference (a struct field `x: &'static u32`), borrows a local.
 func (ck *checker) forcedBorrow(forced map[string]bool, declared syntax.Type, value syntax.Expr) {
-	pt, ok := declared.(*syntax.PathType)
-	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || pt.Path.QSelf != nil || !forced[pt.Path.Segments[0].Name] {
+	if rt, ok := declared.(*syntax.RefType); ok {
+		if rt.Lifetime != "'static" {
+			return
+		}
+	} else if pt, ok := declared.(*syntax.PathType); !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || pt.Path.QSelf != nil || !forced[pt.Path.Segments[0].Name] {
 		return
 	}
 	v := ck.escapingLocal(value)
@@ -1322,9 +1326,6 @@ func typeParamNames(g *syntax.Generics) []string {
 // with the given type parameters instantiated by ga.
 func (ck *checker) forcedFields(generics []string, ga *syntax.GenericArgs, fields []FieldDef, values []syntax.Expr) {
 	forced := ck.forcedOuterRefs(generics, ga)
-	if forced == nil {
-		return
-	}
 	for i := range fields {
 		if i < len(values) {
 			ck.forcedBorrow(forced, fields[i].Type, values[i])
