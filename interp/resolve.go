@@ -1,0 +1,1212 @@
+package interp
+
+import (
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// assocItem is a type-relative path (Type::name) awaiting dispatch.
+type assocItem struct {
+	Ty    *Ty
+	Name  string
+	Trait *TraitDef
+	Args  *syntax.GenericArgs
+}
+
+// traitItemRef is Trait::name used as a value (UFCS through the trait).
+type traitItemRef struct {
+	Trait *TraitDef
+	Name  string
+	Args  *syntax.GenericArgs
+}
+
+// nativeFnEntity is a runtime-provided free function.
+type nativeFnEntity struct {
+	Name string
+	Fn   NativeFn
+}
+
+// nativeConst is a runtime-provided constant.
+type nativeConst struct {
+	V Value
+}
+
+var primNames = map[string]func() *TypeDef{
+	"i8": func() *TypeDef { return intDefs[I8] }, "i16": func() *TypeDef { return intDefs[I16] },
+	"i32": func() *TypeDef { return intDefs[I32] }, "i64": func() *TypeDef { return intDefs[I64] },
+	"i128": func() *TypeDef { return intDefs[I128] }, "isize": func() *TypeDef { return intDefs[Isize] },
+	"u8": func() *TypeDef { return intDefs[U8] }, "u16": func() *TypeDef { return intDefs[U16] },
+	"u32": func() *TypeDef { return intDefs[U32] }, "u64": func() *TypeDef { return intDefs[U64] },
+	"u128": func() *TypeDef { return intDefs[U128] }, "usize": func() *TypeDef { return intDefs[Usize] },
+	"f32": func() *TypeDef { return f32Def }, "f64": func() *TypeDef { return f64Def },
+	"bool": func() *TypeDef { return boolDef }, "char": func() *TypeDef { return charDef },
+	"str": func() *TypeDef { return strDef },
+}
+
+// lookupName finds name in module m's scope: its items, imports, globs,
+// enclosing block scopes, the prelude and extern crates.
+func (in *Interp) lookupName(m *Module, name string, ns int) any {
+	for scope := m; scope != nil; scope = scope.Parent {
+		if e := in.lookupInModule(scope, name, ns, map[*Module]bool{}); e != nil {
+			return e
+		}
+		if !scope.isBlock {
+			break
+		}
+	}
+	if ns == nsType {
+		switch name {
+		case "std", "core", "alloc":
+			return in.g.std.Root
+		}
+	}
+	if prelude := in.g.prelude; prelude != nil && m.Crate != nil {
+		if e := in.lookupInModule(prelude, name, ns, map[*Module]bool{}); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// lookupInModule resolves a name defined in (or imported into) module m.
+func (in *Interp) lookupInModule(m *Module, name string, ns int, seen map[*Module]bool) any {
+	if seen[m] {
+		return nil
+	}
+	seen[m] = true
+	var table map[string]any
+	if ns == nsType {
+		table = m.Types
+	} else {
+		table = m.Values
+	}
+	if e, ok := table[name]; ok {
+		if ir, ok := e.(*importRef); ok {
+			r := in.resolveImport(ir, ns)
+			if r != nil {
+				return r
+			}
+		} else {
+			return e
+		}
+	}
+	for _, g := range m.Globs {
+		target := in.resolveImport(g, nsType)
+		switch t := target.(type) {
+		case *Module:
+			if e := in.lookupInModule(t, name, ns, seen); e != nil {
+				return e
+			}
+		case *TypeDef:
+			if t.Kind == TDEnum {
+				if i, ok := t.VariantIdx[name]; ok {
+					return t.Variants[i]
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// resolveImport resolves a use path relative to the module containing it.
+func (in *Interp) resolveImport(ir *importRef, ns int) any {
+	if ir.busy {
+		return nil
+	}
+	ir.busy = true
+	defer func() { ir.busy = false }()
+	path := ir.Path
+	var cur any
+	start := 0
+	switch {
+	case len(path) > 0 && path[0] == "":
+		start = 1
+		if len(path) > 1 {
+			switch path[1] {
+			case "std", "core", "alloc":
+				cur = in.g.std.Root
+				start = 2
+			}
+		}
+		if cur == nil {
+			cur = ir.From.Crate.Root
+		}
+	case path[0] == "crate":
+		cur, start = ir.From.Crate.Root, 1
+	case strings.HasPrefix(path[0], "$crate"):
+		cur, start = in.crateForMarker(path[0]), 1
+	case path[0] == "self":
+		cur, start = realModule(ir.From), 1
+	case path[0] == "super":
+		cur = realModule(ir.From)
+		for start < len(path) && path[start] == "super" {
+			cur = cur.(*Module).Parent
+			start++
+		}
+	default:
+		// 2018 edition: first segment is an extern crate or a name in scope.
+		segNs := nsType
+		if len(path) == 1 {
+			segNs = ns
+		}
+		cur = in.lookupNameNoImport(ir.From, path[0], segNs, ir)
+		if cur == nil {
+			return nil
+		}
+		start = 1
+	}
+	for i := start; i < len(path); i++ {
+		segNs := nsType
+		if i == len(path)-1 {
+			segNs = ns
+		}
+		cur = in.memberOf(cur, path[i], segNs)
+		if cur == nil {
+			return nil
+		}
+	}
+	return cur
+}
+
+func realModule(m *Module) *Module {
+	for m.isBlock {
+		m = m.Parent
+	}
+	return m
+}
+
+// lookupNameNoImport resolves the first segment of a use path; it avoids
+// resolving the import being defined to itself.
+func (in *Interp) lookupNameNoImport(m *Module, name string, ns int, self *importRef) any {
+	switch name {
+	case "std", "core", "alloc":
+		if _, local := m.Types[name]; !local {
+			return in.g.std.Root
+		}
+	}
+	return in.lookupName(m, name, ns)
+}
+
+// memberOf resolves name inside a module, enum, trait or type.
+func (in *Interp) memberOf(parent any, name string, ns int) any {
+	switch p := parent.(type) {
+	case *Module:
+		if ns == nsMacro {
+			return nil
+		}
+		e := in.lookupInModule(p, name, ns, map[*Module]bool{})
+		if e == nil && ns == nsValue {
+			// Tuple structs and unit structs live in both namespaces.
+			if d, ok := in.lookupInModule(p, name, nsType, map[*Module]bool{}).(*TypeDef); ok && d.Kind == TDStruct && d.SKind != syntax.NamedFields {
+				return d
+			}
+		}
+		return e
+	case *TypeDef:
+		if p.Kind == TDEnum {
+			if i, ok := p.VariantIdx[name]; ok {
+				return p.Variants[i]
+			}
+		}
+		return &assocItem{Ty: defTy(p), Name: name}
+	case *TypeAlias:
+		t := in.resolveTyIn(p.Item.Type, p.Mod, nil, nil)
+		if t.known() {
+			if t.Def.Kind == TDEnum {
+				if i, ok := t.Def.VariantIdx[name]; ok {
+					return t.Def.Variants[i]
+				}
+			}
+			return &assocItem{Ty: t, Name: name}
+		}
+	case *TraitDef:
+		return &traitItemRef{Trait: p, Name: name}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+// resolvePath resolves a path in the frame's scope.
+func (in *Interp) resolvePath(path *syntax.Path, ns int, fr *Frame) any {
+	if e, ok := in.g.pathCache[path]; ok {
+		return e
+	}
+	e, cacheable := in.resolvePathFull(path, ns, fr.mod, fr)
+	if cacheable && e != nil {
+		in.g.pathCache[path] = e
+	}
+	return e
+}
+
+func (in *Interp) resolvePathIn(path *syntax.Path, ns int, m *Module, fr *Frame) any {
+	e, _ := in.resolvePathFull(path, ns, m, fr)
+	return e
+}
+
+// resolvePathFull resolves path. cacheable reports whether the result is
+// independent of the frame's generic bindings.
+func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Frame) (any, bool) {
+	segs := path.Segments
+	if path.QSelf != nil {
+		qty := in.resolveTyFr(path.QSelf, m, fr)
+		var tr *TraitDef
+		if path.QTrait != nil {
+			tr, _ = in.resolvePathIn(path.QTrait, nsType, m, fr).(*TraitDef)
+		}
+		if len(segs) == 0 {
+			return nil, false
+		}
+		item := &assocItem{Ty: qty, Name: segs[0].Name, Trait: tr, Args: segs[0].Args}
+		if len(segs) == 1 {
+			return item, false
+		}
+		// <T as Trait>::Assoc::method
+		at := in.assocType(qty, segs[0].Name, tr)
+		return in.typeRelative(at, segs[1:]), false
+	}
+	var cur any
+	i := 0
+	cacheable := true
+	first := segs[0].Name
+	switch {
+	case path.Global:
+		switch first {
+		case "std", "core", "alloc":
+			cur, i = in.g.std.Root, 1
+		default:
+			cur = m.Crate.Root
+		}
+	case first == "crate":
+		cur, i = m.Crate.Root, 1
+	case strings.HasPrefix(first, "$crate"):
+		cur, i = in.crateForMarker(first), 1
+	case first == "self" && len(segs) > 1:
+		cur, i = realModule(m), 1
+	case first == "super":
+		cur = realModule(m)
+		for i < len(segs) && segs[i].Name == "super" {
+			cur = realModule(cur.(*Module)).Parent
+			i++
+		}
+	case first == "Self":
+		cacheable = false
+		var st *Ty
+		if fr != nil {
+			st = fr.selfTy
+		}
+		if st == nil {
+			return nil, false
+		}
+		if len(segs) == 1 {
+			if ns == nsValue && st.known() {
+				return st.Def, false
+			}
+			return st, false
+		}
+		return in.typeRelative(st, segs[1:]), false
+	default:
+		if fr != nil {
+			if t := fr.tyParam(in, first); t != nil {
+				cacheable = false
+				if len(segs) == 1 {
+					return t, false
+				}
+				return in.typeRelative(t, segs[1:]), false
+			}
+		}
+		segNs := nsType
+		if len(segs) == 1 {
+			segNs = ns
+		}
+		cur = in.lookupName(m, first, segNs)
+		if cur == nil && len(segs) == 1 && ns == nsValue {
+			if d, ok := in.lookupName(m, first, nsType).(*TypeDef); ok && d.SKind != syntax.NamedFields {
+				cur = d
+			}
+		}
+		if cur == nil {
+			if mk, ok := primNames[first]; ok {
+				d := mk()
+				if len(segs) == 1 {
+					return d, true
+				}
+				return in.typeRelative(defTy(d), segs[1:]), true
+			}
+			return nil, false
+		}
+		i = 1
+	}
+	for ; i < len(segs); i++ {
+		segNs := nsType
+		if i == len(segs)-1 {
+			segNs = ns
+		}
+		switch c := cur.(type) {
+		case *TypeDef:
+			if c.Kind == TDEnum {
+				if vi, ok := c.VariantIdx[segs[i].Name]; ok {
+					cur = c.Variants[vi]
+					continue
+				}
+			}
+			t := defTy(c)
+			if segs[i-1].Args != nil {
+				t = in.applyArgs(c, segs[i-1].Args, m, fr)
+				cacheable = false
+			}
+			return in.typeRelative(t, segs[i:]), cacheable
+		case *TypeAlias:
+			t := in.resolveTyIn(c.Item.Type, c.Mod, nil, nil)
+			if t.known() && t.Def.Kind == TDEnum {
+				if vi, ok := t.Def.VariantIdx[segs[i].Name]; ok {
+					cur = t.Def.Variants[vi]
+					continue
+				}
+			}
+			return in.typeRelative(t, segs[i:]), cacheable
+		case *TraitDef:
+			if i != len(segs)-1 {
+				return nil, false
+			}
+			return &traitItemRef{Trait: c, Name: segs[i].Name, Args: segs[i].Args}, cacheable
+		case *Ty:
+			return in.typeRelative(c, segs[i:]), false
+		}
+		cur = in.memberOf(cur, segs[i].Name, segNs)
+		if cur == nil {
+			return nil, false
+		}
+	}
+	if segs[len(segs)-1].Args != nil {
+		cacheable = false
+	}
+	return cur, cacheable
+}
+
+// typeRelative resolves Type::rest.
+func (in *Interp) typeRelative(t *Ty, rest []syntax.PathSegment) any {
+	if len(rest) == 0 {
+		return t
+	}
+	if len(rest) > 1 {
+		at := in.assocType(t, rest[0].Name, nil)
+		return in.typeRelative(at, rest[1:])
+	}
+	if t.known() && t.Def.Kind == TDEnum {
+		if vi, ok := t.Def.VariantIdx[rest[0].Name]; ok {
+			return t.Def.Variants[vi]
+		}
+	}
+	return &assocItem{Ty: t, Name: rest[0].Name, Args: rest[0].Args}
+}
+
+func (in *Interp) crateForMarker(seg string) *Module {
+	if seg == "$crate:std" {
+		return in.g.std.Root
+	}
+	if in.g.main != nil {
+		return in.g.main.Root
+	}
+	return in.g.loadingRoot
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+// tyParam returns the binding of a generic parameter visible in the frame,
+// or nil when name is not a generic parameter.
+func (fr *Frame) tyParam(in *Interp, name string) *Ty {
+	if fr.tyEnv != nil {
+		if t, ok := fr.tyEnv[name]; ok {
+			if t == nil || t.K == TyParam {
+				if b := in.bindLazy(fr, name); b != nil {
+					fr.tyEnv[name] = b
+					return b
+				}
+				return &Ty{K: TyParam, Name: name}
+			}
+			return t
+		}
+	}
+	return nil
+}
+
+func (in *Interp) resolveTy(t syntax.Type, fr *Frame) *Ty {
+	return in.resolveTyFr(t, fr.mod, fr)
+}
+
+func (in *Interp) resolveTyFr(t syntax.Type, m *Module, fr *Frame) *Ty {
+	if fr == nil {
+		return in.resolveTyIn(t, m, nil, nil)
+	}
+	return in.resolveTyCtx(t, m, fr, nil, nil)
+}
+
+// resolveTyIn resolves a type with an explicit generic environment.
+func (in *Interp) resolveTyIn(t syntax.Type, m *Module, env map[string]*Ty, self *Ty) *Ty {
+	return in.resolveTyCtx(t, m, nil, env, self)
+}
+
+func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[string]*Ty, self *Ty) *Ty {
+	switch t := t.(type) {
+	case nil:
+		return defTy(tupleDef)
+	case *syntax.PathType:
+		return in.resolvePathType(t.Path, m, fr, env, self)
+	case *syntax.RefType:
+		r := defTy(refDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
+		r.Mut = t.Mut
+		return r
+	case *syntax.PtrType:
+		r := defTy(ptrDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
+		r.Mut = t.Mut
+		return r
+	case *syntax.SliceType:
+		return defTy(sliceDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
+	case *syntax.ArrayType:
+		r := defTy(arrayDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
+		if fr != nil {
+			r.Len = in.eval(t.Len, fr, usizeTy).Int()
+		} else {
+			r.Len = in.evalConstExpr(t.Len, m, usizeTy).Int()
+		}
+		return r
+	case *syntax.TupleType:
+		args := make([]*Ty, len(t.Elems))
+		for i, e := range t.Elems {
+			args[i] = in.resolveTyCtx(e, m, fr, env, self)
+		}
+		return defTy(tupleDef, args...)
+	case *syntax.ParenType:
+		return in.resolveTyCtx(t.Elem, m, fr, env, self)
+	case *syntax.NeverType:
+		return &Ty{K: TyNever}
+	case *syntax.InferType:
+		return inferTy
+	case *syntax.ImplTraitType:
+		return in.boundsTy(t.Bounds, m, fr, env, self)
+	case *syntax.DynTraitType:
+		return in.boundsTy(t.Bounds, m, fr, env, self)
+	case *syntax.FnPtrType:
+		args := make([]*Ty, 0, len(t.Params)+1)
+		for _, p := range t.Params {
+			args = append(args, in.resolveTyCtx(p, m, fr, env, self))
+		}
+		r := defTy(fnPtrDef, args...)
+		r.Assoc = map[string]*Ty{"Output": in.resolveTyCtx(t.Ret, m, fr, env, self)}
+		return r
+	case *syntax.MacroType:
+		return in.resolveTyCtx(in.expandTypeMacro(t.Mac, m), m, fr, env, self)
+	}
+	return inferTy
+}
+
+func (in *Interp) boundsTy(bounds []syntax.Bound, m *Module, fr *Frame, env map[string]*Ty, self *Ty) *Ty {
+	r := &Ty{K: TyDyn}
+	for _, b := range bounds {
+		if b.Trait == nil {
+			continue
+		}
+		tr, ok := in.resolvePathIn(b.Trait, nsType, m, fr).(*TraitDef)
+		if !ok {
+			continue
+		}
+		r.Traits = append(r.Traits, tr)
+		last := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if last.Args == nil {
+			continue
+		}
+		if r.Assoc == nil {
+			r.Assoc = map[string]*Ty{}
+		}
+		if last.Args.Paren {
+			for _, a := range last.Args.Inputs {
+				r.Args = append(r.Args, in.resolveTyCtx(a, m, fr, env, self))
+			}
+			r.Assoc["Output"] = in.resolveTyCtx(last.Args.Output, m, fr, env, self)
+			continue
+		}
+		for _, a := range last.Args.Args {
+			if a.AssocName != "" && a.Type != nil {
+				r.Assoc[a.AssocName] = in.resolveTyCtx(a.Type, m, fr, env, self)
+			}
+		}
+	}
+	return r
+}
+
+func (in *Interp) resolvePathType(path *syntax.Path, m *Module, fr *Frame, env map[string]*Ty, self *Ty) *Ty {
+	segs := path.Segments
+	if path.QSelf == nil && !path.Global {
+		first := segs[0].Name
+		var base *Ty
+		switch {
+		case env != nil && env[first] != nil:
+			base = env[first]
+		case first == "Self" && (self != nil || fr != nil):
+			base = self
+			if base == nil {
+				base = fr.selfTy
+			}
+		case fr != nil:
+			base = fr.tyParam(in, first)
+		}
+		if base == nil && env != nil {
+			if _, ok := env[first]; ok {
+				base = &Ty{K: TyParam, Name: first}
+			}
+		}
+		if base != nil {
+			for _, s := range segs[1:] {
+				base = in.assocType(base, s.Name, nil)
+			}
+			return base
+		}
+		if len(segs) == 1 {
+			if _, shadowed := m.Types[first]; !shadowed {
+				if mk, ok := primNames[first]; ok {
+					return defTy(mk())
+				}
+			}
+		}
+	}
+	if path.QSelf != nil {
+		qty := in.resolveTyCtx(path.QSelf, m, fr, env, self)
+		var tr *TraitDef
+		if path.QTrait != nil {
+			tr, _ = in.resolvePathIn(path.QTrait, nsType, m, fr).(*TraitDef)
+		}
+		t := qty
+		for _, s := range segs {
+			t = in.assocType(t, s.Name, tr)
+			tr = nil
+		}
+		return t
+	}
+	e, _ := in.resolvePathFull(path, nsType, m, fr)
+	last := segs[len(segs)-1]
+	switch d := e.(type) {
+	case *TypeDef:
+		return in.applyArgsCtx(d, last.Args, m, fr, env, self)
+	case *TypeAlias:
+		aliasEnv := map[string]*Ty{}
+		if last.Args != nil {
+			i := 0
+			for _, a := range last.Args.Args {
+				if a.Type != nil && i < len(d.Generics) {
+					aliasEnv[d.Generics[i]] = in.resolveTyCtx(a.Type, m, fr, env, self)
+					i++
+				}
+			}
+		}
+		return in.resolveTyIn(d.Item.Type, d.Mod, aliasEnv, nil)
+	case *TraitDef:
+		return &Ty{K: TyDyn, Traits: []*TraitDef{d}}
+	case *Ty:
+		return d
+	case *assocItem:
+		return in.assocType(d.Ty, d.Name, d.Trait)
+	case *VariantDef:
+		return defTy(d.Def)
+	}
+	return inferTy
+}
+
+func (in *Interp) applyArgs(d *TypeDef, args *syntax.GenericArgs, m *Module, fr *Frame) *Ty {
+	return in.applyArgsCtx(d, args, m, fr, nil, nil)
+}
+
+func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, fr *Frame, env map[string]*Ty, self *Ty) *Ty {
+	t := defTy(d)
+	if args == nil {
+		return t
+	}
+	for _, a := range args.Args {
+		switch {
+		case a.Type != nil && a.AssocName == "":
+			t.Args = append(t.Args, in.resolveTyCtx(a.Type, m, fr, env, self))
+		case a.Const != nil:
+			// const generic argument: record its value as an array length.
+			var v Value
+			if fr != nil {
+				v = in.eval(a.Const, fr, nil)
+			} else {
+				v = in.evalConstExpr(a.Const, m, nil)
+			}
+			t.Args = append(t.Args, &Ty{K: TyInfer, Len: v.Int()})
+		}
+	}
+	return t
+}
+
+// assocType resolves an associated type projection T::Name.
+func (in *Interp) assocType(t *Ty, name string, tr *TraitDef) *Ty {
+	if t == nil {
+		return inferTy
+	}
+	if t.Assoc != nil {
+		if a, ok := t.Assoc[name]; ok {
+			return a
+		}
+	}
+	if !t.known() {
+		return inferTy
+	}
+	for _, im := range t.Def.Impls {
+		if tr != nil && im.Trait != tr {
+			continue
+		}
+		if at, ok := im.Types[name]; ok {
+			env := in.implEnvFor(im, t)
+			return in.resolveTyIn(at, im.Mod, env, t)
+		}
+	}
+	if r := nativeAssocType(t, name); r != nil {
+		return r
+	}
+	return inferTy
+}
+
+// implEnvFor binds an impl's generic parameters by matching its self type
+// against t.
+func (in *Interp) implEnvFor(im *Impl, t *Ty) map[string]*Ty {
+	if len(im.Params) == 0 {
+		return nil
+	}
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = nil
+	}
+	in.unifyAST(im.SelfAST, t, im.Mod, env)
+	for k, v := range env {
+		if v == nil {
+			env[k] = &Ty{K: TyParam, Name: k}
+		}
+	}
+	return env
+}
+
+// unifyAST binds generic parameters (keys of env with nil values) by
+// structurally matching the AST type against a runtime type.
+func (in *Interp) unifyAST(ast syntax.Type, t *Ty, m *Module, env map[string]*Ty) {
+	if t == nil || t.K == TyInfer {
+		return
+	}
+	switch a := ast.(type) {
+	case *syntax.PathType:
+		segs := a.Path.Segments
+		if len(segs) == 1 && a.Path.QSelf == nil {
+			if cur, ok := env[segs[0].Name]; ok {
+				if cur == nil || cur.K == TyParam || cur.K == TyInfer {
+					env[segs[0].Name] = t
+				}
+				return
+			}
+		}
+		last := segs[len(segs)-1]
+		if last.Args == nil || !t.known() {
+			return
+		}
+		if last.Args.Paren {
+			// Fn(A) -> B against a closure/fn type
+			if t.Assoc != nil {
+				in.unifyAST(last.Args.Output, t.Assoc["Output"], m, env)
+			}
+			return
+		}
+		i := 0
+		for _, ga := range last.Args.Args {
+			if ga.Type != nil && ga.AssocName == "" {
+				if i < len(t.Args) {
+					in.unifyAST(ga.Type, t.Args[i], m, env)
+				}
+				i++
+			}
+		}
+	case *syntax.RefType:
+		if t.known() && t.Def == refDef {
+			in.unifyAST(a.Elem, t.arg(0), m, env)
+		} else {
+			in.unifyAST(a.Elem, t, m, env)
+		}
+	case *syntax.SliceType:
+		if t.known() {
+			in.unifyAST(a.Elem, t.arg(0), m, env)
+		}
+	case *syntax.ArrayType:
+		if t.known() {
+			in.unifyAST(a.Elem, t.arg(0), m, env)
+		}
+	case *syntax.TupleType:
+		if t.known() && t.Def == tupleDef {
+			for i, e := range a.Elems {
+				in.unifyAST(e, t.arg(i), m, env)
+			}
+		}
+	case *syntax.ParenType:
+		in.unifyAST(a.Elem, t, m, env)
+	case *syntax.ImplTraitType:
+		in.unifyBounds(a.Bounds, t, m, env)
+	case *syntax.DynTraitType:
+		in.unifyBounds(a.Bounds, t, m, env)
+	}
+}
+
+func (in *Interp) unifyBounds(bounds []syntax.Bound, t *Ty, m *Module, env map[string]*Ty) {
+	for _, b := range bounds {
+		if b.Trait == nil {
+			continue
+		}
+		last := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if last.Args == nil {
+			continue
+		}
+		if last.Args.Paren && t.Assoc != nil {
+			in.unifyAST(last.Args.Output, t.Assoc["Output"], m, env)
+		}
+		for _, a := range last.Args.Args {
+			if a.AssocName != "" && a.Type != nil && t.Assoc != nil {
+				in.unifyAST(a.Type, t.Assoc[a.AssocName], m, env)
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Value types
+
+// typeDefOf returns the nominal type of a runtime value.
+func typeDefOf(v Value) *TypeDef {
+	switch v.T {
+	case VUnit, VTuple:
+		return tupleDef
+	case VBool:
+		return boolDef
+	case VChar:
+		return charDef
+	case VInt:
+		if v.K == uint8(IUnk) {
+			return intDefs[I32]
+		}
+		return intDefs[v.K]
+	case VFloat:
+		if v.K == F32 {
+			return f32Def
+		}
+		return f64Def
+	case VStr:
+		return strDef
+	case VString:
+		return stringDef
+	case VArray:
+		return arrayDef
+	case VVec:
+		return vecDef
+	case VSlice:
+		return sliceDef
+	case VStruct:
+		return v.Struct().Def
+	case VEnum:
+		return v.Enum().Def
+	case VRef:
+		return refDef
+	case VPtr:
+		return ptrDef
+	case VBox:
+		return boxDef
+	case VFn:
+		return fnPtrDef
+	case VNative:
+		if d := nativeDefs[v.R.(Native).TypeName()]; d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+// valueTy computes a best-effort full type of a runtime value.
+func (in *Interp) valueTy(v Value) *Ty {
+	return in.valueTyDepth(v, 0)
+}
+
+func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
+	if depth > 6 {
+		return inferTy
+	}
+	switch v.T {
+	case VInt:
+		if v.K == uint8(IUnk) {
+			return &Ty{K: TyInfer, Def: nil, Name: "{integer}"}
+		}
+	case VFloat:
+		if v.K == FUnk {
+			return &Ty{K: TyInfer, Name: "{float}"}
+		}
+	case VTuple:
+		l := v.List().E
+		args := make([]*Ty, len(l))
+		for i, e := range l {
+			args[i] = in.valueTyDepth(e, depth+1)
+		}
+		return defTy(tupleDef, args...)
+	case VArray, VVec, VSlice:
+		l := v.List().E
+		var et *Ty = inferTy
+		if len(l) > 0 {
+			et = in.valueTyDepth(l[0], depth+1)
+		}
+		t := defTy(typeDefOf(v), et)
+		t.Len = len(l)
+		return t
+	case VRef:
+		t := defTy(refDef, in.valueTyDepth(*v.Ref(), depth+1))
+		t.Mut = v.K == 1
+		return t
+	case VBox:
+		return defTy(boxDef, in.valueTyDepth(v.R.(*Box).V, depth+1))
+	case VStruct:
+		s := v.Struct()
+		return in.adtValueTy(s.Def, s.Def.Fields, s.F, depth)
+	case VEnum:
+		en := v.Enum()
+		return in.adtValueTy(en.Def, en.Def.Variants[en.V].Fields, en.F, depth)
+	case VNative:
+		if tn, ok := v.R.(interface{ valueTy(*Interp) *Ty }); ok {
+			return tn.valueTy(in)
+		}
+	case VFn:
+		c := v.R.(*Callable)
+		if c.Kind == CClosure && c.Closure.retTy != nil {
+			return &Ty{K: TyDef, Def: fnPtrDef, Assoc: map[string]*Ty{"Output": c.Closure.retTy}}
+		}
+	}
+	d := typeDefOf(v)
+	if d == nil {
+		return inferTy
+	}
+	return defTy(d)
+}
+
+func (in *Interp) adtValueTy(def *TypeDef, fields []FieldDef, vals []Value, depth int) *Ty {
+	t := defTy(def)
+	if len(def.Generics) == 0 {
+		return t
+	}
+	env := map[string]*Ty{}
+	for _, g := range def.Generics {
+		env[g] = nil
+	}
+	for i, f := range fields {
+		if i < len(vals) {
+			in.unifyAST(f.Type, in.valueTyDepth(vals[i], depth+1), def.Mod, env)
+		}
+	}
+	for _, g := range def.Generics {
+		if env[g] == nil {
+			t.Args = append(t.Args, inferTy)
+		} else {
+			t.Args = append(t.Args, env[g])
+		}
+	}
+	return t
+}
+
+// typeHintOf returns a type usable as an expected type for literals that
+// combine with v.
+func (in *Interp) typeHintOf(v Value) *Ty {
+	switch v.T {
+	case VInt:
+		if v.K != uint8(IUnk) {
+			return defTy(intDefs[v.K])
+		}
+	case VFloat:
+		if v.K == F32 {
+			return defTy(f32Def)
+		}
+		if v.K == F64 {
+			return defTy(f64Def)
+		}
+	case VEnum, VStruct, VVec, VTuple, VArray:
+		return in.valueTy(v)
+	}
+	return nil
+}
+
+func (in *Interp) typeName(v Value) string {
+	switch v.T {
+	case VInt:
+		return IntKind(v.K).String()
+	case VUnit:
+		return "()"
+	}
+	return in.valueTy(v).String()
+}
+
+// coerce adjusts a value to an expected type: untyped literals take the
+// expected numeric type, recursively through common containers.
+func (in *Interp) coerce(v Value, t *Ty) Value {
+	if !t.known() {
+		return v
+	}
+	d := t.Def
+	switch v.T {
+	case VInt:
+		if v.K == uint8(IUnk) {
+			if d.IntK != IUnk {
+				return castInt(v, d.IntK)
+			}
+			if d.FloatK != 0 {
+				return floatV(d.FloatK, float64(int64(v.N)))
+			}
+		}
+	case VFloat:
+		if v.K == FUnk && d.FloatK != 0 {
+			return floatV(d.FloatK, v.Float())
+		}
+	case VTuple:
+		if d == tupleDef {
+			l := v.List()
+			for i := range l.E {
+				if a := t.arg(i); a != nil {
+					l.E[i] = in.coerce(l.E[i], a)
+				}
+			}
+		}
+	case VArray, VVec:
+		if a := t.arg(0); a.known() && (a.Def.IntK != IUnk || a.Def.FloatK != 0 || len(a.Args) > 0) {
+			l := v.List()
+			for i := range l.E {
+				l.E[i] = in.coerce(l.E[i], a)
+			}
+		}
+	case VEnum:
+		en := v.Enum()
+		if en.Def == d && len(en.F) > 0 && len(t.Args) > 0 {
+			switch d {
+			case optionDef:
+				en.F[0] = in.coerce(en.F[0], t.arg(0))
+			case resultDef:
+				en.F[0] = in.coerce(en.F[0], t.arg(en.V))
+			}
+		}
+	case VRef:
+		if d == refDef {
+			inner := t.arg(0)
+			if inner.known() && (inner.Def.IntK != IUnk || inner.Def.FloatK != 0) {
+				p := v.Ref()
+				if p.T == VInt && p.K == uint8(IUnk) || p.T == VFloat && p.K == FUnk {
+					cell := new(Value)
+					*cell = in.coerce(*p, inner)
+					return refV(cell, v.K == 1)
+				}
+			}
+		}
+	case VBox:
+		if d == boxDef {
+			b := v.R.(*Box)
+			b.V = in.coerce(b.V, t.arg(0))
+		}
+	case VNative:
+		if c, ok := v.R.(interface{ coerceElems(*Interp, *Ty) }); ok {
+			c.coerceElems(in, t)
+		}
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Path expressions
+
+func (in *Interp) evalPathExpr(e *syntax.PathExpr, fr *Frame, want *Ty) Value {
+	path := e.Path
+	if len(path.Segments) == 1 && path.QSelf == nil && !path.Global {
+		seg := &path.Segments[0]
+		if seg.Args == nil {
+			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+				v := copyVal(*c)
+				if in.g.anyDrop {
+					in.markMoved(c)
+				}
+				return v
+			}
+		}
+	}
+	ent := in.resolvePath(path, nsValue, fr)
+	if ent == nil {
+		fail(e.Pos, "cannot find value `%s` in this scope", pathText(path))
+	}
+	return in.entityValue(ent, path, fr, want, e.Pos)
+}
+
+func pathText(p *syntax.Path) string {
+	var parts []string
+	for _, s := range p.Segments {
+		parts = append(parts, s.Name)
+	}
+	return strings.Join(parts, "::")
+}
+
+// entityValue converts a resolved value-namespace entity into a value.
+func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	switch d := ent.(type) {
+	case *FnDef:
+		c := &Callable{Kind: CUser, Fn: d, Name: d.Name}
+		if args := path.Segments[len(path.Segments)-1].Args; args != nil {
+			c.TyArgs = in.turbofish(d.Item.Sig.Generics, args, fr)
+		}
+		return fnV(c)
+	case *ConstDef:
+		if d.Static {
+			return copyVal(*in.staticCell(d))
+		}
+		return copyVal(in.constValue(d))
+	case *VariantDef:
+		if d.Kind == syntax.UnitStruct {
+			return Value{T: VEnum, R: d.unit}
+		}
+		return fnV(&Callable{Kind: CCtor, Ctor: d.Def, Variant: d.Idx, Name: d.Name})
+	case *TypeDef:
+		if d.Kind == TDStruct && d.SKind == syntax.UnitStruct {
+			return Value{T: VStruct, R: &Struct{Def: d}}
+		}
+		if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
+			return fnV(&Callable{Kind: CCtor, Ctor: d, Variant: -1, Name: d.Name})
+		}
+	case *assocItem:
+		return in.assocValue(d, fr, want, pos)
+	case *traitItemRef:
+		return in.traitItemValue(d, fr, want, pos)
+	case *nativeFnEntity:
+		return fnV(&Callable{Kind: CNative, Native: d.Fn, Name: d.Name})
+	case *nativeConst:
+		return d.V
+	}
+	fail(pos, "expected value, found %s `%s`", describeEntity(ent), pathText(path))
+	return unitV
+}
+
+// turbofish binds explicit generic arguments to a function's parameters.
+func (in *Interp) turbofish(g syntax.Generics, args *syntax.GenericArgs, fr *Frame) map[string]*Ty {
+	env := map[string]*Ty{}
+	names := genericNames(g)
+	i := 0
+	for _, a := range args.Args {
+		if a.Type == nil || a.AssocName != "" {
+			if a.Const != nil && i < len(names) {
+				v := in.eval(a.Const, fr, nil)
+				env[names[i]] = &Ty{K: TyInfer, Len: v.Int()}
+				i++
+			}
+			continue
+		}
+		if i < len(names) {
+			t := in.resolveTy(a.Type, fr)
+			if t.K != TyInfer {
+				env[names[i]] = t
+			}
+		}
+		i++
+	}
+	return env
+}
+
+func (in *Interp) staticPlace(e *syntax.PathExpr, fr *Frame) *Value {
+	ent := in.resolvePath(e.Path, nsValue, fr)
+	if c, ok := ent.(*ConstDef); ok && c.Static {
+		return in.staticCell(c)
+	}
+	return nil
+}
+
+func (in *Interp) staticCell(c *ConstDef) *Value {
+	if cell, ok := in.g.statics[c]; ok {
+		return cell
+	}
+	cell := new(Value)
+	in.g.statics[c] = cell
+	*cell = in.evalConstExpr(c.Expr, c.Mod, in.resolveTyIn(c.Type, c.Mod, nil, nil))
+	return cell
+}
+
+func (in *Interp) constValue(c *ConstDef) Value {
+	if c.val != nil {
+		return *c.val
+	}
+	if c.evaluating {
+		fail(syntax.Pos{}, "cycle detected when evaluating constant `%s`", c.Name)
+	}
+	c.evaluating = true
+	var t *Ty
+	if c.Type != nil {
+		t = in.resolveTyIn(c.Type, c.Mod, nil, nil)
+	}
+	v := in.evalConstExpr(c.Expr, c.Mod, t)
+	c.evaluating = false
+	c.val = &v
+	return v
+}
+
+// evalConstExpr evaluates an expression in a fresh frame of module m.
+func (in *Interp) evalConstExpr(e syntax.Expr, m *Module, want *Ty) Value {
+	fr := &Frame{mod: m}
+	v := in.eval(e, fr, want)
+	if in.ctl != ctlNone {
+		in.ctl = ctlNone
+		v = in.ctlVal
+	}
+	return in.coerce(v, want)
+}
+
+// resolveStructPath resolves the path of a struct literal or pattern.
+func (in *Interp) resolveStructPath(path *syntax.Path, fr *Frame) (*TypeDef, *VariantDef, *Ty) {
+	ent := in.resolvePath(path, nsType, fr)
+	switch d := ent.(type) {
+	case *TypeDef:
+		return d, nil, nil
+	case *VariantDef:
+		return d.Def, d, nil
+	case *Ty:
+		if d.known() {
+			return d.Def, nil, d
+		}
+	case *TypeAlias:
+		t := in.resolveTyIn(d.Item.Type, d.Mod, nil, nil)
+		if t.known() {
+			return t.Def, nil, t
+		}
+	case *assocItem:
+		if d.Ty.known() && d.Ty.Def.Kind == TDEnum {
+			if i, ok := d.Ty.Def.VariantIdx[d.Name]; ok {
+				return d.Ty.Def, d.Ty.Def.Variants[i], d.Ty
+			}
+		}
+	}
+	if v, ok := in.resolvePath(path, nsValue, fr).(*VariantDef); ok {
+		return v.Def, v, nil
+	}
+	fail(path.Pos, "cannot find struct, variant or union type `%s` in this scope", pathText(path))
+	return nil, nil, nil
+}
+
+// adtTyEnv binds an ADT's generic parameters from an explicit or expected type.
+func (in *Interp) adtTyEnv(def *TypeDef, selfTy, want *Ty) map[string]*Ty {
+	if len(def.Generics) == 0 {
+		return nil
+	}
+	env := map[string]*Ty{}
+	src := selfTy
+	if src == nil || len(src.Args) == 0 {
+		src = want
+	}
+	for i, g := range def.Generics {
+		if src.known() && src.Def == def && i < len(src.Args) && src.Args[i].K != TyInfer {
+			env[g] = src.Args[i]
+		} else {
+			env[g] = &Ty{K: TyParam, Name: g}
+		}
+	}
+	return env
+}

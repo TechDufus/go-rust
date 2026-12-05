@@ -1,0 +1,560 @@
+package syntax
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Lex tokenizes a complete Rust source file. Doc comments are converted to
+// #[doc = "..."] / #![doc = "..."] attribute tokens, as rustc does.
+func Lex(file, src string) ([]Token, error) {
+	lx := &lexer{file: file, src: src, line: 1, col: 1}
+	if strings.HasPrefix(src, "\ufeff") {
+		lx.advance(3)
+	}
+	if strings.HasPrefix(lx.src[lx.off:], "#!") {
+		rest := strings.TrimLeft(lx.src[lx.off+2:], " \t\r\n")
+		if !strings.HasPrefix(rest, "[") {
+			for lx.off < len(lx.src) && lx.src[lx.off] != '\n' {
+				lx.advance(1)
+			}
+		}
+	}
+	for {
+		if err := lx.next(); err != nil {
+			return nil, err
+		}
+		if lx.done {
+			break
+		}
+	}
+	return lx.toks, nil
+}
+
+type lexer struct {
+	file      string
+	src       string
+	off       int
+	line, col int32
+	toks      []Token
+	done      bool
+}
+
+func (lx *lexer) errf(p Pos, format string, args ...any) error {
+	return &Error{File: lx.file, Pos: p, Msg: fmt.Sprintf(format, args...)}
+}
+
+func (lx *lexer) pos() Pos { return Pos{lx.line, lx.col} }
+
+func (lx *lexer) peekByte(n int) byte {
+	if lx.off+n < len(lx.src) {
+		return lx.src[lx.off+n]
+	}
+	return 0
+}
+
+func (lx *lexer) peekRune() (rune, int) {
+	if lx.off >= len(lx.src) {
+		return 0, 0
+	}
+	c := lx.src[lx.off]
+	if c < utf8.RuneSelf {
+		return rune(c), 1
+	}
+	return utf8.DecodeRuneInString(lx.src[lx.off:])
+}
+
+func (lx *lexer) advance(n int) {
+	for i := 0; i < n && lx.off < len(lx.src); {
+		c := lx.src[lx.off]
+		size := 1
+		if c >= utf8.RuneSelf {
+			_, size = utf8.DecodeRuneInString(lx.src[lx.off:])
+		}
+		if c == '\n' {
+			lx.line++
+			lx.col = 1
+		} else {
+			lx.col++
+		}
+		lx.off += size
+		i += size
+	}
+}
+
+func isIdentStart(r rune) bool {
+	return r == '_' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') ||
+		(r >= utf8.RuneSelf && (unicode.IsLetter(r) || unicode.Is(unicode.Nl, r) || unicode.Is(unicode.Other_ID_Start, r)))
+}
+
+func isIdentContinue(r rune) bool {
+	return isIdentStart(r) || ('0' <= r && r <= '9') ||
+		(r >= utf8.RuneSelf && (unicode.IsDigit(r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r) ||
+			unicode.Is(unicode.Pc, r) || unicode.Is(unicode.Other_ID_Continue, r)))
+}
+
+func isWhite(r rune) bool {
+	switch r {
+	case ' ', '\t', '\n', '\r', '\v', '\f', 0x85, 0x200E, 0x200F, 0x2028, 0x2029:
+		return true
+	}
+	return false
+}
+
+func (lx *lexer) emit(t Token) {
+	lx.toks = append(lx.toks, t)
+}
+
+// markSpace records that whitespace (or a comment) precedes the next token.
+func (lx *lexer) markSpace() {
+	if n := len(lx.toks); n > 0 {
+		lx.toks[n-1].Joint = false
+	}
+}
+
+func (lx *lexer) next() error {
+	for {
+		r, size := lx.peekRune()
+		if size == 0 {
+			lx.done = true
+			lx.markSpace()
+			lx.emit(Token{Kind: EOF, Pos: lx.pos()})
+			return nil
+		}
+		if isWhite(r) {
+			lx.markSpace()
+			lx.advance(size)
+			continue
+		}
+		if r == '/' && lx.peekByte(1) == '/' {
+			lx.markSpace()
+			if err := lx.lineComment(); err != nil {
+				return err
+			}
+			continue
+		}
+		if r == '/' && lx.peekByte(1) == '*' {
+			lx.markSpace()
+			if err := lx.blockComment(); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+	start := lx.pos()
+	r, size := lx.peekRune()
+	switch {
+	case r == 'r' && lx.peekByte(1) == '#' && isIdentStartAt(lx.src, lx.off+2):
+		lx.advance(2)
+		name := lx.ident()
+		lx.emit(Token{Kind: Ident, Raw: true, Text: name, Pos: start, Joint: true})
+		return nil
+	case r == 'r' && (lx.peekByte(1) == '"' || (lx.peekByte(1) == '#' && rawStrAhead(lx.src, lx.off+1))):
+		lx.advance(1)
+		return lx.rawString(start, Str, "r")
+	case r == 'b' && lx.peekByte(1) == 'r' && (lx.peekByte(2) == '"' || lx.peekByte(2) == '#'):
+		lx.advance(2)
+		return lx.rawString(start, ByteStr, "br")
+	case r == 'c' && lx.peekByte(1) == 'r' && (lx.peekByte(2) == '"' || lx.peekByte(2) == '#'):
+		lx.advance(2)
+		return lx.rawString(start, CStr, "cr")
+	case r == 'b' && lx.peekByte(1) == '"':
+		lx.advance(1)
+		return lx.quoted(start, ByteStr, "b")
+	case r == 'c' && lx.peekByte(1) == '"':
+		lx.advance(1)
+		return lx.quoted(start, CStr, "c")
+	case r == 'b' && lx.peekByte(1) == '\'':
+		lx.advance(1)
+		return lx.charLit(start, Byte, "b")
+	case isIdentStart(r):
+		name := lx.ident()
+		lx.emit(Token{Kind: Ident, Text: name, Pos: start, Joint: true})
+		return nil
+	case '0' <= r && r <= '9':
+		return lx.number(start)
+	case r == '"':
+		return lx.quoted(start, Str, "")
+	case r == '\'':
+		return lx.quote(start)
+	}
+	_ = size
+	return lx.punct(start)
+}
+
+func isIdentStartAt(s string, i int) bool {
+	if i >= len(s) {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(s[i:])
+	return isIdentStart(r)
+}
+
+// rawStrAhead reports whether s[i:] begins with #+".
+func rawStrAhead(s string, i int) bool {
+	for i < len(s) && s[i] == '#' {
+		i++
+	}
+	return i < len(s) && s[i] == '"'
+}
+
+func (lx *lexer) ident() string {
+	start := lx.off
+	for {
+		r, size := lx.peekRune()
+		if size == 0 || !isIdentContinue(r) {
+			break
+		}
+		lx.advance(size)
+	}
+	return lx.src[start:lx.off]
+}
+
+func (lx *lexer) lineComment() error {
+	start := lx.pos()
+	begin := lx.off
+	for lx.off < len(lx.src) && lx.src[lx.off] != '\n' {
+		lx.advance(1)
+	}
+	text := lx.src[begin:lx.off]
+	switch {
+	case strings.HasPrefix(text, "///") && !strings.HasPrefix(text, "////"):
+		lx.docAttr(start, false, strings.TrimSuffix(text[3:], "\r"))
+	case strings.HasPrefix(text, "//!"):
+		lx.docAttr(start, true, strings.TrimSuffix(text[3:], "\r"))
+	}
+	return nil
+}
+
+func (lx *lexer) blockComment() error {
+	start := lx.pos()
+	begin := lx.off
+	lx.advance(2)
+	depth := 1
+	for depth > 0 {
+		if lx.off >= len(lx.src) {
+			return lx.errf(start, "unterminated block comment")
+		}
+		if lx.src[lx.off] == '/' && lx.peekByte(1) == '*' {
+			depth++
+			lx.advance(2)
+		} else if lx.src[lx.off] == '*' && lx.peekByte(1) == '/' {
+			depth--
+			lx.advance(2)
+		} else {
+			lx.advance(1)
+		}
+	}
+	text := lx.src[begin:lx.off]
+	switch {
+	case strings.HasPrefix(text, "/**") && !strings.HasPrefix(text, "/***") && text != "/**/":
+		lx.docAttr(start, false, text[3:len(text)-2])
+	case strings.HasPrefix(text, "/*!"):
+		lx.docAttr(start, true, text[3:len(text)-2])
+	}
+	return nil
+}
+
+func (lx *lexer) docAttr(p Pos, inner bool, text string) {
+	lx.emit(Token{Kind: Punct, Text: "#", Pos: p, Joint: inner})
+	if inner {
+		lx.emit(Token{Kind: Punct, Text: "!", Pos: p})
+	}
+	lx.emit(Token{Kind: Punct, Text: "[", Pos: p})
+	lx.emit(Token{Kind: Ident, Text: "doc", Pos: p})
+	lx.emit(Token{Kind: Punct, Text: "=", Pos: p})
+	lx.emit(Token{Kind: Str, Text: strconv.Quote(text), Val: text, Pos: p})
+	lx.emit(Token{Kind: Punct, Text: "]", Pos: p})
+}
+
+func (lx *lexer) suffix() string {
+	if r, size := lx.peekRune(); size > 0 && isIdentStart(r) {
+		return lx.ident()
+	}
+	return ""
+}
+
+func (lx *lexer) number(start Pos) error {
+	begin := lx.off
+	kind := Int
+	if lx.src[lx.off] == '0' && (lx.peekByte(1) == 'x' || lx.peekByte(1) == 'o' || lx.peekByte(1) == 'b') {
+		base := lx.peekByte(1)
+		lx.advance(2)
+		for lx.off < len(lx.src) {
+			c := lx.src[lx.off]
+			ok := c == '_' || ('0' <= c && c <= '9')
+			if base == 'x' {
+				ok = ok || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+			}
+			if !ok {
+				break
+			}
+			lx.advance(1)
+		}
+		text := lx.src[begin:lx.off]
+		lx.emit(Token{Kind: Int, Text: text, Suffix: lx.suffix(), Pos: start, Joint: true})
+		return nil
+	}
+	lx.digits()
+	if lx.peekByte(0) == '.' && lx.peekByte(1) != '.' && !isIdentStartAt(lx.src, lx.off+1) {
+		kind = Float
+		lx.advance(1)
+		if c := lx.peekByte(0); '0' <= c && c <= '9' {
+			lx.digits()
+		}
+	}
+	if c := lx.peekByte(0); c == 'e' || c == 'E' {
+		j := 1
+		if s := lx.peekByte(1); s == '+' || s == '-' {
+			j = 2
+		}
+		k := j
+		for lx.peekByte(k) == '_' {
+			k++
+		}
+		if d := lx.peekByte(k); '0' <= d && d <= '9' {
+			kind = Float
+			lx.advance(j)
+			lx.digits()
+		}
+	}
+	text := lx.src[begin:lx.off]
+	suf := lx.suffix()
+	if kind == Int && (suf == "f32" || suf == "f64") {
+		kind = Float
+	}
+	lx.emit(Token{Kind: kind, Text: text, Suffix: suf, Pos: start, Joint: true})
+	return nil
+}
+
+func (lx *lexer) digits() {
+	for lx.off < len(lx.src) {
+		c := lx.src[lx.off]
+		if c != '_' && (c < '0' || c > '9') {
+			break
+		}
+		lx.advance(1)
+	}
+}
+
+// quote lexes a token starting with ': a char literal or a lifetime/label.
+func (lx *lexer) quote(start Pos) error {
+	if lx.peekByte(1) == '\\' {
+		return lx.charLit(start, Char, "")
+	}
+	r, size := utf8.DecodeRuneInString(lx.src[lx.off+1:])
+	if lx.off+1+size < len(lx.src) && lx.src[lx.off+1+size] == '\'' && r != '\'' {
+		return lx.charLit(start, Char, "")
+	}
+	if isIdentStart(r) || (r == 'r' && lx.peekByte(2) == '#') {
+		lx.advance(1)
+		raw := false
+		if lx.peekByte(0) == 'r' && lx.peekByte(1) == '#' && isIdentStartAt(lx.src, lx.off+2) {
+			lx.advance(2)
+			raw = true
+		}
+		name := lx.ident()
+		lx.emit(Token{Kind: Lifetime, Text: "'" + name, Raw: raw, Pos: start, Joint: true})
+		return nil
+	}
+	return lx.charLit(start, Char, "")
+}
+
+func (lx *lexer) charLit(start Pos, kind Kind, prefix string) error {
+	begin := lx.off
+	lx.advance(1) // opening '
+	var val []byte
+	r, size := lx.peekRune()
+	switch {
+	case size == 0 || r == '\n':
+		return lx.errf(start, "unterminated character literal")
+	case r == '\\':
+		v, err := lx.escape(start, kind == Byte, false)
+		if err != nil {
+			return err
+		}
+		val = v
+	default:
+		if r == '\'' {
+			return lx.errf(start, "empty character literal")
+		}
+		if kind == Byte && r >= 0x80 {
+			return lx.errf(start, "non-ASCII character in byte literal")
+		}
+		val = utf8.AppendRune(nil, r)
+		lx.advance(size)
+	}
+	if lx.peekByte(0) != '\'' {
+		return lx.errf(start, "character literal may only contain one codepoint")
+	}
+	lx.advance(1)
+	text := prefix + lx.src[begin:lx.off]
+	lx.emit(Token{Kind: kind, Text: text, Val: string(val), Suffix: lx.suffix(), Pos: start, Joint: true})
+	return nil
+}
+
+func (lx *lexer) quoted(start Pos, kind Kind, prefix string) error {
+	begin := lx.off
+	lx.advance(1)
+	var sb strings.Builder
+	for {
+		if lx.off >= len(lx.src) {
+			return lx.errf(start, "unterminated double quote string")
+		}
+		c := lx.src[lx.off]
+		if c == '"' {
+			lx.advance(1)
+			break
+		}
+		if c == '\\' {
+			if lx.peekByte(1) == '\n' || (lx.peekByte(1) == '\r' && lx.peekByte(2) == '\n') {
+				lx.advance(2)
+				for {
+					r, size := lx.peekRune()
+					if size == 0 || !isWhite(r) {
+						break
+					}
+					lx.advance(size)
+				}
+				continue
+			}
+			v, err := lx.escape(start, kind == ByteStr, kind == CStr)
+			if err != nil {
+				return err
+			}
+			sb.Write(v)
+			continue
+		}
+		if c == '\r' && lx.peekByte(1) == '\n' {
+			lx.advance(1)
+			continue
+		}
+		r, size := lx.peekRune()
+		if kind == ByteStr && r >= 0x80 {
+			return lx.errf(start, "non-ASCII character in byte string literal")
+		}
+		sb.WriteString(lx.src[lx.off : lx.off+size])
+		lx.advance(size)
+	}
+	text := prefix + lx.src[begin:lx.off]
+	lx.emit(Token{Kind: kind, Text: text, Val: sb.String(), Suffix: lx.suffix(), Pos: start, Joint: true})
+	return nil
+}
+
+func (lx *lexer) rawString(start Pos, kind Kind, prefix string) error {
+	begin := lx.off
+	hashes := 0
+	for lx.peekByte(0) == '#' {
+		hashes++
+		lx.advance(1)
+	}
+	if lx.peekByte(0) != '"' {
+		return lx.errf(start, "expected '\"' in raw string literal")
+	}
+	lx.advance(1)
+	closing := "\"" + strings.Repeat("#", hashes)
+	idx := strings.Index(lx.src[lx.off:], closing)
+	if idx < 0 {
+		return lx.errf(start, "unterminated raw string")
+	}
+	val := strings.ReplaceAll(lx.src[lx.off:lx.off+idx], "\r\n", "\n")
+	lx.advance(idx + len(closing))
+	text := prefix + lx.src[begin:lx.off]
+	lx.emit(Token{Kind: kind, Raw: true, Text: text, Val: val, Suffix: lx.suffix(), Pos: start, Joint: true})
+	return nil
+}
+
+// escape decodes one escape sequence starting at a backslash.
+func (lx *lexer) escape(start Pos, byteMode, cMode bool) ([]byte, error) {
+	lx.advance(1)
+	c := lx.peekByte(0)
+	lx.advance(1)
+	switch c {
+	case 'n':
+		return []byte{'\n'}, nil
+	case 'r':
+		return []byte{'\r'}, nil
+	case 't':
+		return []byte{'\t'}, nil
+	case '\\':
+		return []byte{'\\'}, nil
+	case '0':
+		return []byte{0}, nil
+	case '\'':
+		return []byte{'\''}, nil
+	case '"':
+		return []byte{'"'}, nil
+	case 'x':
+		if lx.off+2 > len(lx.src) {
+			return nil, lx.errf(start, "invalid \\x escape")
+		}
+		v, err := strconv.ParseUint(lx.src[lx.off:lx.off+2], 16, 8)
+		if err != nil {
+			return nil, lx.errf(start, "invalid \\x escape")
+		}
+		lx.advance(2)
+		if !byteMode && !cMode && v > 0x7f {
+			return nil, lx.errf(start, "out of range hex escape")
+		}
+		if byteMode || cMode {
+			return []byte{byte(v)}, nil
+		}
+		return []byte{byte(v)}, nil
+	case 'u':
+		if lx.peekByte(0) != '{' {
+			return nil, lx.errf(start, "incorrect unicode escape sequence")
+		}
+		end := strings.IndexByte(lx.src[lx.off:], '}')
+		if end < 0 {
+			return nil, lx.errf(start, "unterminated unicode escape")
+		}
+		hex := strings.ReplaceAll(lx.src[lx.off+1:lx.off+end], "_", "")
+		v, err := strconv.ParseUint(hex, 16, 32)
+		if err != nil || v > unicode.MaxRune || (v >= 0xD800 && v <= 0xDFFF) {
+			return nil, lx.errf(start, "invalid unicode character escape")
+		}
+		lx.advance(end + 1)
+		if byteMode {
+			return nil, lx.errf(start, "unicode escape in byte string")
+		}
+		return utf8.AppendRune(nil, rune(v)), nil
+	}
+	return nil, lx.errf(start, "unknown character escape: `%c`", c)
+}
+
+var puncts3 = []string{"<<=", ">>=", "...", "..="}
+var puncts2 = []string{
+	"::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=",
+	"%=", "^=", "&=", "|=", "<<", ">>", "..",
+}
+
+const puncts1 = "+-*/%^!&|=<>@.,;:#$?~{}[]()"
+
+func (lx *lexer) punct(start Pos) error {
+	rest := lx.src[lx.off:]
+	for _, p := range puncts3 {
+		if strings.HasPrefix(rest, p) {
+			lx.advance(3)
+			lx.emit(Token{Kind: Punct, Text: p, Pos: start, Joint: true})
+			return nil
+		}
+	}
+	for _, p := range puncts2 {
+		if strings.HasPrefix(rest, p) {
+			lx.advance(2)
+			lx.emit(Token{Kind: Punct, Text: p, Pos: start, Joint: true})
+			return nil
+		}
+	}
+	if strings.IndexByte(puncts1, rest[0]) >= 0 {
+		lx.advance(1)
+		lx.emit(Token{Kind: Punct, Text: rest[:1], Pos: start, Joint: true})
+		return nil
+	}
+	r, _ := lx.peekRune()
+	return lx.errf(start, "unknown start of token: %q", r)
+}

@@ -1,0 +1,1358 @@
+package interp
+
+import (
+	"bufio"
+	"fmt"
+	"io"
+	"strconv"
+	"sync"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+type ctlKind uint8
+
+const (
+	ctlNone ctlKind = iota
+	ctlBreak
+	ctlContinue
+	ctlReturn
+)
+
+// RustPanic is a Rust-level panic propagating through the interpreter.
+type RustPanic struct {
+	Msg     string
+	Pos     syntax.Pos
+	Payload Value
+}
+
+func (p *RustPanic) Error() string { return p.Msg }
+
+// ExitError requests process exit with a status code (std::process::exit).
+type ExitError struct{ Code int }
+
+func (e *ExitError) Error() string { return fmt.Sprintf("exit status %d", e.Code) }
+
+// CompileError is a static error detected before or during execution that
+// rustc would have reported at compile time.
+type CompileError struct {
+	Pos syntax.Pos
+	Msg string
+}
+
+func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
+
+// Global holds state shared by all threads of a running program.
+type Global struct {
+	std      *Crate
+	main     *Crate
+	file     string
+	Stdout   *bufio.Writer
+	Stderr   io.Writer
+	Stdin    *bufio.Reader
+	Args     []string
+	gil      sync.Mutex
+	nextMark uint32
+
+	pathCache   map[*syntax.Path]any
+	identCache  map[*syntax.IdentPat]any
+	blockMods   map[*syntax.BlockExpr]*Module
+	macroCache  map[*syntax.MacroCall]any
+	tyCache     map[syntax.Type]*Ty
+	statics     map[*ConstDef]*Value
+	anyDrop     bool
+
+	prelude       *Module
+	iteratorTrait *TraitDef
+	blanketImpls  []*Impl
+	loadingRoot   *Module
+	threads     sync.WaitGroup
+}
+
+// Interp is the per-thread interpreter state.
+type Interp struct {
+	g      *Global
+	ctl    ctlKind
+	label  string
+	ctlVal Value
+	depth  int
+}
+
+type binding struct {
+	name string
+	mark uint32
+	cell *Value
+}
+
+// Frame is a function activation.
+type Frame struct {
+	vars   []binding
+	mod    *Module
+	fn     *FnDef
+	impl   *Impl
+	selfTy *Ty
+	tyEnv  map[string]*Ty
+	retTy  *Ty
+	// lazy generic binding sources
+	args  []Value
+	want  *Ty
+	drops []dropEntry
+}
+
+func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
+	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: pos})
+}
+
+func fail(pos syntax.Pos, format string, args ...any) {
+	panic(&CompileError{Pos: pos, Msg: fmt.Sprintf(format, args...)})
+}
+
+// Run loads and executes a Rust program, returning the process exit code.
+func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	runMu.Lock()
+	defer runMu.Unlock()
+	g := &Global{
+		file:        file,
+		Stdout:      bufio.NewWriterSize(stdout, 64*1024),
+		Stderr:      stderr,
+		Stdin:       bufio.NewReader(stdin),
+		Args:        append([]string{file}, args...),
+		pathCache:   map[*syntax.Path]any{},
+		identCache:  map[*syntax.IdentPat]any{},
+		blockMods:   map[*syntax.BlockExpr]*Module{},
+		macroCache:  map[*syntax.MacroCall]any{},
+		tyCache:     map[syntax.Type]*Ty{},
+		statics:     map[*ConstDef]*Value{},
+	}
+	defer g.Stdout.Flush()
+	in := &Interp{g: g}
+	g.gil.Lock()
+	code := in.protect(func() int {
+		if err := in.loadStd(); err != nil {
+			fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
+			return 3
+		}
+		f, err := syntax.ParseFile(file, src)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		crate, err := in.loadCrate("main", f, file)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		g.main = crate
+		mainFn, ok := crate.Root.Values["main"].(*FnDef)
+		if !ok {
+			fmt.Fprintf(stderr, "error[E0601]: `main` function not found in crate\n")
+			return 1
+		}
+		ret := in.callFn(&Callable{Kind: CUser, Fn: mainFn}, nil, nil, syntax.Pos{})
+		// main may return Result<(), E>
+		if ret.T == VEnum && ret.Enum().Def == resultDef && ret.Enum().V == 1 {
+			g.Stdout.Flush()
+			fmt.Fprintf(stderr, "Error: %s\n", in.debugString(ret.Enum().F[0]))
+			return 1
+		}
+		return 0
+	})
+	g.gil.Unlock()
+	return code
+}
+
+// protect runs fn, translating Rust panics and exits into exit codes.
+func (in *Interp) protect(fn func() int) (code int) {
+	defer func() {
+		if r := recover(); r != nil {
+			in.g.Stdout.Flush()
+			switch e := r.(type) {
+			case *RustPanic:
+				fmt.Fprintf(in.g.Stderr, "\nthread 'main' panicked at %s:%d:%d:\n%s\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n", in.g.file, e.Pos.Line, e.Pos.Col, e.Msg)
+				code = 101
+			case *ExitError:
+				code = e.Code
+			case *CompileError:
+				fmt.Fprintf(in.g.Stderr, "%v\n", e)
+				code = 1
+			default:
+				panic(r)
+			}
+		}
+	}()
+	return fn()
+}
+
+// ---------------------------------------------------------------------------
+// Variables
+
+func (fr *Frame) lookup(name string, mark uint32) *Value {
+	for i := len(fr.vars) - 1; i >= 0; i-- {
+		b := &fr.vars[i]
+		if b.name == name && b.mark == mark {
+			return b.cell
+		}
+	}
+	if mark != 0 {
+		// Identifiers from a macro body may refer to locals visible at the
+		// macro definition site; valid programs never make this ambiguous.
+		for i := len(fr.vars) - 1; i >= 0; i-- {
+			if fr.vars[i].name == name {
+				return fr.vars[i].cell
+			}
+		}
+	}
+	return nil
+}
+
+func (fr *Frame) bind(name string, mark uint32, v Value) *Value {
+	cell := new(Value)
+	*cell = v
+	fr.vars = append(fr.vars, binding{name: name, mark: mark, cell: cell})
+	return cell
+}
+
+func (fr *Frame) bindCell(name string, mark uint32, cell *Value) {
+	fr.vars = append(fr.vars, binding{name: name, mark: mark, cell: cell})
+}
+
+// ---------------------------------------------------------------------------
+// Blocks and statements
+
+func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
+	mark := len(fr.vars)
+	dmark := len(fr.drops)
+	savedMod := fr.mod
+	if m := in.blockModule(b, fr); m != nil {
+		fr.mod = m
+	}
+	v := in.evalStmts(b.Stmts, fr, want)
+	fr.mod = savedMod
+	if len(fr.drops) > dmark {
+		in.runDrops(fr, dmark)
+	}
+	clear(fr.vars[mark:])
+	fr.vars = fr.vars[:mark]
+	if b.Label != "" && in.ctl == ctlBreak && in.label == b.Label {
+		in.ctl = ctlNone
+		v = in.ctlVal
+		in.ctlVal = Value{}
+	}
+	return v
+}
+
+func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
+	for i, s := range stmts {
+		last := i == len(stmts)-1
+		switch s := s.(type) {
+		case *syntax.LetStmt:
+			if !in.cfgAttrs(s.Attrs) {
+				continue
+			}
+			in.execLet(s, fr)
+		case *syntax.ExprStmt:
+			if last && !s.Semi {
+				return in.eval(s.Expr, fr, want)
+			}
+			v := in.eval(s.Expr, fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if last && isDiverging(s.Expr) {
+				return v
+			}
+			in.dropTemp(v)
+		case *syntax.MacroStmt:
+			if !in.cfgAttrs(s.Attrs) {
+				continue
+			}
+			ex := in.expandStmtMacro(s.Mac, fr)
+			if ex.expr != nil {
+				if last && !s.Semi {
+					return in.eval(ex.expr, fr, want)
+				}
+				in.eval(ex.expr, fr, nil)
+			} else {
+				v := in.evalStmts(ex.stmts, fr, wantIf(last && !s.Semi, want))
+				if last && !s.Semi {
+					return v
+				}
+			}
+		case *syntax.ItemStmt, *syntax.EmptyStmt:
+		}
+		if in.ctl != ctlNone {
+			return unitV
+		}
+	}
+	return unitV
+}
+
+func wantIf(b bool, t *Ty) *Ty {
+	if b {
+		return t
+	}
+	return nil
+}
+
+func isDiverging(e syntax.Expr) bool {
+	switch e.(type) {
+	case *syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr:
+		return true
+	}
+	return false
+}
+
+func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
+	var ty *Ty
+	if s.Type != nil {
+		ty = in.resolveTy(s.Type, fr)
+	}
+	if s.Init == nil {
+		// Declared but uninitialized: bind names to placeholder cells.
+		in.declarePat(s.Pat, fr, ty)
+		return
+	}
+	v := in.eval(s.Init, fr, ty)
+	if in.ctl != ctlNone {
+		return
+	}
+	if ty != nil {
+		v = in.coerce(v, ty)
+	}
+	if s.Else != nil {
+		tmp := v
+		mark := len(fr.vars)
+		if !in.matchPat(s.Pat, &tmp, bindMove, fr) {
+			fr.vars = fr.vars[:mark]
+			in.evalBlock(s.Else, fr, nil)
+			if in.ctl == ctlNone {
+				fail(s.Pos, "let-else block did not diverge")
+			}
+		}
+		return
+	}
+	in.bindPatValue(s.Pat, v, fr, s.Pos)
+}
+
+// bindPatValue binds an irrefutable pattern to a value.
+func (in *Interp) bindPatValue(p syntax.Pat, v Value, fr *Frame, pos syntax.Pos) {
+	if ip, ok := p.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
+		if in.identIsBinding(ip, fr) {
+			cell := fr.bind(ip.Name, ip.Mark, v)
+			in.trackDrop(fr, cell, v)
+			return
+		}
+	}
+	tmp := v
+	if !in.matchPat(p, &tmp, bindMove, fr) {
+		in.panicf(pos, "refutable pattern did not match")
+	}
+}
+
+func (in *Interp) declarePat(p syntax.Pat, fr *Frame, ty *Ty) {
+	switch p := p.(type) {
+	case *syntax.IdentPat:
+		cell := fr.bind(p.Name, p.Mark, Value{T: VUnit})
+		_ = cell
+	case *syntax.TuplePat:
+		for _, e := range p.Elems {
+			in.declarePat(e, fr, nil)
+		}
+	case *syntax.ParenPat:
+		in.declarePat(p.Elem, fr, ty)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
+	switch e := e.(type) {
+	case *syntax.LitExpr:
+		return in.evalLit(e, want)
+	case *syntax.PathExpr:
+		return in.evalPathExpr(e, fr, want)
+	case *syntax.BinaryExpr:
+		return in.evalBinary(e, fr, want)
+	case *syntax.UnaryExpr:
+		return in.evalUnary(e, fr, want)
+	case *syntax.MethodCallExpr:
+		return in.evalMethodCall(e, fr, want)
+	case *syntax.CallExpr:
+		return in.evalCall(e, fr, want)
+	case *syntax.FieldExpr:
+		p := in.evalPlace(e, fr)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return copyVal(*p)
+	case *syntax.IndexExpr:
+		return in.evalIndex(e, fr)
+	case *syntax.BlockExpr:
+		if e.Async {
+			return in.makeFuture(e, fr)
+		}
+		return in.evalBlock(e, fr, want)
+	case *syntax.IfExpr:
+		return in.evalIf(e, fr, want)
+	case *syntax.MatchExpr:
+		return in.evalMatch(e, fr, want)
+	case *syntax.LoopExpr:
+		return in.evalLoop(e, fr, want)
+	case *syntax.WhileExpr:
+		return in.evalWhile(e, fr)
+	case *syntax.ForExpr:
+		return in.evalFor(e, fr)
+	case *syntax.AssignExpr:
+		in.evalAssign(e, fr)
+		return unitV
+	case *syntax.RefExpr:
+		return in.evalRef(e, fr, want)
+	case *syntax.ParenExpr:
+		return in.eval(e.X, fr, want)
+	case *syntax.TupleExpr:
+		if len(e.Elems) == 0 {
+			return unitV
+		}
+		vals := make([]Value, len(e.Elems))
+		for i, x := range e.Elems {
+			vals[i] = in.eval(x, fr, want.arg(i))
+			if in.ctl != ctlNone {
+				return unitV
+			}
+		}
+		return Value{T: VTuple, R: &List{E: vals}}
+	case *syntax.ArrayExpr:
+		var et *Ty
+		if want.known() && (want.Def == arrayDef || want.Def == sliceDef || want.Def == vecDef) {
+			et = want.arg(0)
+		}
+		vals := make([]Value, len(e.Elems))
+		for i, x := range e.Elems {
+			vals[i] = in.eval(x, fr, et)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if et != nil {
+				vals[i] = in.coerce(vals[i], et)
+			}
+		}
+		unifyLiteralKinds(vals)
+		return arrayV(vals)
+	case *syntax.ArrayRepeatExpr:
+		var et *Ty
+		if want.known() && (want.Def == arrayDef || want.Def == vecDef) {
+			et = want.arg(0)
+		}
+		elem := in.eval(e.Elem, fr, et)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		if et != nil {
+			elem = in.coerce(elem, et)
+		}
+		n := in.eval(e.Len, fr, usizeTy)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return arrayV(in.repeatValue(elem, n.Int(), e.Pos))
+	case *syntax.StructExpr:
+		return in.evalStructLit(e, fr, want)
+	case *syntax.RangeExpr:
+		return in.evalRange(e, fr, want)
+	case *syntax.CastExpr:
+		return in.evalCast(e, fr)
+	case *syntax.ReturnExpr:
+		v := unitV
+		if e.X != nil {
+			v = in.eval(e.X, fr, fr.retTy)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if fr.retTy != nil {
+				v = in.coerce(v, fr.retTy)
+			}
+		}
+		in.ctl = ctlReturn
+		in.ctlVal = v
+		return unitV
+	case *syntax.BreakExpr:
+		v := unitV
+		if e.X != nil {
+			v = in.eval(e.X, fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+		}
+		in.ctl = ctlBreak
+		in.label = e.Label
+		in.ctlVal = v
+		return unitV
+	case *syntax.ContinueExpr:
+		in.ctl = ctlContinue
+		in.label = e.Label
+		return unitV
+	case *syntax.ClosureExpr:
+		return in.makeClosure(e, fr, want)
+	case *syntax.TryExpr:
+		return in.evalTry(e, fr, want)
+	case *syntax.MacroExpr:
+		ex := in.expandExprMacro(e.Mac, fr)
+		return in.eval(ex, fr, want)
+	case *syntax.BuiltinExpr:
+		return in.evalBuiltin(e, fr, want)
+	case *syntax.FormatArgsExpr:
+		return in.evalFormatArgs(e, fr)
+	case *syntax.LetExpr:
+		// `let` in a condition: handled by evalCond; a bare one is a bool.
+		return boolV(in.evalCond(e, fr))
+	case *syntax.UnderscoreExpr:
+		fail(e.Pos, "`_` can only be used on the left-hand side of an assignment")
+	case *syntax.AwaitExpr:
+		return in.evalAwait(e, fr, want)
+	case *syntax.BoxExpr:
+		return boxV(in.eval(e.X, fr, nil))
+	case *syntax.TypeAscribeExpr:
+		return in.eval(e.X, fr, in.resolveTy(e.Type, fr))
+	}
+	fail(e.ExprPos(), "unsupported expression %T", e)
+	return unitV
+}
+
+// unifyLiteralKinds gives untyped integer literals in an array the kind of
+// their typed siblings ([1u8, 2, 3]).
+func unifyLiteralKinds(vals []Value) {
+	var k uint8
+	var fk uint8
+	for _, v := range vals {
+		if v.T == VInt && v.K != uint8(IUnk) {
+			k = v.K
+		}
+		if v.T == VFloat && v.K != FUnk {
+			fk = v.K
+		}
+	}
+	if k == 0 && fk == 0 {
+		return
+	}
+	for i, v := range vals {
+		if v.T == VInt && v.K == uint8(IUnk) && k != 0 {
+			vals[i] = castInt(v, IntKind(k))
+		} else if v.T == VFloat && v.K == FUnk && fk != 0 {
+			vals[i] = floatV(fk, v.Float())
+		}
+	}
+}
+
+func (in *Interp) repeatValue(elem Value, n int, pos syntax.Pos) []Value {
+	if n < 0 {
+		in.panicf(pos, "capacity overflow")
+	}
+	vals := make([]Value, n)
+	for i := range vals {
+		if i == 0 {
+			vals[i] = elem
+		} else {
+			vals[i] = in.cloneValue(elem, pos)
+		}
+	}
+	return vals
+}
+
+func (in *Interp) evalLit(e *syntax.LitExpr, want *Ty) Value {
+	switch e.Kind {
+	case syntax.LitInt:
+		return in.intLiteral(e, want)
+	case syntax.LitFloat:
+		return in.floatLiteral(e, want)
+	case syntax.LitBool:
+		return boolV(e.Bool)
+	case syntax.LitChar:
+		r := []rune(e.Val)
+		return charV(r[0])
+	case syntax.LitByte:
+		return uintV(U8, uint64(e.Val[0]))
+	case syntax.LitStr:
+		return strV(e.Val)
+	case syntax.LitByteStr:
+		b := make([]Value, len(e.Val))
+		for i := 0; i < len(e.Val); i++ {
+			b[i] = uintV(U8, uint64(e.Val[i]))
+		}
+		cell := new(Value)
+		*cell = arrayV(b)
+		return refV(cell, false)
+	case syntax.LitCStr:
+		return nativeV(&CStrObj{S: e.Val})
+	}
+	return unitV
+}
+
+func (in *Interp) intLiteral(e *syntax.LitExpr, want *Ty) Value {
+	text := e.Text
+	base := 10
+	digits := text
+	if len(text) > 2 && text[0] == '0' {
+		switch text[1] {
+		case 'x':
+			base, digits = 16, text[2:]
+		case 'o':
+			base, digits = 8, text[2:]
+		case 'b':
+			base, digits = 2, text[2:]
+		}
+	}
+	clean := make([]byte, 0, len(digits))
+	for i := 0; i < len(digits); i++ {
+		if digits[i] != '_' {
+			clean = append(clean, digits[i])
+		}
+	}
+	k := IUnk
+	if e.Suffix != "" {
+		if e.Suffix == "f32" || e.Suffix == "f64" {
+			f, _ := strconv.ParseFloat(string(clean), 64)
+			if e.Suffix == "f32" {
+				return floatV(F32, f)
+			}
+			return floatV(F64, f)
+		}
+		kk, ok := intKindByName(e.Suffix)
+		if !ok {
+			fail(e.Pos, "invalid suffix `%s` for number literal", e.Suffix)
+		}
+		k = kk
+	} else if want.known() {
+		if want.Def.Kind == TDPrim && want.Def.IntK != IUnk {
+			k = want.Def.IntK
+		} else if want.Def.FloatK != 0 {
+			f, _ := strconv.ParseFloat(string(clean), 64)
+			return floatV(want.Def.FloatK, f)
+		}
+	}
+	u, err := strconv.ParseUint(string(clean), base, 64)
+	if err != nil || k == I128 || k == U128 {
+		b, ok := newBigInt(string(clean), base)
+		if !ok {
+			fail(e.Pos, "invalid integer literal")
+		}
+		if k == IUnk {
+			k = I128
+			if b.BitLen() > 127 {
+				k = U128
+			}
+		}
+		return normBig(k, b)
+	}
+	if k == IUnk {
+		if u > 1<<63-1 {
+			return uintV(U64, u)
+		}
+		return Value{T: VInt, K: uint8(IUnk), N: u}
+	}
+	// Literal out of range for its type wraps as rustc's deny lint would
+	// have rejected it; keep the truncated value.
+	return truncInt(k, u)
+}
+
+func (in *Interp) floatLiteral(e *syntax.LitExpr, want *Ty) Value {
+	clean := make([]byte, 0, len(e.Text))
+	for i := 0; i < len(e.Text); i++ {
+		if e.Text[i] != '_' {
+			clean = append(clean, e.Text[i])
+		}
+	}
+	f, err := strconv.ParseFloat(string(clean), 64)
+	if err != nil {
+		if ne, ok := err.(*strconv.NumError); !ok || ne.Err != strconv.ErrRange {
+			fail(e.Pos, "invalid float literal")
+		}
+	}
+	k := FUnk
+	switch e.Suffix {
+	case "f32":
+		k = F32
+		f32, _ := strconv.ParseFloat(string(clean), 32)
+		f = f32
+	case "f64":
+		k = F64
+	default:
+		if want.known() && want.Def.FloatK != 0 {
+			k = want.Def.FloatK
+			if k == F32 {
+				f32, _ := strconv.ParseFloat(string(clean), 32)
+				f = f32
+			}
+		}
+	}
+	return floatV(k, f)
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+
+func (in *Interp) evalCond(e syntax.Expr, fr *Frame) bool {
+	switch c := e.(type) {
+	case *syntax.LetExpr:
+		p := in.evalPlace(c.X, fr)
+		if in.ctl != ctlNone {
+			return false
+		}
+		return in.matchPat(c.Pat, p, bindMove, fr)
+	case *syntax.BinaryExpr:
+		if c.Op == "&&" && hasLet(c) {
+			if !in.evalCond(c.L, fr) || in.ctl != ctlNone {
+				return false
+			}
+			return in.evalCond(c.R, fr)
+		}
+	case *syntax.ParenExpr:
+		return in.evalCond(c.X, fr)
+	}
+	v := in.eval(e, fr, boolTy)
+	return v.N != 0
+}
+
+func hasLet(e syntax.Expr) bool {
+	switch e := e.(type) {
+	case *syntax.LetExpr:
+		return true
+	case *syntax.BinaryExpr:
+		return e.Op == "&&" && (hasLet(e.L) || hasLet(e.R))
+	}
+	return false
+}
+
+func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
+	mark := len(fr.vars)
+	cond := in.evalCond(e.Cond, fr)
+	if in.ctl != ctlNone {
+		fr.vars = fr.vars[:mark]
+		return unitV
+	}
+	var v Value
+	if cond {
+		v = in.evalBlock(e.Then, fr, want)
+	} else {
+		fr.vars = fr.vars[:mark]
+		if e.Else != nil {
+			v = in.eval(e.Else, fr, want)
+		} else {
+			v = unitV
+		}
+	}
+	clear(fr.vars[mark:])
+	fr.vars = fr.vars[:mark]
+	return v
+}
+
+func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
+	place := in.evalPlace(e.X, fr)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	for i := range e.Arms {
+		arm := &e.Arms[i]
+		if len(arm.Attrs) > 0 && !in.cfgAttrs(arm.Attrs) {
+			continue
+		}
+		mark := len(fr.vars)
+		if in.matchPat(arm.Pat, place, bindMove, fr) {
+			if arm.Guard != nil {
+				ok := in.evalCond(arm.Guard, fr)
+				if in.ctl != ctlNone {
+					fr.vars = fr.vars[:mark]
+					return unitV
+				}
+				if !ok {
+					clear(fr.vars[mark:])
+					fr.vars = fr.vars[:mark]
+					continue
+				}
+			}
+			v := in.eval(arm.Body, fr, want)
+			clear(fr.vars[mark:])
+			fr.vars = fr.vars[:mark]
+			return v
+		}
+		clear(fr.vars[mark:])
+		fr.vars = fr.vars[:mark]
+	}
+	in.panicf(e.Pos, "internal error: entered unreachable code: no match arm matched %s", in.debugString(*place))
+	return unitV
+}
+
+// loopCtl handles break/continue at the end of a loop iteration. It reports
+// whether the loop should exit.
+func (in *Interp) loopCtl(label string) (exit bool) {
+	switch in.ctl {
+	case ctlNone:
+		return false
+	case ctlBreak:
+		if in.label == "" || in.label == label {
+			in.ctl = ctlNone
+			in.label = ""
+			return true
+		}
+		return true
+	case ctlContinue:
+		if in.label == "" || in.label == label {
+			in.ctl = ctlNone
+			in.label = ""
+			return false
+		}
+		return true
+	}
+	return true
+}
+
+func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
+	for {
+		in.evalBlock(e.Body, fr, nil)
+		if in.ctl != ctlNone {
+			brk := in.ctl == ctlBreak && (in.label == "" || in.label == e.Label)
+			if in.loopCtl(e.Label) {
+				if brk {
+					v := in.ctlVal
+					in.ctlVal = Value{}
+					return v
+				}
+				return unitV
+			}
+		}
+	}
+}
+
+func (in *Interp) evalWhile(e *syntax.WhileExpr, fr *Frame) Value {
+	for {
+		mark := len(fr.vars)
+		cond := in.evalCond(e.Cond, fr)
+		if in.ctl != ctlNone {
+			fr.vars = fr.vars[:mark]
+			return unitV
+		}
+		if !cond {
+			fr.vars = fr.vars[:mark]
+			return unitV
+		}
+		in.evalBlock(e.Body, fr, nil)
+		clear(fr.vars[mark:])
+		fr.vars = fr.vars[:mark]
+		if in.ctl != ctlNone && in.loopCtl(e.Label) {
+			return unitV
+		}
+	}
+}
+
+func (in *Interp) evalFor(e *syntax.ForExpr, fr *Frame) Value {
+	iterV := in.eval(e.Iter, fr, nil)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	it := in.intoIter(iterV, e.Pos)
+	simple, isSimple := e.Pat.(*syntax.IdentPat)
+	if isSimple && (simple.ByRef || simple.Sub != nil || !in.identIsBinding(simple, fr)) {
+		isSimple = false
+	}
+	for {
+		item, ok := it.Next(in, nil)
+		if !ok {
+			return unitV
+		}
+		mark := len(fr.vars)
+		if isSimple {
+			fr.bind(simple.Name, simple.Mark, item)
+		} else {
+			tmp := item
+			if !in.matchPat(e.Pat, &tmp, bindMove, fr) {
+				in.panicf(e.Pos, "refutable pattern in for loop")
+			}
+		}
+		in.evalBlock(e.Body, fr, nil)
+		clear(fr.vars[mark:])
+		fr.vars = fr.vars[:mark]
+		if in.ctl != ctlNone && in.loopCtl(e.Label) {
+			return unitV
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Assignment
+
+func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
+	if e.Op == "=" {
+		switch l := e.L.(type) {
+		case *syntax.TupleExpr, *syntax.ArrayExpr, *syntax.StructExpr, *syntax.UnderscoreExpr, *syntax.CallExpr:
+			v := in.eval(e.R, fr, nil)
+			if in.ctl != ctlNone {
+				return
+			}
+			in.destructureAssign(l, v, fr)
+			return
+		case *syntax.ParenExpr:
+			if _, ok := l.X.(*syntax.TupleExpr); ok {
+				v := in.eval(e.R, fr, nil)
+				if in.ctl != ctlNone {
+					return
+				}
+				in.destructureAssign(l.X, v, fr)
+				return
+			}
+		}
+		// Evaluate the place first to find the expected type, then the value.
+		p := in.evalPlace(e.L, fr)
+		if in.ctl != ctlNone {
+			return
+		}
+		old := *p
+		v := in.eval(e.R, fr, in.typeHintOf(old))
+		if in.ctl != ctlNone {
+			return
+		}
+		v = coerceLike(v, old)
+		if in.g.anyDrop && old.T != VUnit {
+			in.dropValue(old)
+		}
+		*p = v
+		return
+	}
+	op := e.Op[:len(e.Op)-1]
+	p := in.evalPlace(e.L, fr)
+	if in.ctl != ctlNone {
+		return
+	}
+	old := *p
+	r := in.eval(e.R, fr, in.typeHintOf(deref(old)))
+	if in.ctl != ctlNone {
+		return
+	}
+	// String += &str appends in place.
+	if old.T == VString && op == "+" {
+		sb := old.StrBuf()
+		sb.B = append(sb.B, r.Str()...)
+		return
+	}
+	if isPrimitiveArith(old) && isPrimitiveArith(r) {
+		*p = in.binaryArith(op, old, r, e.Pos)
+		return
+	}
+	// Operator traits: AddAssign etc., else fall back to Add.
+	if in.callOpAssign(op, p, r, e.Pos) {
+		return
+	}
+	*p = in.binaryOp(op, old, r, e.Pos, fr)
+}
+
+func (in *Interp) destructureAssign(l syntax.Expr, v Value, fr *Frame) {
+	switch l := l.(type) {
+	case *syntax.UnderscoreExpr:
+		return
+	case *syntax.ParenExpr:
+		in.destructureAssign(l.X, v, fr)
+	case *syntax.TupleExpr:
+		elems := deref(v).List().E
+		in.destructureSeq(l.Elems, elems, fr)
+	case *syntax.ArrayExpr:
+		elems := deref(v).List().E
+		in.destructureSeq(l.Elems, elems, fr)
+	case *syntax.CallExpr:
+		dv := deref(v)
+		var fields []Value
+		switch dv.T {
+		case VStruct:
+			fields = dv.Struct().F
+		case VEnum:
+			fields = dv.Enum().F
+		}
+		in.destructureSeq(l.Args, fields, fr)
+	case *syntax.StructExpr:
+		dv := deref(v)
+		s := dv.Struct()
+		for _, f := range l.Fields {
+			in.destructureAssign(f.Value, s.F[s.Def.FieldIdx[f.Name]], fr)
+		}
+	default:
+		p := in.evalPlace(l, fr)
+		*p = coerceLike(v, *p)
+	}
+}
+
+func (in *Interp) destructureSeq(pats []syntax.Expr, elems []Value, fr *Frame) {
+	rest := -1
+	for i, p := range pats {
+		if r, ok := p.(*syntax.RangeExpr); ok && r.Lo == nil && r.Hi == nil {
+			rest = i
+		}
+	}
+	if rest < 0 {
+		for i, p := range pats {
+			in.destructureAssign(p, elems[i], fr)
+		}
+		return
+	}
+	for i := 0; i < rest; i++ {
+		in.destructureAssign(pats[i], elems[i], fr)
+	}
+	after := len(pats) - rest - 1
+	for i := 0; i < after; i++ {
+		in.destructureAssign(pats[rest+1+i], elems[len(elems)-after+i], fr)
+	}
+}
+
+// coerceLike gives an untyped literal the numeric kind of the value it
+// replaces.
+func coerceLike(v, old Value) Value {
+	if v.T == VInt && v.K == uint8(IUnk) && old.T == VInt && old.K != uint8(IUnk) {
+		return castInt(v, IntKind(old.K))
+	}
+	if v.T == VFloat && v.K == FUnk && old.T == VFloat && old.K != FUnk {
+		return floatV(old.K, v.Float())
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// References and places
+
+func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
+	if e.Raw {
+		p := in.evalPlace(e.X, fr)
+		return Value{T: VPtr, R: p}
+	}
+	// &arr[a..b] and &s[a..b] produce slices.
+	if ix, ok := e.X.(*syntax.IndexExpr); ok {
+		if _, isRange := ix.Index.(*syntax.RangeExpr); isRange {
+			return in.sliceIndex(ix, fr, e.Mut)
+		}
+	}
+	var inner *Ty
+	if want.known() && want.Def == refDef {
+		inner = want.arg(0)
+	}
+	if isPlaceExpr(e.X) {
+		p := in.evalPlace(e.X, fr)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return refV(p, e.Mut)
+	}
+	v := in.eval(e.X, fr, inner)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	if v.T == VStr && !e.Mut {
+		// &"literal" is a &&str
+		cell := new(Value)
+		*cell = v
+		return refV(cell, false)
+	}
+	cell := new(Value)
+	*cell = v
+	return refV(cell, e.Mut)
+}
+
+func isPlaceExpr(e syntax.Expr) bool {
+	switch e := e.(type) {
+	case *syntax.PathExpr:
+		return true
+	case *syntax.FieldExpr, *syntax.IndexExpr:
+		return true
+	case *syntax.UnaryExpr:
+		return e.Op == "*"
+	case *syntax.ParenExpr:
+		return isPlaceExpr(e.X)
+	}
+	return false
+}
+
+// evalPlace evaluates e as a place, returning a pointer to its storage.
+// Non-place expressions are evaluated into a fresh temporary.
+func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
+	switch e := e.(type) {
+	case *syntax.PathExpr:
+		if len(e.Path.Segments) == 1 && e.Path.QSelf == nil && !e.Path.Global {
+			seg := &e.Path.Segments[0]
+			if seg.Args == nil {
+				if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+					return c
+				}
+			}
+		}
+		if p := in.staticPlace(e, fr); p != nil {
+			return p
+		}
+	case *syntax.ParenExpr:
+		return in.evalPlace(e.X, fr)
+	case *syntax.FieldExpr:
+		base := in.evalPlace(e.X, fr)
+		if in.ctl != ctlNone {
+			return new(Value)
+		}
+		return in.fieldPlace(base, e.Name, e.Pos, fr)
+	case *syntax.IndexExpr:
+		return in.indexPlace(e, fr)
+	case *syntax.UnaryExpr:
+		if e.Op == "*" {
+			v := in.eval(e.X, fr, nil)
+			if in.ctl != ctlNone {
+				return new(Value)
+			}
+			return in.derefPlace(v, e.Pos)
+		}
+	}
+	v := in.eval(e, fr, nil)
+	cell := new(Value)
+	*cell = v
+	return cell
+}
+
+// derefPlace returns the place a pointer-like value points to.
+func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
+	switch v.T {
+	case VRef, VPtr:
+		if v.R.(*Value) == nil {
+			in.panicf(pos, "null pointer dereference")
+		}
+		return v.Ref()
+	case VBox:
+		return &v.R.(*Box).V
+	case VNative:
+		if d, ok := v.R.(derefer); ok {
+			return d.derefPlace()
+		}
+	case VString:
+		cell := new(Value)
+		*cell = strV(v.Str())
+		return cell
+	case VVec:
+		cell := new(Value)
+		*cell = Value{T: VSlice, R: v.R}
+		return cell
+	}
+	// User Deref impl
+	if p := in.userDeref(v, pos); p != nil {
+		return p
+	}
+	in.panicf(pos, "type %s cannot be dereferenced", in.typeName(v))
+	return nil
+}
+
+type derefer interface {
+	derefPlace() *Value
+}
+
+// autoderefPlace follows references and smart pointers until reaching a
+// non-pointer value.
+func (in *Interp) autoderefPlace(p *Value, pos syntax.Pos) *Value {
+	for {
+		switch p.T {
+		case VRef, VPtr:
+			p = p.Ref()
+		case VBox:
+			p = &p.R.(*Box).V
+		case VNative:
+			if d, ok := p.R.(derefer); ok {
+				p = d.derefPlace()
+				continue
+			}
+			return p
+		case VStruct:
+			if q := in.userDeref(*p, pos); q != nil {
+				p = q
+				continue
+			}
+			return p
+		default:
+			return p
+		}
+	}
+}
+
+func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame) *Value {
+	p := base
+	for {
+		switch p.T {
+		case VStruct:
+			s := p.Struct()
+			if i, ok := s.Def.FieldIdx[name]; ok {
+				return &s.F[i]
+			}
+			if q := in.userDeref(*p, pos); q != nil {
+				p = q
+				continue
+			}
+			fail(pos, "no field `%s` on type `%s`", name, s.Def.Name)
+		case VTuple:
+			i, err := strconv.Atoi(name)
+			l := p.List()
+			if err != nil || i >= len(l.E) {
+				fail(pos, "no field `%s` on tuple", name)
+			}
+			return &l.E[i]
+		case VEnum:
+			// Enum variant with named fields accessed through a pattern-bound
+			// reference is not valid Rust; but unions/structs only.
+			fail(pos, "no field `%s` on enum", name)
+		case VRef, VPtr, VBox, VNative:
+			p = in.derefPlace(*p, pos)
+		default:
+			fail(pos, "no field `%s` on type `%s`", name, in.typeName(*p))
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Struct literals and ranges
+
+func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value {
+	def, variant, selfTy := in.resolveStructPath(e.Path, fr)
+	var fields []FieldDef
+	var idx map[string]int
+	if variant != nil {
+		fields, idx = variant.Fields, variant.FieldIdx
+	} else {
+		fields, idx = def.Fields, def.FieldIdx
+	}
+	vals := make([]Value, len(fields))
+	set := make([]bool, len(fields))
+	tyEnv := in.adtTyEnv(def, selfTy, want)
+	for _, f := range e.Fields {
+		i, ok := idx[f.Name]
+		if !ok {
+			fail(e.Pos, "struct `%s` has no field named `%s`", def.Name, f.Name)
+		}
+		ft := in.resolveTyIn(fields[i].Type, def.Mod, tyEnv, selfTy)
+		v := in.eval(f.Value, fr, ft)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		vals[i] = in.coerce(v, ft)
+		set[i] = true
+	}
+	if e.Base != nil {
+		base := in.eval(e.Base, fr, want)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		bs := deref(base)
+		var bf []Value
+		if bs.T == VStruct {
+			bf = bs.Struct().F
+		} else {
+			bf = bs.Enum().F
+		}
+		for i := range vals {
+			if !set[i] {
+				vals[i] = copyVal(bf[i])
+			}
+		}
+	} else {
+		for i := range vals {
+			if !set[i] {
+				if fields[i].Default != nil {
+					vals[i] = in.evalConstExpr(fields[i].Default, def.Mod, in.resolveTyIn(fields[i].Type, def.Mod, tyEnv, selfTy))
+					continue
+				}
+				fail(e.Pos, "missing field `%s` in initializer of `%s`", fields[i].Name, def.Name)
+			}
+		}
+	}
+	if variant != nil {
+		return Value{T: VEnum, R: &Enum{Def: def, V: variant.Idx, F: vals}}
+	}
+	return Value{T: VStruct, R: &Struct{Def: def, F: vals}}
+}
+
+func (in *Interp) evalRange(e *syntax.RangeExpr, fr *Frame, want *Ty) Value {
+	var et *Ty
+	if want.known() && len(want.Args) == 1 {
+		et = want.arg(0)
+	}
+	var lo, hi Value
+	hasLo, hasHi := e.Lo != nil, e.Hi != nil
+	if hasLo {
+		lo = in.eval(e.Lo, fr, et)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+	}
+	if hasHi {
+		hi = in.eval(e.Hi, fr, et)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+	}
+	if hasLo && hasHi {
+		lo, hi = unifyNum(lo, hi)
+	}
+	return makeRange(lo, hi, hasLo, hasHi, e.Inclusive)
+}
+
+// ---------------------------------------------------------------------------
+// Try operator
+
+func (in *Interp) evalTry(e *syntax.TryExpr, fr *Frame, want *Ty) Value {
+	var inner *Ty
+	if fr.retTy.known() {
+		switch fr.retTy.Def {
+		case optionDef:
+			inner = defTy(optionDef, want)
+		case resultDef:
+			inner = defTy(resultDef, want, fr.retTy.arg(1))
+		}
+	}
+	v := in.eval(e.X, fr, inner)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	v = deref(v)
+	if v.T != VEnum {
+		fail(e.Pos, "the `?` operator can only be applied to values of type Option or Result, found %s", in.typeName(v))
+	}
+	en := v.Enum()
+	switch en.Def {
+	case optionDef:
+		if en.V == 1 {
+			return en.F[0]
+		}
+		in.ctl = ctlReturn
+		in.ctlVal = noneV()
+		return unitV
+	case resultDef:
+		if en.V == 0 {
+			return en.F[0]
+		}
+		errV := en.F[0]
+		if fr.retTy.known() && fr.retTy.Def == resultDef {
+			errV = in.convertFrom(errV, fr.retTy.arg(1), e.Pos)
+		}
+		in.ctl = ctlReturn
+		in.ctlVal = errV2(errV)
+		return unitV
+	}
+	if en.Def == controlFlowDef {
+		if en.Def.Variants[en.V].Name == "Continue" {
+			return en.F[0]
+		}
+		in.ctl = ctlReturn
+		in.ctlVal = v
+		return unitV
+	}
+	fail(e.Pos, "the `?` operator cannot be applied to type `%s`", en.Def.Name)
+	return unitV
+}
+
+
+// ---------------------------------------------------------------------------
+// Output helpers
+
+func (in *Interp) writeOut(s string) {
+	in.g.Stdout.WriteString(s)
+}
+
+func (in *Interp) writeErr(s string) {
+	in.g.Stdout.Flush()
+	io.WriteString(in.g.Stderr, s)
+}
+

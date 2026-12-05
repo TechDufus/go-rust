@@ -1,0 +1,891 @@
+package interp
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// evalBuiltin evaluates the expansion of a builtin macro.
+func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value {
+	switch e.Name {
+	case "print", "eprint":
+		s, ok := in.renderFormat(e.Fmt, fr)
+		if !ok {
+			return unitV
+		}
+		if e.Name == "print" {
+			in.writeOut(s)
+		} else {
+			in.writeErr(s)
+		}
+		return unitV
+	case "format":
+		s, ok := in.renderFormat(e.Fmt, fr)
+		if !ok {
+			return unitV
+		}
+		return stringV(s)
+	case "panic":
+		msg := e.Text
+		var payload Value
+		if e.Fmt != nil {
+			s, ok := in.renderFormat(e.Fmt, fr)
+			if !ok {
+				return unitV
+			}
+			msg = s
+		} else if len(e.Args) > 0 {
+			payload = in.eval(e.Args[0], fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if isStrLike(deref(payload)) {
+				msg = deref(payload).Str()
+			} else {
+				msg = "Box<dyn Any>"
+			}
+		}
+		panic(&RustPanic{Msg: msg, Pos: e.Pos, Payload: payload})
+	case "assert":
+		c := in.eval(e.Args[0], fr, boolTy)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		if c.N == 0 {
+			msg := e.Text
+			if e.Fmt != nil {
+				s, ok := in.renderFormat(e.Fmt, fr)
+				if !ok {
+					return unitV
+				}
+				msg = s
+			}
+			panic(&RustPanic{Msg: msg, Pos: e.Pos})
+		}
+		return unitV
+	case "assert_cmp":
+		l := in.eval(e.Args[0], fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		r := in.eval(e.Args[1], fr, in.typeHintOf(deref(l)))
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		l, r = unifyNum(l, r)
+		eq := in.valEq(l, r, e.Pos)
+		if eq == (e.Text == "==") {
+			return unitV
+		}
+		head := fmt.Sprintf("assertion `left %s right` failed", e.Text)
+		if e.Fmt != nil {
+			s, ok := in.renderFormat(e.Fmt, fr)
+			if !ok {
+				return unitV
+			}
+			head += ": " + s
+		}
+		panic(&RustPanic{Msg: fmt.Sprintf("%s\n  left: %s\n right: %s", head, in.debugString(l), in.debugString(r)), Pos: e.Pos})
+	case "vec":
+		var et *Ty
+		if want.known() && want.Def == vecDef {
+			et = want.arg(0)
+		}
+		var at *Ty
+		if et != nil {
+			at = defTy(arrayDef, et)
+		}
+		switch a := e.Args[0].(type) {
+		case *syntax.ArrayRepeatExpr:
+			elem := in.eval(a.Elem, fr, et)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if et != nil {
+				elem = in.coerce(elem, et)
+			}
+			n := in.eval(a.Len, fr, usizeTy)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			return vecV(in.repeatValue(elem, n.Int(), a.Pos))
+		default:
+			v := in.eval(a, fr, at)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			return Value{T: VVec, R: v.R}
+		}
+	case "dbg":
+		texts := strings.Split(e.Text, "\x00")
+		var vals []Value
+		for i, a := range e.Args {
+			v := in.eval(a, fr, want)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			var sb strings.Builder
+			st := plainFmt
+			st.alt = true
+			in.debug(&sb, v, &st, e.Pos)
+			in.writeErr(fmt.Sprintf("[%s:%d:%d] %s = %s\n", in.g.file, e.Pos.Line, e.Pos.Col, texts[i], sb.String()))
+			vals = append(vals, v)
+		}
+		if len(vals) == 0 {
+			in.writeErr(fmt.Sprintf("[%s:%d:%d]\n", in.g.file, e.Pos.Line, e.Pos.Col))
+			return unitV
+		}
+		if len(vals) == 1 {
+			return vals[0]
+		}
+		return tupleV(vals...)
+	case "some":
+		return someV(in.eval(e.Args[0], fr, nil))
+	case "none":
+		return noneV()
+	case "local_key":
+		return nativeV(&LocalKey{init: e.Args[0], mod: fr.mod})
+	}
+	fail(e.Pos, "unknown builtin %s", e.Name)
+	return unitV
+}
+
+// LocalKey is a thread_local! static.
+type LocalKey struct {
+	init  syntax.Expr
+	mod   *Module
+	cell  *Value
+}
+
+func (*LocalKey) TypeName() string { return "LocalKey" }
+
+func (k *LocalKey) get(in *Interp) *Value {
+	if k.cell == nil {
+		v := in.evalConstExpr(k.init, k.mod, nil)
+		k.cell = &v
+	}
+	return k.cell
+}
+
+func init() {
+	methods("LocalKey", map[string]NativeMethod{
+		"with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			return in.callValue(args[0], []Value{refV(k.get(in), false)}, c.want, c.pos)
+		},
+		"with_borrow": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			inner := k.get(in)
+			return in.callValue(args[0], []Value{refV(in.derefPlace(*inner, c.pos), false)}, c.want, c.pos)
+		},
+		"with_borrow_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			inner := k.get(in)
+			return in.callValue(args[0], []Value{refV(in.derefPlace(*inner, c.pos), true)}, c.want, c.pos)
+		},
+		"set": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			inner := in.derefPlace(*k.get(in), c.pos)
+			*inner = args[0]
+			return unitV
+		},
+		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			return copyVal(*in.derefPlace(*k.get(in), c.pos))
+		},
+		"take": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			inner := in.derefPlace(*k.get(in), c.pos)
+			old := *inner
+			*inner = in.defaultFor(in.valueTy(old), c.pos)
+			return old
+		},
+		"replace": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			inner := in.derefPlace(*k.get(in), c.pos)
+			old := *inner
+			*inner = args[0]
+			return old
+		},
+	})
+
+	freeFns["std::mem::swap"] = func(in *Interp, args []Value, want *Ty) Value {
+		a, b := args[0].Ref(), args[1].Ref()
+		*a, *b = *b, *a
+		return unitV
+	}
+	freeFns["std::mem::replace"] = func(in *Interp, args []Value, want *Ty) Value {
+		p := args[0].Ref()
+		old := *p
+		*p = coerceLike(args[1], old)
+		return old
+	}
+	freeFns["std::mem::take"] = func(in *Interp, args []Value, want *Ty) Value {
+		p := args[0].Ref()
+		old := *p
+		*p = in.defaultFor(in.valueTy(old), syntax.Pos{})
+		return old
+	}
+	freeFns["std::mem::drop"] = func(in *Interp, args []Value, want *Ty) Value {
+		if len(args) > 0 {
+			in.dropMoved(args[0])
+		}
+		return unitV
+	}
+	freeFns["std::mem::forget"] = func(in *Interp, args []Value, want *Ty) Value {
+		if len(args) > 0 {
+			in.forget(args[0])
+		}
+		return unitV
+	}
+	freeFns["std::mem::size_of"] = func(in *Interp, args []Value, want *Ty) Value {
+		return usizeV(0)
+	}
+	freeFns["std::mem::discriminant"] = func(in *Interp, args []Value, want *Ty) Value {
+		v := deref(args[0])
+		if v.T == VEnum {
+			return nativeV(&Discriminant{def: v.Enum().Def, idx: v.Enum().V})
+		}
+		return nativeV(&Discriminant{})
+	}
+	freeFns["std::convert::identity"] = func(in *Interp, args []Value, want *Ty) Value { return args[0] }
+	freeFns["std::process::exit"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.g.Stdout.Flush()
+		panic(&ExitError{Code: int(int32(args[0].Int64()))})
+	}
+	freeFns["std::process::abort"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.g.Stdout.Flush()
+		panic(&ExitError{Code: 134})
+	}
+	freeFns["std::process::id"] = func(in *Interp, args []Value, want *Ty) Value { return uintV(U32, 4242) }
+	freeFns["std::cmp::max"] = func(in *Interp, args []Value, want *Ty) Value {
+		a, b := unifyNum(args[0], args[1])
+		if in.totalCmp(b, a, syntax.Pos{}) >= 0 {
+			return b
+		}
+		return a
+	}
+	freeFns["std::cmp::min"] = func(in *Interp, args []Value, want *Ty) Value {
+		a, b := unifyNum(args[0], args[1])
+		if in.totalCmp(b, a, syntax.Pos{}) < 0 {
+			return b
+		}
+		return a
+	}
+	freeFns["std::cmp::max_by_key"] = func(in *Interp, args []Value, want *Ty) Value {
+		ka := in.callValue(args[2], []Value{refTo(args[0])}, nil, syntax.Pos{})
+		kb := in.callValue(args[2], []Value{refTo(args[1])}, nil, syntax.Pos{})
+		if in.totalCmp(kb, ka, syntax.Pos{}) >= 0 {
+			return args[1]
+		}
+		return args[0]
+	}
+	freeFns["std::cmp::min_by_key"] = func(in *Interp, args []Value, want *Ty) Value {
+		ka := in.callValue(args[2], []Value{refTo(args[0])}, nil, syntax.Pos{})
+		kb := in.callValue(args[2], []Value{refTo(args[1])}, nil, syntax.Pos{})
+		if in.totalCmp(kb, ka, syntax.Pos{}) < 0 {
+			return args[1]
+		}
+		return args[0]
+	}
+	freeFns["std::hint::black_box"] = func(in *Interp, args []Value, want *Ty) Value { return args[0] }
+	freeFns["std::hint::unreachable_unchecked"] = func(in *Interp, args []Value, want *Ty) Value {
+		panic(&RustPanic{Msg: "entered unreachable code"})
+	}
+	freeFns["std::ptr::eq"] = func(in *Interp, args []Value, want *Ty) Value {
+		return boolV(samePtr(args[0], args[1]))
+	}
+	freeFns["std::ptr::null"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
+	freeFns["std::ptr::null_mut"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
+	freeFns["std::any::type_name"] = func(in *Interp, args []Value, want *Ty) Value { return strV("?") }
+
+	methods("Discriminant", map[string]NativeMethod{})
+}
+
+// Discriminant is std::mem::Discriminant.
+type Discriminant struct {
+	def *TypeDef
+	idx int
+}
+
+func (*Discriminant) TypeName() string { return "Discriminant" }
+
+func samePtr(a, b Value) bool {
+	for a.T == VRef && b.T == VRef {
+		if a.R.(*Value) == b.R.(*Value) {
+			return true
+		}
+		pa, pb := *a.Ref(), *b.Ref()
+		if pa.T != VRef || pb.T != VRef {
+			// Compare heap identities of the pointees.
+			return pa.R != nil && pa.R == pb.R && pa.T != VInt
+		}
+		a, b = pa, pb
+	}
+	if a.T == VNative || a.T == VBox {
+		return a.R == b.R
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Ranges
+
+var rangeDefs = map[string]*TypeDef{}
+
+func (in *Interp) initRanges() {
+	for _, n := range []string{"Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull"} {
+		rangeDefs[n] = in.stdType("ops", n)
+	}
+}
+
+func makeRange(lo, hi Value, hasLo, hasHi, incl bool) Value {
+	switch {
+	case hasLo && hasHi && incl:
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["RangeInclusive"], F: []Value{lo, hi, boolV(false)}}}
+	case hasLo && hasHi:
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["Range"], F: []Value{lo, hi}}}
+	case hasLo:
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["RangeFrom"], F: []Value{lo}}}
+	case hasHi && incl:
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["RangeToInclusive"], F: []Value{hi}}}
+	case hasHi:
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["RangeTo"], F: []Value{hi}}}
+	}
+	return Value{T: VStruct, R: &Struct{Def: rangeDefs["RangeFull"]}}
+}
+
+// rangeBounds extracts [lo, hi) bounds of a range value for slicing a
+// sequence of length n.
+func (in *Interp) rangeBounds(r Value, n int, pos syntax.Pos) (int, int) {
+	r = deref(r)
+	if r.T != VStruct {
+		fail(pos, "expected a range, found `%s`", in.typeName(r))
+	}
+	s := r.Struct()
+	lo, hi := 0, n
+	switch s.Def {
+	case rangeDefs["Range"]:
+		lo, hi = s.F[0].Int(), s.F[1].Int()
+	case rangeDefs["RangeInclusive"]:
+		lo, hi = s.F[0].Int(), s.F[1].Int()+1
+	case rangeDefs["RangeFrom"]:
+		lo = s.F[0].Int()
+	case rangeDefs["RangeTo"]:
+		hi = s.F[0].Int()
+	case rangeDefs["RangeToInclusive"]:
+		hi = s.F[0].Int() + 1
+	case rangeDefs["RangeFull"]:
+	default:
+		fail(pos, "expected a range, found `%s`", s.Def.Name)
+	}
+	return lo, hi
+}
+
+func isRangeValue(v Value) bool {
+	if v.T != VStruct {
+		return false
+	}
+	d := v.Struct().Def
+	for _, r := range rangeDefs {
+		if r == d {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Clone, Default, derived traits
+
+// cloneValue implements Clone::clone (deep for owned data, user Clone impls
+// honoured).
+func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
+	switch v.T {
+	case VUnit, VBool, VChar, VInt, VFloat, VStr, VFn, VPtr, VRef:
+		return v
+	case VString:
+		return stringBV(append([]byte(nil), v.StrBuf().B...))
+	case VTuple, VArray, VVec, VSlice:
+		src := v.List().E
+		e := make([]Value, len(src))
+		for i, x := range src {
+			e[i] = in.cloneValue(x, pos)
+		}
+		t := v.T
+		if t == VSlice {
+			t = VVec
+		}
+		return Value{T: t, R: &List{E: e}}
+	case VStruct:
+		s := v.Struct()
+		if m := in.userTraitMethod(s.Def, "Clone", "clone"); m != nil {
+			return in.invokeMethod(m, refTo(v), nil, nil, pos)
+		}
+		f := make([]Value, len(s.F))
+		for i, x := range s.F {
+			f[i] = in.cloneValue(x, pos)
+		}
+		return Value{T: VStruct, R: &Struct{Def: s.Def, F: f}}
+	case VEnum:
+		en := v.Enum()
+		if m := in.userTraitMethod(en.Def, "Clone", "clone"); m != nil {
+			return in.invokeMethod(m, refTo(v), nil, nil, pos)
+		}
+		if len(en.F) == 0 {
+			return v
+		}
+		f := make([]Value, len(en.F))
+		for i, x := range en.F {
+			f[i] = in.cloneValue(x, pos)
+		}
+		return Value{T: VEnum, R: &Enum{Def: en.Def, V: en.V, F: f}}
+	case VBox:
+		return boxV(in.cloneValue(v.R.(*Box).V, pos))
+	case VNative:
+		if c, ok := v.R.(interface{ clone(*Interp, syntax.Pos) Value }); ok {
+			return c.clone(in, pos)
+		}
+		return v
+	}
+	return v
+}
+
+// defaultFor implements Default::default for a type.
+func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
+	if !t.known() {
+		if t != nil && t.Name == "{integer}" {
+			return Value{T: VInt, K: uint8(IUnk)}
+		}
+		if t != nil && t.Name == "{float}" {
+			return floatV(FUnk, 0)
+		}
+		fail(pos, "type annotations needed: cannot infer type for Default::default()")
+	}
+	d := t.Def
+	switch {
+	case d.IntK != IUnk:
+		return truncInt(d.IntK, 0)
+	case d.FloatK != 0:
+		return floatV(d.FloatK, 0)
+	case d == boolDef:
+		return boolV(false)
+	case d == charDef:
+		return charV(0)
+	case d == strDef:
+		return strV("")
+	case d == refDef:
+		inner := in.defaultFor(t.arg(0), pos)
+		if inner.T == VStr {
+			return inner
+		}
+		cell := new(Value)
+		*cell = inner
+		return refV(cell, t.Mut)
+	case d == tupleDef:
+		if len(t.Args) == 0 {
+			return unitV
+		}
+		e := make([]Value, len(t.Args))
+		for i, a := range t.Args {
+			e[i] = in.defaultFor(a, pos)
+		}
+		return tupleV(e...)
+	case d == arrayDef:
+		e := make([]Value, t.Len)
+		for i := range e {
+			e[i] = in.defaultFor(t.arg(0), pos)
+		}
+		return arrayV(e)
+	case d == optionDef:
+		return noneV()
+	}
+	if f, im, _, _ := in.findAssoc(t, "default", nil); f != nil {
+		return in.callUser(f, nil, in.implTyArgs(im, t, nil), t, t, pos)
+	}
+	if nf := nativeAssocFn(d, "default"); nf != nil {
+		return nf(in, nil, t)
+	}
+	if nf := nativeAssocFn(d, "new"); nf != nil && d.Kind == TDNative {
+		return nf(in, nil, t)
+	}
+	if d.Derives["Default"] || d.Kind == TDStruct {
+		env := in.adtTyEnv(d, t, nil)
+		switch d.Kind {
+		case TDStruct:
+			f := make([]Value, len(d.Fields))
+			for i, fd := range d.Fields {
+				ft := in.resolveTyIn(fd.Type, d.Mod, env, t)
+				if fd.Default != nil {
+					f[i] = in.evalConstExpr(fd.Default, d.Mod, ft)
+					continue
+				}
+				f[i] = in.defaultFor(ft, pos)
+			}
+			return Value{T: VStruct, R: &Struct{Def: d, F: f}}
+		case TDEnum:
+			for _, v := range d.Item.(*syntax.EnumItem).Variants {
+				if hasAttr(v.Attrs, "default") {
+					vd := d.Variants[d.VariantIdx[v.Name]]
+					return Value{T: VEnum, R: vd.unit}
+				}
+			}
+		}
+	}
+	fail(pos, "the trait `Default` is not implemented for `%s`", t)
+	return unitV
+}
+
+// derivedMethod provides methods of derived traits on user types.
+func (in *Interp) derivedMethod(def *TypeDef, name string) *methodRef {
+	switch name {
+	case "clone", "clone_from", "eq", "ne", "cmp", "partial_cmp", "lt", "le", "gt", "ge", "max", "min", "clamp", "hash", "fmt", "to_string":
+		if m := universalTable[name]; m != nil {
+			return &methodRef{native: m}
+		}
+	}
+	return nil
+}
+
+// universalMethod finds methods available on any value (Clone, ToString,
+// Into, comparison helpers, Borrow, ...).
+func universalMethod(in *Interp, name string, v Value) *methodRef {
+	if m := universalTable[name]; m != nil {
+		return &methodRef{native: m}
+	}
+	return nil
+}
+
+var universalTable = map[string]NativeMethod{}
+
+func init() {
+	universalTable = map[string]NativeMethod{
+		"clone": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.cloneValue(*recv, c.pos)
+		},
+		"clone_from": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			*recv = in.cloneValue(deref(args[0]), c.pos)
+			return unitV
+		},
+		"to_owned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.cloneValue(*recv, c.pos)
+		},
+		"to_string": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			var sb strings.Builder
+			st := plainFmt
+			in.display(&sb, *recv, &st, c.pos)
+			return stringV(sb.String())
+		},
+		"into": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.convertFrom(copyVal(*recv), c.want, c.pos)
+		},
+		"try_into": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.tryConvert(copyVal(*recv), c.want, c.pos)
+		},
+		"eq": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(in.valEq(*recv, args[0], c.pos))
+		},
+		"ne": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(!in.valEq(*recv, args[0], c.pos))
+		},
+		"cmp": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return orderingV(in.totalCmp(*recv, args[0], c.pos))
+		},
+		"partial_cmp": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			r, ok := in.valCmp(*recv, args[0], c.pos)
+			if !ok {
+				return noneV()
+			}
+			return someV(orderingV(r))
+		},
+		"lt": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(in.compareOp("<", *recv, args[0], c.pos))
+		},
+		"le": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(in.compareOp("<=", *recv, args[0], c.pos))
+		},
+		"gt": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(in.compareOp(">", *recv, args[0], c.pos))
+		},
+		"ge": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(in.compareOp(">=", *recv, args[0], c.pos))
+		},
+		"max": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			a, b := unifyNum(copyVal(*recv), args[0])
+			if in.totalCmp(b, a, c.pos) >= 0 {
+				return b
+			}
+			return a
+		},
+		"min": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			a, b := unifyNum(copyVal(*recv), args[0])
+			if in.totalCmp(b, a, c.pos) < 0 {
+				return b
+			}
+			return a
+		},
+		"clamp": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			v := copyVal(*recv)
+			if in.totalCmp(v, args[0], c.pos) < 0 {
+				return args[0]
+			}
+			if in.totalCmp(v, args[1], c.pos) > 0 {
+				return args[1]
+			}
+			return v
+		},
+		"borrow": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(recv, false)
+		},
+		"borrow_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(recv, true)
+		},
+		"as_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(recv, false)
+		},
+		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(recv, true)
+		},
+		"hash": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			h := deref(args[0])
+			if hs, ok := h.R.(*Hasher); ok {
+				hs.writeValue(in, *recv)
+			}
+			return unitV
+		},
+		"fmt": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			f := deref(args[0]).R.(*Formatter)
+			in.debug(f.buf, *recv, &f.st, c.pos)
+			return fmtOk()
+		},
+		"type_id": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nativeV(&TypeID{name: in.typeName(*recv)})
+		},
+	}
+}
+
+// TypeID is std::any::TypeId.
+type TypeID struct{ name string }
+
+func (*TypeID) TypeName() string { return "TypeId" }
+
+// convertFrom implements From/Into conversion of v to type t.
+func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
+	if !t.known() {
+		return v
+	}
+	d := t.Def
+	vd := typeDefOf(v)
+	if vd == d && d != boxDef {
+		if v.T == VInt && v.K == uint8(IUnk) && d.IntK != IUnk {
+			return castInt(v, d.IntK)
+		}
+		return v
+	}
+	// User From impls on the target type.
+	if f, im := in.findFromImpl(t, v); f != nil {
+		return in.callUser(f, []Value{v}, in.implTyArgs(im, t, nil), t, t, pos)
+	}
+	// User Into impls on the source type.
+	if m := in.findTraitMethod(v, "Into", "into", nil); m != nil && m.fn.Item.Body != nil {
+		return in.invokeMethod(m, v, nil, t, pos)
+	}
+	switch {
+	case d.IntK != IUnk && v.T == VInt:
+		return castInt(v, d.IntK)
+	case d.IntK != IUnk && (v.T == VBool || v.T == VChar):
+		return truncInt(d.IntK, v.N)
+	case d.FloatK != 0 && v.T == VInt:
+		return floatV(d.FloatK, float64(v.Int64()))
+	case d.FloatK != 0 && v.T == VFloat:
+		return floatV(d.FloatK, v.Float())
+	case d == charDef && v.T == VInt:
+		return charV(rune(v.N))
+	case d == stringDef:
+		switch dv := deref(v); dv.T {
+		case VStr, VString:
+			return stringV(dv.Str())
+		case VChar:
+			return stringV(string(rune(dv.N)))
+		case VBox:
+			return stringV(dv.R.(*Box).V.Str())
+		}
+	case d == boxDef:
+		if v.T == VBox {
+			return v
+		}
+		inner := t.arg(0)
+		if inner != nil && inner.K == TyDyn && isStrLike(v) {
+			// Box<dyn Error> from &str / String
+			return boxV(nativeV(&StringError{S: v.Str()}))
+		}
+		if inner.known() && inner.Def == strDef && isStrLike(v) {
+			return boxV(strV(v.Str()))
+		}
+		if v.T == VVec && inner.known() && inner.Def == sliceDef {
+			return boxV(Value{T: VSlice, R: v.R})
+		}
+		return boxV(v)
+	case d == vecDef:
+		switch dv := deref(v); dv.T {
+		case VArray, VSlice, VVec:
+			e := append([]Value(nil), dv.List().E...)
+			return vecV(e)
+		case VStr, VString:
+			s := dv.Str()
+			e := make([]Value, len(s))
+			for i := 0; i < len(s); i++ {
+				e[i] = uintV(U8, uint64(s[i]))
+			}
+			return vecV(e)
+		}
+	case d == optionDef:
+		return someV(v)
+	}
+	if nf := nativeAssocFn(d, "from"); nf != nil {
+		return nf(in, []Value{v}, t)
+	}
+	return v
+}
+
+// findFromImpl selects the user `impl From<S> for T` matching v.
+func (in *Interp) findFromImpl(t *Ty, v Value) (*FnDef, *Impl) {
+	var fallback *Impl
+	for _, im := range t.Def.Impls {
+		if im.Trait == nil || im.Trait.Name != "From" {
+			continue
+		}
+		f := im.Fns["from"]
+		if f == nil {
+			continue
+		}
+		segs := im.TraitPath.Segments
+		args := segs[len(segs)-1].Args
+		if args == nil || len(args.Args) == 0 || args.Args[0].Type == nil {
+			fallback = im
+			continue
+		}
+		env := map[string]*Ty{}
+		for _, p := range im.Params {
+			env[p] = &Ty{K: TyParam, Name: p}
+		}
+		src := in.resolveTyIn(args.Args[0].Type, im.Mod, env, t)
+		if in.valueMatchesTy(v, src) {
+			return f, im
+		}
+	}
+	if fallback != nil {
+		return fallback.Fns["from"], fallback
+	}
+	return nil, nil
+}
+
+// valueMatchesTy is a shallow runtime type check used for impl selection.
+func (in *Interp) valueMatchesTy(v Value, t *Ty) bool {
+	if !t.known() {
+		return true
+	}
+	if t.Def == refDef {
+		inner := t.arg(0)
+		if v.T == VStr && inner.known() && inner.Def == strDef {
+			return true
+		}
+		if v.T != VRef {
+			return false
+		}
+		return in.valueMatchesTy(*v.Ref(), inner)
+	}
+	if v.T == VRef {
+		return false
+	}
+	if v.T == VInt && v.K == uint8(IUnk) {
+		return t.Def.IntK != IUnk
+	}
+	if v.T == VFloat && v.K == FUnk {
+		return t.Def.FloatK != 0
+	}
+	vd := typeDefOf(v)
+	if vd != t.Def {
+		return false
+	}
+	if len(t.Args) > 0 && (v.T == VVec || v.T == VArray) && len(v.List().E) > 0 {
+		return in.valueMatchesTy(v.List().E[0], t.arg(0))
+	}
+	return true
+}
+
+// tryConvert implements TryInto/TryFrom for numeric types and user impls.
+func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
+	if t.known() && (t.Def == resultDef) {
+		t = t.arg(0)
+	}
+	if !t.known() {
+		return okV(v)
+	}
+	if f, im, _, _ := in.findAssoc(t, "try_from", nil); f != nil {
+		return in.callUser(f, []Value{v}, in.implTyArgs(im, t, nil), t, nil, pos)
+	}
+	d := t.Def
+	if d.IntK != IUnk && v.T == VInt {
+		if bigFits(d.IntK, v.Big()) {
+			return okV(castInt(v, d.IntK))
+		}
+		return errV2(nativeV(&TryFromIntError{}))
+	}
+	if d == charDef && v.T == VInt {
+		r := v.Int64()
+		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
+			return errV2(nativeV(&TryFromIntError{}))
+		}
+		return okV(charV(rune(r)))
+	}
+	if d == arrayDef && (v.T == VSlice || v.T == VVec || v.T == VRef) {
+		src := deref(v)
+		if t.Len > 0 && len(src.List().E) != t.Len {
+			return errV2(nativeV(&TryFromIntError{}))
+		}
+		return okV(arrayV(append([]Value(nil), src.List().E...)))
+	}
+	return okV(in.convertFrom(v, t, pos))
+}
+
+// TryFromIntError is std::num::TryFromIntError.
+type TryFromIntError struct{}
+
+func (*TryFromIntError) TypeName() string { return "TryFromIntError" }
+
+func (*TryFromIntError) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	pad(sb, "out of range integral type conversion attempted", st, '<')
+}
+
+func (*TryFromIntError) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("TryFromIntError(())")
+}
+
+// StringError is the Box<dyn Error> made from a string.
+type StringError struct{ S string }
+
+func (*StringError) TypeName() string { return "StringError" }
+
+func (e *StringError) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	pad(sb, e.S, st, '<')
+}
+
+func (e *StringError) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString(quoteStr(e.S))
+}
+
+// callExtern handles `extern` function declarations without bodies.
+func (in *Interp) callExtern(fn *FnDef, args []Value, pos syntax.Pos) Value {
+	switch fn.Name {
+	case "abs":
+		return intV(I32, absI64(args[0].Int64()))
+	case "putchar":
+		in.writeOut(string(rune(args[0].Int64())))
+		return args[0]
+	}
+	fail(pos, "cannot call foreign function `%s`", fn.Name)
+	return unitV
+}

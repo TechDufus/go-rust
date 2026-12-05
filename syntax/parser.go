@@ -1,0 +1,2829 @@
+package syntax
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Parser parses a token stream into an AST. It panics internally with
+// *Error and recovers at the public entry points.
+type Parser struct {
+	file     string
+	toks     []Token
+	pos      int
+	eof      Token
+	owned    bool // toks may be mutated (compound punctuation splitting)
+	splits   int  // number of compound tokens split so far
+	noStruct bool // struct literals forbidden (if/while/match/for heads)
+}
+
+// NewParser creates a parser over toks. The slice is not modified: it is
+// copied on the first split of a compound punctuation token.
+func NewParser(file string, toks []Token) *Parser {
+	p := &Parser{file: file, toks: toks}
+	if n := len(toks); n > 0 {
+		p.eof = Token{Kind: EOF, Pos: toks[n-1].Pos}
+	}
+	return p
+}
+
+// ParseFile lexes and parses a source file.
+func ParseFile(name, src string) (f *File, err error) {
+	toks, err := Lex(name, src)
+	if err != nil {
+		return nil, err
+	}
+	p := NewParser(name, toks)
+	defer p.recover(&err)
+	f = &File{Name: name}
+	f.Attrs = p.parseInnerAttrs()
+	for !p.atEOF() {
+		f.Items = append(f.Items, p.parseItem())
+	}
+	return f, nil
+}
+
+func (p *Parser) recover(err *error) {
+	if r := recover(); r != nil {
+		if e, ok := r.(*Error); ok {
+			*err = e
+			return
+		}
+		panic(r)
+	}
+}
+
+// Try runs fn and converts a parse panic into an error.
+func (p *Parser) Try(fn func()) (err error) {
+	defer p.recover(&err)
+	fn()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Public entry points used by macro expansion.
+
+func (p *Parser) AtEOF() bool { return p.atEOF() }
+
+func (p *Parser) ParseExprAll() (e Expr, err error) {
+	defer p.recover(&err)
+	e = p.parseExpr()
+	p.expectEOF()
+	return
+}
+
+func (p *Parser) ParseTypeAll() (t Type, err error) {
+	defer p.recover(&err)
+	t = p.parseType()
+	p.expectEOF()
+	return
+}
+
+func (p *Parser) ParsePatAll() (pt Pat, err error) {
+	defer p.recover(&err)
+	pt = p.parsePat()
+	p.expectEOF()
+	return
+}
+
+func (p *Parser) ParseItemsAll() (items []Item, err error) {
+	defer p.recover(&err)
+	for !p.atEOF() {
+		items = append(items, p.parseItem())
+	}
+	return
+}
+
+// ParseStmtsAll parses a statement list (a block body without braces).
+// The final expression, if any, is returned as an ExprStmt with Semi=false.
+func (p *Parser) ParseStmtsAll() (stmts []Stmt, err error) {
+	defer p.recover(&err)
+	stmts = p.parseStmtsUntil(EOF, "")
+	return
+}
+
+// ParseFragment parses a macro_rules fragment of the given kind from the
+// front of the stream and returns the number of tokens it consumed.
+func (p *Parser) ParseFragment(kind string) (node any, err error) {
+	defer p.recover(&err)
+	switch kind {
+	case "expr", "expr_2021":
+		node = p.parseExpr()
+	case "ty":
+		node = p.parseType()
+	case "pat":
+		node = p.parsePat()
+	case "pat_param":
+		node = p.parsePatNoTopAlt()
+	case "path":
+		node = p.parsePath(pathType)
+	case "block":
+		node = p.parseBlock()
+	case "stmt":
+		node = p.parseStmtFragment()
+	case "item":
+		node = p.parseItem()
+	case "literal":
+		node = p.parseLiteralFragment()
+	case "meta":
+		p.parseMeta()
+	case "vis":
+		v := p.parseVis()
+		node = &v
+	default:
+		p.fail("unsupported fragment %s", kind)
+	}
+	return
+}
+
+// Consumed returns how many tokens of the original input have been
+// consumed, accounting for split compound punctuation.
+func (p *Parser) Consumed() int { return p.pos - p.splits }
+
+// ---------------------------------------------------------------------------
+// Token helpers
+
+func (p *Parser) tok() *Token {
+	if p.pos < len(p.toks) {
+		return &p.toks[p.pos]
+	}
+	return &p.eof
+}
+
+func (p *Parser) peek(n int) Token {
+	if p.pos+n < len(p.toks) {
+		return p.toks[p.pos+n]
+	}
+	return p.eof
+}
+
+func (p *Parser) atEOF() bool { return p.tok().Kind == EOF }
+
+func (p *Parser) next() Token {
+	t := *p.tok()
+	if t.Kind != EOF {
+		p.pos++
+	}
+	return t
+}
+
+func (p *Parser) is(s string) bool { return p.tok().Is(s) }
+
+func (p *Parser) isAt(n int, s string) bool { return p.peek(n).Is(s) }
+
+func (p *Parser) eat(s string) bool {
+	if p.is(s) {
+		p.pos++
+		return true
+	}
+	return false
+}
+
+func (p *Parser) fail(format string, args ...any) {
+	panic(&Error{File: p.file, Pos: p.tok().Pos, Msg: fmt.Sprintf(format, args...)})
+}
+
+func (p *Parser) expect(s string) Token {
+	if p.is(s) {
+		return p.next()
+	}
+	if p.splitPunct(s) {
+		return p.next()
+	}
+	p.fail("expected `%s`, found `%s`", s, p.tok().String())
+	return Token{}
+}
+
+func (p *Parser) expectEOF() {
+	if !p.atEOF() {
+		p.fail("unexpected token `%s`", p.tok().String())
+	}
+}
+
+// splitPunct splits a compound punctuation token whose prefix is s, so that
+// the current token becomes s. Used for `>>` in generics, `&&` in
+// references, `||` in closures, and similar.
+func (p *Parser) splitPunct(s string) bool {
+	t := *p.tok()
+	if t.Kind != Punct || len(t.Text) <= len(s) || !strings.HasPrefix(t.Text, s) {
+		return false
+	}
+	rest := t
+	rest.Text = t.Text[len(s):]
+	rest.Pos.Col += int32(len(s))
+	first := t
+	first.Text = s
+	first.Joint = true
+	if !p.owned {
+		p.toks = append(make([]Token, 0, len(p.toks)+4), p.toks...)
+		p.owned = true
+	}
+	p.toks = append(p.toks, Token{})
+	copy(p.toks[p.pos+2:], p.toks[p.pos+1:])
+	p.toks[p.pos] = first
+	p.toks[p.pos+1] = rest
+	p.splits++
+	return true
+}
+
+// eatSplit is like eat but also splits a compound token.
+func (p *Parser) eatSplit(s string) bool {
+	if p.eat(s) {
+		return true
+	}
+	if p.splitPunct(s) {
+		p.pos++
+		return true
+	}
+	return false
+}
+
+// isSplit reports whether the current token is s or starts with s.
+func (p *Parser) isSplit(s string) bool {
+	t := p.tok()
+	return t.Kind == Punct && strings.HasPrefix(t.Text, s)
+}
+
+func (p *Parser) expectIdent() string {
+	t := p.tok()
+	if t.Kind == Ident && t.IsPlainIdent() {
+		p.pos++
+		return t.Text
+	}
+	p.fail("expected identifier, found `%s`", t.String())
+	return ""
+}
+
+// expectIdentOrKw accepts any identifier including keywords (for fields,
+// method names after `.`, etc. raw idents are allowed too).
+func (p *Parser) expectAnyIdent() string {
+	t := p.tok()
+	if t.Kind == Ident {
+		p.pos++
+		return t.Text
+	}
+	p.fail("expected identifier, found `%s`", t.String())
+	return ""
+}
+
+func (p *Parser) isKw(s string) bool {
+	t := p.tok()
+	return t.Kind == Ident && !t.Raw && t.Text == s
+}
+
+func (p *Parser) isKwAt(n int, s string) bool {
+	t := p.peek(n)
+	return t.Kind == Ident && !t.Raw && t.Text == s
+}
+
+// tokenTree consumes a delimited group and returns its inner tokens.
+func (p *Parser) tokenTree() (delim byte, inner []Token) {
+	open := p.tok()
+	var closeS string
+	switch open.Text {
+	case "(":
+		closeS = ")"
+	case "[":
+		closeS = "]"
+	case "{":
+		closeS = "}"
+	default:
+		if open.Kind == Punct {
+			p.fail("expected delimiter, found `%s`", open.Text)
+		}
+		p.fail("expected delimiter, found `%s`", open.String())
+	}
+	delim = open.Text[0]
+	p.pos++
+	start := p.pos
+	depth := 0
+	for {
+		t := p.tok()
+		if t.Kind == EOF {
+			p.fail("unclosed delimiter `%c`", delim)
+		}
+		if t.Kind == Punct {
+			switch t.Text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth == 0 {
+					if t.Text != closeS {
+						p.fail("mismatched closing delimiter `%s`", t.Text)
+					}
+					inner = p.toks[start:p.pos]
+					p.pos++
+					return
+				}
+				depth--
+			}
+		}
+		p.pos++
+	}
+}
+
+// skipTokenTree skips a single token tree (a token or delimited group).
+func (p *Parser) skipTokenTree() []Token {
+	start := p.pos
+	if p.is("(") || p.is("[") || p.is("{") {
+		p.tokenTree()
+	} else {
+		p.next()
+	}
+	return p.toks[start:p.pos]
+}
+
+// ---------------------------------------------------------------------------
+// Attributes and visibility
+
+func (p *Parser) parseInnerAttrs() []Attr {
+	var attrs []Attr
+	for p.is("#") && p.isAt(1, "!") && p.isAt(2, "[") {
+		pos := p.tok().Pos
+		p.pos += 2
+		attrs = append(attrs, p.parseAttrBody(pos, true))
+	}
+	return attrs
+}
+
+func (p *Parser) parseOuterAttrs() []Attr {
+	var attrs []Attr
+	for p.is("#") && p.isAt(1, "[") {
+		pos := p.tok().Pos
+		p.pos++
+		attrs = append(attrs, p.parseAttrBody(pos, false))
+	}
+	return attrs
+}
+
+func (p *Parser) parseAttrBody(pos Pos, inner bool) Attr {
+	_, toks := p.tokenTree()
+	a := Attr{Pos: pos, Inner: inner}
+	// path is the leading identifiers joined by ::
+	i := 0
+	var parts []string
+	if i < len(toks) && toks[i].Is("unsafe") && i+1 < len(toks) && toks[i+1].Is("(") {
+		// #[unsafe(no_mangle)]
+		inner := toks[i+2 : len(toks)-1]
+		toks = inner
+	}
+	for i < len(toks) && toks[i].Kind == Ident {
+		parts = append(parts, toks[i].Text)
+		i++
+		if i < len(toks) && toks[i].Is("::") {
+			i++
+			continue
+		}
+		break
+	}
+	a.Path = strings.Join(parts, "::")
+	a.Tokens = toks[i:]
+	return a
+}
+
+func (p *Parser) parseMeta() {
+	p.parsePath(pathMod)
+	if p.is("(") || p.is("[") || p.is("{") {
+		p.tokenTree()
+	} else if p.eat("=") {
+		p.parseExpr()
+	}
+}
+
+func (p *Parser) parseVis() Vis {
+	if p.isKw("crate") && !p.isAt(1, "::") {
+		p.next()
+		return Vis{Pub: true, Scope: "crate"}
+	}
+	if !p.isKw("pub") {
+		return Vis{}
+	}
+	p.next()
+	v := Vis{Pub: true}
+	if p.is("(") {
+		t1 := p.peek(1)
+		switch {
+		case (t1.Is("crate") || t1.Is("self") || t1.Is("super")) && p.isAt(2, ")"):
+			v.Scope = t1.Text
+			p.pos += 3
+		case t1.Is("in"):
+			p.pos += 2
+			path := p.parsePath(pathMod)
+			v.Scope = "in " + pathString(path)
+			p.expect(")")
+		}
+	}
+	return v
+}
+
+func pathString(path *Path) string {
+	var sb strings.Builder
+	if path.Global {
+		sb.WriteString("::")
+	}
+	for i, s := range path.Segments {
+		if i > 0 {
+			sb.WriteString("::")
+		}
+		sb.WriteString(s.Name)
+	}
+	return sb.String()
+}
+
+// ---------------------------------------------------------------------------
+// Items
+
+func (p *Parser) isItemStart() bool {
+	i := 0
+	t := p.peek(0)
+	if t.Kind == Interp {
+		_, ok := t.Node.(Item)
+		return ok
+	}
+	if t.Is("pub") || (t.Is("crate") && !p.isAt(1, "::")) {
+		return true
+	}
+	for {
+		t = p.peek(i)
+		if t.Kind != Ident || t.Raw {
+			return false
+		}
+		switch t.Text {
+		case "fn", "struct", "enum", "impl", "trait", "type", "mod", "use", "static", "macro":
+			return !(t.Text == "static" && (p.peek(i+1).Is("|") || p.peek(i+1).Is("||") || p.peek(i+1).Is("move")))
+		case "const":
+			n := p.peek(i + 1)
+			if n.Is("{") || n.Is("move") || n.Is("|") || n.Is("||") {
+				return false
+			}
+			if n.Is("async") || n.Is("unsafe") || n.Is("extern") || n.Is("fn") || n.Is("impl") || n.Is("trait") {
+				i++
+				continue
+			}
+			return true
+		case "unsafe":
+			if p.peek(i + 1).Is("{") {
+				return false
+			}
+			i++
+			continue
+		case "async":
+			n := p.peek(i + 1)
+			if n.Is("{") || n.Is("move") || n.Is("|") || n.Is("||") {
+				return false
+			}
+			i++
+			continue
+		case "extern":
+			return true
+		case "default", "auto", "safe":
+			n := p.peek(i + 1)
+			if n.Is("fn") || n.Is("impl") || n.Is("trait") || n.Is("unsafe") || n.Is("async") || n.Is("const") || n.Is("type") || n.Is("static") || n.Is("extern") {
+				i++
+				continue
+			}
+			return false
+		case "union":
+			return p.peek(i+1).IsPlainIdent() && (p.peek(i+2).Is("{") || p.peek(i+2).Is("<") || p.peek(i+2).Is("where"))
+		case "macro_rules":
+			return p.peek(i+1).Is("!") && p.peek(i+2).Kind == Ident
+		}
+		return false
+	}
+}
+
+func (p *Parser) parseItem() Item {
+	if t := p.tok(); t.Kind == Interp {
+		if it, ok := t.Node.(Item); ok {
+			p.next()
+			return it
+		}
+	}
+	attrs := p.parseOuterAttrs()
+	pos := p.tok().Pos
+	vis := p.parseVis()
+	base := ItemBase{Pos: pos, Attrs: attrs, Vis: vis}
+	item := p.parseItemKind(base)
+	if item == nil {
+		p.fail("expected item, found `%s`", p.tok().String())
+	}
+	return item
+}
+
+func (p *Parser) parseItemKind(base ItemBase) Item {
+	t := p.tok()
+	switch {
+	case p.isKw("use"):
+		p.next()
+		tree := p.parseUseTree()
+		p.expect(";")
+		return &UseItem{ItemBase: base, Tree: tree}
+	case p.isKw("struct"):
+		p.next()
+		return p.parseStruct(base, false)
+	case t.Is("union") && p.peek(1).IsPlainIdent():
+		p.next()
+		return p.parseStruct(base, true)
+	case p.isKw("enum"):
+		p.next()
+		return p.parseEnum(base)
+	case p.isKw("type"):
+		p.next()
+		return p.parseTypeAlias(base)
+	case p.isKw("mod"):
+		p.next()
+		return p.parseMod(base, false)
+	case p.isKw("unsafe") && p.isKwAt(1, "mod"):
+		p.pos += 2
+		return p.parseMod(base, true)
+	case p.isKw("trait"):
+		p.next()
+		return p.parseTrait(base, false, false)
+	case (p.isKw("unsafe") || t.Is("auto")) && (p.isKwAt(1, "trait") || (p.peek(1).Is("auto") && p.isKwAt(2, "trait"))):
+		unsafe, auto := false, false
+		for !p.isKw("trait") {
+			if p.isKw("unsafe") {
+				unsafe = true
+			} else {
+				auto = true
+			}
+			p.next()
+		}
+		p.next()
+		return p.parseTrait(base, unsafe, auto)
+	case p.isKw("impl") || ((p.isKw("unsafe") || t.Is("default") || p.isKw("const")) && p.implAhead()):
+		it := &ImplItem{ItemBase: base}
+		for !p.isKw("impl") {
+			switch {
+			case p.isKw("unsafe"):
+				it.Unsafe = true
+			case p.isKw("const"):
+				it.Const = true
+			default:
+				it.Default = true
+			}
+			p.next()
+		}
+		p.next()
+		return p.parseImpl(it)
+	case p.isKw("static") && !p.peek(1).Is("|") && !p.peek(1).Is("||"):
+		p.next()
+		s := &StaticItem{ItemBase: base}
+		s.Mut = p.eat("mut")
+		s.Name = p.expectIdent()
+		p.expect(":")
+		s.Type = p.parseType()
+		if p.eat("=") {
+			s.Value = p.parseExpr()
+		}
+		p.expect(";")
+		return s
+	case (t.Is("safe") || p.isKw("unsafe")) && p.isKwAt(1, "static"):
+		p.next()
+		return p.parseItemKind(base)
+	case p.isKw("const") && (p.peek(1).IsPlainIdent() || p.peek(1).Is("_")) && !p.isKwAt(1, "fn") && !p.peek(1).Is("unsafe") && !p.peek(1).Is("async") && !p.peek(1).Is("extern"):
+		p.next()
+		c := &ConstItem{ItemBase: base}
+		if p.eat("_") {
+			c.Name = "_"
+		} else {
+			c.Name = p.expectIdent()
+		}
+		c.Generics = p.parseGenericParams()
+		if p.eat(":") {
+			c.Type = p.parseType()
+		}
+		if p.eat("=") {
+			c.Value = p.parseExpr()
+		}
+		p.parseWhere(&c.Generics)
+		p.expect(";")
+		return c
+	case p.isKw("extern") && p.isKwAt(1, "crate"):
+		p.pos += 2
+		e := &ExternCrateItem{ItemBase: base}
+		if p.isKw("self") {
+			p.next()
+			e.Name = "self"
+		} else {
+			e.Name = p.expectIdent()
+		}
+		if p.eat("as") {
+			if p.eat("_") {
+				e.Rename = "_"
+			} else {
+				e.Rename = p.expectIdent()
+			}
+		}
+		p.expect(";")
+		return e
+	case (p.isKw("extern") && (p.peek(1).Is("{") || (p.peek(1).Kind == Str && p.peek(2).Is("{")))) ||
+		(p.isKw("unsafe") && p.isKwAt(1, "extern") && (p.peek(2).Is("{") || (p.peek(2).Kind == Str && p.peek(3).Is("{")))):
+		eb := &ExternBlockItem{ItemBase: base}
+		if p.eat("unsafe") {
+			eb.Unsafe = true
+		}
+		p.next()
+		if p.tok().Kind == Str {
+			eb.ABI = p.next().Val
+		}
+		p.expect("{")
+		p.parseInnerAttrs()
+		for !p.is("}") {
+			eb.Items = append(eb.Items, p.parseItem())
+		}
+		p.expect("}")
+		return eb
+	case t.Is("macro_rules") && p.peek(1).Is("!") && p.peek(2).Kind == Ident:
+		p.pos += 2
+		m := &MacroRulesItem{ItemBase: base, Name: p.expectAnyIdent()}
+		delim, body := p.tokenTree()
+		if delim != '{' {
+			p.expect(";")
+		}
+		m.Rules = p.parseMacroRules(body)
+		return m
+	case p.isKw("macro") && p.peek(1).Kind == Ident:
+		p.next()
+		m := &Macro2Item{ItemBase: base, Name: p.expectAnyIdent()}
+		if p.is("(") {
+			_, matcher := p.tokenTree()
+			_, body := p.tokenTree()
+			m.Rules = []MacroRule{{Matcher: matcher, Body: body}}
+		} else {
+			_, body := p.tokenTree()
+			m.Rules = p.parseMacroRules(body)
+		}
+		return m
+	}
+	if p.isFnAhead() {
+		return p.parseFn(base)
+	}
+	// Macro invocation in item position.
+	if (t.Kind == Ident || t.Is("::")) && p.macroCallAhead() {
+		mac := p.parseMacroCallFromPath(p.parsePath(pathMod))
+		if mac.Delim != '{' {
+			p.expect(";")
+		} else {
+			p.eat(";")
+		}
+		return &MacroItem{ItemBase: base, Mac: mac}
+	}
+	return nil
+}
+
+// implAhead reports whether a prefix of qualifiers leads to `impl`.
+func (p *Parser) implAhead() bool {
+	for i := range 4 {
+		t := p.peek(i)
+		if t.Is("impl") {
+			return true
+		}
+		if !(t.Is("unsafe") || t.Is("default") || t.Is("const")) {
+			return false
+		}
+	}
+	return false
+}
+
+func (p *Parser) isFnAhead() bool {
+	for i := 0; i < 6; i++ {
+		t := p.peek(i)
+		switch {
+		case t.Is("fn"):
+			return true
+		case t.Is("const") || t.Is("async") || t.Is("unsafe") || t.Is("default") || t.Is("safe"):
+			continue
+		case t.Is("extern"):
+			if p.peek(i+1).Kind == Str {
+				i++
+			}
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// macroCallAhead reports whether a path followed by `!` begins here.
+func (p *Parser) macroCallAhead() bool {
+	i := 0
+	if p.peek(0).Is("::") {
+		i++
+	}
+	for {
+		t := p.peek(i)
+		if t.Kind != Ident {
+			return false
+		}
+		i++
+		if p.peek(i).Is("::") {
+			i++
+			continue
+		}
+		return p.peek(i).Is("!") && (p.peek(i+1).Is("(") || p.peek(i+1).Is("[") || p.peek(i+1).Is("{"))
+	}
+}
+
+func (p *Parser) parseMacroCallFromPath(path *Path) *MacroCall {
+	p.expect("!")
+	delim, toks := p.tokenTree()
+	return &MacroCall{Pos: path.Pos, Path: path, Delim: delim, Tokens: toks}
+}
+
+// parseMacroRules splits the body of macro_rules! into rules.
+func (p *Parser) parseMacroRules(body []Token) []MacroRule {
+	sub := NewParser(p.file, body)
+	var rules []MacroRule
+	for !sub.atEOF() {
+		_, matcher := sub.tokenTree()
+		sub.expect("=>")
+		_, trans := sub.tokenTree()
+		rules = append(rules, MacroRule{Matcher: matcher, Body: trans})
+		if !sub.eat(";") {
+			break
+		}
+	}
+	sub.expectEOF()
+	return rules
+}
+
+func (p *Parser) parseUseTree() *UseTree {
+	ut := &UseTree{}
+	if p.eat("::") {
+		ut.Path = append(ut.Path, "")
+	}
+	for {
+		if p.eat("*") {
+			ut.Glob = true
+			return ut
+		}
+		if p.is("{") {
+			p.next()
+			ut.Nested = true
+			for !p.is("}") {
+				ut.Children = append(ut.Children, p.parseUseTree())
+				if !p.eat(",") {
+					break
+				}
+			}
+			p.expect("}")
+			return ut
+		}
+		ut.Path = append(ut.Path, p.expectAnyIdent())
+		if !p.eat("::") {
+			break
+		}
+	}
+	if p.eat("as") {
+		if p.eat("_") {
+			ut.Rename = "_"
+		} else {
+			ut.Rename = p.expectIdent()
+		}
+	}
+	return ut
+}
+
+func (p *Parser) parseFn(base ItemBase) *FnItem {
+	f := &FnItem{ItemBase: base}
+	for !p.isKw("fn") {
+		switch {
+		case p.isKw("const"):
+			f.Sig.Const = true
+		case p.isKw("async"):
+			f.Sig.Async = true
+		case p.isKw("unsafe"):
+			f.Sig.Unsafe = true
+		case p.is("default"):
+			f.Default = true
+		case p.is("safe"):
+		case p.isKw("extern"):
+			f.Sig.Extern = true
+			if p.peek(1).Kind == Str {
+				p.next()
+				f.Sig.ABI = p.tok().Val
+			} else {
+				f.Sig.ABI = "C"
+			}
+		}
+		p.next()
+	}
+	p.next()
+	f.Name = p.expectIdent()
+	f.Sig.Generics = p.parseGenericParams()
+	p.parseFnParams(&f.Sig)
+	if p.eat("->") {
+		f.Sig.Ret = p.parseTypeNoBoundsPlus()
+	}
+	p.parseWhere(&f.Sig.Generics)
+	if p.eat(";") {
+		return f
+	}
+	f.Body = p.parseBlock()
+	return f
+}
+
+func (p *Parser) parseFnParams(sig *FnSig) {
+	p.expect("(")
+	first := true
+	for !p.is(")") {
+		attrs := p.parseOuterAttrs()
+		if first {
+			if sp := p.trySelfParam(); sp != nil {
+				sig.SelfParam = sp
+				first = false
+				if !p.eat(",") {
+					break
+				}
+				continue
+			}
+		}
+		first = false
+		if p.is("...") {
+			p.next()
+			sig.Variadic = true
+			p.eat(",")
+			break
+		}
+		prm := Param{Attrs: attrs}
+		prm.Pat = p.parsePatNoTopAlt()
+		if p.eat(":") {
+			if p.is("...") {
+				p.next()
+				sig.Variadic = true
+				p.eat(",")
+				break
+			}
+			prm.Type = p.parseType()
+		} else {
+			// Anonymous parameter (2015 trait methods): the "pattern" was a type.
+			prm.Type = &InferType{}
+		}
+		sig.Params = append(sig.Params, prm)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(")")
+}
+
+func (p *Parser) trySelfParam() *SelfParam {
+	switch {
+	case p.isKw("self"):
+		p.next()
+		sp := &SelfParam{}
+		if p.eat(":") {
+			sp.Type = p.parseType()
+		}
+		return sp
+	case p.isKw("mut") && p.isKwAt(1, "self") && !p.isAt(2, "::"):
+		p.pos += 2
+		sp := &SelfParam{Mut: true}
+		if p.eat(":") {
+			sp.Type = p.parseType()
+		}
+		return sp
+	case p.isSplit("&"):
+		i := 1
+		if p.is("&&") {
+			return nil
+		}
+		lt := ""
+		if p.peek(i).Kind == Lifetime {
+			lt = p.peek(i).Text
+			i++
+		}
+		mut := false
+		if p.peek(i).Is("mut") {
+			mut = true
+			i++
+		}
+		if p.peek(i).Is("self") && !p.peek(i+1).Is("::") {
+			p.pos += i + 1
+			return &SelfParam{Ref: true, Lifetime: lt, Mut: mut}
+		}
+	}
+	return nil
+}
+
+func (p *Parser) parseStruct(base ItemBase, union bool) *StructItem {
+	s := &StructItem{ItemBase: base, Union: union}
+	s.Name = p.expectIdent()
+	s.Generics = p.parseGenericParams()
+	p.parseWhere(&s.Generics)
+	switch {
+	case p.eat(";"):
+		s.Kind = UnitStruct
+	case p.is("("):
+		s.Kind = TupleFields
+		s.Fields = p.parseTupleFields()
+		p.parseWhere(&s.Generics)
+		p.expect(";")
+	default:
+		s.Kind = NamedFields
+		s.Fields = p.parseNamedFields()
+	}
+	return s
+}
+
+func (p *Parser) parseTupleFields() []Field {
+	p.expect("(")
+	var fs []Field
+	for !p.is(")") {
+		f := Field{Attrs: p.parseOuterAttrs()}
+		f.Vis = p.parseVis()
+		f.Type = p.parseType()
+		fs = append(fs, f)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(")")
+	return fs
+}
+
+func (p *Parser) parseNamedFields() []Field {
+	p.expect("{")
+	var fs []Field
+	for !p.is("}") {
+		f := Field{Attrs: p.parseOuterAttrs()}
+		f.Vis = p.parseVis()
+		p.eat("unsafe")
+		f.Name = p.expectAnyIdent()
+		p.expect(":")
+		f.Type = p.parseType()
+		if p.eat("=") {
+			f.Default = p.parseExpr()
+		}
+		fs = append(fs, f)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect("}")
+	return fs
+}
+
+func (p *Parser) parseEnum(base ItemBase) *EnumItem {
+	e := &EnumItem{ItemBase: base}
+	e.Name = p.expectIdent()
+	e.Generics = p.parseGenericParams()
+	p.parseWhere(&e.Generics)
+	p.expect("{")
+	for !p.is("}") {
+		v := Variant{Attrs: p.parseOuterAttrs()}
+		p.parseVis()
+		v.Name = p.expectIdent()
+		switch {
+		case p.is("("):
+			v.Kind = TupleFields
+			v.Fields = p.parseTupleFields()
+		case p.is("{"):
+			v.Kind = NamedFields
+			v.Fields = p.parseNamedFields()
+		default:
+			v.Kind = UnitStruct
+		}
+		if p.eat("=") {
+			v.Discriminant = p.parseExpr()
+		}
+		e.Variants = append(e.Variants, v)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect("}")
+	return e
+}
+
+func (p *Parser) parseTypeAlias(base ItemBase) *TypeAliasItem {
+	t := &TypeAliasItem{ItemBase: base}
+	t.Name = p.expectIdent()
+	t.Generics = p.parseGenericParams()
+	if p.eat(":") {
+		t.Bounds = p.parseBounds()
+	}
+	p.parseWhere(&t.Generics)
+	if p.eat("=") {
+		t.Type = p.parseType()
+	}
+	p.parseWhere(&t.Generics)
+	p.expect(";")
+	return t
+}
+
+func (p *Parser) parseMod(base ItemBase, unsafe bool) *ModItem {
+	m := &ModItem{ItemBase: base, Unsafe: unsafe}
+	m.Name = p.expectIdent()
+	if p.eat(";") {
+		return m
+	}
+	m.Inline = true
+	p.expect("{")
+	m.InnerAttrs = p.parseInnerAttrs()
+	for !p.is("}") {
+		if p.atEOF() {
+			p.fail("unclosed module")
+		}
+		m.Items = append(m.Items, p.parseItem())
+	}
+	p.expect("}")
+	return m
+}
+
+func (p *Parser) parseTrait(base ItemBase, unsafe, auto bool) *TraitItem {
+	t := &TraitItem{ItemBase: base, Unsafe: unsafe, Auto: auto}
+	t.Name = p.expectIdent()
+	t.Generics = p.parseGenericParams()
+	if p.eat(":") {
+		t.Supertraits = p.parseBounds()
+	}
+	if p.eat("=") {
+		t.Alias = true
+		t.Supertraits = p.parseBounds()
+		p.parseWhere(&t.Generics)
+		p.expect(";")
+		return t
+	}
+	p.parseWhere(&t.Generics)
+	p.expect("{")
+	p.parseInnerAttrs()
+	for !p.is("}") {
+		t.Items = append(t.Items, p.parseAssocItem())
+	}
+	p.expect("}")
+	return t
+}
+
+func (p *Parser) parseAssocItem() Item {
+	attrs := p.parseOuterAttrs()
+	pos := p.tok().Pos
+	vis := p.parseVis()
+	base := ItemBase{Pos: pos, Attrs: attrs, Vis: vis}
+	if p.is("default") && (p.isKwAt(1, "type") || p.isKwAt(1, "const")) {
+		p.next()
+	}
+	if p.isKw("type") {
+		p.next()
+		return p.parseTypeAlias(base)
+	}
+	if p.isKw("const") && !p.isFnAhead() {
+		p.next()
+		c := &ConstItem{ItemBase: base}
+		if p.eat("_") {
+			c.Name = "_"
+		} else {
+			c.Name = p.expectIdent()
+		}
+		c.Generics = p.parseGenericParams()
+		p.expect(":")
+		c.Type = p.parseType()
+		if p.eat("=") {
+			c.Value = p.parseExpr()
+		}
+		p.parseWhere(&c.Generics)
+		p.expect(";")
+		return c
+	}
+	if p.isFnAhead() {
+		return p.parseFn(base)
+	}
+	if p.macroCallAhead() {
+		mac := p.parseMacroCallFromPath(p.parsePath(pathMod))
+		if mac.Delim != '{' {
+			p.expect(";")
+		} else {
+			p.eat(";")
+		}
+		return &MacroItem{ItemBase: base, Mac: mac}
+	}
+	p.fail("expected associated item, found `%s`", p.tok().String())
+	return nil
+}
+
+func (p *Parser) parseImpl(it *ImplItem) *ImplItem {
+	if p.is("<") && p.implGenericsAhead() {
+		it.Generics = p.parseGenericParams()
+	}
+	p.eat("const")
+	if p.is("!") && !p.isAt(1, "{") && !p.isKwAt(1, "where") {
+		p.next()
+		it.Negative = true
+	}
+	ty := p.parseTypeNoBoundsPlus()
+	if p.eat("for") {
+		pt, ok := ty.(*PathType)
+		if !ok {
+			p.fail("expected a trait path before `for`")
+		}
+		it.Trait = pt.Path
+		it.SelfTy = p.parseType()
+	} else {
+		it.SelfTy = ty
+	}
+	p.parseWhere(&it.Generics)
+	p.expect("{")
+	p.parseInnerAttrs()
+	for !p.is("}") {
+		it.Items = append(it.Items, p.parseAssocItem())
+	}
+	p.expect("}")
+	return it
+}
+
+// implGenericsAhead disambiguates `impl<T> ...` from `impl <T as X>::Y`.
+func (p *Parser) implGenericsAhead() bool {
+	t1 := p.peek(1)
+	if t1.Is(">") || t1.Kind == Lifetime || t1.Is("const") || t1.Is("#") {
+		return true
+	}
+	if t1.IsPlainIdent() {
+		t2 := p.peek(2)
+		return t2.Is(">") || t2.Is(",") || t2.Is(":") || t2.Is("=")
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Generics
+
+func (p *Parser) parseGenericParams() Generics {
+	var g Generics
+	if !p.is("<") {
+		return g
+	}
+	p.next()
+	for !p.isSplit(">") {
+		p.parseOuterAttrs()
+		var gp GenericParam
+		switch {
+		case p.tok().Kind == Lifetime:
+			gp.Kind = LifetimeParam
+			gp.Name = p.next().Text
+			if p.eat(":") {
+				for p.tok().Kind == Lifetime {
+					gp.Bounds = append(gp.Bounds, Bound{Lifetime: p.next().Text})
+					if !p.eat("+") {
+						break
+					}
+				}
+			}
+		case p.isKw("const"):
+			p.next()
+			gp.Kind = ConstParam
+			gp.Name = p.expectIdent()
+			p.expect(":")
+			gp.Type = p.parseType()
+			if p.eat("=") {
+				gp.ConstDefault = p.parseConstArg()
+			}
+		default:
+			gp.Kind = TypeParam
+			gp.Name = p.expectIdent()
+			if p.eat(":") {
+				gp.Bounds = p.parseBounds()
+			}
+			if p.eat("=") {
+				gp.Default = p.parseType()
+			}
+		}
+		g.Params = append(g.Params, gp)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(">")
+	return g
+}
+
+func (p *Parser) parseWhere(g *Generics) {
+	if !p.isKw("where") {
+		return
+	}
+	p.next()
+	for {
+		if p.is("{") || p.is(";") || p.is("=") || p.atEOF() {
+			return
+		}
+		var wp WherePredicate
+		if p.isKw("for") {
+			wp.ForLifetimes = p.parseForLifetimes()
+		}
+		if p.tok().Kind == Lifetime {
+			wp.Lifetime = p.next().Text
+			p.expect(":")
+			for p.tok().Kind == Lifetime {
+				wp.Bounds = append(wp.Bounds, Bound{Lifetime: p.next().Text})
+				if !p.eat("+") {
+					break
+				}
+			}
+		} else {
+			wp.Type = p.parseType()
+			p.expect(":")
+			if !p.is(",") && !p.is("{") && !p.is(";") {
+				wp.Bounds = p.parseBounds()
+			}
+		}
+		g.Where = append(g.Where, wp)
+		if !p.eat(",") {
+			return
+		}
+	}
+}
+
+func (p *Parser) parseForLifetimes() []string {
+	p.expect("for")
+	p.expect("<")
+	var lts []string
+	for !p.isSplit(">") {
+		p.parseOuterAttrs()
+		lts = append(lts, p.next().Text)
+		if p.eat(":") {
+			for p.tok().Kind == Lifetime {
+				p.next()
+				if !p.eat("+") {
+					break
+				}
+			}
+		}
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(">")
+	return lts
+}
+
+func (p *Parser) parseBounds() []Bound {
+	var bs []Bound
+	for {
+		if !p.canStartBound() {
+			break
+		}
+		bs = append(bs, p.parseBound())
+		if !p.eat("+") {
+			break
+		}
+	}
+	return bs
+}
+
+func (p *Parser) canStartBound() bool {
+	t := p.tok()
+	return t.Kind == Lifetime || t.Is("?") || t.Is("~") || t.Is("(") || t.Is("for") ||
+		t.Is("::") || t.Is("<") || t.Is("const") || t.Is("async") || t.Is("use") ||
+		(t.Kind == Ident && (t.IsPlainIdent() || t.Is("self") || t.Is("Self") || t.Is("super") || t.Is("crate") || t.Is("dyn")))
+}
+
+func (p *Parser) parseBound() Bound {
+	var b Bound
+	if p.tok().Kind == Lifetime {
+		b.Lifetime = p.next().Text
+		return b
+	}
+	if p.isKw("use") {
+		// Precise capturing: use<'a, T>
+		p.next()
+		p.expect("<")
+		for !p.isSplit(">") {
+			p.next()
+			if !p.eat(",") {
+				break
+			}
+		}
+		p.expect(">")
+		b.Lifetime = "use"
+		return b
+	}
+	paren := p.eat("(")
+	if p.eat("~") {
+		p.expect("const")
+		b.Const = true
+	} else if p.isKw("const") {
+		p.next()
+		b.Const = true
+	}
+	p.eat("async")
+	if p.eat("?") {
+		b.Maybe = true
+	}
+	if p.isKw("for") {
+		b.ForLifetimes = p.parseForLifetimes()
+	}
+	b.Trait = p.parsePath(pathType)
+	if paren {
+		p.expect(")")
+	}
+	return b
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+
+type pathMode uint8
+
+const (
+	pathExpr pathMode = iota // generic args need turbofish
+	pathType                 // generic args with plain <, Fn sugar allowed
+	pathMod                  // no generic args
+)
+
+func (p *Parser) parsePath(mode pathMode) *Path {
+	if t := p.tok(); t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case *Path:
+			p.next()
+			return n
+		case *PathType:
+			p.next()
+			return n.Path
+		case *PathExpr:
+			p.next()
+			return n.Path
+		}
+	}
+	path := &Path{Pos: p.tok().Pos}
+	if p.is("<") || p.is("<<") {
+		p.expectSplit("<")
+		path.QSelf = p.parseType()
+		if p.eat("as") {
+			path.QTrait = p.parsePath(pathType)
+		}
+		p.expect(">")
+		p.expect("::")
+	} else if p.eat("::") {
+		path.Global = true
+	}
+	for {
+		t := p.tok()
+		if t.Kind != Ident {
+			p.fail("expected path segment, found `%s`", t.String())
+		}
+		p.next()
+		seg := PathSegment{Name: t.Text, Mark: t.Mark}
+		switch mode {
+		case pathExpr:
+			if p.is("::") && (p.isAt(1, "<") || p.isAt(1, "<<")) {
+				p.next()
+				seg.Args = p.parseGenericArgs()
+			}
+		case pathType:
+			if p.is("::") && (p.isAt(1, "<") || p.isAt(1, "<<") || p.isAt(1, "(")) {
+				p.next()
+			}
+			if p.is("<") || p.is("<<") {
+				seg.Args = p.parseGenericArgs()
+			} else if p.is("(") && p.isAt(1, "..") && p.isAt(2, ")") {
+				// Return type notation: method(..)
+				p.pos += 3
+			} else if p.is("(") {
+				seg.Args = p.parseParenArgs()
+			}
+		}
+		path.Segments = append(path.Segments, seg)
+		if p.is("::") && p.peek(1).Kind == Ident {
+			p.next()
+			continue
+		}
+		break
+	}
+	return path
+}
+
+func (p *Parser) expectSplit(s string) {
+	if !p.eatSplit(s) {
+		p.fail("expected `%s`, found `%s`", s, p.tok().String())
+	}
+}
+
+func (p *Parser) parseParenArgs() *GenericArgs {
+	ga := &GenericArgs{Paren: true}
+	p.expect("(")
+	for !p.is(")") {
+		ga.Inputs = append(ga.Inputs, p.parseType())
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(")")
+	if p.eat("->") {
+		ga.Output = p.parseTypeNoBoundsPlus()
+	}
+	return ga
+}
+
+func (p *Parser) parseGenericArgs() *GenericArgs {
+	p.expectSplit("<")
+	ga := &GenericArgs{}
+	for !p.isSplit(">") {
+		var a GenericArg
+		t := p.tok()
+		switch {
+		case t.Kind == Lifetime:
+			a.Lifetime = p.next().Text
+		case t.Kind == Ident && t.IsPlainIdent() && (p.isAt(1, "=") || (p.isAt(1, ":") && !p.isAt(1, "::"))):
+			a.AssocName = p.next().Text
+			if p.eat("=") {
+				if p.is("{") || p.tok().IsLiteral() {
+					a.Const = p.parseConstArg()
+				} else {
+					a.Type = p.parseType()
+				}
+			} else {
+				p.next()
+				a.AssocBound = p.parseBounds()
+			}
+		case t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, "<") && p.assocWithArgsAhead():
+			a.AssocName = p.next().Text
+			a.AssocArgs = p.parseGenericArgs()
+			if p.eat("=") {
+				a.Type = p.parseType()
+			} else {
+				p.expect(":")
+				a.AssocBound = p.parseBounds()
+			}
+		case t.Is("{") || t.IsLiteral() || t.Is("-") || t.Is("true") || t.Is("false"):
+			a.Const = p.parseConstArg()
+		default:
+			a.Type = p.parseType()
+		}
+		ga.Args = append(ga.Args, a)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expectSplit(">")
+	return ga
+}
+
+// assocWithArgsAhead detects `Name<...> =` / `Name<...>:` (GAT bindings).
+func (p *Parser) assocWithArgsAhead() bool {
+	depth := 0
+	for i := 1; i < 64; i++ {
+		t := p.peek(i)
+		switch {
+		case t.Is("<"):
+			depth++
+		case t.Is("<<"):
+			depth += 2
+		case t.Is(">"):
+			depth--
+		case t.Is(">>"):
+			if depth < 2 {
+				return false // the second `>` closes an enclosing list
+			}
+			depth -= 2
+		case t.Kind == EOF || t.Is(";") || t.Is("{"):
+			return false
+		}
+		if depth <= 0 {
+			n := p.peek(i + 1)
+			return n.Is("=") || (n.Is(":") && !n.Is("::"))
+		}
+	}
+	return false
+}
+
+func (p *Parser) parseConstArg() Expr {
+	if p.is("{") {
+		return p.parseBlock()
+	}
+	if p.is("-") {
+		pos := p.next().Pos
+		return &UnaryExpr{ExprBase: ExprBase{pos}, Op: "-", X: p.parseLiteral()}
+	}
+	if p.tok().IsLiteral() || p.is("true") || p.is("false") {
+		return p.parseLiteral()
+	}
+	return &PathExpr{ExprBase: ExprBase{p.tok().Pos}, Path: p.parsePath(pathExpr)}
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+func (p *Parser) parseType() Type { return p.parseTypeImpl(true) }
+
+// parseTypeNoBoundsPlus parses a type where a trailing `+` is not part of an
+// impl/dyn bound list (used in return position of fn pointers etc).
+func (p *Parser) parseTypeNoBoundsPlus() Type { return p.parseTypeImpl(true) }
+
+func (p *Parser) parseTypeImpl(allowPlus bool) Type {
+	t := p.tok()
+	if t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case Type:
+			p.next()
+			return n
+		case *Path:
+			p.next()
+			return &PathType{Path: n}
+		}
+	}
+	switch {
+	case t.Is("("):
+		p.next()
+		if p.eat(")") {
+			return &TupleType{}
+		}
+		first := p.parseType()
+		if p.eat(")") {
+			if allowPlus && p.is("+") {
+				// (Trait) + Send — bare trait object
+				var bounds []Bound
+				if pt, ok := first.(*PathType); ok {
+					bounds = append(bounds, Bound{Trait: pt.Path})
+				}
+				for p.eat("+") {
+					bounds = append(bounds, p.parseBound())
+				}
+				return &DynTraitType{Bounds: bounds}
+			}
+			return &ParenType{Elem: first}
+		}
+		elems := []Type{first}
+		for p.eat(",") {
+			if p.is(")") {
+				break
+			}
+			elems = append(elems, p.parseType())
+		}
+		p.expect(")")
+		return &TupleType{Elems: elems}
+	case t.Is("!"):
+		p.next()
+		return &NeverType{}
+	case t.Is("_"):
+		p.next()
+		return &InferType{}
+	case t.Is("&") || t.Is("&&"):
+		if t.Is("&&") {
+			p.splitPunct("&")
+		}
+		p.next()
+		rt := &RefType{}
+		if p.tok().Kind == Lifetime {
+			rt.Lifetime = p.next().Text
+		}
+		rt.Mut = p.eat("mut")
+		rt.Elem = p.parseTypeImpl(false)
+		return rt
+	case t.Is("*"):
+		p.next()
+		pt := &PtrType{}
+		if p.eat("mut") {
+			pt.Mut = true
+		} else {
+			p.expect("const")
+		}
+		pt.Elem = p.parseTypeImpl(false)
+		return pt
+	case t.Is("["):
+		p.next()
+		elem := p.parseType()
+		if p.eat(";") {
+			n := p.parseExpr()
+			p.expect("]")
+			return &ArrayType{Elem: elem, Len: n}
+		}
+		p.expect("]")
+		return &SliceType{Elem: elem}
+	case p.isKw("impl"):
+		p.next()
+		if allowPlus {
+			return &ImplTraitType{Bounds: p.parseBounds()}
+		}
+		return &ImplTraitType{Bounds: []Bound{p.parseBound()}}
+	case p.isKw("dyn"):
+		p.next()
+		if allowPlus {
+			return &DynTraitType{Bounds: p.parseBounds()}
+		}
+		return &DynTraitType{Bounds: []Bound{p.parseBound()}}
+	case t.Is("?") || t.Kind == Lifetime:
+		return &DynTraitType{Bounds: p.parseBounds()}
+	case p.isKw("fn") || p.isKw("unsafe") || p.isKw("extern") || (p.isKw("for") && p.fnPtrAfterFor()):
+		return p.parseFnPtrType()
+	case p.isKw("for"):
+		// for<'a> Trait<'a> bare trait object
+		lts := p.parseForLifetimes()
+		b := Bound{ForLifetimes: lts, Trait: p.parsePath(pathType)}
+		bounds := []Bound{b}
+		for allowPlus && p.eat("+") {
+			bounds = append(bounds, p.parseBound())
+		}
+		return &DynTraitType{Bounds: bounds}
+	case t.Kind == Ident || t.Is("::") || t.Is("<") || t.Is("<<"):
+		if p.macroCallAhead() {
+			path := p.parsePath(pathMod)
+			return &MacroType{Mac: p.parseMacroCallFromPath(path)}
+		}
+		path := p.parsePath(pathType)
+		if allowPlus && p.is("+") && p.plusIsBound() {
+			bounds := []Bound{{Trait: path}}
+			for p.eat("+") {
+				bounds = append(bounds, p.parseBound())
+			}
+			return &DynTraitType{Bounds: bounds}
+		}
+		return &PathType{Path: path}
+	}
+	p.fail("expected type, found `%s`", t.String())
+	return nil
+}
+
+// plusIsBound reports whether a `+` after a path type continues a bare trait
+// object bound list (e.g. in `Box<Error + Send>`), rather than an expression.
+func (p *Parser) plusIsBound() bool {
+	n := p.peek(1)
+	return n.Kind == Lifetime || n.Is("?") || (n.Kind == Ident && (n.Text == "Send" || n.Text == "Sync" || n.Text == "Unpin"))
+}
+
+func (p *Parser) fnPtrAfterFor() bool {
+	depth := 0
+	for i := 1; i < 64; i++ {
+		t := p.peek(i)
+		if t.Is("<") {
+			depth++
+		} else if t.Is(">") {
+			depth--
+			if depth == 0 {
+				n := p.peek(i + 1)
+				return n.Is("fn") || n.Is("unsafe") || n.Is("extern")
+			}
+		}
+	}
+	return false
+}
+
+func (p *Parser) parseFnPtrType() Type {
+	ft := &FnPtrType{}
+	if p.isKw("for") {
+		ft.ForLifetimes = p.parseForLifetimes()
+	}
+	if p.eat("unsafe") {
+		ft.Unsafe = true
+	}
+	if p.eat("extern") {
+		ft.ABI = "C"
+		if p.tok().Kind == Str {
+			ft.ABI = p.next().Val
+		}
+	}
+	p.expect("fn")
+	p.expect("(")
+	for !p.is(")") {
+		p.parseOuterAttrs()
+		if p.is("...") {
+			p.next()
+			ft.Variadic = true
+			break
+		}
+		if (p.tok().IsPlainIdent() || p.is("_")) && p.isAt(1, ":") && !p.isAt(1, "::") {
+			p.pos += 2
+		}
+		ft.Params = append(ft.Params, p.parseType())
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect(")")
+	if p.eat("->") {
+		ft.Ret = p.parseTypeImpl(false)
+	}
+	return ft
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+
+func (p *Parser) parsePat() Pat {
+	p.eat("|")
+	first := p.parsePatNoTopAlt()
+	if !p.is("|") {
+		return first
+	}
+	alts := []Pat{first}
+	for p.is("|") {
+		p.next()
+		alts = append(alts, p.parsePatNoTopAlt())
+	}
+	return &OrPat{Alts: alts}
+}
+
+func (p *Parser) parsePatNoTopAlt() Pat {
+	t := p.tok()
+	if t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case Pat:
+			p.next()
+			return n
+		case *LitExpr, *UnaryExpr:
+			p.next()
+			return &LitPat{Lit: n.(Expr)}
+		case *PathExpr:
+			p.next()
+			return &PathPat{Path: n.Path}
+		case *Path:
+			p.next()
+			return &PathPat{Path: n}
+		}
+	}
+	switch {
+	case t.Is("_"):
+		p.next()
+		return &WildPat{}
+	case t.Is(".."):
+		p.next()
+		if p.canStartRangeEnd() {
+			return &RangePat{Hi: p.parseRangeEnd()}
+		}
+		return &RestPat{}
+	case t.Is("..="):
+		p.next()
+		return &RangePat{Hi: p.parseRangeEnd(), Inclusive: true}
+	case t.Is("&") || t.Is("&&"):
+		if t.Is("&&") {
+			p.splitPunct("&")
+		}
+		p.next()
+		return p.parseRefPatTail()
+	case t.Is("("):
+		p.next()
+		var elems []Pat
+		trailingComma := false
+		for !p.is(")") {
+			elems = append(elems, p.parsePat())
+			trailingComma = false
+			if !p.eat(",") {
+				break
+			}
+			trailingComma = true
+		}
+		p.expect(")")
+		if len(elems) == 1 && !trailingComma {
+			if _, ok := elems[0].(*RestPat); !ok {
+				return &ParenPat{Elem: elems[0]}
+			}
+		}
+		return &TuplePat{Elems: elems}
+	case t.Is("["):
+		p.next()
+		var elems []Pat
+		for !p.is("]") {
+			elems = append(elems, p.parsePat())
+			if !p.eat(",") {
+				break
+			}
+		}
+		p.expect("]")
+		return &SlicePat{Elems: elems}
+	case p.isKw("box"):
+		p.next()
+		return &BoxPat{Elem: p.parsePatNoTopAlt()}
+	case p.isKw("ref") || p.isKw("mut"):
+		ip := &IdentPat{Pos: t.Pos}
+		if p.eat("ref") {
+			ip.ByRef = true
+		}
+		if p.eat("mut") {
+			ip.Mut = true
+		}
+		ip.Mark = p.tok().Mark
+		ip.Name = p.expectAnyIdent()
+		if p.eat("@") {
+			ip.Sub = p.parsePatNoTopAlt()
+		}
+		return ip
+	case t.IsLiteral() || t.Is("-") || t.Is("true") || t.Is("false"):
+		lit := p.parseLitPatExpr()
+		if p.is("..=") || p.is("...") {
+			p.next()
+			return &RangePat{Lo: lit, Hi: p.parseRangeEnd(), Inclusive: true}
+		}
+		if p.is("..") {
+			p.next()
+			rp := &RangePat{Lo: lit}
+			if p.canStartRangeEnd() {
+				rp.Hi = p.parseRangeEnd()
+			}
+			return rp
+		}
+		return &LitPat{Lit: lit}
+	case p.isKw("const") && p.isAt(1, "{"):
+		p.next()
+		return &LitPat{Lit: p.parseBlock()}
+	case t.Kind == Ident || t.Is("::") || t.Is("<") || t.Is("<<"):
+		// Simple binding?
+		if t.Kind == Ident && (t.IsPlainIdent() || t.Is("self")) && !p.isAt(1, "::") && !p.isAt(1, "(") &&
+			!p.isAt(1, "{") && !p.isAt(1, "!") && !p.isAt(1, "..") && !p.isAt(1, "..=") && !p.isAt(1, "...") && !p.isAt(1, "<") {
+			p.next()
+			ip := &IdentPat{Name: t.Text, Pos: t.Pos, Mark: t.Mark}
+			if p.eat("@") {
+				ip.Sub = p.parsePatNoTopAlt()
+			}
+			return ip
+		}
+		if p.macroCallAhead() {
+			path := p.parsePath(pathMod)
+			return &MacroPat{Mac: p.parseMacroCallFromPath(path)}
+		}
+		path := p.parsePath(pathExpr)
+		switch {
+		case p.is("("):
+			p.next()
+			var elems []Pat
+			for !p.is(")") {
+				elems = append(elems, p.parsePat())
+				if !p.eat(",") {
+					break
+				}
+			}
+			p.expect(")")
+			return &TupleStructPat{Path: path, Elems: elems}
+		case p.is("{"):
+			return p.parseStructPat(path)
+		case p.is("..=") || p.is("..."):
+			p.next()
+			lo := &PathExpr{ExprBase: ExprBase{path.Pos}, Path: path}
+			return &RangePat{Lo: lo, Hi: p.parseRangeEnd(), Inclusive: true}
+		case p.is(".."):
+			p.next()
+			lo := &PathExpr{ExprBase: ExprBase{path.Pos}, Path: path}
+			rp := &RangePat{Lo: lo}
+			if p.canStartRangeEnd() {
+				rp.Hi = p.parseRangeEnd()
+			}
+			return rp
+		}
+		return &PathPat{Path: path}
+	}
+	p.fail("expected pattern, found `%s`", t.String())
+	return nil
+}
+
+func (p *Parser) parseRefPatTail() Pat {
+	mut := p.eat("mut")
+	return &RefPat{Mut: mut, Elem: p.parsePatNoRange()}
+}
+
+// parsePatNoRange parses the operand of & in patterns.
+func (p *Parser) parsePatNoRange() Pat { return p.parsePatNoTopAlt() }
+
+func (p *Parser) canStartRangeEnd() bool {
+	t := p.tok()
+	return t.IsLiteral() || t.Is("-") || (t.Kind == Ident && !t.Is("if")) || t.Is("::") || t.Is("<")
+}
+
+func (p *Parser) parseRangeEnd() Expr {
+	t := p.tok()
+	if t.IsLiteral() || t.Is("-") {
+		return p.parseLitPatExpr()
+	}
+	if p.isKw("const") && p.isAt(1, "{") {
+		p.next()
+		return p.parseBlock()
+	}
+	return &PathExpr{ExprBase: ExprBase{t.Pos}, Path: p.parsePath(pathExpr)}
+}
+
+func (p *Parser) parseLitPatExpr() Expr {
+	if p.is("-") {
+		pos := p.next().Pos
+		return &UnaryExpr{ExprBase: ExprBase{pos}, Op: "-", X: p.parseLiteral()}
+	}
+	return p.parseLiteral()
+}
+
+func (p *Parser) parseStructPat(path *Path) Pat {
+	p.expect("{")
+	sp := &StructPat{Path: path}
+	for !p.is("}") {
+		p.parseOuterAttrs()
+		if p.eat("..") {
+			sp.Rest = true
+			break
+		}
+		var fp FieldPat
+		if p.isKw("box") {
+			p.next()
+		}
+		if p.isKw("ref") || p.isKw("mut") {
+			ip := &IdentPat{Pos: p.tok().Pos}
+			ip.ByRef = p.eat("ref")
+			ip.Mut = p.eat("mut")
+			ip.Mark = p.tok().Mark
+			ip.Name = p.expectIdent()
+			fp = FieldPat{Name: ip.Name, Pat: ip, Shorthand: true}
+		} else {
+			t := p.tok()
+			name := ""
+			if t.Kind == Int {
+				name = p.next().Text
+			} else {
+				name = p.expectAnyIdent()
+			}
+			if p.eat(":") {
+				fp = FieldPat{Name: name, Pat: p.parsePat()}
+			} else {
+				fp = FieldPat{Name: name, Pat: &IdentPat{Name: name, Pos: t.Pos, Mark: t.Mark}, Shorthand: true}
+			}
+		}
+		sp.Fields = append(sp.Fields, fp)
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.expect("}")
+	return sp
+}
+
+// ---------------------------------------------------------------------------
+// Statements and blocks
+
+func (p *Parser) parseBlock() *BlockExpr {
+	if t := p.tok(); t.Kind == Interp {
+		if b, ok := t.Node.(*BlockExpr); ok {
+			p.next()
+			return b
+		}
+	}
+	b := &BlockExpr{ExprBase: ExprBase{p.tok().Pos}}
+	p.expect("{")
+	b.Attrs = p.parseInnerAttrs()
+	saved := p.noStruct
+	p.noStruct = false
+	b.Stmts = p.parseStmtsUntil(Punct, "}")
+	p.noStruct = saved
+	p.expect("}")
+	return b
+}
+
+func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
+	var stmts []Stmt
+	for {
+		t := p.tok()
+		if (kind == EOF && t.Kind == EOF) || (kind == Punct && t.Is(closer)) {
+			break
+		}
+		if t.Kind == EOF {
+			p.fail("unexpected end of input, expected `%s`", closer)
+		}
+		s := p.parseStmt(kind, closer)
+		if s != nil {
+			stmts = append(stmts, s)
+		}
+	}
+	return stmts
+}
+
+func (p *Parser) atBlockEnd(kind Kind, closer string) bool {
+	t := p.tok()
+	return (kind == EOF && t.Kind == EOF) || (kind == Punct && t.Is(closer))
+}
+
+func (p *Parser) parseStmt(kind Kind, closer string) Stmt {
+	if p.eat(";") {
+		return &EmptyStmt{}
+	}
+	attrs := p.parseOuterAttrs()
+	t := p.tok()
+	if t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case Stmt:
+			p.next()
+			if es, ok := n.(*ExprStmt); ok && !es.Semi {
+				if p.eat(";") {
+					return &ExprStmt{Expr: es.Expr, Semi: true}
+				}
+				if !p.atBlockEnd(kind, closer) && !isBlockLike(es.Expr) {
+					p.fail("expected `;`, found `%s`", p.tok().String())
+				}
+				return &ExprStmt{Expr: es.Expr, Semi: !p.atBlockEnd(kind, closer)}
+			}
+			p.eat(";")
+			return n
+		case Item:
+			p.next()
+			return &ItemStmt{Item: n}
+		}
+	}
+	if p.isKw("let") {
+		pos := p.next().Pos
+		ls := &LetStmt{Pos: pos, Attrs: attrs}
+		ls.Pat = p.parsePatNoTopAlt()
+		if p.is("|") {
+			alts := []Pat{ls.Pat}
+			for p.eat("|") {
+				alts = append(alts, p.parsePatNoTopAlt())
+			}
+			ls.Pat = &OrPat{Alts: alts}
+		}
+		if p.eat(":") {
+			ls.Type = p.parseType()
+		}
+		if p.eat("=") {
+			ls.Init = p.parseExpr()
+			if p.isKw("else") {
+				p.next()
+				ls.Else = p.parseBlock()
+			}
+		}
+		p.expect(";")
+		return ls
+	}
+	if p.isItemStart() {
+		pos := p.tok().Pos
+		vis := p.parseVis()
+		item := p.parseItemKind(ItemBase{Pos: pos, Attrs: attrs, Vis: vis})
+		if item == nil {
+			p.fail("expected item")
+		}
+		return &ItemStmt{Item: item}
+	}
+	// Macro invocation statement.
+	if (t.Kind == Ident || t.Is("::")) && p.macroCallAhead() && !t.Is("union") {
+		save := p.pos
+		path := p.parsePath(pathMod)
+		mac := p.parseMacroCallFromPath(path)
+		if mac.Delim == '{' && !p.is(".") && !p.is("?") {
+			p.eat(";")
+			return &MacroStmt{Attrs: attrs, Mac: mac, Semi: true}
+		}
+		if p.is(";") {
+			p.next()
+			return &MacroStmt{Attrs: attrs, Mac: mac, Semi: true}
+		}
+		if p.atBlockEnd(kind, closer) {
+			return &MacroStmt{Attrs: attrs, Mac: mac, Semi: false}
+		}
+		p.pos = save
+	}
+	e, blockLike := p.parseStmtExpr()
+	if p.eat(";") {
+		return &ExprStmt{Expr: e, Semi: true}
+	}
+	if p.atBlockEnd(kind, closer) {
+		return &ExprStmt{Expr: e, Semi: false}
+	}
+	if blockLike {
+		return &ExprStmt{Expr: e, Semi: true}
+	}
+	p.fail("expected `;`, found `%s`", p.tok().String())
+	return nil
+}
+
+func (p *Parser) parseStmtFragment() Stmt {
+	attrs := p.parseOuterAttrs()
+	if p.isKw("let") {
+		pos := p.next().Pos
+		ls := &LetStmt{Pos: pos, Attrs: attrs}
+		ls.Pat = p.parsePat()
+		if p.eat(":") {
+			ls.Type = p.parseType()
+		}
+		if p.eat("=") {
+			ls.Init = p.parseExpr()
+			if p.eat("else") {
+				ls.Else = p.parseBlock()
+			}
+		}
+		return ls
+	}
+	if p.isItemStart() {
+		pos := p.tok().Pos
+		vis := p.parseVis()
+		return &ItemStmt{Item: p.parseItemKind(ItemBase{Pos: pos, Attrs: attrs, Vis: vis})}
+	}
+	e, _ := p.parseStmtExpr()
+	return &ExprStmt{Expr: e}
+}
+
+func isBlockLike(e Expr) bool {
+	switch x := e.(type) {
+	case *BlockExpr, *IfExpr, *MatchExpr, *LoopExpr, *WhileExpr, *ForExpr:
+		return true
+	case *MacroExpr:
+		return x.Mac.Delim == '{'
+	}
+	return false
+}
+
+// parseStmtExpr parses an expression in statement position: a block-like
+// expression ends the statement unless followed by `.` or `?`.
+func (p *Parser) parseStmtExpr() (Expr, bool) {
+	if p.startsBlockLike() {
+		e := p.parsePrimary()
+		if !isBlockLike(e) {
+			return p.parseBinaryRest(p.parsePostfix(e), 0), false
+		}
+		if p.is(".") || p.is("?") {
+			e = p.parsePostfix(e)
+			return p.parseBinaryRest(e, 0), false
+		}
+		return e, true
+	}
+	return p.parseExpr(), false
+}
+
+func (p *Parser) startsBlockLike() bool {
+	t := p.tok()
+	switch {
+	case t.Is("{"), t.Is("if"), t.Is("match"), t.Is("loop"), t.Is("while"), t.Is("for"):
+		return true
+	case t.Is("unsafe") && p.isAt(1, "{"):
+		return true
+	case t.Is("const") && p.isAt(1, "{"):
+		return true
+	case t.Is("async") && (p.isAt(1, "{") || (p.isAt(1, "move") && p.isAt(2, "{"))):
+		return true
+	case t.Is("try") && p.isAt(1, "{"):
+		return true
+	case t.Kind == Lifetime && p.isAt(1, ":"):
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+const (
+	precAssign  = 1
+	precRange   = 2
+	precOr      = 3
+	precAnd     = 4
+	precCompare = 5
+	precBitOr   = 6
+	precBitXor  = 7
+	precBitAnd  = 8
+	precShift   = 9
+	precAdd     = 10
+	precMul     = 11
+	precCast    = 12
+)
+
+func binPrec(t Token) int {
+	if t.Kind == Ident && t.Text == "as" && !t.Raw {
+		return precCast
+	}
+	if t.Kind != Punct {
+		return -1
+	}
+	switch t.Text {
+	case "=", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>=":
+		return precAssign
+	case "..", "..=":
+		return precRange
+	case "||":
+		return precOr
+	case "&&":
+		return precAnd
+	case "==", "!=", "<", ">", "<=", ">=":
+		return precCompare
+	case "|":
+		return precBitOr
+	case "^":
+		return precBitXor
+	case "&":
+		return precBitAnd
+	case "<<", ">>":
+		return precShift
+	case "+", "-":
+		return precAdd
+	case "*", "/", "%":
+		return precMul
+	}
+	return -1
+}
+
+func (p *Parser) parseExpr() Expr { return p.parseExprPrec(0) }
+
+func (p *Parser) parseExprNoStruct() Expr {
+	saved := p.noStruct
+	p.noStruct = true
+	e := p.parseExpr()
+	p.noStruct = saved
+	return e
+}
+
+func (p *Parser) parseExprPrec(min int) Expr {
+	if p.is("..") || p.is("..=") {
+		t := p.next()
+		r := &RangeExpr{ExprBase: ExprBase{t.Pos}, Inclusive: t.Text == "..="}
+		if p.canStartExpr() {
+			r.Hi = p.parseExprPrec(precRange + 1)
+		}
+		return p.parseBinaryRest(r, min)
+	}
+	return p.parseBinaryRest(p.parseUnary(), min)
+}
+
+// canStartExpr reports whether the current token can begin an expression
+// (used to decide whether a range has an upper bound).
+func (p *Parser) canStartExpr() bool {
+	t := p.tok()
+	switch t.Kind {
+	case EOF:
+		return false
+	case Ident:
+		switch t.Text {
+		case "as", "else", "in":
+			return t.Raw
+		}
+		return true
+	case Lifetime:
+		return p.isAt(1, ":")
+	case Punct:
+		switch t.Text {
+		case "(", "[", "-", "!", "*", "&", "&&", "|", "||", "::", "<", "..", "#":
+			return true
+		case "{":
+			return !p.noStruct
+		}
+		return false
+	}
+	return true
+}
+
+func (p *Parser) parseBinaryRest(lhs Expr, min int) Expr {
+	for {
+		t := p.tok()
+		prec := binPrec(*t)
+		if prec < 0 || prec < min {
+			return lhs
+		}
+		pos := t.Pos
+		switch {
+		case prec == precAssign:
+			p.next()
+			rhs := p.parseExprPrec(precAssign)
+			lhs = &AssignExpr{ExprBase: ExprBase{pos}, Op: t.Text, L: lhs, R: rhs}
+		case prec == precRange:
+			p.next()
+			r := &RangeExpr{ExprBase: ExprBase{pos}, Lo: lhs, Inclusive: t.Text == "..="}
+			if p.canStartExpr() {
+				r.Hi = p.parseExprPrec(precRange + 1)
+			}
+			lhs = r
+			if min > precRange {
+				return lhs
+			}
+			// Ranges are non-associative; allow only lower-precedence ops after.
+			min = precAssign
+		case prec == precCast:
+			p.next()
+			ty := p.parseTypeImpl(false)
+			lhs = &CastExpr{ExprBase: ExprBase{pos}, X: lhs, Type: ty}
+		default:
+			op := t.Text
+			p.next()
+			rhs := p.parseExprPrec(prec + 1)
+			lhs = &BinaryExpr{ExprBase: ExprBase{pos}, Op: op, L: lhs, R: rhs}
+		}
+	}
+}
+
+func (p *Parser) parseUnary() Expr {
+	t := p.tok()
+	pos := t.Pos
+	switch {
+	case t.Is("-") || t.Is("!") || t.Is("*"):
+		p.next()
+		return &UnaryExpr{ExprBase: ExprBase{pos}, Op: t.Text, X: p.parseUnary()}
+	case t.Is("&") || t.Is("&&"):
+		if t.Is("&&") {
+			p.splitPunct("&")
+		}
+		p.next()
+		return p.parseRefTail(pos)
+	case p.isKw("box") && p.canStartExprAt(1):
+		p.next()
+		return &BoxExpr{ExprBase: ExprBase{pos}, X: p.parseUnary()}
+	}
+	return p.parsePostfix(p.parsePrimary())
+}
+
+func (p *Parser) canStartExprAt(n int) bool {
+	save := p.pos
+	p.pos += n
+	ok := p.canStartExpr()
+	p.pos = save
+	return ok
+}
+
+func (p *Parser) parseRefTail(pos Pos) Expr {
+	r := &RefExpr{ExprBase: ExprBase{pos}}
+	if p.is("raw") && (p.isKwAt(1, "const") || p.isKwAt(1, "mut")) {
+		p.next()
+		r.Raw = true
+		r.Mut = p.next().Text == "mut"
+	} else {
+		r.Mut = p.eat("mut")
+	}
+	r.X = p.parseUnary()
+	return r
+}
+
+func (p *Parser) parsePostfix(e Expr) Expr {
+	for {
+		t := p.tok()
+		switch {
+		case t.Is("?"):
+			p.next()
+			e = &TryExpr{ExprBase: ExprBase{t.Pos}, X: e}
+		case t.Is("("):
+			args := p.parseCallArgs()
+			e = &CallExpr{ExprBase: ExprBase{t.Pos}, Fn: e, Args: args}
+		case t.Is("["):
+			p.next()
+			saved := p.noStruct
+			p.noStruct = false
+			idx := p.parseExpr()
+			p.noStruct = saved
+			p.expect("]")
+			e = &IndexExpr{ExprBase: ExprBase{t.Pos}, X: e, Index: idx}
+		case t.Is("."):
+			p.next()
+			n := p.tok()
+			switch {
+			case n.Is("await"):
+				p.next()
+				e = &AwaitExpr{ExprBase: ExprBase{t.Pos}, X: e}
+			case n.Kind == Int && n.Suffix == "":
+				p.next()
+				e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: n.Text}
+			case n.Kind == Float && n.Suffix == "":
+				// x.0.1 lexes as x . 0.1
+				p.next()
+				parts := strings.Split(n.Text, ".")
+				e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: parts[0]}
+				if len(parts) > 1 && parts[1] != "" {
+					e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: parts[1]}
+				}
+			case n.Kind == Ident:
+				p.next()
+				var turbo *GenericArgs
+				if p.is("::") {
+					p.next()
+					turbo = p.parseGenericArgs()
+				}
+				if p.is("(") {
+					args := p.parseCallArgs()
+					e = &MethodCallExpr{ExprBase: ExprBase{n.Pos}, Recv: e, Method: n.Text, Turbo: turbo, Args: args}
+				} else {
+					e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: n.Text}
+				}
+			default:
+				p.fail("unexpected token `%s` after `.`", n.String())
+			}
+		default:
+			return e
+		}
+	}
+}
+
+func (p *Parser) parseCallArgs() []Expr {
+	p.expect("(")
+	saved := p.noStruct
+	p.noStruct = false
+	var args []Expr
+	for !p.is(")") {
+		p.parseOuterAttrs()
+		args = append(args, p.parseExpr())
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.noStruct = saved
+	p.expect(")")
+	return args
+}
+
+func (p *Parser) parseLiteral() *LitExpr {
+	t := p.next()
+	l := &LitExpr{ExprBase: ExprBase{t.Pos}, Text: t.Text, Val: t.Val, Suffix: t.Suffix}
+	switch t.Kind {
+	case Int:
+		l.Kind = LitInt
+	case Float:
+		l.Kind = LitFloat
+	case Char:
+		l.Kind = LitChar
+	case Byte:
+		l.Kind = LitByte
+	case Str:
+		l.Kind = LitStr
+	case ByteStr:
+		l.Kind = LitByteStr
+	case CStr:
+		l.Kind = LitCStr
+	case Ident:
+		if t.Text == "true" || t.Text == "false" {
+			l.Kind = LitBool
+			l.Bool = t.Text == "true"
+			return l
+		}
+		fallthrough
+	default:
+		p.pos--
+		p.fail("expected literal, found `%s`", t.String())
+	}
+	return l
+}
+
+func (p *Parser) parseLiteralFragment() Expr {
+	if p.is("-") {
+		pos := p.next().Pos
+		return &UnaryExpr{ExprBase: ExprBase{pos}, Op: "-", X: p.parseLiteral()}
+	}
+	return p.parseLiteral()
+}
+
+func (p *Parser) parsePrimary() Expr {
+	t := p.tok()
+	pos := t.Pos
+	if t.IsLiteral() {
+		return p.parseLiteral()
+	}
+	if t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case Expr:
+			p.next()
+			return n
+		case *Path, *PathType:
+			return p.parsePathStart()
+		}
+		p.fail("unexpected %s fragment in expression position", t.FragKind)
+	}
+	switch t.Kind {
+	case Lifetime:
+		if p.isAt(1, ":") {
+			label := t.Text
+			p.pos += 2
+			switch {
+			case p.isKw("loop"):
+				return p.parseLoop(label)
+			case p.isKw("while"):
+				return p.parseWhile(label)
+			case p.isKw("for"):
+				return p.parseFor(label)
+			case p.is("{"):
+				b := p.parseBlock()
+				b.Label = label
+				return b
+			}
+			p.fail("expected loop or block after label")
+		}
+		p.fail("unexpected lifetime `%s`", t.Text)
+	case Punct:
+		switch t.Text {
+		case "(":
+			p.next()
+			saved := p.noStruct
+			p.noStruct = false
+			defer func() { p.noStruct = saved }()
+			if p.eat(")") {
+				return &TupleExpr{ExprBase: ExprBase{pos}}
+			}
+			p.parseOuterAttrs()
+			first := p.parseExpr()
+			if p.eat(")") {
+				return &ParenExpr{ExprBase: ExprBase{pos}, X: first}
+			}
+			elems := []Expr{first}
+			for p.eat(",") {
+				if p.is(")") {
+					break
+				}
+				elems = append(elems, p.parseExpr())
+			}
+			p.expect(")")
+			return &TupleExpr{ExprBase: ExprBase{pos}, Elems: elems}
+		case "[":
+			p.next()
+			saved := p.noStruct
+			p.noStruct = false
+			defer func() { p.noStruct = saved }()
+			if p.eat("]") {
+				return &ArrayExpr{ExprBase: ExprBase{pos}}
+			}
+			p.parseOuterAttrs()
+			first := p.parseExpr()
+			if p.eat(";") {
+				n := p.parseExpr()
+				p.expect("]")
+				return &ArrayRepeatExpr{ExprBase: ExprBase{pos}, Elem: first, Len: n}
+			}
+			elems := []Expr{first}
+			for p.eat(",") {
+				if p.is("]") {
+					break
+				}
+				p.parseOuterAttrs()
+				elems = append(elems, p.parseExpr())
+			}
+			p.expect("]")
+			return &ArrayExpr{ExprBase: ExprBase{pos}, Elems: elems}
+		case "{":
+			return p.parseBlock()
+		case "|", "||":
+			return p.parseClosure(false, false)
+		case "::", "<", "<<":
+			return p.parsePathStart()
+		case "#":
+			p.parseOuterAttrs()
+			return p.parsePrimary()
+		}
+	case Ident:
+		if t.Raw {
+			return p.parsePathStart()
+		}
+		switch t.Text {
+		case "true", "false":
+			return p.parseLiteral()
+		case "if":
+			return p.parseIf()
+		case "match":
+			return p.parseMatch()
+		case "loop":
+			return p.parseLoop("")
+		case "while":
+			return p.parseWhile("")
+		case "for":
+			if p.isAt(1, "<") {
+				// for<'a> |x| closure
+				p.parseForLifetimes()
+				return p.parsePrimary()
+			}
+			return p.parseFor("")
+		case "unsafe":
+			p.next()
+			b := p.parseBlock()
+			b.Unsafe = true
+			return b
+		case "const":
+			if p.isAt(1, "{") {
+				p.next()
+				b := p.parseBlock()
+				b.Const = true
+				return b
+			}
+			p.next()
+			return p.parsePrimary()
+		case "static":
+			p.next()
+			return p.parsePrimary()
+		case "async":
+			if p.isAt(1, "{") || (p.isAt(1, "move") && p.isAt(2, "{")) {
+				p.next()
+				mv := p.eat("move")
+				b := p.parseBlock()
+				b.Async = true
+				b.Move = mv
+				return b
+			}
+			p.next()
+			mv := p.eat("move")
+			return p.parseClosure(mv, true)
+		case "try":
+			if p.isAt(1, "{") {
+				p.next()
+				b := p.parseBlock()
+				b.Try = true
+				return b
+			}
+		case "move":
+			p.next()
+			return p.parseClosure(true, false)
+		case "return":
+			p.next()
+			r := &ReturnExpr{ExprBase: ExprBase{pos}}
+			if p.canStartExpr() {
+				r.X = p.parseExpr()
+			}
+			return r
+		case "yield":
+			p.next()
+			r := &YieldExpr{ExprBase: ExprBase{pos}}
+			if p.canStartExpr() {
+				r.X = p.parseExpr()
+			}
+			return r
+		case "become":
+			p.next()
+			return &ReturnExpr{ExprBase: ExprBase{pos}, X: p.parseExpr()}
+		case "break":
+			p.next()
+			b := &BreakExpr{ExprBase: ExprBase{pos}}
+			if p.tok().Kind == Lifetime {
+				b.Label = p.next().Text
+			}
+			if p.canStartExpr() && !(p.noStruct && p.is("{")) {
+				b.X = p.parseExpr()
+			}
+			return b
+		case "continue":
+			p.next()
+			c := &ContinueExpr{ExprBase: ExprBase{pos}}
+			if p.tok().Kind == Lifetime {
+				c.Label = p.next().Text
+			}
+			return c
+		case "let":
+			p.next()
+			l := &LetExpr{ExprBase: ExprBase{pos}}
+			l.Pat = p.parsePat()
+			p.expect("=")
+			saved := p.noStruct
+			p.noStruct = true
+			l.X = p.parseExprPrec(precCompare)
+			p.noStruct = saved
+			return l
+		case "_":
+			p.next()
+			return &UnderscoreExpr{ExprBase{pos}}
+		}
+		return p.parsePathStart()
+	}
+	p.fail("expected expression, found `%s`", t.String())
+	return nil
+}
+
+// parsePathStart parses a path expression, struct literal, or macro call.
+func (p *Parser) parsePathStart() Expr {
+	pos := p.tok().Pos
+	path := p.parsePath(pathExpr)
+	if p.is("!") && (p.isAt(1, "(") || p.isAt(1, "[") || p.isAt(1, "{")) && path.QSelf == nil {
+		mac := p.parseMacroCallFromPath(path)
+		return &MacroExpr{ExprBase: ExprBase{pos}, Mac: mac}
+	}
+	if p.is("{") && !p.noStruct && p.structLitAhead() {
+		return p.parseStructLit(path)
+	}
+	return &PathExpr{ExprBase: ExprBase{pos}, Path: path}
+}
+
+// structLitAhead decides whether `Path {` starts a struct literal.
+func (p *Parser) structLitAhead() bool {
+	t1 := p.peek(1)
+	if t1.Is("}") {
+		return true
+	}
+	if t1.Is("..") {
+		return true
+	}
+	if t1.Is("#") {
+		return true
+	}
+	if t1.Kind == Ident || t1.Kind == Int {
+		t2 := p.peek(2)
+		return (t2.Is(":") && !t2.Is("::")) || t2.Is(",") || t2.Is("}")
+	}
+	return false
+}
+
+func (p *Parser) parseStructLit(path *Path) Expr {
+	se := &StructExpr{ExprBase: ExprBase{path.Pos}, Path: path}
+	p.expect("{")
+	saved := p.noStruct
+	p.noStruct = false
+	for !p.is("}") {
+		p.parseOuterAttrs()
+		if p.eat("..") {
+			if p.is("}") {
+				se.Rest = true
+			} else {
+				se.Base = p.parseExpr()
+			}
+			break
+		}
+		t := p.tok()
+		var name string
+		if t.Kind == Int {
+			name = p.next().Text
+		} else {
+			name = p.expectAnyIdent()
+		}
+		if p.eat(":") {
+			se.Fields = append(se.Fields, FieldInit{Name: name, Value: p.parseExpr()})
+		} else {
+			pe := &PathExpr{ExprBase: ExprBase{t.Pos}, Path: &Path{Pos: t.Pos, Segments: []PathSegment{{Name: name, Mark: t.Mark}}}}
+			se.Fields = append(se.Fields, FieldInit{Name: name, Value: pe, Shorthand: true})
+		}
+		if !p.eat(",") {
+			break
+		}
+	}
+	p.noStruct = saved
+	p.expect("}")
+	return se
+}
+
+func (p *Parser) parseClosure(move, async bool) Expr {
+	pos := p.tok().Pos
+	c := &ClosureExpr{ExprBase: ExprBase{pos}, Move: move, Async: async}
+	if p.eat("||") {
+		// no params
+	} else {
+		p.expect("|")
+		for !p.is("|") {
+			p.parseOuterAttrs()
+			cp := ClosureParam{Pat: p.parsePatNoTopAlt()}
+			if p.eat(":") {
+				cp.Type = p.parseTypeImpl(false)
+			}
+			c.Params = append(c.Params, cp)
+			if !p.eat(",") {
+				break
+			}
+		}
+		p.expect("|")
+	}
+	if p.eat("->") {
+		c.Ret = p.parseTypeImpl(false)
+		c.Body = p.parseBlock()
+		return c
+	}
+	saved := p.noStruct
+	p.noStruct = false
+	c.Body = p.parseExpr()
+	p.noStruct = saved
+	return c
+}
+
+func (p *Parser) parseCond() Expr {
+	saved := p.noStruct
+	p.noStruct = true
+	e := p.parseExpr()
+	p.noStruct = saved
+	return e
+}
+
+func (p *Parser) parseIf() Expr {
+	pos := p.next().Pos
+	ie := &IfExpr{ExprBase: ExprBase{pos}}
+	ie.Cond = p.parseCond()
+	ie.Then = p.parseBlock()
+	if p.isKw("else") {
+		p.next()
+		if p.isKw("if") {
+			ie.Else = p.parseIf()
+		} else {
+			ie.Else = p.parseBlock()
+		}
+	}
+	return ie
+}
+
+func (p *Parser) parseMatch() Expr {
+	pos := p.next().Pos
+	m := &MatchExpr{ExprBase: ExprBase{pos}}
+	m.X = p.parseExprNoStruct()
+	p.expect("{")
+	p.parseInnerAttrs()
+	for !p.is("}") {
+		arm := MatchArm{Attrs: p.parseOuterAttrs()}
+		arm.Pat = p.parsePat()
+		if p.isKw("if") {
+			p.next()
+			arm.Guard = p.parseExpr()
+		}
+		p.expect("=>")
+		body, blockLike := p.parseStmtExpr()
+		arm.Body = body
+		m.Arms = append(m.Arms, arm)
+		if p.eat(",") {
+			continue
+		}
+		if !blockLike && !p.is("}") {
+			p.fail("expected `,` following `match` arm")
+		}
+	}
+	p.expect("}")
+	return m
+}
+
+func (p *Parser) parseLoop(label string) Expr {
+	pos := p.next().Pos
+	return &LoopExpr{ExprBase: ExprBase{pos}, Label: label, Body: p.parseBlock()}
+}
+
+func (p *Parser) parseWhile(label string) Expr {
+	pos := p.next().Pos
+	w := &WhileExpr{ExprBase: ExprBase{pos}, Label: label}
+	w.Cond = p.parseCond()
+	w.Body = p.parseBlock()
+	return w
+}
+
+func (p *Parser) parseFor(label string) Expr {
+	pos := p.next().Pos
+	f := &ForExpr{ExprBase: ExprBase{pos}, Label: label}
+	f.Pat = p.parsePat()
+	p.expect("in")
+	f.Iter = p.parseExprNoStruct()
+	f.Body = p.parseBlock()
+	return f
+}

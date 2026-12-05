@@ -1,0 +1,889 @@
+package interp
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// ---------------------------------------------------------------------------
+// Indexing
+
+func (in *Interp) evalIndex(e *syntax.IndexExpr, fr *Frame) Value {
+	if _, ok := e.Index.(*syntax.RangeExpr); ok {
+		v := in.sliceIndex(e, fr, false)
+		if v.T == VRef {
+			return *v.Ref()
+		}
+		return v
+	}
+	p := in.indexPlace(e, fr)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	return copyVal(*p)
+}
+
+// indexPlace evaluates base[idx] as a place.
+func (in *Interp) indexPlace(e *syntax.IndexExpr, fr *Frame) *Value {
+	base := in.evalPlace(e.X, fr)
+	if in.ctl != ctlNone {
+		return new(Value)
+	}
+	idx := in.eval(e.Index, fr, usizeTy)
+	if in.ctl != ctlNone {
+		return new(Value)
+	}
+	return in.indexAt(base, idx, e.Pos)
+}
+
+func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
+	p := base
+	for {
+		switch p.T {
+		case VVec, VArray, VSlice:
+			l := p.List()
+			if isRangeValue(deref(idx)) {
+				lo, hi := in.rangeBounds(idx, len(l.E), pos)
+				in.checkSliceRange(lo, hi, len(l.E), pos)
+				cell := new(Value)
+				*cell = sliceV(l.E[lo:hi:hi], true)
+				return cell
+			}
+			i := deref(idx)
+			if i.T != VInt {
+				fail(pos, "the type `[T]` cannot be indexed by `%s`", in.typeName(i))
+			}
+			n := i.Int64()
+			if n < 0 || n >= int64(len(l.E)) || (i.R != nil) {
+				in.panicf(pos, "index out of bounds: the len is %d but the index is %s", len(l.E), in.displayString(i))
+			}
+			return &l.E[n]
+		case VStr, VString:
+			if isRangeValue(deref(idx)) {
+				s := p.Str()
+				lo, hi := in.rangeBounds(idx, len(s), pos)
+				in.checkStrRange(s, lo, hi, pos)
+				cell := new(Value)
+				*cell = strV(s[lo:hi])
+				return cell
+			}
+			fail(pos, "the type `str` cannot be indexed by `%s`", in.typeName(idx))
+		case VRef, VBox:
+			p = in.derefPlace(*p, pos)
+		case VNative:
+			if ix, ok := p.R.(indexer); ok {
+				return ix.index(in, idx, pos)
+			}
+			if d, ok := p.R.(derefer); ok {
+				p = d.derefPlace()
+				continue
+			}
+			fail(pos, "cannot index into a value of type `%s`", in.typeName(*p))
+		case VStruct, VEnum:
+			def := typeDefOf(*p)
+			if m := in.userTraitMethod(def, "IndexMut", "index_mut"); m != nil {
+				r := in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos)
+				return in.derefPlace(r, pos)
+			}
+			if m := in.userTraitMethod(def, "Index", "index"); m != nil {
+				r := in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos)
+				return in.derefPlace(r, pos)
+			}
+			if q := in.userDeref(*p, pos); q != nil {
+				p = q
+				continue
+			}
+			fail(pos, "cannot index into a value of type `%s`", def.Name)
+		default:
+			fail(pos, "cannot index into a value of type `%s`", in.typeName(*p))
+		}
+	}
+}
+
+type indexer interface {
+	index(in *Interp, idx Value, pos syntax.Pos) *Value
+}
+
+func (in *Interp) checkSliceRange(lo, hi, n int, pos syntax.Pos) {
+	if lo > hi {
+		in.panicf(pos, "slice index starts at %d but ends at %d", lo, hi)
+	}
+	if hi > n {
+		in.panicf(pos, "range end index %d out of range for slice of length %d", hi, n)
+	}
+	if lo < 0 {
+		in.panicf(pos, "range start index %d out of range for slice of length %d", lo, n)
+	}
+}
+
+func (in *Interp) checkStrRange(s string, lo, hi int, pos syntax.Pos) {
+	if lo > hi || hi > len(s) || lo < 0 {
+		in.panicf(pos, "byte index %d is out of bounds of `%s`", hi, s)
+	}
+	if !isCharBoundary(s, lo) || !isCharBoundary(s, hi) {
+		bad := lo
+		if isCharBoundary(s, lo) {
+			bad = hi
+		}
+		in.panicf(pos, "byte index %d is not a char boundary", bad)
+	}
+}
+
+func isCharBoundary(s string, i int) bool {
+	if i == 0 || i == len(s) {
+		return true
+	}
+	if i < 0 || i > len(s) {
+		return false
+	}
+	return s[i]&0xC0 != 0x80
+}
+
+// sliceIndex evaluates &base[range] / &mut base[range].
+func (in *Interp) sliceIndex(e *syntax.IndexExpr, fr *Frame, mut bool) Value {
+	base := in.evalPlace(e.X, fr)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	r := in.eval(e.Index, fr, defTy(rangeDefs["Range"], usizeTy))
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	p := in.indexAt(base, r, e.Pos)
+	v := *p
+	if v.T == VSlice {
+		if !mut {
+			v.K = 0
+		}
+		return v
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Vec / slice / array methods
+
+func listOf(recv *Value) *List { return recv.R.(*List) }
+
+func (in *Interp) elemsOf(v Value, pos syntax.Pos) []Value {
+	v = unwrapRefs(v)
+	switch v.T {
+	case VVec, VArray, VSlice:
+		return v.List().E
+	case VBox:
+		return in.elemsOf(v.R.(*Box).V, pos)
+	}
+	it := in.intoIter(v, pos)
+	var out []Value
+	for {
+		x, ok := it.Next(in, nil)
+		if !ok {
+			return out
+		}
+		out = append(out, x)
+	}
+}
+
+func (in *Interp) boundsCheck(i, n int, pos syntax.Pos) {
+	if i < 0 || i >= n {
+		in.panicf(pos, "index out of bounds: the len is %d but the index is %d", n, i)
+	}
+}
+
+func init() {
+	assocFns("Vec", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value { return vecV(nil) },
+		"with_capacity": func(in *Interp, args []Value, want *Ty) Value {
+			n := args[0].Int()
+			if n > 1<<20 {
+				n = 1 << 20
+			}
+			return vecV(make([]Value, 0, n))
+		},
+		"from": func(in *Interp, args []Value, want *Ty) Value {
+			return in.convertFrom(args[0], defTy(vecDef), syntax.Pos{})
+		},
+		"from_iter": func(in *Interp, args []Value, want *Ty) Value {
+			return in.collectVec(in.intoIter(args[0], syntax.Pos{}), want.arg(0))
+		},
+		"default": func(in *Interp, args []Value, want *Ty) Value { return vecV(nil) },
+	})
+	collectors["Vec"] = func(in *Interp, it Iter, t *Ty, pos syntax.Pos) Value { return in.collectVec(it, t.arg(0)) }
+
+	vecOnly := map[string]NativeMethod{
+		"push": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			v := args[0]
+			if len(l.E) > 0 {
+				v = coerceLike(v, l.E[0])
+			}
+			l.E = append(l.E, v)
+			return unitV
+		},
+		"pop": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if len(l.E) == 0 {
+				return noneV()
+			}
+			v := l.E[len(l.E)-1]
+			l.E[len(l.E)-1] = Value{}
+			l.E = l.E[:len(l.E)-1]
+			return someV(v)
+		},
+		"insert": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			i := args[0].Int()
+			if i > len(l.E) {
+				in.panicf(c.pos, "insertion index (is %d) should be <= len (is %d)", i, len(l.E))
+			}
+			l.E = append(l.E, Value{})
+			copy(l.E[i+1:], l.E[i:])
+			l.E[i] = args[1]
+			return unitV
+		},
+		"remove": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			i := args[0].Int()
+			if i >= len(l.E) {
+				in.panicf(c.pos, "removal index (is %d) should be < len (is %d)", i, len(l.E))
+			}
+			v := l.E[i]
+			copy(l.E[i:], l.E[i+1:])
+			l.E[len(l.E)-1] = Value{}
+			l.E = l.E[:len(l.E)-1]
+			return v
+		},
+		"swap_remove": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			i := args[0].Int()
+			if i >= len(l.E) {
+				in.panicf(c.pos, "swap_remove index (is %d) should be < len (is %d)", i, len(l.E))
+			}
+			v := l.E[i]
+			l.E[i] = l.E[len(l.E)-1]
+			l.E = l.E[:len(l.E)-1]
+			return v
+		},
+		"truncate": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if n := args[0].Int(); n < len(l.E) {
+				for _, d := range l.E[n:] {
+					in.dropTemp(d)
+				}
+				l.E = l.E[:n]
+			}
+			return unitV
+		},
+		"clear": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			for _, d := range l.E {
+				in.dropTemp(d)
+			}
+			l.E = l.E[:0]
+			return unitV
+		},
+		"extend": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			it := in.intoIter(args[0], c.pos)
+			for {
+				v, ok := it.Next(in, nil)
+				if !ok {
+					return unitV
+				}
+				if v.T == VRef {
+					v = copyVal(*v.Ref())
+				}
+				l.E = append(l.E, v)
+			}
+		},
+		"extend_from_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			for _, v := range in.elemsOf(args[0], c.pos) {
+				l.E = append(l.E, in.cloneValue(v, c.pos))
+			}
+			return unitV
+		},
+		"append": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			other := deref(args[0]).List()
+			l.E = append(l.E, other.E...)
+			other.E = nil
+			return unitV
+		},
+		"drain": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			lo, hi := 0, len(l.E)
+			if len(args) > 0 {
+				lo, hi = in.rangeBounds(args[0], len(l.E), c.pos)
+				in.checkSliceRange(lo, hi, len(l.E), c.pos)
+			}
+			out := append([]Value(nil), l.E[lo:hi]...)
+			l.E = append(l.E[:lo], l.E[hi:]...)
+			return iterV(newSliceIter(out, iterValue))
+		},
+		"split_off": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			at := args[0].Int()
+			if at > len(l.E) {
+				in.panicf(c.pos, "`at` split index (is %d) should be <= len (is %d)", at, len(l.E))
+			}
+			out := append([]Value(nil), l.E[at:]...)
+			l.E = l.E[:at:at]
+			return vecV(out)
+		},
+		"retain": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			out := l.E[:0]
+			for i := range l.E {
+				if in.callValue(args[0], []Value{refV(&l.E[i], false)}, boolTy, c.pos).N != 0 {
+					out = append(out, l.E[i])
+				}
+			}
+			l.E = out
+			return unitV
+		},
+		"retain_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			out := l.E[:0]
+			for i := range l.E {
+				if in.callValue(args[0], []Value{refV(&l.E[i], true)}, boolTy, c.pos).N != 0 {
+					out = append(out, l.E[i])
+				}
+			}
+			l.E = out
+			return unitV
+		},
+		"dedup": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if len(l.E) == 0 {
+				return unitV
+			}
+			out := l.E[:1]
+			for _, v := range l.E[1:] {
+				if !in.valEq(v, out[len(out)-1], c.pos) {
+					out = append(out, v)
+				}
+			}
+			l.E = out
+			return unitV
+		},
+		"dedup_by_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if len(l.E) == 0 {
+				return unitV
+			}
+			out := l.E[:1]
+			prev := in.callValue(args[0], []Value{refV(&l.E[0], true)}, nil, c.pos)
+			for i := 1; i < len(l.E); i++ {
+				k := in.callValue(args[0], []Value{refV(&l.E[i], true)}, nil, c.pos)
+				if !in.valEq(k, prev, c.pos) {
+					out = append(out, l.E[i])
+				}
+				prev = k
+			}
+			l.E = out
+			return unitV
+		},
+		"dedup_by": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if len(l.E) == 0 {
+				return unitV
+			}
+			out := l.E[:1]
+			for i := 1; i < len(l.E); i++ {
+				if in.callValue(args[0], []Value{refV(&l.E[i], true), refV(&out[len(out)-1], true)}, boolTy, c.pos).N == 0 {
+					out = append(out, l.E[i])
+				}
+			}
+			l.E = out
+			return unitV
+		},
+		"resize": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			n := args[0].Int()
+			if n <= len(l.E) {
+				l.E = l.E[:n]
+				return unitV
+			}
+			for len(l.E) < n {
+				l.E = append(l.E, in.cloneValue(args[1], c.pos))
+			}
+			return unitV
+		},
+		"resize_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			n := args[0].Int()
+			if n <= len(l.E) {
+				l.E = l.E[:n]
+				return unitV
+			}
+			for len(l.E) < n {
+				l.E = append(l.E, in.callValue(args[1], nil, nil, c.pos))
+			}
+			return unitV
+		},
+		"capacity": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return usizeV(cap(listOf(recv).E))
+		},
+		"reserve":        func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"reserve_exact":  func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"shrink_to_fit":  func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"shrink_to":      func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"into_boxed_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boxV(Value{T: VSlice, R: recv.R})
+		},
+		"leak": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VSlice, K: 1, R: recv.R}
+		},
+		"as_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VSlice, R: recv.R}
+		},
+		"as_mut_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VSlice, K: 1, R: recv.R}
+		},
+		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(listOf(recv).E, iterValue))
+		},
+	}
+	methods("Vec", vecOnly)
+
+	methods("array", map[string]NativeMethod{
+		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(listOf(recv).E, iterValue))
+		},
+		"map": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			src := listOf(recv).E
+			out := make([]Value, len(src))
+			for i, v := range src {
+				out[i] = in.callValue(args[0], []Value{v}, nil, c.pos)
+			}
+			return arrayV(out)
+		},
+		"as_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VSlice, R: recv.R}
+		},
+	})
+
+	methods("slice", map[string]NativeMethod{
+		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return usizeV(len(listOf(recv).E))
+		},
+		"is_empty": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(len(listOf(recv).E) == 0)
+		},
+		"iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(listOf(recv).E, iterRef))
+		},
+		"iter_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(listOf(recv).E, iterMut))
+		},
+		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(listOf(recv).E, iterRef))
+		},
+		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if isRangeValue(deref(args[0])) {
+				lo, hi := in.rangeBounds(args[0], len(e), c.pos)
+				if lo > hi || hi > len(e) || lo < 0 {
+					return noneV()
+				}
+				return someV(sliceV(e[lo:hi:hi], false))
+			}
+			i := args[0].Int64()
+			if i < 0 || i >= int64(len(e)) {
+				return noneV()
+			}
+			return someV(refV(&e[i], false))
+		},
+		"get_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if isRangeValue(deref(args[0])) {
+				lo, hi := in.rangeBounds(args[0], len(e), c.pos)
+				if lo > hi || hi > len(e) || lo < 0 {
+					return noneV()
+				}
+				return someV(sliceV(e[lo:hi:hi], true))
+			}
+			i := args[0].Int64()
+			if i < 0 || i >= int64(len(e)) {
+				return noneV()
+			}
+			return someV(refV(&e[i], true))
+		},
+		"get_unchecked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(&listOf(recv).E[args[0].Int()], false)
+		},
+		"first": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(refV(&e[0], false))
+		},
+		"first_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(refV(&e[0], true))
+		},
+		"last": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(refV(&e[len(e)-1], false))
+		},
+		"last_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(refV(&e[len(e)-1], true))
+		},
+		"split_first": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(tupleV(refV(&e[0], false), sliceV(e[1:], false)))
+		},
+		"split_last": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(tupleV(refV(&e[len(e)-1], false), sliceV(e[:len(e)-1], false)))
+		},
+		"split_at": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			if m > len(e) {
+				in.panicf(c.pos, "mid > len")
+			}
+			return tupleV(sliceV(e[:m:m], false), sliceV(e[m:], false))
+		},
+		"split_at_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			if m > len(e) {
+				in.panicf(c.pos, "mid > len")
+			}
+			return tupleV(sliceV(e[:m:m], true), sliceV(e[m:], true))
+		},
+		"contains": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			for _, v := range listOf(recv).E {
+				if in.valEq(v, args[0], c.pos) {
+					return boolV(true)
+				}
+			}
+			return boolV(false)
+		},
+		"starts_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e, p := listOf(recv).E, in.elemsOf(args[0], c.pos)
+			return boolV(len(p) <= len(e) && in.seqEq(e[:len(p)], p, c.pos))
+		},
+		"ends_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e, p := listOf(recv).E, in.elemsOf(args[0], c.pos)
+			return boolV(len(p) <= len(e) && in.seqEq(e[len(e)-len(p):], p, c.pos))
+		},
+		"swap": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			i, j := args[0].Int(), args[1].Int()
+			in.boundsCheck(i, len(e), c.pos)
+			in.boundsCheck(j, len(e), c.pos)
+			e[i], e[j] = e[j], e[i]
+			return unitV
+		},
+		"reverse": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			for i, j := 0, len(e)-1; i < j; i, j = i+1, j-1 {
+				e[i], e[j] = e[j], e[i]
+			}
+			return unitV
+		},
+		"sort": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			sort.SliceStable(e, func(i, j int) bool { return in.totalCmp(e[i], e[j], c.pos) < 0 })
+			return unitV
+		},
+		"sort_unstable": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			sort.SliceStable(e, func(i, j int) bool { return in.totalCmp(e[i], e[j], c.pos) < 0 })
+			return unitV
+		},
+		"sort_by": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			sort.SliceStable(e, func(i, j int) bool {
+				return orderingToInt(in.callValue(args[0], []Value{refV(&e[i], false), refV(&e[j], false)}, nil, c.pos)) < 0
+			})
+			return unitV
+		},
+		"sort_unstable_by": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			sort.SliceStable(e, func(i, j int) bool {
+				return orderingToInt(in.callValue(args[0], []Value{refV(&e[i], false), refV(&e[j], false)}, nil, c.pos)) < 0
+			})
+			return unitV
+		},
+		"sort_by_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			keys := make([]Value, len(e))
+			for i := range e {
+				keys[i] = in.callValue(args[0], []Value{refV(&e[i], false)}, nil, c.pos)
+			}
+			idx := make([]int, len(e))
+			for i := range idx {
+				idx[i] = i
+			}
+			sort.SliceStable(idx, func(a, b int) bool { return in.totalCmp(keys[idx[a]], keys[idx[b]], c.pos) < 0 })
+			sorted := make([]Value, len(e))
+			for i, k := range idx {
+				sorted[i] = e[k]
+			}
+			copy(e, sorted)
+			return unitV
+		},
+		"sort_by_cached_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return methodTables["slice"]["sort_by_key"](in, recv, args, c)
+		},
+		"sort_unstable_by_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return methodTables["slice"]["sort_by_key"](in, recv, args, c)
+		},
+		"is_sorted": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			for i := 1; i < len(e); i++ {
+				if r, ok := in.valCmp(e[i-1], e[i], c.pos); !ok || r > 0 {
+					return boolV(false)
+				}
+			}
+			return boolV(true)
+		},
+		"binary_search": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			return in.binarySearch(len(e), func(i int) int { return in.totalCmp(e[i], args[0], c.pos) })
+		},
+		"binary_search_by": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			return in.binarySearch(len(e), func(i int) int {
+				return orderingToInt(in.callValue(args[0], []Value{refV(&e[i], false)}, nil, c.pos))
+			})
+		},
+		"binary_search_by_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			return in.binarySearch(len(e), func(i int) int {
+				k := in.callValue(args[1], []Value{refV(&e[i], false)}, nil, c.pos)
+				return in.totalCmp(k, args[0], c.pos)
+			})
+		},
+		"partition_point": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			i := sort.Search(len(e), func(i int) bool {
+				return in.callValue(args[0], []Value{refV(&e[i], false)}, boolTy, c.pos).N == 0
+			})
+			return usizeV(i)
+		},
+		"to_vec": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			out := make([]Value, len(e))
+			for i, v := range e {
+				out[i] = in.cloneValue(v, c.pos)
+			}
+			return vecV(out)
+		},
+		"into_vec": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return vecV(listOf(recv).E)
+		},
+		"to_owned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			out := make([]Value, len(e))
+			for i, v := range e {
+				out[i] = in.cloneValue(v, c.pos)
+			}
+			if recv.T == VArray {
+				return arrayV(out)
+			}
+			return vecV(out)
+		},
+		"fill": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			for i := range e {
+				e[i] = in.cloneValue(args[0], c.pos)
+			}
+			return unitV
+		},
+		"fill_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			for i := range e {
+				e[i] = in.callValue(args[0], nil, nil, c.pos)
+			}
+			return unitV
+		},
+		"copy_from_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			src := in.elemsOf(args[0], c.pos)
+			if len(src) != len(e) {
+				in.panicf(c.pos, "source slice length (%d) does not match destination slice length (%d)", len(src), len(e))
+			}
+			copy(e, src)
+			return unitV
+		},
+		"clone_from_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			src := in.elemsOf(args[0], c.pos)
+			for i := range e {
+				e[i] = in.cloneValue(src[i], c.pos)
+			}
+			return unitV
+		},
+		"rotate_left": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) > 0 {
+				k := args[0].Int() % len(e)
+				tmp := append(append([]Value(nil), e[k:]...), e[:k]...)
+				copy(e, tmp)
+			}
+			return unitV
+		},
+		"rotate_right": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) > 0 {
+				k := len(e) - args[0].Int()%len(e)
+				tmp := append(append([]Value(nil), e[k:]...), e[:k]...)
+				copy(e, tmp)
+			}
+			return unitV
+		},
+		"windows": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			n := args[0].Int()
+			var out []Value
+			for i := 0; i+n <= len(e); i++ {
+				out = append(out, sliceV(e[i:i+n:i+n], false))
+			}
+			return iterV(newSliceIter(out, iterValue))
+		},
+		"chunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), false, false), iterValue))
+		},
+		"chunks_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), true, false), iterValue))
+		},
+		"chunks_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), false, true), iterValue))
+		},
+		"rchunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			n := args[0].Int()
+			var out []Value
+			for hi := len(e); hi > 0; hi -= n {
+				lo := hi - n
+				if lo < 0 {
+					lo = 0
+				}
+				out = append(out, sliceV(e[lo:hi:hi], false))
+			}
+			return iterV(newSliceIter(out, iterValue))
+		},
+		"split": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			var out []Value
+			start := 0
+			for i := range e {
+				if in.callValue(args[0], []Value{refV(&e[i], false)}, boolTy, c.pos).N != 0 {
+					out = append(out, sliceV(e[start:i:i], false))
+					start = i + 1
+				}
+			}
+			out = append(out, sliceV(e[start:], false))
+			return iterV(newSliceIter(out, iterValue))
+		},
+		"concat": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) > 0 && isStrLike(unwrapRefs(e[0])) {
+				var sb strings.Builder
+				for _, v := range e {
+					sb.WriteString(unwrapRefs(v).Str())
+				}
+				return stringV(sb.String())
+			}
+			var out []Value
+			for _, v := range e {
+				for _, x := range in.elemsOf(v, c.pos) {
+					out = append(out, in.cloneValue(x, c.pos))
+				}
+			}
+			return vecV(out)
+		},
+		"join": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			sep := unwrapRefs(args[0])
+			if isStrLike(sep) || sep.T == VChar {
+				s := ""
+				if sep.T == VChar {
+					s = string(rune(sep.N))
+				} else {
+					s = sep.Str()
+				}
+				parts := make([]string, len(e))
+				for i, v := range e {
+					parts[i] = unwrapRefs(v).Str()
+				}
+				return stringV(strings.Join(parts, s))
+			}
+			var out []Value
+			for i, v := range e {
+				if i > 0 {
+					out = append(out, in.elemsOf(sep, c.pos)...)
+				}
+				out = append(out, in.elemsOf(v, c.pos)...)
+			}
+			return vecV(out)
+		},
+		"repeat": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			var out []Value
+			for i := 0; i < args[0].Int(); i++ {
+				for _, v := range e {
+					out = append(out, in.cloneValue(v, c.pos))
+				}
+			}
+			return vecV(out)
+		},
+		"iter_sum": nil,
+	})
+	delete(methodTables["slice"], "iter_sum")
+}
+
+func chunkSlices(e []Value, n int, mut, exact bool) []Value {
+	var out []Value
+	for i := 0; i < len(e); i += n {
+		hi := i + n
+		if hi > len(e) {
+			if exact {
+				break
+			}
+			hi = len(e)
+		}
+		out = append(out, sliceV(e[i:hi:hi], mut))
+	}
+	return out
+}
+
+func (in *Interp) binarySearch(n int, cmp func(i int) int) Value {
+	lo, hi := 0, n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		switch c := cmp(mid); {
+		case c == 0:
+			return okV(usizeV(mid))
+		case c < 0:
+			lo = mid + 1
+		default:
+			hi = mid
+		}
+	}
+	return errV2(usizeV(lo))
+}

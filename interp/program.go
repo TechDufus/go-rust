@@ -1,0 +1,328 @@
+package interp
+
+import (
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// TypeDefKind classifies nominal types.
+type TypeDefKind uint8
+
+const (
+	TDStruct TypeDefKind = iota
+	TDEnum
+	TDUnion
+	TDPrim   // i32, str, [T], (..), &T, fn, ...
+	TDNative // String, Vec, HashMap, Rc, ...
+)
+
+// FieldDef describes a struct or variant field.
+type FieldDef struct {
+	Name    string
+	Type    syntax.Type
+	Default syntax.Expr
+}
+
+// VariantDef describes one enum variant.
+type VariantDef struct {
+	Def      *TypeDef
+	Name     string
+	Idx      int
+	Kind     syntax.StructKind
+	Fields   []FieldDef
+	FieldIdx map[string]int
+	Disc     int64
+	unit     *Enum // shared value for unit variants
+}
+
+// TypeDef is a nominal type: user ADTs, primitives and runtime natives.
+type TypeDef struct {
+	Name     string
+	Path     string
+	Kind     TypeDefKind
+	Generics []string
+	Mod      *Module
+	Item     syntax.Item
+
+	// structs and unions
+	SKind    syntax.StructKind
+	Fields   []FieldDef
+	FieldIdx map[string]int
+
+	// enums
+	Variants   []*VariantDef
+	VariantIdx map[string]int
+	ReprInt    IntKind
+
+	Derives map[string]bool
+	Impls   []*Impl
+
+	// Primitive identity
+	IntK   IntKind
+	FloatK uint8
+
+	isCopy   int8 // 0 unknown, 1 yes, -1 no
+	hasDrop  int8 // 0 unknown, 1 yes, -1 no
+	methodCache map[string]*methodRef
+}
+
+func (d *TypeDef) String() string { return d.Name }
+
+// Impl is an `impl` block.
+type Impl struct {
+	Item      *syntax.ImplItem
+	Mod       *Module
+	Params    []string
+	Trait     *TraitDef
+	TraitPath *syntax.Path
+	SelfAST   syntax.Type
+	SelfDef   *TypeDef // nil when the self type is a generic parameter (blanket impl)
+	Fns       map[string]*FnDef
+	Consts    map[string]*syntax.ConstItem
+	Types     map[string]syntax.Type
+	constVals map[string]*Value
+}
+
+// TraitDef is a trait declaration.
+type TraitDef struct {
+	Name   string
+	Path   string
+	Item   *syntax.TraitItem
+	Mod    *Module
+	Params []string
+	Fns    map[string]*FnDef
+	Consts map[string]*syntax.ConstItem
+	Types  map[string]*syntax.TypeAliasItem
+	Supers []*TraitDef
+	Impls  []*Impl
+	// impls on `dyn Trait` (inherent methods of trait objects)
+	dynImpls       []*Impl
+	supersResolved bool
+}
+
+// FnDef is a function item, method, or trait method declaration.
+type FnDef struct {
+	Name  string
+	Item  *syntax.FnItem
+	Mod   *Module
+	Impl  *Impl
+	Trait *TraitDef
+}
+
+func (f *FnDef) HasSelf() bool { return f.Item.Sig.SelfParam != nil }
+
+// ConstDef is a const or static item.
+type ConstDef struct {
+	Name     string
+	Type     syntax.Type
+	Expr     syntax.Expr
+	Mod      *Module
+	Static   bool
+	val      *Value
+	evaluating bool
+}
+
+// TypeAlias is a `type X = Y;` item.
+type TypeAlias struct {
+	Name     string
+	Item     *syntax.TypeAliasItem
+	Mod      *Module
+	Generics []string
+}
+
+// CallableKind classifies callables.
+type CallableKind uint8
+
+const (
+	CUser CallableKind = iota
+	CNative
+	CClosure
+	CCtor
+)
+
+// NativeFn implements a runtime-provided function.
+type NativeFn func(in *Interp, args []Value, want *Ty) Value
+
+// Callable is a function value.
+type Callable struct {
+	Kind    CallableKind
+	Name    string
+	Fn      *FnDef
+	TyArgs  map[string]*Ty
+	SelfTy  *Ty
+	Native  NativeFn
+	Closure *Closure
+	Ctor    *TypeDef
+	Variant int // -1 for tuple struct constructors
+}
+
+// ---------------------------------------------------------------------------
+// Modules
+
+// Module is a module scope.
+type Module struct {
+	Name   string
+	Path   string
+	Parent *Module
+	Crate  *Crate
+	Dir    string // directory for out-of-line child modules
+	Types  map[string]any
+	Values map[string]any
+	Macros map[string]*MacroDef
+	Globs  []*importRef
+	// impls declared in this module (resolved in a later pass)
+	pendingImpls []*Impl
+	isBlock      bool // scope of items declared inside a block
+}
+
+// Crate is a compilation unit (the user program or the runtime prelude).
+type Crate struct {
+	Name string
+	Root *Module
+}
+
+// importRef is an unresolved `use` path.
+type importRef struct {
+	Path     []string
+	From     *Module
+	resolved any
+	busy     bool
+	ns       int
+}
+
+const (
+	nsType = iota
+	nsValue
+	nsMacro
+)
+
+func newModule(name string, parent *Module, crate *Crate) *Module {
+	m := &Module{
+		Name:   name,
+		Parent: parent,
+		Crate:  crate,
+		Types:  map[string]any{},
+		Values: map[string]any{},
+		Macros: map[string]*MacroDef{},
+	}
+	if parent != nil {
+		m.Path = parent.Path + "::" + name
+		m.Dir = parent.Dir
+	} else {
+		m.Path = name
+	}
+	return m
+}
+
+// ---------------------------------------------------------------------------
+// Runtime types
+
+// TyK classifies runtime types.
+type TyK uint8
+
+const (
+	TyDef   TyK = iota // nominal type (includes primitives)
+	TyParam            // unbound generic parameter
+	TyInfer            // unknown
+	TyDyn              // dyn Trait / impl Trait
+	TyNever
+)
+
+// Ty is a runtime type used for type-directed dispatch (collect, parse,
+// Default, From/Into, literal typing, impl selection).
+type Ty struct {
+	K      TyK
+	Def    *TypeDef
+	Args   []*Ty
+	Len    int
+	Mut    bool
+	Name   string // parameter name
+	Traits []*TraitDef
+	// Associated type bindings for dyn/impl traits (Iterator<Item = T>).
+	Assoc map[string]*Ty
+}
+
+var inferTy = &Ty{K: TyInfer}
+
+func defTy(d *TypeDef, args ...*Ty) *Ty { return &Ty{K: TyDef, Def: d, Args: args} }
+
+func (t *Ty) arg(i int) *Ty {
+	if t == nil || i >= len(t.Args) {
+		return nil
+	}
+	return t.Args[i]
+}
+
+func (t *Ty) known() bool { return t != nil && t.K == TyDef }
+
+func (t *Ty) String() string {
+	if t == nil {
+		return "_"
+	}
+	switch t.K {
+	case TyParam:
+		return t.Name
+	case TyInfer:
+		return "_"
+	case TyNever:
+		return "!"
+	case TyDyn:
+		var names []string
+		for _, tr := range t.Traits {
+			names = append(names, tr.Name)
+		}
+		return "dyn " + strings.Join(names, " + ")
+	}
+	d := t.Def
+	switch d {
+	case refDef:
+		if t.Mut {
+			return "&mut " + t.arg(0).String()
+		}
+		return "&" + t.arg(0).String()
+	case sliceDef:
+		return "[" + t.arg(0).String() + "]"
+	case arrayDef:
+		return "[" + t.arg(0).String() + "; " + itoa(t.Len) + "]"
+	case tupleDef:
+		var parts []string
+		for _, a := range t.Args {
+			parts = append(parts, a.String())
+		}
+		if len(parts) == 1 {
+			return "(" + parts[0] + ",)"
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	}
+	if len(t.Args) == 0 {
+		return d.Path
+	}
+	var parts []string
+	for _, a := range t.Args {
+		parts = append(parts, a.String())
+	}
+	return d.Path + "<" + strings.Join(parts, ", ") + ">"
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}

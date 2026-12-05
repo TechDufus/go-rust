@@ -1,0 +1,913 @@
+// Parts of the Rust standard library implemented in Rust and interpreted by
+// gorust. Runtime-native types (Vec, String, HashMap, ...) and functions are
+// installed into these modules by the Go runtime.
+
+pub mod marker {
+    pub trait Copy: Clone {}
+    pub trait Send {}
+    pub trait Sync {}
+    pub trait Sized {}
+    pub trait Unpin {}
+    pub trait Unsize<T> {}
+}
+
+pub mod clone {
+    pub trait Clone {
+        fn clone(&self) -> Self;
+        fn clone_from(&mut self, source: &Self) {
+            *self = source.clone()
+        }
+    }
+}
+
+pub mod default {
+    pub trait Default {
+        fn default() -> Self;
+    }
+}
+
+pub mod any {
+    pub trait Any {}
+}
+
+pub mod cmp {
+    pub trait PartialEq<Rhs = Self> {
+        fn eq(&self, other: &Rhs) -> bool;
+        fn ne(&self, other: &Rhs) -> bool {
+            !self.eq(other)
+        }
+    }
+
+    pub trait Eq: PartialEq {}
+
+    pub trait PartialOrd<Rhs = Self>: PartialEq<Rhs> {
+        fn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;
+        fn lt(&self, other: &Rhs) -> bool {
+            matches!(self.partial_cmp(other), Some(Ordering::Less))
+        }
+        fn le(&self, other: &Rhs) -> bool {
+            matches!(self.partial_cmp(other), Some(Ordering::Less | Ordering::Equal))
+        }
+        fn gt(&self, other: &Rhs) -> bool {
+            matches!(self.partial_cmp(other), Some(Ordering::Greater))
+        }
+        fn ge(&self, other: &Rhs) -> bool {
+            matches!(self.partial_cmp(other), Some(Ordering::Greater | Ordering::Equal))
+        }
+    }
+
+    pub trait Ord: Eq + PartialOrd {
+        fn cmp(&self, other: &Self) -> Ordering;
+        fn max(self, other: Self) -> Self {
+            if other.cmp(&self) == Ordering::Less { self } else { other }
+        }
+        fn min(self, other: Self) -> Self {
+            if other.cmp(&self) == Ordering::Less { other } else { self }
+        }
+        fn clamp(self, min: Self, max: Self) -> Self {
+            if self.cmp(&min) == Ordering::Less {
+                min
+            } else if self.cmp(&max) == Ordering::Greater {
+                max
+            } else {
+                self
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum Ordering {
+        Less = -1,
+        Equal = 0,
+        Greater = 1,
+    }
+
+    impl Ordering {
+        pub fn reverse(self) -> Ordering {
+            match self {
+                Ordering::Less => Ordering::Greater,
+                Ordering::Equal => Ordering::Equal,
+                Ordering::Greater => Ordering::Less,
+            }
+        }
+        pub fn then(self, other: Ordering) -> Ordering {
+            match self {
+                Ordering::Equal => other,
+                _ => self,
+            }
+        }
+        pub fn then_with<F: FnOnce() -> Ordering>(self, f: F) -> Ordering {
+            match self {
+                Ordering::Equal => f(),
+                _ => self,
+            }
+        }
+        pub fn is_eq(self) -> bool { matches!(self, Ordering::Equal) }
+        pub fn is_ne(self) -> bool { !matches!(self, Ordering::Equal) }
+        pub fn is_lt(self) -> bool { matches!(self, Ordering::Less) }
+        pub fn is_gt(self) -> bool { matches!(self, Ordering::Greater) }
+        pub fn is_le(self) -> bool { !matches!(self, Ordering::Greater) }
+        pub fn is_ge(self) -> bool { !matches!(self, Ordering::Less) }
+    }
+
+    impl PartialOrd for Ordering {
+        fn partial_cmp(&self, other: &Ordering) -> Option<Ordering> {
+            (*self as i32).partial_cmp(&(*other as i32))
+        }
+    }
+
+    impl Ord for Ordering {
+        fn cmp(&self, other: &Ordering) -> Ordering {
+            (*self as i32).cmp(&(*other as i32))
+        }
+    }
+}
+
+pub mod option {
+    use crate::cmp::Ordering;
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+    pub enum Option<T> {
+        None,
+        Some(T),
+    }
+
+    pub use self::Option::None;
+    pub use self::Option::Some;
+
+    impl<T> Option<T> {
+        pub fn is_some(&self) -> bool {
+            match self {
+                Some(_) => true,
+                None => false,
+            }
+        }
+        pub fn is_none(&self) -> bool {
+            match self {
+                Some(_) => false,
+                None => true,
+            }
+        }
+        pub fn is_some_and(self, f: impl FnOnce(T) -> bool) -> bool {
+            match self {
+                Some(x) => f(x),
+                None => false,
+            }
+        }
+        pub fn is_none_or(self, f: impl FnOnce(T) -> bool) -> bool {
+            match self {
+                Some(x) => f(x),
+                None => true,
+            }
+        }
+        pub fn unwrap(self) -> T {
+            match self {
+                Some(x) => x,
+                None => panic!("called `Option::unwrap()` on a `None` value"),
+            }
+        }
+        pub fn expect(self, msg: &str) -> T {
+            match self {
+                Some(x) => x,
+                None => panic!("{}", msg),
+            }
+        }
+        pub unsafe fn unwrap_unchecked(self) -> T {
+            self.unwrap()
+        }
+        pub fn unwrap_or(self, default: T) -> T {
+            match self {
+                Some(x) => x,
+                None => default,
+            }
+        }
+        pub fn unwrap_or_else<F: FnOnce() -> T>(self, f: F) -> T {
+            match self {
+                Some(x) => x,
+                None => f(),
+            }
+        }
+        pub fn unwrap_or_default(self) -> T where T: Default {
+            match self {
+                Some(x) => x,
+                None => T::default(),
+            }
+        }
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Option<U> {
+            match self {
+                Some(x) => Some(f(x)),
+                None => None,
+            }
+        }
+        pub fn inspect<F: FnOnce(&T)>(self, f: F) -> Option<T> {
+            if let Some(x) = &self {
+                f(x);
+            }
+            self
+        }
+        pub fn map_or<U, F: FnOnce(T) -> U>(self, default: U, f: F) -> U {
+            match self {
+                Some(x) => f(x),
+                None => default,
+            }
+        }
+        pub fn map_or_else<U, D: FnOnce() -> U, F: FnOnce(T) -> U>(self, default: D, f: F) -> U {
+            match self {
+                Some(x) => f(x),
+                None => default(),
+            }
+        }
+        pub fn ok_or<E>(self, err: E) -> Result<T, E> {
+            match self {
+                Some(x) => Ok(x),
+                None => Err(err),
+            }
+        }
+        pub fn ok_or_else<E, F: FnOnce() -> E>(self, err: F) -> Result<T, E> {
+            match self {
+                Some(x) => Ok(x),
+                None => Err(err()),
+            }
+        }
+        pub fn as_ref(&self) -> Option<&T> {
+            match self {
+                Some(x) => Some(x),
+                None => None,
+            }
+        }
+        pub fn as_mut(&mut self) -> Option<&mut T> {
+            match self {
+                Some(x) => Some(x),
+                None => None,
+            }
+        }
+        pub fn as_deref(&self) -> Option<&T> {
+            match self {
+                Some(x) => Some(&**x),
+                None => None,
+            }
+        }
+        pub fn as_deref_mut(&mut self) -> Option<&mut T> {
+            match self {
+                Some(x) => Some(&mut **x),
+                None => None,
+            }
+        }
+        pub fn and<U>(self, optb: Option<U>) -> Option<U> {
+            match self {
+                Some(_) => optb,
+                None => None,
+            }
+        }
+        pub fn and_then<U, F: FnOnce(T) -> Option<U>>(self, f: F) -> Option<U> {
+            match self {
+                Some(x) => f(x),
+                None => None,
+            }
+        }
+        pub fn filter<P: FnOnce(&T) -> bool>(self, predicate: P) -> Option<T> {
+            if let Some(x) = self {
+                if predicate(&x) {
+                    return Some(x);
+                }
+            }
+            None
+        }
+        pub fn or(self, optb: Option<T>) -> Option<T> {
+            match self {
+                Some(x) => Some(x),
+                None => optb,
+            }
+        }
+        pub fn or_else<F: FnOnce() -> Option<T>>(self, f: F) -> Option<T> {
+            match self {
+                Some(x) => Some(x),
+                None => f(),
+            }
+        }
+        pub fn xor(self, optb: Option<T>) -> Option<T> {
+            match (self, optb) {
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                _ => None,
+            }
+        }
+        pub fn insert(&mut self, value: T) -> &mut T {
+            *self = Some(value);
+            match self {
+                Some(v) => v,
+                None => unreachable!(),
+            }
+        }
+        pub fn get_or_insert(&mut self, value: T) -> &mut T {
+            if let None = *self {
+                *self = Some(value);
+            }
+            match self {
+                Some(v) => v,
+                None => unreachable!(),
+            }
+        }
+        pub fn get_or_insert_with<F: FnOnce() -> T>(&mut self, f: F) -> &mut T {
+            if let None = *self {
+                *self = Some(f());
+            }
+            match self {
+                Some(v) => v,
+                None => unreachable!(),
+            }
+        }
+        pub fn take(&mut self) -> Option<T> {
+            crate::mem::replace(self, None)
+        }
+        pub fn take_if<P: FnOnce(&mut T) -> bool>(&mut self, predicate: P) -> Option<T> {
+            let hit = match self {
+                Some(v) => predicate(v),
+                None => false,
+            };
+            if hit { self.take() } else { None }
+        }
+        pub fn replace(&mut self, value: T) -> Option<T> {
+            crate::mem::replace(self, Some(value))
+        }
+        pub fn zip<U>(self, other: Option<U>) -> Option<(T, U)> {
+            match (self, other) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            }
+        }
+        pub fn unzip<A, B>(self) -> (Option<A>, Option<B>) {
+            match self {
+                Some((a, b)) => (Some(a), Some(b)),
+                None => (None, None),
+            }
+        }
+        pub fn copied(self) -> Option<T> {
+            match self {
+                Some(x) => Some(*x),
+                None => None,
+            }
+        }
+        pub fn cloned(self) -> Option<T> {
+            match self {
+                Some(x) => Some(x.clone()),
+                None => None,
+            }
+        }
+        pub fn flatten(self) -> Option<T> {
+            match self {
+                Some(inner) => inner,
+                None => None,
+            }
+        }
+        pub fn transpose(self) -> Result<Option<T>, T> {
+            match self {
+                Some(Ok(x)) => Ok(Some(x)),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+            }
+        }
+        pub fn iter(&self) -> crate::option::IntoIter<&T> {
+            IntoIter { inner: self.as_ref() }
+        }
+        pub fn iter_mut(&mut self) -> crate::option::IntoIter<&mut T> {
+            IntoIter { inner: self.as_mut() }
+        }
+        pub fn into_iter(self) -> crate::option::IntoIter<T> {
+            IntoIter { inner: self }
+        }
+        pub fn contains(&self, x: &T) -> bool {
+            match self {
+                Some(y) => y == x,
+                None => false,
+            }
+        }
+    }
+
+    impl<T> Default for Option<T> {
+        fn default() -> Option<T> {
+            None
+        }
+    }
+
+    impl<T> From<T> for Option<T> {
+        fn from(v: T) -> Option<T> {
+            Some(v)
+        }
+    }
+
+    pub struct IntoIter<T> {
+        inner: Option<T>,
+    }
+
+    impl<T> Iterator for IntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.inner.take()
+        }
+    }
+}
+
+pub mod result {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+    pub enum Result<T, E> {
+        Ok(T),
+        Err(E),
+    }
+
+    pub use self::Result::Err;
+    pub use self::Result::Ok;
+
+    impl<T, E> Result<T, E> {
+        pub fn is_ok(&self) -> bool {
+            match self {
+                Ok(_) => true,
+                Err(_) => false,
+            }
+        }
+        pub fn is_err(&self) -> bool {
+            match self {
+                Ok(_) => false,
+                Err(_) => true,
+            }
+        }
+        pub fn is_ok_and(self, f: impl FnOnce(T) -> bool) -> bool {
+            match self {
+                Ok(x) => f(x),
+                Err(_) => false,
+            }
+        }
+        pub fn is_err_and(self, f: impl FnOnce(E) -> bool) -> bool {
+            match self {
+                Ok(_) => false,
+                Err(e) => f(e),
+            }
+        }
+        pub fn ok(self) -> Option<T> {
+            match self {
+                Ok(x) => Some(x),
+                Err(_) => None,
+            }
+        }
+        pub fn err(self) -> Option<E> {
+            match self {
+                Ok(_) => None,
+                Err(e) => Some(e),
+            }
+        }
+        pub fn unwrap(self) -> T {
+            match self {
+                Ok(x) => x,
+                Err(e) => panic!("called `Result::unwrap()` on an `Err` value: {:?}", e),
+            }
+        }
+        pub fn expect(self, msg: &str) -> T {
+            match self {
+                Ok(x) => x,
+                Err(e) => panic!("{}: {:?}", msg, e),
+            }
+        }
+        pub fn unwrap_err(self) -> E {
+            match self {
+                Ok(x) => panic!("called `Result::unwrap_err()` on an `Ok` value: {:?}", x),
+                Err(e) => e,
+            }
+        }
+        pub fn expect_err(self, msg: &str) -> E {
+            match self {
+                Ok(x) => panic!("{}: {:?}", msg, x),
+                Err(e) => e,
+            }
+        }
+        pub fn unwrap_or(self, default: T) -> T {
+            match self {
+                Ok(x) => x,
+                Err(_) => default,
+            }
+        }
+        pub fn unwrap_or_else<F: FnOnce(E) -> T>(self, f: F) -> T {
+            match self {
+                Ok(x) => x,
+                Err(e) => f(e),
+            }
+        }
+        pub fn unwrap_or_default(self) -> T where T: Default {
+            match self {
+                Ok(x) => x,
+                Err(_) => T::default(),
+            }
+        }
+        pub unsafe fn unwrap_unchecked(self) -> T {
+            self.unwrap()
+        }
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Result<U, E> {
+            match self {
+                Ok(x) => Ok(f(x)),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn map_err<F2, O: FnOnce(E) -> F2>(self, op: O) -> Result<T, F2> {
+            match self {
+                Ok(x) => Ok(x),
+                Err(e) => Err(op(e)),
+            }
+        }
+        pub fn map_or<U, F: FnOnce(T) -> U>(self, default: U, f: F) -> U {
+            match self {
+                Ok(x) => f(x),
+                Err(_) => default,
+            }
+        }
+        pub fn map_or_else<U, D: FnOnce(E) -> U, F: FnOnce(T) -> U>(self, default: D, f: F) -> U {
+            match self {
+                Ok(x) => f(x),
+                Err(e) => default(e),
+            }
+        }
+        pub fn inspect<F: FnOnce(&T)>(self, f: F) -> Result<T, E> {
+            if let Ok(x) = &self {
+                f(x);
+            }
+            self
+        }
+        pub fn inspect_err<F: FnOnce(&E)>(self, f: F) -> Result<T, E> {
+            if let Err(e) = &self {
+                f(e);
+            }
+            self
+        }
+        pub fn and<U>(self, res: Result<U, E>) -> Result<U, E> {
+            match self {
+                Ok(_) => res,
+                Err(e) => Err(e),
+            }
+        }
+        pub fn and_then<U, F: FnOnce(T) -> Result<U, E>>(self, op: F) -> Result<U, E> {
+            match self {
+                Ok(x) => op(x),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn or<F2>(self, res: Result<T, F2>) -> Result<T, F2> {
+            match self {
+                Ok(x) => Ok(x),
+                Err(_) => res,
+            }
+        }
+        pub fn or_else<F2, O: FnOnce(E) -> Result<T, F2>>(self, op: O) -> Result<T, F2> {
+            match self {
+                Ok(x) => Ok(x),
+                Err(e) => op(e),
+            }
+        }
+        pub fn as_ref(&self) -> Result<&T, &E> {
+            match self {
+                Ok(x) => Ok(x),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn as_mut(&mut self) -> Result<&mut T, &mut E> {
+            match self {
+                Ok(x) => Ok(x),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn as_deref(&self) -> Result<&T, &E> {
+            match self {
+                Ok(x) => Ok(&**x),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn copied(self) -> Result<T, E> {
+            match self {
+                Ok(x) => Ok(*x),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn cloned(self) -> Result<T, E> {
+            match self {
+                Ok(x) => Ok(x.clone()),
+                Err(e) => Err(e),
+            }
+        }
+        pub fn flatten(self) -> Result<T, E> {
+            match self {
+                Ok(inner) => inner,
+                Err(e) => Err(e),
+            }
+        }
+        pub fn transpose(self) -> Option<Result<T, E>> {
+            match self {
+                Ok(Some(x)) => Some(Ok(x)),
+                Ok(None) => None,
+                Err(e) => Some(Err(e)),
+            }
+        }
+        pub fn iter(&self) -> crate::option::IntoIter<&T> {
+            self.as_ref().ok().into_iter()
+        }
+        pub fn into_iter(self) -> crate::option::IntoIter<T> {
+            self.ok().into_iter()
+        }
+    }
+}
+
+pub mod ops {
+    pub trait Add<Rhs = Self> { type Output; fn add(self, rhs: Rhs) -> Self::Output; }
+    pub trait Sub<Rhs = Self> { type Output; fn sub(self, rhs: Rhs) -> Self::Output; }
+    pub trait Mul<Rhs = Self> { type Output; fn mul(self, rhs: Rhs) -> Self::Output; }
+    pub trait Div<Rhs = Self> { type Output; fn div(self, rhs: Rhs) -> Self::Output; }
+    pub trait Rem<Rhs = Self> { type Output; fn rem(self, rhs: Rhs) -> Self::Output; }
+    pub trait Neg { type Output; fn neg(self) -> Self::Output; }
+    pub trait Not { type Output; fn not(self) -> Self::Output; }
+    pub trait BitAnd<Rhs = Self> { type Output; fn bitand(self, rhs: Rhs) -> Self::Output; }
+    pub trait BitOr<Rhs = Self> { type Output; fn bitor(self, rhs: Rhs) -> Self::Output; }
+    pub trait BitXor<Rhs = Self> { type Output; fn bitxor(self, rhs: Rhs) -> Self::Output; }
+    pub trait Shl<Rhs = Self> { type Output; fn shl(self, rhs: Rhs) -> Self::Output; }
+    pub trait Shr<Rhs = Self> { type Output; fn shr(self, rhs: Rhs) -> Self::Output; }
+    pub trait AddAssign<Rhs = Self> { fn add_assign(&mut self, rhs: Rhs); }
+    pub trait SubAssign<Rhs = Self> { fn sub_assign(&mut self, rhs: Rhs); }
+    pub trait MulAssign<Rhs = Self> { fn mul_assign(&mut self, rhs: Rhs); }
+    pub trait DivAssign<Rhs = Self> { fn div_assign(&mut self, rhs: Rhs); }
+    pub trait RemAssign<Rhs = Self> { fn rem_assign(&mut self, rhs: Rhs); }
+    pub trait BitAndAssign<Rhs = Self> { fn bitand_assign(&mut self, rhs: Rhs); }
+    pub trait BitOrAssign<Rhs = Self> { fn bitor_assign(&mut self, rhs: Rhs); }
+    pub trait BitXorAssign<Rhs = Self> { fn bitxor_assign(&mut self, rhs: Rhs); }
+    pub trait ShlAssign<Rhs = Self> { fn shl_assign(&mut self, rhs: Rhs); }
+    pub trait ShrAssign<Rhs = Self> { fn shr_assign(&mut self, rhs: Rhs); }
+    pub trait Index<Idx> { type Output; fn index(&self, index: Idx) -> &Self::Output; }
+    pub trait IndexMut<Idx>: Index<Idx> { fn index_mut(&mut self, index: Idx) -> &mut Self::Output; }
+    pub trait Deref { type Target; fn deref(&self) -> &Self::Target; }
+    pub trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+    pub trait Drop { fn drop(&mut self); }
+    pub trait Fn<Args> {}
+    pub trait FnMut<Args> {}
+    pub trait FnOnce<Args> {}
+    pub trait RangeBounds<T> {}
+
+    #[derive(Clone, PartialEq, Eq, Hash, Default)]
+    pub struct Range<Idx> {
+        pub start: Idx,
+        pub end: Idx,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct RangeInclusive<Idx> {
+        pub start: Idx,
+        pub end: Idx,
+        pub exhausted: bool,
+    }
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct RangeFrom<Idx> {
+        pub start: Idx,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct RangeTo<Idx> {
+        pub end: Idx,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct RangeToInclusive<Idx> {
+        pub end: Idx,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct RangeFull;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum ControlFlow<B, C = ()> {
+        Continue(C),
+        Break(B),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum Bound<T> {
+        Included(T),
+        Excluded(T),
+        Unbounded,
+    }
+}
+
+pub mod fmt {
+    pub trait Display { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Debug { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait LowerHex { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait UpperHex { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Octal { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Binary { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait LowerExp { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait UpperExp { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Pointer { fn fmt(&self, f: &mut Formatter) -> Result; }
+    pub trait Write {
+        fn write_str(&mut self, s: &str) -> Result;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash, Default)]
+    pub struct Error;
+
+    impl Display for Error {
+        fn fmt(&self, f: &mut Formatter) -> Result {
+            f.write_str("an error occurred when formatting an argument")
+        }
+    }
+
+    pub type Result = crate::result::Result<(), Error>;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Alignment {
+        Left,
+        Right,
+        Center,
+    }
+}
+
+pub mod convert {
+    pub trait From<T> { fn from(value: T) -> Self; }
+    pub trait Into<T> { fn into(self) -> T; }
+    pub trait TryFrom<T> { type Error; fn try_from(value: T) -> Result<Self, Self::Error>; }
+    pub trait TryInto<T> { type Error; fn try_into(self) -> Result<T, Self::Error>; }
+    pub trait AsRef<T> { fn as_ref(&self) -> &T; }
+    pub trait AsMut<T> { fn as_mut(&mut self) -> &mut T; }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Infallible {}
+
+    pub fn identity<T>(x: T) -> T {
+        x
+    }
+}
+
+pub mod borrow {
+    pub trait Borrow<T> { fn borrow(&self) -> &T; }
+    pub trait BorrowMut<T> { fn borrow_mut(&mut self) -> &mut T; }
+    pub trait ToOwned { type Owned; fn to_owned(&self) -> Self::Owned; }
+}
+
+pub mod iter {
+    pub trait Iterator {
+        type Item;
+        fn next(&mut self) -> Option<Self::Item>;
+    }
+    pub trait IntoIterator {
+        type Item;
+        type IntoIter;
+        fn into_iter(self) -> Self::IntoIter;
+    }
+    pub trait DoubleEndedIterator: Iterator {
+        fn next_back(&mut self) -> Option<Self::Item>;
+    }
+    pub trait ExactSizeIterator: Iterator {}
+    pub trait FusedIterator: Iterator {}
+    pub trait FromIterator<A> {
+        fn from_iter<T>(iter: T) -> Self;
+    }
+    pub trait Extend<A> {
+        fn extend<T>(&mut self, iter: T);
+    }
+    pub trait Sum<A = Self> {
+        fn sum<I>(iter: I) -> Self;
+    }
+    pub trait Product<A = Self> {
+        fn product<I>(iter: I) -> Self;
+    }
+    pub trait Peekable {}
+}
+
+pub mod str {
+    pub trait FromStr {
+        type Err;
+        fn from_str(s: &str) -> Result<Self, Self::Err>;
+    }
+}
+
+pub mod string {
+    pub trait ToString {
+        fn to_string(&self) -> String;
+    }
+}
+
+pub mod hash {
+    pub trait Hash {
+        fn hash<H: Hasher>(&self, state: &mut H);
+    }
+    pub trait Hasher {
+        fn finish(&self) -> u64;
+        fn write(&mut self, bytes: &[u8]);
+    }
+    pub trait BuildHasher {}
+}
+
+pub mod error {
+    use crate::fmt::{Debug, Display};
+
+    pub trait Error: Debug + Display {
+        fn source(&self) -> Option<&dyn Error> {
+            None
+        }
+        fn description(&self) -> &str {
+            "description() is deprecated; use Display"
+        }
+        fn cause(&self) -> Option<&dyn Error> {
+            self.source()
+        }
+    }
+}
+
+pub mod mem {}
+pub mod ptr {}
+pub mod process {
+    pub trait Termination {}
+}
+pub mod io {
+    pub trait Read {}
+    pub trait Write {}
+    pub trait BufRead {}
+    pub trait Seek {}
+    pub type Result<T, E = Error> = crate::result::Result<T, E>;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum ErrorKind {
+        NotFound,
+        PermissionDenied,
+        InvalidInput,
+        InvalidData,
+        UnexpectedEof,
+        Other,
+    }
+}
+pub mod num {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum IntErrorKind {
+        Empty,
+        InvalidDigit,
+        PosOverflow,
+        NegOverflow,
+        Zero,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum FpCategory {
+        Nan,
+        Infinite,
+        Zero,
+        Subnormal,
+        Normal,
+    }
+}
+pub mod collections {
+    pub mod hash_map {
+        #[derive(Debug)]
+        pub enum Entry<K, V> {
+            Occupied(OccupiedEntry<K, V>),
+            Vacant(VacantEntry<K, V>),
+        }
+        pub struct OccupiedEntry<K, V> { k: K, v: V }
+        pub struct VacantEntry<K, V> { k: K, v: V }
+    }
+    pub mod btree_map {
+        pub use super::hash_map::Entry;
+    }
+}
+pub mod sync {
+    pub mod atomic {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+        pub enum Ordering {
+            Relaxed,
+            Release,
+            Acquire,
+            AcqRel,
+            SeqCst,
+        }
+    }
+    pub mod mpsc {}
+}
+pub mod thread {}
+pub mod time {}
+pub mod env {}
+pub mod fs {}
+pub mod char {}
+pub mod f32 {
+    pub mod consts {}
+}
+pub mod f64 {
+    pub mod consts {}
+}
+
+pub mod prelude {
+    pub mod v1 {
+        pub use crate::borrow::ToOwned;
+        pub use crate::boxed::Box;
+        pub use crate::clone::Clone;
+        pub use crate::cmp::{Eq, Ord, PartialEq, PartialOrd};
+        pub use crate::convert::{AsMut, AsRef, From, Into, TryFrom, TryInto};
+        pub use crate::default::Default;
+        pub use crate::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
+        pub use crate::marker::{Copy, Send, Sized, Sync, Unpin};
+        pub use crate::mem::drop;
+        pub use crate::ops::{Drop, Fn, FnMut, FnOnce};
+        pub use crate::option::Option::{self, None, Some};
+        pub use crate::result::Result::{self, Err, Ok};
+        pub use crate::string::{String, ToString};
+        pub use crate::vec::Vec;
+    }
+    pub mod rust_2015 { pub use super::v1::*; }
+    pub mod rust_2018 { pub use super::v1::*; }
+    pub mod rust_2021 { pub use super::v1::*; }
+    pub mod rust_2024 { pub use super::v1::*; }
+}

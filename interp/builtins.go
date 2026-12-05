@@ -1,0 +1,611 @@
+package interp
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+func builtinExpr(pos syntax.Pos, name string, args ...syntax.Expr) *syntax.BuiltinExpr {
+	return &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: name, Args: args}
+}
+
+// expandBuiltin expands a compiler-builtin macro in expression position.
+func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) syntax.Expr {
+	pos := mac.Pos
+	toks := mac.Tokens
+	switch name {
+	case "println", "print", "eprintln", "eprint", "format", "format_args", "const_format_args":
+		nl := name == "println" || name == "eprintln"
+		var fa *syntax.FormatArgsExpr
+		if len(toks) == 0 {
+			fa = &syntax.FormatArgsExpr{ExprBase: syntax.ExprBase{Pos: pos}}
+		} else {
+			fa = in.parseFormatArgs(toks, pos, m)
+		}
+		if nl {
+			fa.Pieces = append(fa.Pieces, syntax.FmtPiece{Lit: "\n"})
+		}
+		switch name {
+		case "format_args", "const_format_args":
+			return fa
+		case "format":
+			return &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "format", Fmt: fa}
+		case "println", "print":
+			return &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "print", Fmt: fa}
+		default:
+			return &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "eprint", Fmt: fa}
+		}
+	case "write", "writeln", "write_str":
+		args := splitArgs(toks)
+		if len(args) == 0 {
+			fail(pos, "write! requires a destination")
+		}
+		dst := in.parseExprToks(args[0], pos)
+		var fa *syntax.FormatArgsExpr
+		rest := toks[len(args[0]):]
+		if len(rest) > 0 && rest[0].Is(",") {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			fa = &syntax.FormatArgsExpr{ExprBase: syntax.ExprBase{Pos: pos}}
+		} else {
+			fa = in.parseFormatArgs(rest, pos, m)
+		}
+		if name == "writeln" {
+			fa.Pieces = append(fa.Pieces, syntax.FmtPiece{Lit: "\n"})
+		}
+		return &syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Recv: dst, Method: "write_fmt", Args: []syntax.Expr{fa}}
+	case "panic":
+		b := &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "panic"}
+		if len(toks) == 0 {
+			b.Text = "explicit panic"
+			return b
+		}
+		args := splitArgs(toks)
+		if len(args) == 1 && len(args[0]) == 1 && args[0][0].Kind != syntax.Str {
+			// 2015/2018 panic!(payload)
+			b.Args = []syntax.Expr{in.parseExprToks(args[0], pos)}
+			return b
+		}
+		b.Fmt = in.parseFormatArgs(toks, pos, m)
+		return b
+	case "unreachable", "todo", "unimplemented":
+		prefix := map[string]string{
+			"unreachable":   "internal error: entered unreachable code",
+			"todo":          "not yet implemented",
+			"unimplemented": "not implemented",
+		}[name]
+		b := &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "panic", Text: prefix}
+		if len(toks) > 0 {
+			b.Fmt = in.parseFormatArgs(toks, pos, m)
+			b.Fmt.Pieces = append([]syntax.FmtPiece{{Lit: prefix + ": "}}, b.Fmt.Pieces...)
+		}
+		return b
+	case "assert", "debug_assert":
+		args := splitArgs(toks)
+		if len(args) == 0 {
+			fail(pos, "assert! requires a boolean argument")
+		}
+		cond := in.parseExprToks(args[0], pos)
+		b := builtinExpr(pos, "assert", cond)
+		b.Text = "assertion failed: " + syntax.TokensString(args[0])
+		if len(args) > 1 {
+			rest := toks[len(args[0])+1:]
+			if len(rest) > 0 {
+				b.Fmt = in.parseFormatArgs(rest, pos, m)
+			}
+		}
+		return b
+	case "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne":
+		args := splitArgs(toks)
+		if len(args) < 2 {
+			fail(pos, "%s! requires two arguments", name)
+		}
+		l := in.parseExprToks(args[0], pos)
+		r := in.parseExprToks(args[1], pos)
+		op := "=="
+		if strings.HasSuffix(name, "_ne") {
+			op = "!="
+		}
+		b := builtinExpr(pos, "assert_cmp", l, r)
+		b.Text = op
+		if len(args) > 2 {
+			rest := toks[len(args[0])+len(args[1])+2:]
+			if len(rest) > 0 {
+				b.Fmt = in.parseFormatArgs(rest, pos, m)
+			}
+		}
+		return b
+	case "assert_matches", "debug_assert_matches":
+		args := splitArgs(toks)
+		e := in.parseExprToks(args[0], pos)
+		pat := in.parsePatToks(toks[len(args[0])+1:], pos)
+		mexpr := &syntax.MatchExpr{ExprBase: syntax.ExprBase{Pos: pos}, X: e, Arms: []syntax.MatchArm{
+			{Pat: pat, Body: &syntax.TupleExpr{ExprBase: syntax.ExprBase{Pos: pos}}},
+			{Pat: &syntax.WildPat{}, Body: &syntax.BuiltinExpr{ExprBase: syntax.ExprBase{Pos: pos}, Name: "panic", Text: "assertion failed: `" + syntax.TokensString(toks) + "`"}},
+		}}
+		return mexpr
+	case "vec":
+		if len(toks) == 0 {
+			return builtinExpr(pos, "vec", &syntax.ArrayExpr{ExprBase: syntax.ExprBase{Pos: pos}})
+		}
+		inner := make([]syntax.Token, 0, len(toks)+2)
+		inner = append(inner, syntax.Token{Kind: syntax.Punct, Text: "[", Pos: pos})
+		inner = append(inner, toks...)
+		inner = append(inner, syntax.Token{Kind: syntax.Punct, Text: "]", Pos: pos})
+		return builtinExpr(pos, "vec", in.parseExprToks(inner, pos))
+	case "matches":
+		args := splitArgs(toks)
+		if len(args) < 2 {
+			fail(pos, "matches! requires an expression and a pattern")
+		}
+		e := in.parseExprToks(args[0], pos)
+		patToks := toks[len(args[0])+1:]
+		if len(patToks) > 0 && patToks[len(patToks)-1].Is(",") {
+			patToks = patToks[:len(patToks)-1]
+		}
+		var guard syntax.Expr
+		for i, t := range patToks {
+			if t.Is("if") && depthAt(patToks, i) == 0 {
+				guard = in.parseExprToks(patToks[i+1:], pos)
+				patToks = patToks[:i]
+				break
+			}
+		}
+		pat := in.parsePatToks(patToks, pos)
+		t := &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: true}
+		f := &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool}
+		return &syntax.MatchExpr{ExprBase: syntax.ExprBase{Pos: pos}, X: e, Arms: []syntax.MatchArm{
+			{Pat: pat, Guard: guard, Body: t},
+			{Pat: &syntax.WildPat{}, Body: f},
+		}}
+	case "concat":
+		var sb strings.Builder
+		for _, a := range splitArgs(toks) {
+			sb.WriteString(in.literalText(a, pos, m))
+		}
+		return lit(pos, sb.String())
+	case "stringify":
+		return lit(pos, syntax.TokensString(toks))
+	case "line":
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.Itoa(int(pos.Line)), Suffix: "u32"}
+	case "column":
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.Itoa(int(pos.Col)), Suffix: "u32"}
+	case "file":
+		return lit(pos, in.g.file)
+	case "module_path":
+		return lit(pos, strings.ReplaceAll(m.Path, "crate", "main"))
+	case "cfg":
+		v, _ := evalCfg(toks)
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: v}
+	case "env":
+		args := splitArgs(toks)
+		key := in.literalText(args[0], pos, m)
+		v, ok := os.LookupEnv(key)
+		if !ok {
+			fail(pos, "environment variable `%s` not defined at compile time", key)
+		}
+		return lit(pos, v)
+	case "option_env":
+		args := splitArgs(toks)
+		key := in.literalText(args[0], pos, m)
+		if v, ok := os.LookupEnv(key); ok {
+			return builtinExpr(pos, "some", lit(pos, v))
+		}
+		return builtinExpr(pos, "none")
+	case "include_str", "include_bytes":
+		path := in.literalText(toks, pos, m)
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		if err != nil {
+			fail(pos, "couldn't read `%s`: %v", path, err)
+		}
+		if name == "include_str" {
+			return lit(pos, string(data))
+		}
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitByteStr, Val: string(data)}
+	case "include":
+		path := in.literalText(toks, pos, m)
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		if err != nil {
+			fail(pos, "couldn't read `%s`: %v", path, err)
+		}
+		ltoks, err := syntax.Lex(path, string(data))
+		if err != nil {
+			fail(pos, "%v", err)
+		}
+		return in.parseExprToks(ltoks, pos)
+	case "dbg":
+		var exprs []syntax.Expr
+		b := builtinExpr(pos, "dbg")
+		var texts []string
+		for _, a := range splitArgs(toks) {
+			exprs = append(exprs, in.parseExprToks(a, pos))
+			texts = append(texts, syntax.TokensString(a))
+		}
+		b.Args = exprs
+		b.Text = strings.Join(texts, "\x00")
+		return b
+	case "compile_error":
+		fail(pos, "%s", in.literalText(toks, pos, m))
+	case "try":
+		return &syntax.TryExpr{ExprBase: syntax.ExprBase{Pos: pos}, X: in.parseExprToks(toks, pos)}
+	case "addr_of", "addr_of_mut":
+		return &syntax.RefExpr{ExprBase: syntax.ExprBase{Pos: pos}, Raw: true, Mut: name == "addr_of_mut", X: in.parseExprToks(toks, pos)}
+	case "trace_macros", "log_syntax":
+		return &syntax.TupleExpr{ExprBase: syntax.ExprBase{Pos: pos}}
+	case "concat_idents":
+		var sb strings.Builder
+		for _, a := range splitArgs(toks) {
+			sb.WriteString(syntax.TokensString(a))
+		}
+		return &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: sb.String()}}}}
+	case "thread_local":
+		fail(pos, "thread_local! is only valid in item position")
+	}
+	fail(pos, "unsupported builtin macro `%s!`", name)
+	return nil
+}
+
+func depthAt(toks []syntax.Token, i int) int {
+	d := 0
+	for _, t := range toks[:i] {
+		if t.Kind == syntax.Punct {
+			switch t.Text {
+			case "(", "[", "{":
+				d++
+			case ")", "]", "}":
+				d--
+			}
+		}
+	}
+	return d
+}
+
+func (in *Interp) parsePatToks(toks []syntax.Token, pos syntax.Pos) syntax.Pat {
+	p := syntax.NewParser(in.g.file, toks)
+	pat, err := p.ParsePatAll()
+	if err != nil {
+		fail(pos, "%v", err)
+	}
+	return pat
+}
+
+// literalText evaluates a literal-ish macro argument (string literal or a
+// nested concat!/stringify! call) to text.
+func (in *Interp) literalText(toks []syntax.Token, pos syntax.Pos, m *Module) string {
+	if len(toks) == 0 {
+		return ""
+	}
+	t := toks[0]
+	if len(toks) == 1 {
+		switch t.Kind {
+		case syntax.Str:
+			return t.Val
+		case syntax.Char:
+			return t.Val
+		case syntax.Int, syntax.Float:
+			return t.Text
+		case syntax.Ident:
+			if t.Text == "true" || t.Text == "false" {
+				return t.Text
+			}
+		case syntax.Interp:
+			if l, ok := t.Node.(*syntax.LitExpr); ok {
+				if l.Kind == syntax.LitStr || l.Kind == syntax.LitChar {
+					return l.Val
+				}
+				return l.Text
+			}
+		}
+	}
+	if len(toks) == 2 && t.Is("-") {
+		return "-" + toks[1].Text
+	}
+	// Nested macro call (concat!, stringify!, env!, ...)
+	p := syntax.NewParser(in.g.file, toks)
+	e, err := p.ParseExprAll()
+	if err == nil {
+		if me, ok := e.(*syntax.MacroExpr); ok {
+			md := in.findMacro(me.Mac.Path, m)
+			if md != nil {
+				var ex syntax.Expr
+				if md.builtin != "" {
+					ex = in.expandBuiltin(md.builtin, me.Mac, m)
+				} else {
+					etoks := in.expandUser(md, me.Mac)
+					ex = in.parseExprToks(etoks, pos)
+				}
+				if l, ok := ex.(*syntax.LitExpr); ok {
+					if l.Kind == syntax.LitStr {
+						return l.Val
+					}
+					return l.Text
+				}
+			}
+		}
+		if l, ok := e.(*syntax.LitExpr); ok {
+			return l.Val
+		}
+	}
+	fail(pos, "expected a literal")
+	return ""
+}
+
+// expandBuiltinItems expands builtin macros in item position.
+func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Module) []syntax.Item {
+	pos := mac.Pos
+	switch name {
+	case "thread_local":
+		// static NAME: T = init; ...
+		var items []syntax.Item
+		toks := mac.Tokens
+		p := syntax.NewParser(in.g.file, toks)
+		all, err := p.ParseItemsAll()
+		if err != nil {
+			// `static NAME: T = const { init };` parses as items; anything else is an error.
+			fail(pos, "thread_local!: %v", err)
+		}
+		for _, it := range all {
+			s, ok := it.(*syntax.StaticItem)
+			if !ok {
+				continue
+			}
+			init := s.Value
+			if b, ok := init.(*syntax.BlockExpr); ok && b.Const {
+				b.Const = false
+			}
+			s.Value = builtinExpr(pos, "local_key", init)
+			items = append(items, s)
+		}
+		return items
+	case "compile_error":
+		fail(pos, "%s", in.literalText(mac.Tokens, pos, m))
+	case "include":
+		path := in.literalText(mac.Tokens, pos, m)
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		if err != nil {
+			fail(pos, "couldn't read `%s`: %v", path, err)
+		}
+		f, err := syntax.ParseFile(path, string(data))
+		if err != nil {
+			fail(pos, "%v", err)
+		}
+		return f.Items
+	case "macro_rules":
+		return nil
+	}
+	fail(pos, "macro `%s!` cannot be used in item position", name)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Format strings
+
+// parseFormatArgs parses `"fmt", args...` into a FormatArgsExpr.
+func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module) *syntax.FormatArgsExpr {
+	args := splitArgs(toks)
+	fa := &syntax.FormatArgsExpr{ExprBase: syntax.ExprBase{Pos: pos}}
+	if len(args) == 0 {
+		return fa
+	}
+	fmtToks := args[0]
+	var fmtStr string
+	var mark uint32
+	if len(fmtToks) == 1 && fmtToks[0].Kind == syntax.Str {
+		fmtStr = fmtToks[0].Val
+		mark = fmtToks[0].Mark
+	} else {
+		fmtStr = in.literalText(fmtToks, pos, m)
+		if len(fmtToks) > 0 {
+			mark = fmtToks[0].Mark
+		}
+	}
+	named := map[string]int{}
+	for _, a := range args[1:] {
+		if len(a) == 0 {
+			continue // trailing comma
+		}
+		if len(a) >= 2 && a[0].Kind == syntax.Ident && a[1].Is("=") {
+			named[a[0].Text] = len(fa.Args)
+			fa.Args = append(fa.Args, in.parseExprToks(a[2:], pos))
+			continue
+		}
+		fa.Args = append(fa.Args, in.parseExprToks(a, pos))
+	}
+	captured := map[string]int{}
+	argIndex := func(name string) int {
+		if i, ok := named[name]; ok {
+			return i
+		}
+		if i, ok := captured[name]; ok {
+			return i
+		}
+		i := len(fa.Args)
+		fa.Args = append(fa.Args, &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: name, Mark: mark}}}})
+		captured[name] = i
+		return i
+	}
+	next := 0
+	var litBuf strings.Builder
+	flush := func() {
+		if litBuf.Len() > 0 {
+			fa.Pieces = append(fa.Pieces, syntax.FmtPiece{Lit: litBuf.String()})
+			litBuf.Reset()
+		}
+	}
+	s := fmtStr
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c == '{' {
+			if i+1 < len(s) && s[i+1] == '{' {
+				litBuf.WriteByte('{')
+				i += 2
+				continue
+			}
+			end := strings.IndexByte(s[i:], '}')
+			if end < 0 {
+				fail(pos, "invalid format string: expected `}` but string was terminated")
+			}
+			spec := s[i+1 : i+end]
+			i += end + 1
+			flush()
+			argPart, fmtPart, _ := strings.Cut(spec, ":")
+			argPart = strings.TrimSpace(argPart)
+			fs := syntax.FmtSpec{Width: -1, WidthArg: -1, Prec: -1, PrecArg: -1}
+			// Precision `.*` consumes a positional argument before the value.
+			if strings.Contains(fmtPart, ".*") {
+				fs.PrecArg = next
+				next++
+			}
+			idx := -1
+			switch {
+			case argPart == "":
+				idx = next
+				next++
+			case isDigits(argPart):
+				idx, _ = strconv.Atoi(argPart)
+			default:
+				idx = argIndex(argPart)
+			}
+			in.parseSpec(fmtPart, &fs, argIndex, pos)
+			if idx >= len(fa.Args) {
+				fail(pos, "invalid reference to positional argument %d", idx)
+			}
+			fa.Pieces = append(fa.Pieces, syntax.FmtPiece{IsArg: true, Arg: idx, Spec: fs})
+			continue
+		}
+		if c == '}' {
+			if i+1 < len(s) && s[i+1] == '}' {
+				litBuf.WriteByte('}')
+				i += 2
+				continue
+			}
+			fail(pos, "invalid format string: unmatched `}` found")
+		}
+		litBuf.WriteByte(c)
+		i++
+	}
+	flush()
+	return fa
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isIdentLike(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if !(r == '_' || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || (i > 0 && '0' <= r && r <= '9') || r >= utf8.RuneSelf) {
+			return false
+		}
+	}
+	return true
+}
+
+func (in *Interp) parseSpec(s string, fs *syntax.FmtSpec, argIndex func(string) int, pos syntax.Pos) {
+	i := 0
+	// fill and align
+	if r, size := utf8.DecodeRuneInString(s); size > 0 && size < len(s) && strings.IndexByte("<^>", s[size]) >= 0 {
+		fs.Fill = r
+		fs.Align = s[size]
+		i = size + 1
+	} else if len(s) > 0 && strings.IndexByte("<^>", s[0]) >= 0 {
+		fs.Align = s[0]
+		i = 1
+	}
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		fs.Sign = s[i]
+		i++
+	}
+	if i < len(s) && s[i] == '#' {
+		fs.Alternate = true
+		i++
+	}
+	if i < len(s) && s[i] == '0' && !(i+1 < len(s) && s[i+1] == '$') {
+		fs.Zero = true
+		i++
+	}
+	// width
+	j := i
+	for j < len(s) && (isAlnum(s[j]) || s[j] == '_') {
+		j++
+	}
+	if j > i {
+		word := s[i:j]
+		switch {
+		case j < len(s) && s[j] == '$':
+			if isDigits(word) {
+				fs.WidthArg, _ = strconv.Atoi(word)
+			} else {
+				fs.WidthArg = argIndex(word)
+			}
+			i = j + 1
+		case isDigits(word):
+			fs.Width, _ = strconv.Atoi(word)
+			i = j
+		default:
+			// a type like "x" or "e"; leave for trait parsing
+			k := i
+			for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+				k++
+			}
+			if k > i {
+				fs.Width, _ = strconv.Atoi(s[i:k])
+				i = k
+			}
+		}
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		if i < len(s) && s[i] == '*' {
+			i++
+		} else {
+			j := i
+			for j < len(s) && (isAlnum(s[j]) || s[j] == '_') {
+				j++
+			}
+			word := s[i:j]
+			if j < len(s) && s[j] == '$' {
+				if isDigits(word) {
+					fs.PrecArg, _ = strconv.Atoi(word)
+				} else {
+					fs.PrecArg = argIndex(word)
+				}
+				i = j + 1
+			} else {
+				k := i
+				for k < len(s) && s[k] >= '0' && s[k] <= '9' {
+					k++
+				}
+				fs.Prec, _ = strconv.Atoi(s[i:k])
+				i = k
+			}
+		}
+	}
+	fs.Trait = strings.TrimSpace(s[i:])
+	switch fs.Trait {
+	case "", "?", "x", "X", "o", "b", "e", "E", "p", "x?", "X?", "#?":
+	default:
+		fail(pos, "unknown format trait `%s`", fs.Trait)
+	}
+}
+
+func isAlnum(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+}

@@ -1,0 +1,1557 @@
+package interp
+
+import (
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// NativeMethod implements a runtime-provided method. recv points at the
+// receiver place (after auto-deref to the type that owns the method).
+type NativeMethod func(in *Interp, recv *Value, args []Value, c *callCtx) Value
+
+type callCtx struct {
+	want  *Ty
+	pos   syntax.Pos
+	turbo *syntax.GenericArgs
+	fr    *Frame
+	name  string
+}
+
+// methodRef is a resolved method: a user function or a native.
+type methodRef struct {
+	fn     *FnDef
+	impl   *Impl
+	native NativeMethod
+}
+
+// Closure is a closure value.
+type Closure struct {
+	expr     *syntax.ClosureExpr
+	captured []binding
+	mod      *Module
+	selfTy   *Ty
+	impl     *Impl
+	tyEnv    map[string]*Ty
+	fn       *FnDef
+	retTy    *Ty
+	paramTys []*Ty
+	// native closures (e.g. produced by std functions)
+	native NativeFn
+}
+
+const maxDepth = 100000
+
+// ---------------------------------------------------------------------------
+// Calling
+
+func (in *Interp) callFn(c *Callable, args []Value, want *Ty, pos syntax.Pos) Value {
+	switch c.Kind {
+	case CUser:
+		return in.callUser(c.Fn, args, c.TyArgs, c.SelfTy, want, pos)
+	case CNative:
+		return c.Native(in, args, want)
+	case CClosure:
+		return in.callClosure(c.Closure, args, want, pos)
+	case CCtor:
+		return in.construct(c, args, want)
+	}
+	return unitV
+}
+
+func (in *Interp) construct(c *Callable, args []Value, want *Ty) Value {
+	def := c.Ctor
+	var fields []FieldDef
+	if c.Variant >= 0 {
+		fields = def.Variants[c.Variant].Fields
+	} else {
+		fields = def.Fields
+	}
+	vals := make([]Value, len(args))
+	copy(vals, args)
+	if len(def.Generics) == 0 || want.known() {
+		env := in.adtTyEnv(def, nil, want)
+		for i := range vals {
+			if i < len(fields) && needsCoerce(vals[i]) {
+				vals[i] = in.coerce(vals[i], in.resolveTyIn(fields[i].Type, def.Mod, env, nil))
+			}
+		}
+	}
+	if c.Variant >= 0 {
+		return Value{T: VEnum, R: &Enum{Def: def, V: c.Variant, F: vals}}
+	}
+	return Value{T: VStruct, R: &Struct{Def: def, F: vals}}
+}
+
+func needsCoerce(v Value) bool {
+	switch v.T {
+	case VInt:
+		return v.K == uint8(IUnk)
+	case VFloat:
+		return v.K == FUnk
+	case VTuple, VArray, VVec, VEnum, VRef, VBox, VNative:
+		return true
+	}
+	return false
+}
+
+// callUser invokes a user-defined function. For methods args[0] is self.
+func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfTy *Ty, want *Ty, pos syntax.Pos) Value {
+	sig := &fn.Item.Sig
+	if fn.Item.Body == nil {
+		if fn.Trait != nil {
+			fail(pos, "trait method `%s` has no body", fn.Name)
+		}
+		return in.callExtern(fn, args, pos)
+	}
+	in.depth++
+	if in.depth > maxDepth {
+		in.g.Stdout.Flush()
+		panic(&ExitError{Code: 134})
+	}
+	fr := &Frame{mod: fn.Mod, fn: fn, impl: fn.Impl, selfTy: selfTy, args: args, want: want}
+	fr.vars = make([]binding, 0, len(sig.Params)+4)
+	if n := len(sig.Generics.Params); n > 0 || fn.Impl != nil && len(fn.Impl.Params) > 0 || fn.Trait != nil && len(fn.Trait.Params) > 0 {
+		fr.tyEnv = make(map[string]*Ty, n+2)
+		for _, g := range sig.Generics.Params {
+			if g.Kind != syntax.LifetimeParam {
+				fr.tyEnv[g.Name] = tyArgs[g.Name]
+			}
+		}
+		if fn.Impl != nil {
+			for _, p := range fn.Impl.Params {
+				if t, ok := tyArgs[p]; ok {
+					fr.tyEnv[p] = t
+				} else if _, exists := fr.tyEnv[p]; !exists {
+					fr.tyEnv[p] = nil
+				}
+			}
+		}
+		if fn.Trait != nil {
+			for _, p := range fn.Trait.Params {
+				if _, exists := fr.tyEnv[p]; !exists {
+					fr.tyEnv[p] = nil
+				}
+			}
+		}
+		for _, g := range sig.Generics.Params {
+			if g.Kind == syntax.ConstParam {
+				if t := tyArgs[g.Name]; t != nil {
+					fr.bind(g.Name, 0, usizeV(t.Len))
+				} else {
+					in.bindConstParam(fr, g, sig)
+				}
+			}
+		}
+	}
+	if fr.selfTy == nil && fn.Impl != nil && fn.Impl.SelfDef != nil {
+		fr.selfTy = defTy(fn.Impl.SelfDef)
+		if len(fn.Impl.SelfDef.Generics) > 0 {
+			fr.selfTy = in.implSelfTy(fn.Impl, fr)
+		}
+	}
+	if sig.Ret != nil {
+		fr.retTy = in.resolveTy(sig.Ret, fr)
+	} else {
+		fr.retTy = unitTy
+	}
+	i := 0
+	if sig.SelfParam != nil {
+		if len(args) == 0 {
+			fail(pos, "missing self argument for `%s`", fn.Name)
+		}
+		self := args[0]
+		if fr.selfTy == nil && fn.Trait != nil {
+			fr.selfTy = defTy(typeDefOf(deref(self)))
+		}
+		cell := fr.bind("self", 0, self)
+		in.trackDrop(fr, cell, self)
+		i = 1
+	}
+	params := sig.Params
+	if len(args)-i < len(params) {
+		fail(pos, "this function takes %d arguments but %d were supplied", len(params), len(args)-i)
+	}
+	for j := range params {
+		v := args[i+j]
+		if needsCoerce(v) {
+			v = in.coerce(v, in.resolveTy(params[j].Type, fr))
+		}
+		in.bindPatValue(params[j].Pat, v, fr, pos)
+	}
+	v := in.evalBlock(fn.Item.Body, fr, fr.retTy)
+	if in.ctl == ctlReturn {
+		v = in.ctlVal
+		in.ctl = ctlNone
+		in.ctlVal = Value{}
+	} else if in.ctl != ctlNone {
+		in.ctl = ctlNone
+	}
+	if len(fr.drops) > 0 {
+		in.runDrops(fr, 0)
+	}
+	in.depth--
+	if needsCoerce(v) {
+		v = in.coerce(v, fr.retTy)
+	}
+	return v
+}
+
+// bindConstParam infers a const generic parameter (e.g. N in [T; N]) from
+// the arguments.
+func (in *Interp) bindConstParam(fr *Frame, g syntax.GenericParam, sig *syntax.FnSig) {
+	off := 0
+	if sig.SelfParam != nil {
+		off = 1
+	}
+	for j, p := range sig.Params {
+		if n, ok := constLenFrom(p.Type, g.Name, deref(fr.args[off+j])); ok {
+			fr.bind(g.Name, 0, usizeV(n))
+			return
+		}
+	}
+	if fr.want.known() && fr.want.Def == arrayDef {
+		fr.bind(g.Name, 0, usizeV(fr.want.Len))
+		return
+	}
+	fr.bind(g.Name, 0, usizeV(0))
+}
+
+func constLenFrom(t syntax.Type, name string, v Value) (int, bool) {
+	switch t := t.(type) {
+	case *syntax.RefType:
+		return constLenFrom(t.Elem, name, v)
+	case *syntax.ArrayType:
+		if pe, ok := t.Len.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name {
+			if v.T == VArray || v.T == VSlice || v.T == VVec {
+				return len(v.List().E), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// implSelfTy computes the impl's self type with its parameters bound in fr.
+func (in *Interp) implSelfTy(im *Impl, fr *Frame) *Ty {
+	t := defTy(im.SelfDef)
+	for _, g := range im.SelfDef.Generics {
+		_ = g
+		t.Args = append(t.Args, inferTy)
+	}
+	return t
+}
+
+// bindLazy infers an unbound generic parameter from the call's arguments,
+// self value, and expected return type.
+func (in *Interp) bindLazy(fr *Frame, name string) *Ty {
+	fn := fr.fn
+	if fn == nil {
+		return nil
+	}
+	env := map[string]*Ty{name: nil}
+	sig := &fn.Item.Sig
+	off := 0
+	if sig.SelfParam != nil && len(fr.args) > 0 {
+		off = 1
+		if fn.Impl != nil {
+			in.unifyAST(fn.Impl.SelfAST, in.valueTy(deref(fr.args[0])), fn.Mod, env)
+			if env[name] != nil {
+				return env[name]
+			}
+		}
+	}
+	for j, p := range sig.Params {
+		if off+j < len(fr.args) && typeMentions(p.Type, name) {
+			in.unifyAST(p.Type, in.valueTy(fr.args[off+j]), fn.Mod, env)
+			if env[name] != nil && env[name].K != TyInfer {
+				return env[name]
+			}
+		}
+	}
+	if fr.selfTy.known() && fn.Impl != nil && len(fr.selfTy.Args) > 0 {
+		in.unifyAST(fn.Impl.SelfAST, fr.selfTy, fn.Mod, env)
+		if env[name] != nil && env[name].K != TyInfer {
+			return env[name]
+		}
+	}
+	if fr.want != nil && sig.Ret != nil {
+		ret := sig.Ret
+		if pt, ok := ret.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && fn.Impl != nil {
+			ret = fn.Impl.SelfAST
+		}
+		in.unifyAST(ret, fr.want, fn.Mod, env)
+		if env[name] != nil && env[name].K != TyInfer {
+			return env[name]
+		}
+	}
+	return nil
+}
+
+func typeMentions(t syntax.Type, name string) bool {
+	switch t := t.(type) {
+	case *syntax.PathType:
+		for _, s := range t.Path.Segments {
+			if s.Name == name {
+				return true
+			}
+			if s.Args != nil {
+				for _, a := range s.Args.Args {
+					if a.Type != nil && typeMentions(a.Type, name) {
+						return true
+					}
+				}
+				for _, a := range s.Args.Inputs {
+					if typeMentions(a, name) {
+						return true
+					}
+				}
+				if s.Args.Output != nil && typeMentions(s.Args.Output, name) {
+					return true
+				}
+			}
+		}
+	case *syntax.RefType:
+		return typeMentions(t.Elem, name)
+	case *syntax.SliceType:
+		return typeMentions(t.Elem, name)
+	case *syntax.ArrayType:
+		return typeMentions(t.Elem, name)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			if typeMentions(e, name) {
+				return true
+			}
+		}
+	case *syntax.ParenType:
+		return typeMentions(t.Elem, name)
+	case *syntax.ImplTraitType:
+		for _, b := range t.Bounds {
+			if b.Trait != nil && typeMentions(&syntax.PathType{Path: b.Trait}, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// callValue calls a callable value (closure, fn item, fn pointer).
+func (in *Interp) callValue(f Value, args []Value, want *Ty, pos syntax.Pos) Value {
+	for {
+		switch f.T {
+		case VFn:
+			return in.callFn(f.R.(*Callable), args, want, pos)
+		case VRef:
+			f = *f.Ref()
+		case VBox:
+			f = f.R.(*Box).V
+		case VNative:
+			if d, ok := f.R.(derefer); ok {
+				f = *d.derefPlace()
+				continue
+			}
+			fail(pos, "expected function, found `%s`", in.typeName(f))
+		case VStruct:
+			// User types implementing Fn traits (unstable) are not supported;
+			// but call_once etc. on wrappers resolve through methods.
+			fail(pos, "expected function, found `%s`", in.typeName(f))
+		default:
+			fail(pos, "expected function, found `%s`", in.typeName(f))
+		}
+	}
+}
+
+func (in *Interp) makeClosure(e *syntax.ClosureExpr, fr *Frame, want *Ty) Value {
+	c := &Closure{expr: e, mod: fr.mod, selfTy: fr.selfTy, impl: fr.impl, tyEnv: fr.tyEnv, fn: fr.fn}
+	if e.Move {
+		c.captured = make([]binding, len(fr.vars))
+		for i, b := range fr.vars {
+			cell := new(Value)
+			*cell = copyVal(*b.cell)
+			c.captured[i] = binding{name: b.name, mark: b.mark, cell: cell}
+		}
+	} else {
+		c.captured = append([]binding(nil), fr.vars...)
+	}
+	if e.Ret != nil {
+		c.retTy = in.resolveTy(e.Ret, fr)
+	} else if want != nil && want.K == TyDyn && want.Assoc != nil {
+		c.retTy = want.Assoc["Output"]
+	} else if want.known() && want.Def == fnPtrDef && want.Assoc != nil {
+		c.retTy = want.Assoc["Output"]
+	}
+	if len(e.Params) > 0 {
+		c.paramTys = make([]*Ty, len(e.Params))
+		for i, p := range e.Params {
+			if p.Type != nil {
+				c.paramTys[i] = in.resolveTy(p.Type, fr)
+			} else if want != nil && i < len(want.Args) && (want.K == TyDyn || want.Def == fnPtrDef) {
+				c.paramTys[i] = want.Args[i]
+			}
+		}
+	}
+	return fnV(&Callable{Kind: CClosure, Closure: c, Name: "{closure}"})
+}
+
+func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos) Value {
+	if c.native != nil {
+		return c.native(in, args, want)
+	}
+	e := c.expr
+	fr := &Frame{mod: c.mod, selfTy: c.selfTy, impl: c.impl, tyEnv: c.tyEnv, fn: c.fn}
+	fr.vars = make([]binding, len(c.captured), len(c.captured)+len(e.Params)+4)
+	copy(fr.vars, c.captured)
+	fr.retTy = c.retTy
+	if fr.retTy == nil {
+		fr.retTy = want
+	}
+	in.depth++
+	if in.depth > maxDepth {
+		in.g.Stdout.Flush()
+		panic(&ExitError{Code: 134})
+	}
+	if len(args) != len(e.Params) {
+		// Closures taking a single tuple argument may be called with the
+		// tuple elements spread (e.g. from native adapters).
+		if len(e.Params) == 1 && len(args) > 1 {
+			args = []Value{tupleV(args...)}
+		} else {
+			fail(pos, "closure takes %d arguments but %d were supplied", len(e.Params), len(args))
+		}
+	}
+	for i, p := range e.Params {
+		v := args[i]
+		if c.paramTys != nil && c.paramTys[i] != nil && needsCoerce(v) {
+			v = in.coerce(v, c.paramTys[i])
+		}
+		in.bindPatValue(p.Pat, v, fr, pos)
+	}
+	v := in.eval(e.Body, fr, fr.retTy)
+	if in.ctl == ctlReturn {
+		v = in.ctlVal
+		in.ctl = ctlNone
+		in.ctlVal = Value{}
+	}
+	if len(fr.drops) > 0 {
+		in.runDrops(fr, 0)
+	}
+	in.depth--
+	if fr.retTy != nil && needsCoerce(v) {
+		v = in.coerce(v, fr.retTy)
+	}
+	return v
+}
+
+// nativeClosure wraps a Go function as a callable value.
+func nativeClosure(name string, f NativeFn) Value {
+	return fnV(&Callable{Kind: CNative, Native: f, Name: name})
+}
+
+// ---------------------------------------------------------------------------
+// Call expressions
+
+func (in *Interp) evalArgs(exprs []syntax.Expr, fr *Frame, wants []*Ty) []Value {
+	if len(exprs) == 0 {
+		return nil
+	}
+	args := make([]Value, len(exprs))
+	for i, a := range exprs {
+		var w *Ty
+		if i < len(wants) {
+			w = wants[i]
+		}
+		args[i] = in.eval(a, fr, w)
+		if in.ctl != ctlNone {
+			return nil
+		}
+	}
+	return args
+}
+
+func (in *Interp) evalCall(e *syntax.CallExpr, fr *Frame, want *Ty) Value {
+	if pe, ok := e.Fn.(*syntax.PathExpr); ok {
+		path := pe.Path
+		local := false
+		if len(path.Segments) == 1 && path.QSelf == nil && !path.Global {
+			seg := &path.Segments[0]
+			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+				local = true
+				f := *c
+				args := in.evalArgs(e.Args, fr, in.closureParamWants(f))
+				if in.ctl != ctlNone {
+					return unitV
+				}
+				return in.callValue(f, args, want, e.Pos)
+			}
+		}
+		if !local {
+			ent := in.resolvePath(path, nsValue, fr)
+			if ent == nil {
+				fail(e.Pos, "cannot find function `%s` in this scope", pathText(path))
+			}
+			return in.callEntity(ent, path, e.Args, fr, want, e.Pos)
+		}
+	}
+	f := in.eval(e.Fn, fr, nil)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	args := in.evalArgs(e.Args, fr, in.closureParamWants(f))
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	return in.callValue(f, args, want, e.Pos)
+}
+
+func (in *Interp) closureParamWants(f Value) []*Ty {
+	f = deref(f)
+	if f.T == VFn {
+		c := f.R.(*Callable)
+		if c.Kind == CClosure {
+			return c.Closure.paramTys
+		}
+	}
+	return nil
+}
+
+// callEntity calls a resolved path with argument expressions.
+func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	switch d := ent.(type) {
+	case *FnDef:
+		var tyArgs map[string]*Ty
+		if args := path.Segments[len(path.Segments)-1].Args; args != nil {
+			tyArgs = in.turbofish(d.Item.Sig.Generics, args, fr)
+		}
+		args := in.evalArgs(argExprs, fr, in.paramWants(d, fr, tyArgs))
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return in.callUser(d, args, tyArgs, nil, want, pos)
+	case *VariantDef:
+		if d.Kind == syntax.UnitStruct {
+			fail(pos, "`%s` is a unit variant, not a function", d.Name)
+		}
+		var wants []*Ty
+		if d.Def == optionDef || d.Def == resultDef {
+			if want.known() && want.Def == d.Def {
+				if d.Def == optionDef {
+					wants = []*Ty{want.arg(0)}
+				} else {
+					wants = []*Ty{want.arg(d.Idx)}
+				}
+			}
+		} else {
+			wants = in.fieldWants(d.Def, d.Fields, want)
+		}
+		args := in.evalArgs(argExprs, fr, wants)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return in.construct(&Callable{Kind: CCtor, Ctor: d.Def, Variant: d.Idx}, args, want)
+	case *TypeDef:
+		if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
+			args := in.evalArgs(argExprs, fr, in.fieldWants(d, d.Fields, want))
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			return in.construct(&Callable{Kind: CCtor, Ctor: d, Variant: -1}, args, want)
+		}
+	case *assocItem:
+		return in.callAssoc(d, argExprs, fr, want, pos)
+	case *traitItemRef:
+		return in.callTraitItem(d, argExprs, fr, want, pos)
+	case *nativeFnEntity:
+		args := in.evalArgs(argExprs, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return d.Fn(in, args, want)
+	case *ConstDef:
+		f := in.entityValue(d, path, fr, nil, pos)
+		args := in.evalArgs(argExprs, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return in.callValue(f, args, want, pos)
+	}
+	fail(pos, "expected function, found %s `%s`", describeEntity(ent), pathText(path))
+	return unitV
+}
+
+func (in *Interp) fieldWants(def *TypeDef, fields []FieldDef, want *Ty) []*Ty {
+	if len(fields) == 0 {
+		return nil
+	}
+	env := in.adtTyEnv(def, nil, want)
+	wants := make([]*Ty, len(fields))
+	for i, f := range fields {
+		if len(def.Generics) == 0 || !typeMentionsAny(f.Type, def.Generics) || env != nil {
+			wants[i] = in.resolveTyIn(f.Type, def.Mod, env, nil)
+		}
+	}
+	return wants
+}
+
+func typeMentionsAny(t syntax.Type, names []string) bool {
+	for _, n := range names {
+		if typeMentions(t, n) {
+			return true
+		}
+	}
+	return false
+}
+
+// paramWants resolves parameter types usable as expected types for args.
+func (in *Interp) paramWants(fn *FnDef, fr *Frame, tyArgs map[string]*Ty) []*Ty {
+	params := fn.Item.Sig.Params
+	if len(params) == 0 {
+		return nil
+	}
+	gen := genericNames(fn.Item.Sig.Generics)
+	var env map[string]*Ty
+	if len(gen) > 0 {
+		env = map[string]*Ty{}
+		for _, g := range gen {
+			if t, ok := tyArgs[g]; ok {
+				env[g] = t
+			} else {
+				env[g] = &Ty{K: TyParam, Name: g}
+			}
+		}
+	}
+	wants := make([]*Ty, len(params))
+	for i, p := range params {
+		if fn.Impl != nil && len(fn.Impl.Params) > 0 && typeMentionsAny(p.Type, fn.Impl.Params) {
+			continue
+		}
+		if fn.Trait != nil {
+			continue
+		}
+		wants[i] = in.resolveTyIn(p.Type, fn.Mod, env, nil)
+	}
+	return wants
+}
+
+// ---------------------------------------------------------------------------
+// Associated items
+
+// findAssoc looks up an associated function or constant on a type.
+func (in *Interp) findAssoc(t *Ty, name string, tr *TraitDef) (fn *FnDef, im *Impl, cv *syntax.ConstItem, native NativeFn) {
+	if !t.known() {
+		return
+	}
+	def := t.Def
+	// inherent first
+	if tr == nil {
+		for _, i := range def.Impls {
+			if i.Trait != nil {
+				continue
+			}
+			if f, ok := i.Fns[name]; ok {
+				return f, i, nil, nil
+			}
+			if c, ok := i.Consts[name]; ok {
+				return nil, i, c, nil
+			}
+		}
+	}
+	var candidates []*Impl
+	for _, i := range def.Impls {
+		if i.Trait == nil || (tr != nil && i.Trait != tr && !traitInherits(i.Trait, tr)) {
+			continue
+		}
+		if _, ok := i.Fns[name]; ok {
+			candidates = append(candidates, i)
+			continue
+		}
+		if c, ok := i.Consts[name]; ok {
+			return nil, i, c, nil
+		}
+	}
+	if len(candidates) == 1 {
+		return candidates[0].Fns[name], candidates[0], nil, nil
+	}
+	if len(candidates) > 1 {
+		// Several trait impls (e.g. From<A> and From<B>): choose by self type args.
+		for _, i := range candidates {
+			if in.implMatchesTy(i, t) {
+				return i.Fns[name], i, nil, nil
+			}
+		}
+		return candidates[0].Fns[name], candidates[0], nil, nil
+	}
+	// trait default items
+	for _, i := range def.Impls {
+		if i.Trait == nil || (tr != nil && i.Trait != tr) {
+			continue
+		}
+		if f, ok := i.Trait.Fns[name]; ok && f.Item.Body != nil {
+			return f, i, nil, nil
+		}
+		if c, ok := i.Trait.Consts[name]; ok && c.Value != nil {
+			return nil, i, c, nil
+		}
+	}
+	// blanket impls
+	for _, i := range in.g.blanketImpls {
+		if tr != nil && i.Trait != tr {
+			continue
+		}
+		f, ok := i.Fns[name]
+		if !ok && i.Trait != nil {
+			if tf, ok2 := i.Trait.Fns[name]; ok2 && tf.Item.Body != nil {
+				f, ok = tf, true
+			}
+		}
+		if ok && in.blanketApplies(i, t) {
+			return f, i, nil, nil
+		}
+	}
+	if nf := nativeAssocFn(def, name); nf != nil {
+		return nil, nil, nil, nf
+	}
+	return
+}
+
+func traitInherits(t, super *TraitDef) bool {
+	for _, s := range t.Supers {
+		if s == super || traitInherits(s, super) {
+			return true
+		}
+	}
+	return false
+}
+
+// implMatchesTy reports whether an impl's self type is compatible with t's
+// generic arguments.
+func (in *Interp) implMatchesTy(im *Impl, t *Ty) bool {
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = &Ty{K: TyParam, Name: p}
+	}
+	st := in.resolveTyIn(im.SelfAST, im.Mod, env, nil)
+	return tyCompatible(st, t)
+}
+
+func tyCompatible(pattern, t *Ty) bool {
+	if pattern == nil || t == nil || pattern.K != TyDef || t.K != TyDef {
+		return true
+	}
+	if pattern.Def != t.Def {
+		return false
+	}
+	for i := range pattern.Args {
+		if i < len(t.Args) && !tyCompatible(pattern.Args[i], t.Args[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// blanketApplies checks the where-bounds of `impl<T: Bound> Trait for T`.
+func (in *Interp) blanketApplies(im *Impl, t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	if im.Trait != nil && in.typeImplementsDirect(t.Def, im.Trait) {
+		return false
+	}
+	selfParam := ""
+	if pt, ok := im.SelfAST.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 {
+		selfParam = pt.Path.Segments[0].Name
+	}
+	if r, ok := im.SelfAST.(*syntax.RefType); ok {
+		if pt, ok := r.Elem.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 {
+			selfParam = pt.Path.Segments[0].Name
+		}
+	}
+	if selfParam == "" {
+		return false
+	}
+	check := func(bounds []syntax.Bound) bool {
+		for _, b := range bounds {
+			if b.Trait == nil || b.Maybe {
+				continue
+			}
+			tr, ok := in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef)
+			if !ok {
+				continue
+			}
+			if !in.typeImplements(t, tr) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Name == selfParam && !check(gp.Bounds) {
+			return false
+		}
+	}
+	for _, wp := range im.Item.Generics.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == selfParam {
+			if !check(wp.Bounds) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (in *Interp) typeImplementsDirect(d *TypeDef, tr *TraitDef) bool {
+	for _, i := range d.Impls {
+		if i.Trait == tr {
+			return true
+		}
+	}
+	return false
+}
+
+// typeImplements reports whether type t implements trait tr (user impls,
+// derives, blanket impls, or built-in knowledge).
+func (in *Interp) typeImplements(t *Ty, tr *TraitDef) bool {
+	if !t.known() {
+		return true
+	}
+	d := t.Def
+	if in.typeImplementsDirect(d, tr) {
+		return true
+	}
+	if d.Derives[tr.Name] {
+		return true
+	}
+	if tr.Mod != nil && tr.Mod.Crate == in.g.std && builtinImplements(t, tr.Name) {
+		return true
+	}
+	for _, i := range in.g.blanketImpls {
+		if i.Trait == tr && i.SelfDef == nil && in.blanketApplies(i, t) {
+			return true
+		}
+	}
+	return false
+}
+
+// callAssoc calls Type::name(args).
+func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	t := a.Ty
+	if !t.known() {
+		// Generic parameter or unknown type: dispatch on the first argument
+		// for methods, else on the expected type.
+		if len(argExprs) > 0 {
+			args := in.evalArgs(argExprs, fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if m := in.tryLookupMethod(args[0], a.Name); m != nil && in.methodHasSelf(m) {
+				return in.invokeMethod(m, args[0], args[1:], want, pos)
+			}
+			if want.known() {
+				return in.callAssocValues(&assocItem{Ty: want, Name: a.Name, Trait: a.Trait, Args: a.Args}, args, fr, want, pos)
+			}
+			if t != nil && t.K == TyDyn && len(t.Traits) > 0 {
+				fail(pos, "cannot call `%s` on trait object type", a.Name)
+			}
+			fail(pos, "cannot resolve `%s::%s` (type annotations needed)", t, a.Name)
+		}
+		if want.known() {
+			return in.callAssocValues(&assocItem{Ty: want, Name: a.Name, Trait: a.Trait, Args: a.Args}, nil, fr, want, pos)
+		}
+		fail(pos, "type annotations needed for `%s::%s`", t, a.Name)
+	}
+	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
+	switch {
+	case fn != nil:
+		var tyArgs map[string]*Ty
+		if a.Args != nil {
+			tyArgs = in.turbofish(fn.Item.Sig.Generics, a.Args, fr)
+		}
+		var wants []*Ty
+		if fn.Item.Sig.SelfParam == nil {
+			wants = in.paramWants(fn, fr, tyArgs)
+		}
+		args := in.evalArgs(argExprs, fr, wants)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		tyArgs = in.implTyArgs(im, t, tyArgs)
+		if fn.HasSelf() && len(args) > 0 {
+			args[0] = adaptSelf(fn, args[0])
+		}
+		return in.callUser(fn, args, tyArgs, in.selfTyFor(im, t), want, pos)
+	case cv != nil:
+		f := in.assocConst(im, cv, t)
+		args := in.evalArgs(argExprs, fr, nil)
+		return in.callValue(f, args, want, pos)
+	case native != nil:
+		args := in.evalArgs(argExprs, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return native(in, args, in.assocWant(t, a, want, fr))
+	}
+	// Methods used as functions: Type::method(recv, args...)
+	if len(argExprs) > 0 {
+		args := in.evalArgs(argExprs, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		if m := in.tryLookupMethod(args[0], a.Name); m != nil {
+			return in.invokeMethod(m, args[0], args[1:], want, pos)
+		}
+	}
+	if d := t.Def; d.Derives["Default"] && a.Name == "default" {
+		return in.defaultFor(t, pos)
+	}
+	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
+	return unitV
+}
+
+// callAssocValues is callAssoc with pre-evaluated arguments.
+func (in *Interp) callAssocValues(a *assocItem, args []Value, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	t := a.Ty
+	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
+	switch {
+	case fn != nil:
+		if fn.HasSelf() && len(args) > 0 {
+			args[0] = adaptSelf(fn, args[0])
+		}
+		return in.callUser(fn, args, in.implTyArgs(im, t, nil), in.selfTyFor(im, t), want, pos)
+	case cv != nil:
+		return in.callValue(in.assocConst(im, cv, t), args, want, pos)
+	case native != nil:
+		return native(in, args, in.assocWant(t, a, want, fr))
+	}
+	if len(args) > 0 {
+		if m := in.tryLookupMethod(args[0], a.Name); m != nil {
+			return in.invokeMethod(m, args[0], args[1:], want, pos)
+		}
+	}
+	if t.known() && t.Def.Derives["Default"] && a.Name == "default" {
+		return in.defaultFor(t, pos)
+	}
+	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
+	return unitV
+}
+
+// assocWant passes the type itself to native constructors such as
+// Vec::<T>::new or T::default.
+func (in *Interp) assocWant(t *Ty, a *assocItem, want *Ty, fr *Frame) *Ty {
+	if t.known() && want.known() && want.Def == t.Def && len(t.Args) == 0 {
+		return want
+	}
+	if want != nil && !t.known() {
+		return want
+	}
+	if t.known() && (t.Def.Kind == TDPrim || t.Def.Kind == TDNative) {
+		if want.known() && (want.Def == resultDef || want.Def == optionDef) {
+			r := *t
+			r.Assoc = map[string]*Ty{"__want": want}
+			return &r
+		}
+		return t
+	}
+	return want
+}
+
+func (in *Interp) implTyArgs(im *Impl, t *Ty, tyArgs map[string]*Ty) map[string]*Ty {
+	if im == nil || len(im.Params) == 0 || !t.known() || len(t.Args) == 0 {
+		return tyArgs
+	}
+	env := in.implEnvFor(im, t)
+	if tyArgs == nil {
+		tyArgs = map[string]*Ty{}
+	}
+	for k, v := range env {
+		if v != nil && v.K != TyParam {
+			tyArgs[k] = v
+		}
+	}
+	return tyArgs
+}
+
+func (in *Interp) selfTyFor(im *Impl, t *Ty) *Ty {
+	if t.known() {
+		return t
+	}
+	return nil
+}
+
+func (in *Interp) assocConst(im *Impl, c *syntax.ConstItem, t *Ty) Value {
+	if len(im.Params) == 0 && im.constVals != nil {
+		if v, ok := im.constVals[c.Name]; ok {
+			return *v
+		}
+	}
+	fr := &Frame{mod: im.Mod, impl: im, selfTy: t}
+	if len(im.Params) > 0 {
+		fr.tyEnv = in.implEnvFor(im, t)
+	}
+	if im.Trait != nil {
+		if fr.tyEnv == nil {
+			fr.tyEnv = map[string]*Ty{}
+		}
+	}
+	var ct *Ty
+	if c.Type != nil {
+		ct = in.resolveTy(c.Type, fr)
+	}
+	v := in.eval(c.Value, fr, ct)
+	v = in.coerce(v, ct)
+	if len(im.Params) == 0 {
+		if im.constVals == nil {
+			im.constVals = map[string]*Value{}
+		}
+		im.constVals[c.Name] = &v
+	}
+	return v
+}
+
+// adaptSelf adjusts a receiver argument for a method's self kind when the
+// method is called through a path (Type::method(x)).
+func adaptSelf(fn *FnDef, v Value) Value {
+	sp := fn.Item.Sig.SelfParam
+	if sp.Ref {
+		if v.T != VRef {
+			return refTo(v)
+		}
+		return v
+	}
+	if sp.Type == nil && v.T == VRef {
+		return copyVal(*v.Ref())
+	}
+	return v
+}
+
+// assocValue evaluates Type::NAME or Type::function used as a value.
+func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	t := a.Ty
+	if !t.known() && want.known() && !(want.Def == fnPtrDef) {
+		t = want
+	}
+	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
+	switch {
+	case fn != nil:
+		c := &Callable{Kind: CUser, Fn: fn, SelfTy: in.selfTyFor(im, t), Name: fn.Name}
+		c.TyArgs = in.implTyArgs(im, t, nil)
+		if fn.HasSelf() {
+			// Wrap so that callers can pass the receiver by value or reference.
+			return nativeClosure(fn.Name, func(in *Interp, args []Value, want *Ty) Value {
+				if len(args) > 0 {
+					args[0] = adaptSelf(fn, args[0])
+				}
+				return in.callFn(c, args, want, pos)
+			})
+		}
+		return fnV(c)
+	case cv != nil:
+		return in.assocConst(im, cv, t)
+	case native != nil:
+		if t.known() {
+			if v, ok := nativeAssocConst(t.Def, a.Name); ok {
+				return v
+			}
+		}
+		tt := t
+		return nativeClosure(a.Name, func(in *Interp, args []Value, want *Ty) Value {
+			return native(in, args, in.assocWant(tt, a, want, fr))
+		})
+	}
+	if t.known() {
+		if v, ok := nativeAssocConst(t.Def, a.Name); ok {
+			return v
+		}
+		if nativeMethodFor(t.Def, a.Name) != nil || true {
+			name := a.Name
+			return nativeClosure(name, func(in *Interp, args []Value, want *Ty) Value {
+				if len(args) == 0 {
+					fail(pos, "no function or associated item named `%s` found for `%s`", name, t)
+				}
+				m := in.lookupMethod(args[0], name, pos)
+				return in.invokeMethod(m, args[0], args[1:], want, pos)
+			})
+		}
+	}
+	fail(pos, "no associated item named `%s` found for `%s`", a.Name, t)
+	return unitV
+}
+
+// callTraitItem calls Trait::name(args) (e.g. Default::default(), From::from(x),
+// Iterator::next(&mut it)).
+func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	tf := r.Trait.Fns[r.Name]
+	if tf != nil && tf.HasSelf() && len(argExprs) > 0 {
+		args := in.evalArgs(argExprs, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		m := in.lookupMethod(args[0], r.Name, pos)
+		return in.invokeMethod(m, args[0], args[1:], want, pos)
+	}
+	args := in.evalArgs(argExprs, fr, nil)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	if want.known() {
+		return in.callAssocValues(&assocItem{Ty: want, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
+	}
+	if len(args) > 0 {
+		if m := in.tryLookupMethod(args[0], r.Name); m != nil {
+			return in.invokeMethod(m, args[0], args[1:], want, pos)
+		}
+	}
+	if r.Name == "from" || r.Name == "into" {
+		return args[0]
+	}
+	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
+	return unitV
+}
+
+func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	if c, ok := r.Trait.Consts[r.Name]; ok && want.known() {
+		_ = c
+		return in.assocValue(&assocItem{Ty: want, Name: r.Name, Trait: r.Trait}, fr, want, pos)
+	}
+	name := r.Name
+	tr := r.Trait
+	return nativeClosure(name, func(in *Interp, args []Value, w *Ty) Value {
+		if len(args) > 0 {
+			if m := in.tryLookupMethod(args[0], name); m != nil {
+				return in.invokeMethod(m, args[0], args[1:], w, pos)
+			}
+		}
+		if w.known() {
+			return in.callAssocValues(&assocItem{Ty: w, Name: name, Trait: tr}, args, fr, w, pos)
+		}
+		if len(args) == 1 && (name == "from" || name == "into") {
+			return args[0]
+		}
+		fail(pos, "type annotations needed for `%s::%s`", tr.Name, name)
+		return unitV
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Method calls
+
+func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
+	recvPlace := in.evalPlace(e.Recv, fr)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	if m.native != nil {
+		args := in.evalArgs(e.Args, fr, nil)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		return m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, turbo: e.Turbo, fr: fr, name: e.Method})
+	}
+	fn := m.fn
+	var tyArgs map[string]*Ty
+	if e.Turbo != nil {
+		tyArgs = in.turbofish(fn.Item.Sig.Generics, e.Turbo, fr)
+	}
+	var wants []*Ty
+	if m.impl != nil && len(m.impl.Params) == 0 && fn.Trait == nil {
+		wants = in.paramWants(fn, fr, tyArgs)
+	}
+	args := in.evalArgs(e.Args, fr, wants)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	self := in.selfArg(fn, selfPlace, recvPlace)
+	all := make([]Value, 0, len(args)+1)
+	all = append(all, self)
+	all = append(all, args...)
+	var selfTy *Ty
+	if m.impl != nil && m.impl.SelfDef != nil && len(m.impl.SelfDef.Generics) == 0 {
+		selfTy = defTy(m.impl.SelfDef)
+	} else if fn.Trait != nil || (m.impl != nil && m.impl.SelfDef == nil) {
+		selfTy = in.valueTy(*selfPlace)
+	}
+	return in.callUser(fn, all, tyArgs, selfTy, want, e.Pos)
+}
+
+// selfArg builds the self argument for a user method found at selfPlace.
+func (in *Interp) selfArg(fn *FnDef, selfPlace, recvPlace *Value) Value {
+	sp := fn.Item.Sig.SelfParam
+	switch {
+	case sp.Ref:
+		return refV(selfPlace, sp.Mut)
+	case sp.Type != nil:
+		// self: Box<Self>, self: Rc<Self>, self: &Self, self: Pin<&mut Self>...
+		switch st := sp.Type.(type) {
+		case *syntax.RefType:
+			return refV(selfPlace, st.Mut)
+		case *syntax.PathType:
+			name := st.Path.Segments[len(st.Path.Segments)-1].Name
+			if name == "Self" {
+				return copyVal(*selfPlace)
+			}
+			// Find the wrapper (Box/Rc) in the receiver's deref chain.
+			p := recvPlace
+			for i := 0; i < 8; i++ {
+				if p.T == VBox || p.T == VNative {
+					return copyVal(*p)
+				}
+				if p.T != VRef {
+					break
+				}
+				p = p.Ref()
+			}
+			return copyVal(*selfPlace)
+		}
+		return copyVal(*selfPlace)
+	}
+	return copyVal(*selfPlace)
+}
+
+// invokeMethod calls a resolved method with an explicit receiver value.
+func (in *Interp) invokeMethod(m *methodRef, self Value, args []Value, want *Ty, pos syntax.Pos) Value {
+	if m.native != nil {
+		p := new(Value)
+		*p = self
+		// Natives expect the receiver at the owning type: strip references.
+		for p.T == VRef {
+			p = p.Ref()
+		}
+		return m.native(in, p, args, &callCtx{want: want, pos: pos})
+	}
+	fn := m.fn
+	sp := fn.Item.Sig.SelfParam
+	if sp != nil {
+		if sp.Ref {
+			if self.T != VRef {
+				self = refTo(self)
+			}
+		} else if sp.Type == nil {
+			for self.T == VRef {
+				self = copyVal(*self.Ref())
+			}
+		}
+	}
+	all := make([]Value, 0, len(args)+1)
+	if sp != nil {
+		all = append(all, self)
+	}
+	all = append(all, args...)
+	var selfTy *Ty
+	if fn.Trait != nil || (m.impl != nil && m.impl.SelfDef == nil) {
+		selfTy = in.valueTy(deref(self))
+	}
+	return in.callUser(fn, all, nil, selfTy, want, pos)
+}
+
+func (in *Interp) methodHasSelf(m *methodRef) bool {
+	return m.native != nil || m.fn.HasSelf()
+}
+
+// lookupMethod resolves a method on a value, failing if none exists.
+func (in *Interp) lookupMethod(v Value, name string, pos syntax.Pos) *methodRef {
+	p := new(Value)
+	*p = v
+	m, _ := in.lookupMethodPlace(p, name, pos)
+	return m
+}
+
+func (in *Interp) tryLookupMethod(v Value, name string) *methodRef {
+	p := new(Value)
+	*p = v
+	m, _ := in.findMethodPlace(p, name)
+	return m
+}
+
+func (in *Interp) lookupMethodPlace(p *Value, name string, pos syntax.Pos) (*methodRef, *Value) {
+	m, at := in.findMethodPlace(p, name)
+	if m == nil {
+		fail(pos, "no method named `%s` found for `%s` in the current scope", name, in.typeName(*p))
+	}
+	return m, at
+}
+
+// findMethodPlace performs method lookup with auto-deref, returning the
+// method and the place of the receiver at the level where it was found.
+func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
+	start := p
+	for depth := 0; depth < 16; depth++ {
+		v := *p
+		if def := typeDefOf(v); def != nil {
+			if m := in.methodOf(def, name, v); m != nil {
+				return m, p
+			}
+		}
+		switch v.T {
+		case VRef, VPtr:
+			if v.R.(*Value) == nil {
+				return nil, nil
+			}
+			p = v.Ref()
+			continue
+		case VBox:
+			p = &v.R.(*Box).V
+			continue
+		case VNative:
+			if d, ok := v.R.(derefer); ok {
+				p = d.derefPlace()
+				continue
+			}
+		case VStruct:
+			if q := in.userDeref(v, syntax.Pos{}); q != nil {
+				p = q
+				continue
+			}
+		}
+		break
+	}
+	// Methods available on every type (clone, to_string, into, ...).
+	v := *start
+	for {
+		if m := universalMethod(in, name, deref(v)); m != nil {
+			return m, start
+		}
+		break
+	}
+	return nil, nil
+}
+
+// methodOf finds a method defined for values of def.
+func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
+	if def.methodCache != nil {
+		if m, ok := def.methodCache[name]; ok {
+			if m != nil {
+				return m
+			}
+			return in.dynamicMethod(def, name, v)
+		}
+	}
+	m := in.staticMethodOf(def, name)
+	if def.methodCache == nil {
+		def.methodCache = map[string]*methodRef{}
+	}
+	def.methodCache[name] = m
+	if m != nil {
+		return m
+	}
+	return in.dynamicMethod(def, name, v)
+}
+
+// staticMethodOf finds methods that depend only on the type definition.
+func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
+	for _, im := range def.Impls {
+		if im.Trait == nil {
+			if f, ok := im.Fns[name]; ok && f.HasSelf() {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	for _, im := range def.Impls {
+		if im.Trait != nil {
+			if f, ok := im.Fns[name]; ok && f.HasSelf() {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	if nm := nativeMethodFor(def, name); nm != nil {
+		return &methodRef{native: nm}
+	}
+	for _, im := range def.Impls {
+		if im.Trait != nil {
+			if f := in.traitDefaultFn(im.Trait, name); f != nil {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	return nil
+}
+
+// traitDefaultFn finds a provided method in a trait or its supertraits.
+func (in *Interp) traitDefaultFn(tr *TraitDef, name string) *FnDef {
+	if f, ok := tr.Fns[name]; ok && f.Item.Body != nil && f.HasSelf() {
+		return f
+	}
+	return nil
+}
+
+// dynamicMethod handles methods whose availability depends on trait bounds
+// (blanket impls), derives, and user Iterator impls.
+func (in *Interp) dynamicMethod(def *TypeDef, name string, v Value) *methodRef {
+	t := defTy(def)
+	for _, im := range in.g.blanketImpls {
+		f, ok := im.Fns[name]
+		if !ok && im.Trait != nil {
+			f = in.traitDefaultFn(im.Trait, name)
+			ok = f != nil
+		}
+		if ok && f.HasSelf() && in.blanketApplies(im, t) {
+			return &methodRef{fn: f, impl: im}
+		}
+	}
+	// Inherent impls on `dyn Trait` apply to implementors used as trait objects.
+	for _, im := range def.Impls {
+		if im.Trait == nil {
+			continue
+		}
+		for _, di := range im.Trait.dynImpls {
+			if f, ok := di.Fns[name]; ok {
+				return &methodRef{fn: f, impl: di}
+			}
+		}
+		// Supertrait default methods.
+		for _, s := range in.supertraits(im.Trait) {
+			if f := in.traitDefaultFn(s, name); f != nil && !in.typeImplementsDirect(def, s) {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	if def.Kind == TDStruct || def.Kind == TDEnum {
+		if m := in.derivedMethod(def, name); m != nil {
+			return m
+		}
+		if in.implementsUserIterator(def) {
+			if nm := iteratorMethods[name]; nm != nil {
+				return &methodRef{native: func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+					it := iterV(&userIter{place: recv})
+					return nm(in, &it, args, c)
+				}}
+			}
+		}
+	}
+	return nil
+}
+
+func (in *Interp) supertraits(tr *TraitDef) []*TraitDef {
+	if !tr.supersResolved {
+		tr.supersResolved = true
+		for _, b := range tr.Item.Supertraits {
+			if b.Trait == nil {
+				continue
+			}
+			if s, ok := in.resolvePathIn(b.Trait, nsType, tr.Mod, nil).(*TraitDef); ok {
+				tr.Supers = append(tr.Supers, s)
+			}
+		}
+	}
+	return tr.Supers
+}
+
+func (in *Interp) implementsUserIterator(def *TypeDef) bool {
+	for _, im := range def.Impls {
+		if im.Trait != nil && im.Trait == in.g.iteratorTrait {
+			return true
+		}
+	}
+	return false
+}
+
+// userTraitMethod finds an explicit user impl method of the named trait.
+func (in *Interp) userTraitMethod(def *TypeDef, trait, name string) *methodRef {
+	for _, im := range def.Impls {
+		if im.Trait != nil && im.Trait.Name == trait {
+			if f, ok := im.Fns[name]; ok {
+				return &methodRef{fn: f, impl: im}
+			}
+			if f := in.traitDefaultFn(im.Trait, name); f != nil {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	return nil
+}
+
+// findTraitMethod finds the impl of trait.method for v's type (through
+// references), selecting among several impls by the right-hand operand.
+func (in *Interp) findTraitMethod(v Value, trait, name string, rhs *Value) *methodRef {
+	d := deref(v)
+	def := typeDefOf(d)
+	if def == nil {
+		return nil
+	}
+	var found *methodRef
+	for _, im := range def.Impls {
+		if im.Trait == nil || im.Trait.Name != trait {
+			continue
+		}
+		f, ok := im.Fns[name]
+		if !ok {
+			f = in.traitDefaultFn(im.Trait, name)
+			if f == nil {
+				continue
+			}
+		}
+		m := &methodRef{fn: f, impl: im}
+		if rhs == nil {
+			return m
+		}
+		if in.rhsMatches(im, *rhs) {
+			return m
+		}
+		if found == nil {
+			found = m
+		}
+	}
+	if found != nil {
+		return found
+	}
+	for _, im := range in.g.blanketImpls {
+		if im.Trait == nil || im.Trait.Name != trait {
+			continue
+		}
+		if f, ok := im.Fns[name]; ok && in.blanketApplies(im, defTy(def)) {
+			return &methodRef{fn: f, impl: im}
+		}
+	}
+	return nil
+}
+
+// rhsMatches checks the trait's generic argument (Add<Rhs>) against rhs.
+func (in *Interp) rhsMatches(im *Impl, rhs Value) bool {
+	segs := im.TraitPath.Segments
+	args := segs[len(segs)-1].Args
+	if args == nil || len(args.Args) == 0 || args.Args[0].Type == nil {
+		// Rhs defaults to Self.
+		st := deref(rhs)
+		return typeDefOf(st) == im.SelfDef
+	}
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = &Ty{K: TyParam, Name: p}
+	}
+	want := in.resolveTyIn(args.Args[0].Type, im.Mod, env, nil)
+	if !want.known() {
+		return true
+	}
+	if want.Def == refDef {
+		if rhs.T != VRef {
+			return false
+		}
+		inner := want.arg(0)
+		return !inner.known() || typeDefOf(deref(rhs)) == inner.Def
+	}
+	if rhs.T == VRef {
+		return false
+	}
+	return typeDefOf(rhs) == want.Def || (rhs.T == VInt && rhs.K == uint8(IUnk) && want.Def.IntK != IUnk) || (rhs.T == VFloat && rhs.K == FUnk && want.Def.FloatK != 0)
+}
+
+// userDeref applies a user Deref impl, returning the target place.
+func (in *Interp) userDeref(v Value, pos syntax.Pos) *Value {
+	var def *TypeDef
+	switch v.T {
+	case VStruct:
+		def = v.Struct().Def
+	case VEnum:
+		def = v.Enum().Def
+	default:
+		return nil
+	}
+	m := in.userTraitMethod(def, "Deref", "deref")
+	if m == nil {
+		return nil
+	}
+	cell := new(Value)
+	*cell = v
+	r := in.invokeMethod(m, refV(cell, false), nil, nil, pos)
+	if r.T == VRef {
+		return r.Ref()
+	}
+	out := new(Value)
+	*out = r
+	return out
+}

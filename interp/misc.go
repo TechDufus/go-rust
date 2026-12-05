@@ -1,0 +1,284 @@
+package interp
+
+import (
+	"hash/fnv"
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// ---------------------------------------------------------------------------
+// Hashing
+
+// Hasher is std::collections::hash_map::DefaultHasher.
+type Hasher struct {
+	h interface {
+		Write([]byte) (int, error)
+		Sum64() uint64
+	}
+}
+
+func newHasher() *Hasher { return &Hasher{h: fnv.New64a()} }
+
+func (*Hasher) TypeName() string { return "DefaultHasher" }
+
+func (h *Hasher) writeValue(in *Interp, v Value) {
+	h.h.Write([]byte(in.hashKey(v)))
+}
+
+// hashKey returns a canonical encoding of a value; equal values (per derived
+// PartialEq) encode identically.
+func (in *Interp) hashKey(v Value) string {
+	var sb strings.Builder
+	in.writeKey(&sb, v)
+	return sb.String()
+}
+
+func (in *Interp) writeKey(sb *strings.Builder, v Value) {
+	v = unwrapRefs(v)
+	switch v.T {
+	case VUnit:
+		sb.WriteString("()")
+	case VBool:
+		if v.N != 0 {
+			sb.WriteString("T")
+		} else {
+			sb.WriteString("F")
+		}
+	case VChar:
+		sb.WriteString("c")
+		sb.WriteRune(rune(v.N))
+	case VInt:
+		sb.WriteString("i")
+		sb.WriteString(v.Big().String())
+	case VFloat:
+		sb.WriteString("f")
+		sb.WriteString(itoa(int(v.N)))
+	case VStr, VString:
+		s := v.Str()
+		sb.WriteString("s")
+		sb.WriteString(itoa(len(s)))
+		sb.WriteByte(':')
+		sb.WriteString(s)
+	case VTuple, VArray, VVec, VSlice:
+		e := v.List().E
+		sb.WriteString("[")
+		sb.WriteString(itoa(len(e)))
+		for _, x := range e {
+			sb.WriteByte(',')
+			in.writeKey(sb, x)
+		}
+		sb.WriteString("]")
+	case VStruct:
+		s := v.Struct()
+		if m := in.userTraitMethod(s.Def, "Hash", "hash"); m != nil {
+			h := newHasher()
+			cell := new(Value)
+			*cell = nativeV(h)
+			in.invokeMethod(m, refTo(v), []Value{refV(cell, true)}, nil, syntax.Pos{})
+			sb.WriteString("h")
+			sb.WriteString(itoa(int(h.h.Sum64())))
+			return
+		}
+		sb.WriteString(s.Def.Name)
+		sb.WriteString("{")
+		for _, x := range s.F {
+			in.writeKey(sb, x)
+			sb.WriteByte(',')
+		}
+		sb.WriteString("}")
+	case VEnum:
+		en := v.Enum()
+		sb.WriteString(en.Def.Name)
+		sb.WriteByte(':')
+		sb.WriteString(itoa(en.V))
+		sb.WriteString("(")
+		for _, x := range en.F {
+			in.writeKey(sb, x)
+			sb.WriteByte(',')
+		}
+		sb.WriteString(")")
+	case VBox:
+		in.writeKey(sb, v.R.(*Box).V)
+	case VNative:
+		if k, ok := v.R.(interface{ hashKey(*Interp, *strings.Builder) }); ok {
+			k.hashKey(in, sb)
+			return
+		}
+		if d, ok := v.R.(derefer); ok {
+			in.writeKey(sb, *d.derefPlace())
+			return
+		}
+		sb.WriteString("n")
+		sb.WriteString(itoa(int(ptrAddr(v))))
+	default:
+		sb.WriteString("?")
+	}
+}
+
+func init() {
+	assocFns("DefaultHasher", map[string]NativeFn{
+		"new":     func(in *Interp, args []Value, want *Ty) Value { return nativeV(newHasher()) },
+		"default": func(in *Interp, args []Value, want *Ty) Value { return nativeV(newHasher()) },
+	})
+	methods("DefaultHasher", map[string]NativeMethod{
+		"finish": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U64, recv.R.(*Hasher).h.Sum64())
+		},
+		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			h := recv.R.(*Hasher)
+			for _, b := range in.elemsOf(args[0], c.pos) {
+				h.h.Write([]byte{byte(b.N)})
+			}
+			return unitV
+		},
+		"write_u8": hashWriteNum, "write_u16": hashWriteNum, "write_u32": hashWriteNum,
+		"write_u64": hashWriteNum, "write_usize": hashWriteNum, "write_i32": hashWriteNum,
+		"write_i64": hashWriteNum, "write_isize": hashWriteNum,
+		"write_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			recv.R.(*Hasher).h.Write([]byte(args[0].Str()))
+			return unitV
+		},
+	})
+	assocFns("RandomState", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value { return nativeV(&RandomState{}) },
+	})
+	methods("RandomState", map[string]NativeMethod{
+		"build_hasher": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return nativeV(newHasher()) },
+		"hash_one": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			h := newHasher()
+			h.writeValue(in, args[0])
+			return uintV(U64, h.h.Sum64())
+		},
+	})
+}
+
+func hashWriteNum(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+	recv.R.(*Hasher).writeValue(in, args[0])
+	return unitV
+}
+
+// RandomState is std::hash::RandomState.
+type RandomState struct{}
+
+func (*RandomState) TypeName() string { return "RandomState" }
+
+// ---------------------------------------------------------------------------
+// Native comparison hooks
+
+type nativeEqualer interface {
+	eq(in *Interp, other Value, pos syntax.Pos) (bool, bool)
+}
+
+type nativeComparer interface {
+	cmp(in *Interp, other Value, pos syntax.Pos) (int, bool)
+}
+
+func (in *Interp) nativeEq(a, b Value, pos syntax.Pos) (bool, bool) {
+	if e, ok := a.R.(nativeEqualer); ok {
+		return e.eq(in, b, pos)
+	}
+	if d, ok := a.R.(derefer); ok {
+		return in.valEq(*d.derefPlace(), b, pos), true
+	}
+	if b.T == VNative {
+		if d, ok := b.R.(derefer); ok {
+			return in.valEq(a, *d.derefPlace(), pos), true
+		}
+	}
+	return false, false
+}
+
+func (in *Interp) nativeCmp(a, b Value, pos syntax.Pos) (int, bool) {
+	if a.T == VNative {
+		if c, ok := a.R.(nativeComparer); ok {
+			return c.cmp(in, b, pos)
+		}
+		if d, ok := a.R.(derefer); ok {
+			return in.valCmp(*d.derefPlace(), b, pos)
+		}
+	}
+	if b.T == VNative {
+		if d, ok := b.R.(derefer); ok {
+			return in.valCmp(a, *d.derefPlace(), pos)
+		}
+	}
+	fail(pos, "cannot compare `%s` with `%s`", in.typeName(a), in.typeName(b))
+	return 0, false
+}
+
+type nativeOperatorer interface {
+	operator(in *Interp, op string, rhs Value, pos syntax.Pos) (Value, bool)
+}
+
+func (in *Interp) nativeOperator(op string, a, b Value, pos syntax.Pos) (Value, bool) {
+	if a.T == VNative {
+		if o, ok := a.R.(nativeOperatorer); ok {
+			return o.operator(in, op, b, pos)
+		}
+		if d, ok := a.R.(derefer); ok {
+			return in.binaryOp(op, *d.derefPlace(), b, pos, nil), true
+		}
+	}
+	return Value{}, false
+}
+
+// ---------------------------------------------------------------------------
+// async: futures run to completion when awaited.
+
+// Future is a lazily evaluated async block or async fn call.
+type Future struct {
+	run  func() Value
+	done bool
+	val  Value
+}
+
+func (*Future) TypeName() string { return "Future" }
+
+func (in *Interp) makeFuture(b *syntax.BlockExpr, fr *Frame) Value {
+	captured := append([]binding(nil), fr.vars...)
+	if b.Move {
+		for i, bd := range captured {
+			cell := new(Value)
+			*cell = copyVal(*bd.cell)
+			captured[i].cell = cell
+		}
+	}
+	mod, selfTy, impl, tyEnv, fn := fr.mod, fr.selfTy, fr.impl, fr.tyEnv, fr.fn
+	return nativeV(&Future{run: func() Value {
+		f := &Frame{vars: captured, mod: mod, selfTy: selfTy, impl: impl, tyEnv: tyEnv, fn: fn}
+		v := in.evalBlock(b, f, nil)
+		if in.ctl == ctlReturn {
+			v = in.ctlVal
+			in.ctl = ctlNone
+		}
+		return v
+	}})
+}
+
+func (in *Interp) evalAwait(e *syntax.AwaitExpr, fr *Frame, want *Ty) Value {
+	v := in.eval(e.X, fr, nil)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	return in.await(v)
+}
+
+func (in *Interp) await(v Value) Value {
+	v = deref(v)
+	if v.T == VNative {
+		if f, ok := v.R.(*Future); ok {
+			if !f.done {
+				f.val = f.run()
+				f.done = true
+			}
+			return f.val
+		}
+	}
+	return v
+}
+
+// CStrObj is a C string literal value.
+type CStrObj struct{ S string }
+
+func (*CStrObj) TypeName() string { return "CStr" }
