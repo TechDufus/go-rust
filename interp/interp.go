@@ -69,6 +69,9 @@ type Global struct {
 
 	pathCache  map[*syntax.Path]any
 	identCache map[*syntax.IdentPat]any
+	// byteLits interns byte string literals: equal literals are one
+	// static allocation, as rustc promotes them.
+	byteLits   map[string]*Value
 	blockMods  map[*syntax.BlockExpr]*Module
 	macroCache map[*syntax.MacroCall]any
 	tyCache    map[syntax.Type]*Ty
@@ -140,13 +143,16 @@ type binding struct {
 
 // Frame is a function activation.
 type Frame struct {
-	vars   []binding
-	mod    *Module
-	fn     *FnDef
-	impl   *Impl
-	selfTy *Ty
-	tyEnv  map[string]*Ty
-	retTy  *Ty
+	vars []binding
+	// modMark is len(vars) when the current block module was entered:
+	// items of that block shadow locals bound before it.
+	modMark int
+	mod     *Module
+	fn      *FnDef
+	impl    *Impl
+	selfTy  *Ty
+	tyEnv   map[string]*Ty
+	retTy   *Ty
 	// lazy generic binding sources
 	args  []Value
 	want  *Ty
@@ -270,6 +276,11 @@ func (in *Interp) lookupVar(fr *Frame, name string, mark uint32) *Value {
 	for i := len(fr.vars) - 1; i >= 0; i-- {
 		b := &fr.vars[i]
 		if b.name == name && b.mark == mark {
+			if i < fr.modMark && fr.mod.isBlock {
+				if _, ok := fr.mod.Values[name]; ok {
+					return nil // `let f = 1; { fn f() {} f(); }`
+				}
+			}
 			return b.cell
 		}
 	}
@@ -308,11 +319,13 @@ func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
 	mark := len(fr.vars)
 	dmark := len(fr.drops)
 	savedMod := fr.mod
+	savedMark := fr.modMark
 	if m := in.blockModule(b, fr); m != nil {
 		fr.mod = m
+		fr.modMark = mark
 	}
 	v := in.evalStmts(b.Stmts, fr, want)
-	fr.mod = savedMod
+	fr.mod, fr.modMark = savedMod, savedMark
 	// Temporaries of the tail expression outlive the block's locals: they
 	// belong to the enclosing statement (or function/loop/arm body).
 	if len(fr.drops) > dmark {
@@ -757,12 +770,19 @@ func (in *Interp) evalLit(e *syntax.LitExpr, want *Ty) Value {
 	case syntax.LitStr:
 		return strV(e.Val)
 	case syntax.LitByteStr:
+		if cell, ok := in.g.byteLits[e.Val]; ok {
+			return refV(cell, false)
+		}
 		b := make([]Value, len(e.Val))
 		for i := 0; i < len(e.Val); i++ {
 			b[i] = uintV(U8, uint64(e.Val[i]))
 		}
 		cell := new(Value)
 		*cell = arrayV(b)
+		if in.g.byteLits == nil {
+			in.g.byteLits = map[string]*Value{}
+		}
+		in.g.byteLits[e.Val] = cell
 		return refV(cell, false)
 	case syntax.LitCStr:
 		return nativeV(&CStrObj{S: e.Val})

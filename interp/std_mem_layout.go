@@ -334,7 +334,9 @@ func intLayout(k IntKind) *layout {
 }
 
 func (in *Interp) layoutDepth(t *Ty, depth int) *layout {
-	if depth > 24 {
+	// Deeply nested generics (Option^128<()>) are legal; recursive types
+	// recurse only through pointers, which do not recurse here.
+	if depth > 1024 {
 		return &layout{size: 8, align: 8}
 	}
 	if t == nil {
