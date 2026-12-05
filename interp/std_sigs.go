@@ -1,0 +1,266 @@
+package interp
+
+import (
+	_ "embed"
+	"sync"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Std method signatures for type inference. gorust's std is written to run
+// (natives and prelude.rs), not to match std's signatures, so the inferer
+// types calls of std methods from std_sigs.rs instead: inherent methods of
+// Vec, slices, String, str, Option, Result, Box/Rc/Arc and the collections.
+
+//go:embed std_sigs.rs
+var stdSigSrc string
+
+type stdSig struct {
+	impl *syntax.ImplItem
+	fn   *syntax.FnItem
+}
+
+// stdSigs maps "Type::method" (Type is "[]" for slices) to the impls that
+// declare it.
+var stdSigs = sync.OnceValue(func() map[string][]stdSig {
+	f, err := syntax.ParseFile("std_sigs.rs", stdSigSrc, syntax.Edition2021)
+	if err != nil {
+		panic(err)
+	}
+	out := map[string][]stdSig{}
+	for _, it := range f.Items {
+		im, ok := it.(*syntax.ImplItem)
+		if !ok {
+			continue
+		}
+		head := ""
+		switch t := im.SelfTy.(type) {
+		case *syntax.SliceType:
+			head = "[]"
+		case *syntax.PathType:
+			head = t.Path.Segments[len(t.Path.Segments)-1].Name
+		}
+		for _, sub := range im.Items {
+			if fn, ok := sub.(*syntax.FnItem); ok {
+				k := head + "::" + fn.Name
+				out[k] = append(out[k], stdSig{im, fn})
+			}
+		}
+	}
+	return out
+})
+
+// stdKey names the std type t for stdSigs, or "" when t is not one.
+func stdKey(t *term) string {
+	switch t.k {
+	case tSlice:
+		return "[]"
+	case tCon:
+		switch t.def {
+		case strDef:
+			return "str"
+		case optionDef:
+			return "Option"
+		case resultDef:
+			return "Result"
+		}
+		if t.def.Kind == TDNative && nativeDefs[t.def.Name] == t.def {
+			return t.def.Name
+		}
+	}
+	return ""
+}
+
+// sigTerm converts a type written in std_sigs.rs under sub.
+func (in *inferer) sigTerm(t syntax.Type, sub map[string]*term) *term {
+	switch t := t.(type) {
+	case nil:
+		return unitT
+	case *syntax.RefType:
+		return refT(in.sigTerm(t.Elem, sub), t.Mut)
+	case *syntax.SliceType:
+		return &term{k: tSlice, args: []*term{in.sigTerm(t.Elem, sub)}}
+	case *syntax.TupleType:
+		if len(t.Elems) == 0 {
+			return unitT
+		}
+		args := make([]*term, len(t.Elems))
+		for i, e := range t.Elems {
+			args[i] = in.sigTerm(e, sub)
+		}
+		return &term{k: tTuple, args: args}
+	case *syntax.PathType:
+		seg := t.Path.Segments[len(t.Path.Segments)-1]
+		if v, ok := sub[seg.Name]; ok && seg.Args == nil {
+			return v
+		}
+		var d *TypeDef
+		switch seg.Name {
+		case "Option":
+			d = optionDef
+		case "Result":
+			d = resultDef
+		case "Ordering":
+			d = orderingDef
+		default:
+			if f, ok := primNames[seg.Name]; ok {
+				d = f()
+			} else {
+				d = nativeDefs[seg.Name]
+			}
+		}
+		if d == nil {
+			return errT
+		}
+		var args []*term
+		if seg.Args != nil {
+			for _, a := range seg.Args.Args {
+				if a.Type != nil {
+					args = append(args, in.sigTerm(a.Type, sub))
+				}
+			}
+		}
+		return con(d, args...)
+	}
+	return errT
+}
+
+// stdInstance instantiates s with fresh generic parameters: its self type,
+// parameter types (without self) and return type. Parameters bounded by
+// Fn(A) -> R take that fn type, so closures passed for them are typed.
+func (in *inferer) stdInstance(s stdSig) (self *term, params []*term, ret *term) {
+	var names []string
+	for _, g := range []*syntax.Generics{&s.impl.Generics, &s.fn.Sig.Generics} {
+		for _, p := range g.Params {
+			if p.Kind == syntax.TypeParam {
+				names = append(names, p.Name)
+			}
+		}
+	}
+	sub := fresh(names)
+	for _, p := range s.fn.Sig.Generics.Params {
+		for _, b := range p.Bounds {
+			if b.Trait == nil {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if last.Args == nil || !last.Args.Paren {
+				continue
+			}
+			args := make([]*term, 0, len(last.Args.Inputs)+1)
+			for _, t := range last.Args.Inputs {
+				args = append(args, in.sigTerm(t, sub))
+			}
+			in.try(sub[p.Name], &term{k: tFn, args: append(args, in.sigTerm(last.Args.Output, sub))})
+		}
+	}
+	for _, p := range s.fn.Sig.Params {
+		params = append(params, in.sigTerm(p.Type, sub))
+	}
+	return in.sigTerm(s.impl.SelfTy, sub), params, in.sigTerm(s.fn.Sig.Ret, sub)
+}
+
+// stdMethod types a call of a std inherent method on recv, following
+// rustc's probe through references and the std Deref chain (Vec<T> to
+// [T], String to str, smart pointers to their pointee; arrays unsize to
+// slices). It returns nil when the method is not known: a method name the
+// user crate defines anywhere may come from a user trait, so it is left
+// alone.
+func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
+	if e.Turbo != nil || in.ck.in.g.userMethods[e.Method] {
+		return nil
+	}
+	sigs := stdSigs()
+	t := find(recv)
+	for range 8 {
+		for i := 0; t.k == tRef && i < 8; i++ {
+			t = find(t.args[0])
+		}
+		if t.k == tArray {
+			t = &term{k: tSlice, args: t.args[:1]}
+		}
+		key := stdKey(t)
+		if key == "" {
+			return nil
+		}
+		if cands := sigs[key+"::"+e.Method]; len(cands) > 0 {
+			return in.stdCall(e.Args, t, cands)
+		}
+		switch {
+		case key == "Vec" && len(t.args) == 1:
+			t = &term{k: tSlice, args: t.args}
+		case key == "String":
+			t = con(strDef)
+		case (key == "Box" || key == "Rc" || key == "Arc") && len(t.args) == 1:
+			t = find(t.args[0])
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+// stdCall types a call of the one method among cands whose self type
+// matches base and whose arity matches args; nil when there is not
+// exactly one.
+func (in *inferer) stdCall(args []syntax.Expr, base *term, cands []stdSig) *term {
+	var pick *stdSig
+	for i := range cands {
+		c := &cands[i]
+		if c.fn.Sig.SelfParam == nil || len(c.fn.Sig.Params) != len(args) {
+			continue
+		}
+		s := in.snapshot()
+		self, _, _ := in.stdInstance(*c)
+		ok := in.unify(self, base)
+		in.rollback(s)
+		if ok {
+			if pick != nil {
+				return nil
+			}
+			pick = c
+		}
+	}
+	if pick == nil {
+		return nil
+	}
+	self, params, ret := in.stdInstance(*pick)
+	in.unify(self, base)
+	for i, a := range args {
+		in.coerce(in.exprExp(a, params[i]), params[i], startPos(a))
+	}
+	return ret
+}
+
+// stdPath types `Type::function` naming an associated function of a std
+// type (`Vec::new`, `HashMap::with_capacity`), or returns nil.
+func (in *inferer) stdPath(p *syntax.Path) *term {
+	if len(p.Segments) != 2 || p.Global || p.QSelf != nil || p.Segments[1].Args != nil {
+		return nil
+	}
+	var ent any
+	in.ck.quiet(func() {
+		ent = in.ck.in.resolvePathIn(&syntax.Path{Pos: p.Pos, Segments: p.Segments[:1]}, nsType, in.ck.mod, nil)
+	})
+	d, ok := ent.(*TypeDef)
+	if !ok {
+		return nil
+	}
+	key := stdKey(con(d))
+	cands := stdSigs()[key+"::"+p.Segments[1].Name]
+	var pick *stdSig
+	for i := range cands {
+		if cands[i].fn.Sig.SelfParam == nil {
+			if pick != nil {
+				return nil
+			}
+			pick = &cands[i]
+		}
+	}
+	if pick == nil {
+		return nil
+	}
+	self, params, ret := in.stdInstance(*pick)
+	in.typeArgs(self, p.Segments[0].Args)
+	return &term{k: tFn, args: append(params, ret), id: pick.fn}
+}

@@ -403,7 +403,7 @@ func (ck *checker) initExpr(e syntax.Expr, t syntax.Type) {
 		return
 	}
 	got := ck.expr(e)
-	ck.expect(e.ExprPos(), got, ck.resolve(t), "E0308")
+	ck.expect(startPos(e), got, ck.resolve(t), "E0308")
 }
 
 // mismatch reports whether a value of type got certainly cannot be used
@@ -802,7 +802,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.noteMove(s.Init)
 					ck.flow.partial = false
 				}
-				ck.expect(s.Init.ExprPos(), got, want, "E0308")
+				ck.expect(startPos(s.Init), got, want, "E0308")
 			}
 			if s.Else != nil {
 				ck.cut(func() {
@@ -1253,7 +1253,7 @@ func (ck *checker) unifyArgs(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		if allBound {
 			var want *Ty
 			ck.quiet(func() { want = ck.in.resolveTyIn(p.Type, fd.Mod, env, nil) })
-			ck.expectFixed(e.Args[i].ExprPos(), args[i], want)
+			ck.expectFixed(startPos(e.Args[i]), args[i], want)
 			continue
 		}
 		if args[i].known() {
@@ -1336,7 +1336,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return ret
 		}
 		for i := range min(len(params), len(args)) {
-			ck.expect(e.Args[i].ExprPos(), args[i], params[i], "E0308")
+			ck.expect(startPos(e.Args[i]), args[i], params[i], "E0308")
 		}
 		ck.callBounds(d, e, args)
 		if p.Segments[len(p.Segments)-1].Args == nil {
@@ -1433,7 +1433,7 @@ func (ck *checker) ctorArgs(e *syntax.CallExpr, def *TypeDef, fields []FieldDef,
 		return
 	}
 	for i := range fields {
-		ck.expect(e.Args[i].ExprPos(), args[i], ck.fieldTy(def, &fields[i], nil), "E0308")
+		ck.expect(startPos(e.Args[i]), args[i], ck.fieldTy(def, &fields[i], nil), "E0308")
 	}
 }
 
@@ -1597,7 +1597,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 			continue
 		}
 		seen[f.Name] = true
-		ck.expect(f.Value.ExprPos(), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
+		ck.expect(startPos(f.Value), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
 	}
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {
@@ -2220,7 +2220,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
-				ck.expectFixed(e.R.ExprPos(), r, l)
+				ck.expectFixed(startPos(e.R), r, l)
 			}
 		} else if e.Op != "<<=" && e.Op != ">>=" && scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
 			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)

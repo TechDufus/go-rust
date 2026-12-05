@@ -388,10 +388,16 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 			}
 		}
 		// Without an expectation, elements meet as in a match (`&mut T`
-		// and `&T` elements make a `[&T]`).
+		// and `&T` elements make a `[&T]`); like rustc, each element is
+		// checked with the type so far as its expectation, so a tuple of
+		// `&String`s coerces field-wise to `(&str, &str)`.
 		var elem *term = &term{k: tNever}
 		for _, el := range e.Elems {
-			elem = in.join(elem, in.expr(el), startPos(el), "array elements")
+			var hint *term
+			if elem.k != tNever {
+				hint = elem
+			}
+			elem = in.join(elem, in.exprExp(el, hint), startPos(el), "array elements")
 		}
 		if len(e.Elems) == 0 {
 			elem = newVar(litNone)
@@ -775,6 +781,9 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			return t
 		}
 	}
+	if t := in.stdPath(p); t != nil {
+		return t
+	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
 	last := p.Segments[len(p.Segments)-1]
@@ -881,6 +890,9 @@ func (in *inferer) method(e *syntax.MethodCallExpr) *term {
 		}
 	}
 	if fd == nil {
+		if t := in.stdMethod(e, recv); t != nil {
+			return t
+		}
 		in.exprs(e.Args)
 		return errT
 	}
