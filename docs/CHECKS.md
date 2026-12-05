@@ -180,9 +180,10 @@ only shared reads, and `IndexMut` indexes reading the indexed place), raw borrow
 non-`Copy` generic values (built-in indexing projects, `Vec` indexing borrows the whole); type
 parameters that must outlive `'static` (`&'static T` in a field or annotation,
 `TypeId::of::<T>()`, a `'static`-bounded call, `Box::new(v)` returned as `Box<dyn Trait>`)
-(E0310); temporaries a later-used binding, assignment or pushed element still borrows through a
-call argument or an autoref'd receiver (`let p = id(&String::new());`,
-`String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
+(E0310); temporaries a later-used binding (or one whose type implements `Drop`), assignment or
+pushed element still borrows through a call argument (of a function or user method whose result
+carries the argument's lifetime: `&'a T`, `Holder<'a>`) or an autoref'd receiver
+(`let p = id(&String::new());`, `String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
 them (`let x: &'static u8 = &id(3);`, `&vec![..]`, `&(5_i32.wrapping_add(3))`) (E0716).
 
 ## Unsafe code

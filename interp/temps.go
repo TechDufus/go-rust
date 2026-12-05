@@ -1,6 +1,10 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"slices"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Temporaries dropped while borrowed (E0716). A temporary created inside
 // a statement (the value of a call, method call or vec!/format!) lives to
@@ -27,7 +31,7 @@ func (ck *checker) tempChecks(e syntax.Expr, holder int, extended bool) {
 	if len(temps) == 0 {
 		return
 	}
-	if !ck.borrowLive(borrowRec{ref: holder, frame: len(ck.flow.frames) - 1}) {
+	if !ck.borrowLive(borrowRec{ref: holder, frame: len(ck.flow.frames) - 1, decl: extended}) {
 		return
 	}
 	for _, t := range temps {
@@ -72,6 +76,13 @@ func (ck *checker) heldTemps(e syntax.Expr, depth int) []syntax.Expr {
 				out = append(out, t)
 			}
 		}
+		if sig := ck.userMethodSig(x); sig != nil {
+			for _, i := range valueSources(sig) {
+				if i < len(x.Args) {
+					out = append(out, ck.tempsOf(x.Args[i], depth+1)...)
+				}
+			}
+		}
 		if x.Method == "unwrap_or" && len(x.Args) == 1 {
 			// Option<&T>::unwrap_or(default) may return the default.
 			if rt := ck.exprTys[x.Recv]; rt.known() && rt.Def == optionDef && rt.arg(0).known() && rt.arg(0).Def == refDef {
@@ -100,9 +111,28 @@ func (ck *checker) calledFn(e *syntax.CallExpr) *FnDef {
 
 // valueSources returns the parameters whose borrows a function's result
 // certainly carries: those retSources selects for a returned reference,
-// and a parameter of bare generic type T when the function returns T.
+// those mentioning a named lifetime the result's type carries
+// (`Holder<'a>`, `Option<&'a T>`), and a parameter of bare generic type T
+// when the function returns T.
 func valueSources(sig *syntax.FnSig) []int {
+	if sp := sig.SelfParam; sp != nil && (sp.Ref || sp.Type != nil) {
+		// An elided result lifetime is self's: only named ones are judged.
+		if rt, ok := sig.Ret.(*syntax.RefType); ok && (rt.Lifetime == "" || rt.Lifetime == "'_") {
+			return nil
+		}
+	}
 	if out := retSources(sig); len(out) > 0 {
+		return out
+	}
+	var out []int
+	for _, l := range namedLifetimes(sig.Ret, nil) {
+		for i, p := range sig.Params {
+			if lifetimeUses(p.Type, l) > 0 && !slices.Contains(out, i) {
+				out = append(out, i)
+			}
+		}
+	}
+	if len(out) > 0 {
 		return out
 	}
 	rp, ok := sig.Ret.(*syntax.PathType)
@@ -113,7 +143,6 @@ func valueSources(sig *syntax.FnSig) []int {
 	if !isTypeParam(&sig.Generics, name) {
 		return nil
 	}
-	var out []int
 	for i, p := range sig.Params {
 		pt, ok := p.Type.(*syntax.PathType)
 		if ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name && pt.Path.Segments[0].Args == nil {
@@ -124,6 +153,68 @@ func valueSources(sig *syntax.FnSig) []int {
 		return nil // which argument is returned is not certain
 	}
 	return out
+}
+
+// namedLifetimes appends to out the named lifetimes (not 'static or '_)
+// of the references and lifetime arguments of t.
+func namedLifetimes(t syntax.Type, out []string) []string {
+	add := func(l string) {
+		if l != "" && l != "'_" && l != "'static" && !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	switch t := t.(type) {
+	case *syntax.ParenType:
+		return namedLifetimes(t.Elem, out)
+	case *syntax.RefType:
+		add(t.Lifetime)
+		return namedLifetimes(t.Elem, out)
+	case *syntax.SliceType:
+		return namedLifetimes(t.Elem, out)
+	case *syntax.ArrayType:
+		return namedLifetimes(t.Elem, out)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			out = namedLifetimes(e, out)
+		}
+	case *syntax.PathType:
+		if t.Path == nil {
+			return out
+		}
+		for _, s := range t.Path.Segments {
+			if s.Args == nil || s.Args.Paren {
+				continue
+			}
+			for _, a := range s.Args.Args {
+				add(a.Lifetime)
+				if a.Type != nil {
+					out = namedLifetimes(a.Type, out)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// userMethodSig returns the signature of the user method the method call
+// e calls on a value of a user type (also through references), or nil.
+func (ck *checker) userMethodSig(e *syntax.MethodCallExpr) *syntax.FnSig {
+	t := ck.exprTys[e.Recv]
+	for range 8 {
+		if !t.known() || t.Def != refDef {
+			break
+		}
+		t = t.arg(0)
+	}
+	if !t.known() || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main {
+		return nil
+	}
+	var m *methodRef
+	ck.quiet(func() { m = ck.in.staticMethodOf(t.Def, e.Method) })
+	if m == nil || m.fn == nil || len(m.alts) > 0 || m.fn.Item == nil || m.fn.Item.Sig.SelfParam == nil {
+		return nil
+	}
+	return &m.fn.Item.Sig
 }
 
 // borrowsRecv reports whether the method call e autorefs its receiver and

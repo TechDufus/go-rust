@@ -511,6 +511,9 @@ type borrowRec struct {
 	// pos is where the borrow of an owned local was taken, when known
 	// (`let t = &y;`): storing t elsewhere stores that borrow.
 	pos syntax.Pos
+	// decl is set when the current statement is the `let` declaring ref:
+	// its later mentions are of ref itself, not of a rebinding.
+	decl bool
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
@@ -1241,7 +1244,7 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 		// A `let` rebinding the name in the current statement: later
 		// mentions are of the new binding.
 		fr := ck.flow.frames[n-1]
-		if fr.i < len(fr.stmts) {
+		if fr.i < len(fr.stmts) && !b.decl {
 			if ls, ok := fr.stmts[fr.i].(*syntax.LetStmt); ok && patBinds(ls.Pat, name) {
 				return false
 			}
