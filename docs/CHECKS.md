@@ -73,7 +73,8 @@ distinct closure types, distinct fn item types (`eq(foo, bar)`, `f = bar` after 
 foo`; branches and array elements meet as a fn pointer), trait functions called through a type
 parameter (`T::identity(())` with Self the rigid T), closures and fn items where a type parameter
 of the enclosing function is expected, the `impl Trait` result of a non-generic function used as
-a concrete type (`let x: i32 = produce();`), and closures that capture locals where a fn pointer is expected, `&`
+a concrete type (`let x: i32 = produce();`), returned values of an `impl Trait` function that
+differ from the first one (which fixes the hidden type), and closures that capture locals where a fn pointer is expected, `&`
 patterns on values that are not references, range pattern endpoints of another type, range
 expression ends of two types (`0u32..10i32`), string literal patterns against `&&str`, loop
 bodies whose tail has a value, literal const generic arguments of the wrong type

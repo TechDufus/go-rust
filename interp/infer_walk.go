@@ -36,7 +36,9 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	if sig.Ret != nil {
 		in.ret = in.resolve(sig.Ret)
 		if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque {
-			in.ret = errT
+			// The hidden type: fixed by the first returned value, which
+			// every later one must match.
+			in.ret = newVar(litNone)
 		}
 	}
 	t := in.block(body)

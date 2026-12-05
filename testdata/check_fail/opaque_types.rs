@@ -39,3 +39,34 @@ fn main() {
     let _ = pair[0]();
     let _ = rec(false);
 }
+// The first returned value fixes the hidden type; later ones must match it.
+struct A;
+struct B;
+trait Tr {}
+impl Tr for A {}
+impl Tr for B {}
+fn two(c: bool) -> impl Tr {
+    if c {
+        return A;
+    }
+    B
+}
+// fine
+fn same(c: bool) -> impl std::fmt::Debug {
+    if c {
+        return 1;
+    }
+    2u64
+}
+fn iter(v: &[u8]) -> impl Iterator<Item = &u8> + '_ {
+    if v.is_empty() {
+        return v.iter();
+    }
+    v.iter()
+}
+fn diverges() -> impl std::fmt::Debug {
+    if true {
+        return "x";
+    }
+    panic!()
+}
