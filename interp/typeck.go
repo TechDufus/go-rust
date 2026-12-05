@@ -1345,6 +1345,10 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 	} else {
 		r = ck.expr(e.R)
 	}
+	if t := ck.opWithoutImpl(e.Op, l, r); t != "" {
+		ck.errorf(e.Pos, "E0369", "binary operation `%s` cannot be applied to type `%s`", e.Op, t)
+		return nil
+	}
 	switch e.Op {
 	case "&&", "||":
 		for _, s := range []struct {
@@ -1404,6 +1408,48 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		return r
 	}
 	return l
+}
+
+// cmpTraits maps comparison operators to their std::cmp trait.
+var cmpTraits = map[string]string{
+	"==": "PartialEq", "!=": "PartialEq",
+	"<": "PartialOrd", ">": "PartialOrd", "<=": "PartialOrd", ">=": "PartialOrd",
+}
+
+// opWithoutImpl returns the name of the left operand's type when it is a
+// user struct, enum or union with no impl (direct, derived or blanket) of
+// the operator's trait, so `a op b` cannot compile; else "". Comparisons
+// see through matching references (`&A == &A` needs `A: PartialEq`).
+func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
+	mod, name := "ops", opTraits[op][0]
+	if c, ok := cmpTraits[op]; ok {
+		mod, name = "cmp", c
+		for l.known() && l.Def == refDef && r.known() && r.Def == refDef {
+			l, r = l.arg(0), r.arg(0)
+		}
+	}
+	if name == "" {
+		return ""
+	}
+	if !l.known() || l.Def.Mod == nil || l.Def.Mod.Crate != ck.in.g.main {
+		return ""
+	}
+	switch l.Def.Kind {
+	case TDStruct, TDEnum, TDUnion:
+	default:
+		return ""
+	}
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.stdModule(mod).Types[name].(*TraitDef) })
+	if tr == nil || ck.in.typeImplementsDirect(l.Def, tr) || l.Def.Derives[name] {
+		return ""
+	}
+	for _, i := range ck.in.g.blanketImpls {
+		if i.Trait == tr && i.SelfDef == nil && ck.in.blanketApplies(i, l) {
+			return ""
+		}
+	}
+	return diagTypeName(l)
 }
 
 // opMismatchMsg is rustc's message for an arithmetic operator applied to
