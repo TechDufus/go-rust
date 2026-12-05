@@ -1758,7 +1758,11 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	d := b.Def
-	if r := stripRefs(recv); r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || ck.stdMissingMethod(d, e.Method)) {
+	// `(&T).clone()` clones the reference, and a where clause on a concrete
+	// or projected type may supply the trait in scope: the trait-provided
+	// universal methods are then not judged.
+	unsure := traitProvidedUniversal[e.Method] && (recv.known() && recv.Def == refDef || ck.whereBoundsConcrete())
+	if r := stripRefs(recv); !unsure && r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || ck.stdMissingMethod(d, e.Method)) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), d.Name)
 		return nil
 	}
@@ -1847,6 +1851,31 @@ var deriveMethods = map[string][]string{
 	"Hash":       {"hash"},
 }
 
+// traitProvidedUniversal are universal methods that exist only when the
+// type implements a std trait (Clone, PartialEq, PartialOrd, Ord, Hash,
+// Display): for user ADTs their derives and impls decide.
+var traitProvidedUniversal = map[string]bool{
+	"clone": true, "clone_from": true, "eq": true, "ne": true,
+	"partial_cmp": true, "lt": true, "le": true, "gt": true, "ge": true,
+	"cmp": true, "max": true, "min": true, "clamp": true, "hash": true,
+	"to_string": true,
+}
+
+// whereBoundsConcrete reports whether an enclosing where clause bounds a
+// type that is not a bare generic parameter (`S: Clone`,
+// `<S as Tr<Q>>::T: Clone`): such bounds are assumed in the item's body.
+func (ck *checker) whereBoundsConcrete() bool {
+	for _, g := range ck.genericDecls {
+		for _, w := range g.Where {
+			pt, ok := w.Type.(*syntax.PathType)
+			if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || !ck.isGeneric(pt.Path.Segments[0].Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // missingMethod reports whether a user ADT certainly has no method name:
 // none of its impls, the defaults and supertraits of the traits it
 // implements, blanket impls, derives, or the universal methods provide it.
@@ -1857,7 +1886,7 @@ func (ck *checker) missingMethod(d *TypeDef, name string) bool {
 	if d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion || d.Mod == nil || d.Mod.Crate != in.g.main {
 		return false
 	}
-	if universalTable[name] != nil || d.hasRefImpls {
+	if universalTable[name] != nil && !traitProvidedUniversal[name] || d.hasRefImpls {
 		return false
 	}
 	for k := range d.Derives {
