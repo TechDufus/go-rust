@@ -106,6 +106,9 @@ type checker struct {
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
+	// selfScope counts the enclosing impls, traits and type definitions,
+	// where `Self` names a type; outside them `Self::X` is E0433.
+	selfScope int
 	// sigStatic is set while checking a function body whose signature
 	// (or impl header) mentions 'static: the bounds it implies are not
 	// modelled, so E0310 is not judged there.
@@ -521,6 +524,8 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.FnItem:
 		ck.fn(&it.Sig, it.Body)
 	case *syntax.StructItem:
+		ck.selfScope++
+		defer func() { ck.selfScope-- }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.fields(it.Fields, !it.Union, it.Pos)
@@ -533,6 +538,8 @@ func (ck *checker) item(it syntax.Item) {
 			ck.unusedParams(&it.Generics, [][]syntax.Field{it.Fields})
 		})
 	case *syntax.EnumItem:
+		ck.selfScope++
+		defer func() { ck.selfScope-- }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			for _, v := range it.Variants {
@@ -565,6 +572,8 @@ func (ck *checker) item(it syntax.Item) {
 		})
 		ck.noWF = false
 	case *syntax.ImplItem:
+		ck.selfScope++
+		defer func() { ck.selfScope-- }()
 		ck.dupImplItems(it)
 		saved := ck.scopeTrait
 		defer func() { ck.scopeTrait = saved }()
@@ -593,6 +602,8 @@ func (ck *checker) item(it syntax.Item) {
 			}
 		})
 	case *syntax.TraitItem:
+		ck.selfScope++
+		defer func() { ck.selfScope-- }()
 		saved := ck.scopeTrait
 		defer func() { ck.scopeTrait = saved }()
 		ck.scopeTrait, _ = ck.in.lookupName(ck.mod, it.Name, nsType).(*TraitDef)
@@ -1291,9 +1302,17 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 	first := path.Segments[0].Name
 	switch first {
 	case "std", "core", "alloc":
-		return // gorust's std is incomplete
+		if m, ok := ck.in.lookupName(ck.mod, first, nsType).(*Module); !ok || m.Crate != ck.in.g.main {
+			ck.stdRootModule(path)
+			return // below the root, gorust's std is incomplete
+		}
 	case "self", "super", "crate":
 		ck.pathSegments(path)
+		return
+	case "Self":
+		if ck.selfScope == 0 && path.Segments[0].Pos.Line > 0 {
+			ck.errorf(path.Segments[0].Pos, "E0433", "cannot find `Self` in this scope: `Self` is only available in impls, traits, and type definitions")
+		}
 		return
 	}
 	if ck.typeNameKnown(first) {
@@ -1301,6 +1320,25 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 		return
 	}
 	ck.errorf(path.Pos, "E0433", "failed to resolve: use of undeclared type or module `%s`", first)
+}
+
+// stdHiddenModules are public root modules of std and core that rustdoc
+// does not document (#[doc(hidden)] or private).
+var stdHiddenModules = map[string]bool{"rt": true, "panicking": true, "sys": true, "ub_checks": true, "unicode": true}
+
+// stdRootModule reports E0433 when the second segment of a path into std,
+// core or alloc names no module at that crate's root although more
+// segments follow it (`std::hahmap::HashMap`).
+func (ck *checker) stdRootModule(path *syntax.Path) {
+	segs := path.Segments
+	if len(segs) < 3 || segs[1].Pos.Line == 0 {
+		return
+	}
+	name := segs[1].Name
+	if realStdModules[segs[0].Name][name] || stdHiddenModules[name] {
+		return
+	}
+	ck.errorf(segs[1].Pos, "E0433", "cannot find `%s` in `%s`: could not find `%s` in `%s`", name, segs[0].Name, name, segs[0].Name)
 }
 
 // pathSegments checks the segments of a multi-segment path below its head

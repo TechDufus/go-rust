@@ -658,7 +658,14 @@ func (in *Interp) discOf(vd *VariantDef) int64 {
 	vd.discState = discEvaluating
 	switch {
 	case vd.discExpr != nil:
-		vd.Disc = in.evalConstExpr(vd.discExpr, vd.Def.Mod, nil).Int64()
+		// `Self` in a discriminant names the enum (`B = Self::A as isize + 1`).
+		fr := &Frame{mod: vd.Def.Mod, selfTy: defTy(vd.Def)}
+		v := in.eval(vd.discExpr, fr, nil)
+		if in.ctl != ctlNone {
+			in.ctl = ctlNone
+			v = in.ctlVal
+		}
+		vd.Disc = v.Int64()
 	case vd.Idx == 0:
 		vd.Disc = 0
 	default:

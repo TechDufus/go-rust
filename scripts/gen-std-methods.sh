@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Generates interp/std_method_names.go: the method names real Rust std
 # provides for the receiver types the static checker's E0599 check covers,
-# extracted from the local toolchain's rustdoc pages (rust-docs component).
-# Each page lists inherent methods, methods reached through Deref, and
-# methods of trait and blanket impls.
+# and the public modules at the root of std, core and alloc (for E0433 on
+# `std::missing::X`), extracted from the local toolchain's rustdoc pages
+# (rust-docs component). Each type page lists inherent methods, methods
+# reached through Deref, and methods of trait and blanket impls.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 docs="$(rustc --print sysroot)/share/doc/rust/html/std"
@@ -34,6 +35,15 @@ page() { # <go key> <rustdoc page>
 	page char primitive.char.html
 	for t in i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize f32 f64; do
 		page "$t" "primitive.$t.html"
+	done
+	echo "}"
+	echo
+	echo "// realStdModules maps std, core and alloc to the public modules at their"
+	echo "// root that rustdoc documents (doc-hidden ones are in stdHiddenModules)."
+	echo "var realStdModules = map[string]map[string]bool{"
+	for c in std core alloc; do
+		mods=$(find "$docs/../$c" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | tr '\n' ' ')
+		printf '\t"%s": words("%s"),\n' "$c" "${mods% }"
 	done
 	echo "}"
 } >"$out"
