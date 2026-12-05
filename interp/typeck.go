@@ -1451,7 +1451,8 @@ func (ck *checker) projBase(e, base syntax.Expr) *Ty {
 }
 
 func (ck *checker) field(e *syntax.FieldExpr) *Ty {
-	x := derefBase(ck.projBase(e, e.X))
+	written := ck.projBase(e, e.X)
+	x := derefBase(written)
 	if !x.known() {
 		return nil
 	}
@@ -1465,10 +1466,19 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 			i = i*10 + int(c-'0')
 		}
 		if i >= len(x.Args) {
-			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, x)
+			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
 			return nil
 		}
 		return x.Args[i]
+	}
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef {
+		ck.errorf(e.Pos, "E0610", "`%s` is a primitive type and therefore doesn't have fields", diagTypeName(x))
+		return nil
+	}
+	user := d.Mod != nil && d.Mod.Crate == ck.in.g.main
+	if d.Kind == TDEnum && user && !ck.hasDeref(d) {
+		ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
+		return nil
 	}
 	if d.Kind != TDStruct && d.Kind != TDUnion {
 		return nil
@@ -1476,11 +1486,25 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 	i, ok := d.FieldIdx[e.Name]
 	if !ok {
 		if d.Kind == TDStruct && !ck.hasDeref(d) {
-			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, x)
+			if user && hasInherentFn(d, e.Name) {
+				ck.errorf(e.Pos, "E0615", "attempted to take value of method `%s` on type `%s`", e.Name, diagTypeName(written))
+			} else {
+				ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
+			}
 		}
 		return nil
 	}
 	return ck.fieldTy(d, &d.Fields[i], x.Args)
+}
+
+// hasInherentFn reports whether an impl of d defines a function name.
+func hasInherentFn(d *TypeDef, name string) bool {
+	for _, im := range d.Impls {
+		if _, ok := im.Fns[name]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
