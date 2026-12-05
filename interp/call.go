@@ -1841,6 +1841,15 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 	start := p
 	for depth := 0; depth < 16; depth++ {
 		v := *p
+		if v.T == VRef && v.Ref() != nil {
+			// Receiver type &dyn Local: a `&self` method of `impl Tr for
+			// dyn Local` matches by value, before impls on &T.
+			if o, ok := v.Ref().R.(*DynObj); ok && v.Ref().T == VNative {
+				if m := in.dynImplMethod(o.tr, name); m != nil {
+					return m, v.Ref()
+				}
+			}
+		}
 		if def := typeDefOf(v); def != nil {
 			if m := in.methodOf(def, name, v); m != nil && in.methodVisible(m) {
 				return m, p
@@ -1906,6 +1915,12 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			p = &v.R.(*Box).V
 			continue
 		case VNative:
+			if o, ok := v.R.(*DynObj); ok {
+				// `impl Tr for dyn Local`: a trait object uses the dyn impl.
+				if m := in.dynImplMethod(o.tr, name); m != nil {
+					return m, p
+				}
+			}
 			if d, ok := v.R.(derefer); ok {
 				p = d.derefPlace()
 				continue
@@ -2595,4 +2610,50 @@ func init() {
 			return nativeV(&va)
 		},
 	})
+}
+
+// DynObj is a trait object `dyn tr` whose trait has trait impls of its own
+// (`impl SafeTrait for dyn LocalTrait`); other trait objects are their
+// concrete value.
+type DynObj struct {
+	tr *TraitDef
+	p  *Value
+}
+
+func (*DynObj) TypeName() string     { return "dyn" }
+func (o *DynObj) derefPlace() *Value { return o.p }
+func (o *DynObj) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	in.display(sb, *o.p, st, pos)
+}
+func (o *DynObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	in.debug(sb, *o.p, st, pos)
+}
+
+func isDynObj(v Value) bool {
+	_, ok := v.R.(*DynObj)
+	return ok
+}
+
+// hasDynTraitImpls reports whether tr has a trait impl for `dyn tr`.
+func hasDynTraitImpls(tr *TraitDef) bool {
+	for _, im := range tr.dynImpls {
+		if im.Trait != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *Interp) dynImplMethod(tr *TraitDef, name string) *methodRef {
+	for _, im := range tr.dynImpls {
+		if f, ok := im.Fns[name]; ok && f.HasSelf() {
+			return &methodRef{fn: f, impl: im}
+		}
+		if im.Trait != nil {
+			if f := in.traitDefaultFn(im.Trait, name); f != nil && f.HasSelf() {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	return nil
 }

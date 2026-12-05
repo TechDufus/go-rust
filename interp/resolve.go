@@ -1121,6 +1121,15 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 	case VRef:
 		if d == refDef {
+			// `&x as &dyn Local` where `impl Tr for dyn Local` exists: the
+			// trait object must dispatch to that impl.
+			if inner := t.arg(0); inner != nil && inner.K == TyDyn && len(inner.Traits) > 0 && hasDynTraitImpls(inner.Traits[0]) {
+				if p := v.Ref(); !isDynObj(*p) {
+					cell := new(Value)
+					*cell = nativeV(&DynObj{tr: inner.Traits[0], p: p})
+					return Value{T: VRef, K: v.K, R: cell}
+				}
+			}
 			// Type the referent in place: `&mut count` passed as `&mut u32`
 			// fixes the type of `count` itself.
 			if inner := t.arg(0); inner.known() {
