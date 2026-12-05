@@ -16,14 +16,25 @@ type Hasher struct {
 		Write([]byte) (int, error)
 		Sum64() uint64
 	}
+	// rec makes the hasher also record the canonical byte stream written
+	// to it (used to key HashMaps by user Hash impls without collisions).
+	rec bool
+	buf []byte
 }
 
 func newHasher() *Hasher { return &Hasher{h: fnv.New64a()} }
 
 func (*Hasher) TypeName() string { return "DefaultHasher" }
 
+func (h *Hasher) put(b []byte) {
+	h.h.Write(b)
+	if h.rec {
+		h.buf = append(h.buf, b...)
+	}
+}
+
 func (h *Hasher) writeValue(in *Interp, v Value) {
-	h.h.Write([]byte(in.hashKey(v)))
+	h.put([]byte(in.hashKey(v)))
 }
 
 // hashKey returns a canonical encoding of a value; equal values (per derived
@@ -114,17 +125,20 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 }
 
 // writeUserHash encodes a value through its user `Hash` impl, if any.
+// writeUserHash encodes a value through its user `Hash` impl, if any: the
+// key is the canonical stream the impl writes, so an impl delegating to a
+// field (Cow<str> → str) keys like that field (Borrow-compatible lookups).
 func (in *Interp) writeUserHash(sb *strings.Builder, def *TypeDef, v Value) bool {
 	m := in.userTraitMethod(def, "Hash", "hash")
 	if m == nil {
 		return false
 	}
 	h := newHasher()
+	h.rec = true
 	cell := new(Value)
 	*cell = nativeV(h)
 	in.invokeMethod(m, refTo(v), []Value{refV(cell, true)}, nil, syntax.Pos{})
-	sb.WriteString("h")
-	sb.WriteString(itoa(int(h.h.Sum64())))
+	sb.Write(h.buf)
 	return true
 }
 
@@ -140,7 +154,7 @@ func init() {
 		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			h := recv.R.(*Hasher)
 			for _, b := range in.elemsOf(args[0], c.pos) {
-				h.h.Write([]byte{byte(b.N)})
+				h.put([]byte{byte(b.N)})
 			}
 			return unitV
 		},
@@ -148,7 +162,7 @@ func init() {
 		"write_u64": hashWriteNum, "write_usize": hashWriteNum, "write_i32": hashWriteNum,
 		"write_i64": hashWriteNum, "write_isize": hashWriteNum,
 		"write_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			recv.R.(*Hasher).h.Write([]byte(args[0].Str()))
+			recv.R.(*Hasher).put([]byte(args[0].Str()))
 			return unitV
 		},
 	})
