@@ -57,6 +57,8 @@ func stdKey(t *term) string {
 		return "[]"
 	case tCon:
 		switch t.def {
+		case iterDef:
+			return "Iter"
 		case strDef:
 			return "str"
 		case optionDef:
@@ -102,6 +104,8 @@ func (in *inferer) sigTerm(t syntax.Type, sub map[string]*term) *term {
 			d = resultDef
 		case "Ordering":
 			d = orderingDef
+		case "Iter":
+			d = iterDef
 		default:
 			if f, ok := primNames[seg.Name]; ok {
 				d = f()

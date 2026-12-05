@@ -684,6 +684,9 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		return unitT
 	case *syntax.ForExpr:
 		it := in.expr(e.Iter)
+		if r := in.rangeIter(e.Iter); r != nil {
+			it = r
+		}
 		mark := len(in.locals)
 		in.pat(e.Pat, in.iterItem(it), ibVal)
 		in.loops = append(in.loops, &inferLoop{label: e.Label})
@@ -731,7 +734,7 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 	case *syntax.CallExpr:
 		return in.call(e, exp)
 	case *syntax.MethodCallExpr:
-		return in.method(e)
+		return in.method(e, exp)
 	case *syntax.FieldExpr:
 		return in.field(e)
 	case *syntax.IndexExpr:
@@ -774,6 +777,12 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		}
 		if lo != nil && hi != nil && numeric(lo) && numeric(hi) {
 			in.try(lo, hi)
+		}
+		if lo != nil && numeric(lo) && (hi == nil || numeric(hi)) {
+			if in.rangeElems == nil {
+				in.rangeElems = map[*syntax.RangeExpr]*term{}
+			}
+			in.rangeElems[e] = lo
 		}
 		return errT
 	case *syntax.MacroExpr:
@@ -923,6 +932,8 @@ func (in *inferer) iterItem(t *term) *term {
 		}
 	case r.k == tCon && r.def == vecDef && len(r.args) > 0:
 		return r.args[0]
+	case r.k == tCon && r.def == iterDef && len(r.args) > 0:
+		return r.args[0]
 	}
 	return errT
 }
@@ -1041,9 +1052,17 @@ func (in *inferer) call(e *syntax.CallExpr, exp *term) *term {
 
 // method types a method call on a user or prelude type whose method the
 // type definition alone determines.
-func (in *inferer) method(e *syntax.MethodCallExpr) *term {
+func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	ck := in.ck
 	recv := in.expr(e.Recv)
+	if r := in.rangeIter(e.Recv); r != nil {
+		recv = r
+	}
+	if (e.Method == "sum" || e.Method == "product") && !ck.in.g.userMethods[e.Method] {
+		if it := in.autoderef(recv); it.k == tCon && it.def == iterDef && len(e.Args) == 0 {
+			return in.sumOrProduct(e, it.args[0], exp)
+		}
+	}
 	base := in.autoderef(recv)
 	var fd *FnDef
 	if base.k == tCon {

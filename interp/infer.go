@@ -83,6 +83,9 @@ type inferer struct {
 	sub    map[string]*term        // rigid generic parameters in scope
 	ambigs []*ambig                // values whose type may stay ambiguous (E0282)
 	fnObls map[*term][]*obligation // trait-bound obligations of fn instances
+	// rangeElems holds the element type of range expressions with a
+	// numeric start (iterators where iterated or called on).
+	rangeElems map[*syntax.RangeExpr]*term
 }
 
 type inferLocal struct {

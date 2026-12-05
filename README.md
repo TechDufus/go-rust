@@ -102,13 +102,16 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     `const fn` bodies (E0015), constants whose evaluation panics
     (E0080), derives over fields that lack the trait (E0277, E0369, E0204);
   - types: unification-based inference over function bodies (std methods typed from
-    `interp/std_sigs.rs`), with mismatches in annotations, arguments, returns, operators,
+    `interp/std_sigs.rs`, iterators as one `Iter<Item>` type with their producers and common
+    adapters, ranges iterated or called on as iterators over their start's type), with
+    mismatches in annotations, arguments, returns, operators,
     conditions and patterns, array lengths that are not `usize`, enum discriminants of another type than the
     repr, arguments fixed by a turbofish or by the only impl of a bound trait (`T: Convert<U>`), or by an earlier
     argument of the same type parameter, distinct closure types, and closures that capture
     locals where a fn pointer is expected, `&` patterns on values that are not references,
     range pattern endpoints of another type, and an `if` without `else` whose block has a
-    value (E0317 or E0308 by position, as rustc decides)
+    value (E0317 or E0308 by position, as rustc decides), and `sum`/`product` into a number
+    from items that are not that number or a reference to it (E0277)
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
     (E0369), missing methods and associated items, trait methods whose trait is not in scope,
     methods none of a type parameter's crate-trait bounds provide, and derived or inherent
@@ -208,7 +211,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,392 (47.2%).
+  counting a rejection only when it carries one of rustc's error codes: 3,399 (47.3%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

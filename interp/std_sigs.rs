@@ -1,8 +1,9 @@
 // Signatures of std methods for the static checker's type inference
 // (interp/std_sigs.go). Only inherent methods are listed, exactly as std
 // declares them (lifetimes and bounds the checker does not use left out):
-// a wrong entry rejects valid programs. Types the checker does not model
-// (iterators, projections) are not listed; their methods stay unjudged.
+// a wrong entry rejects valid programs. Projections are not modelled.
+// Every std iterator is the one type `Iter<Item>` (the checker does not
+// tell adapters apart); its methods are the Iterator methods listed below.
 
 impl<T> Vec<T> {
     fn new() -> Vec<T>;
@@ -245,4 +246,85 @@ impl<T> VecDeque<T> {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
     fn clear(&mut self);
+}
+
+// Iterator producers.
+impl<T> [T] {
+    fn iter(&self) -> Iter<&T>;
+    fn iter_mut(&mut self) -> Iter<&mut T>;
+    fn windows(&self, size: usize) -> Iter<&[T]>;
+    fn chunks(&self, chunk_size: usize) -> Iter<&[T]>;
+}
+
+impl<T> Option<T> {
+    fn iter(&self) -> Iter<&T>;
+}
+
+impl str {
+    fn chars(&self) -> Iter<char>;
+    fn bytes(&self) -> Iter<u8>;
+    fn char_indices(&self) -> Iter<(usize, char)>;
+    fn lines(&self) -> Iter<&str>;
+    fn split_whitespace(&self) -> Iter<&str>;
+}
+
+impl<K, V> HashMap<K, V> {
+    fn iter(&self) -> Iter<(&K, &V)>;
+    fn keys(&self) -> Iter<&K>;
+    fn values(&self) -> Iter<&V>;
+    fn values_mut(&mut self) -> Iter<&mut V>;
+}
+
+impl<K, V> BTreeMap<K, V> {
+    fn iter(&self) -> Iter<(&K, &V)>;
+    fn keys(&self) -> Iter<&K>;
+    fn values(&self) -> Iter<&V>;
+    fn values_mut(&mut self) -> Iter<&mut V>;
+}
+
+impl<T> HashSet<T> {
+    fn iter(&self) -> Iter<&T>;
+}
+
+impl<T> BTreeSet<T> {
+    fn iter(&self) -> Iter<&T>;
+}
+
+impl<T> VecDeque<T> {
+    fn iter(&self) -> Iter<&T>;
+    fn iter_mut(&mut self) -> Iter<&mut T>;
+}
+
+// Iterator methods (sum and product are typed by the inferer itself).
+impl<T> Iter<T> {
+    fn next(&mut self) -> Option<T>;
+    fn map<B, F: FnMut(T) -> B>(self, f: F) -> Iter<B>;
+    fn filter<P: FnMut(&T) -> bool>(self, predicate: P) -> Iter<T>;
+    fn filter_map<B, F: FnMut(T) -> Option<B>>(self, f: F) -> Iter<B>;
+    fn enumerate(self) -> Iter<(usize, T)>;
+    fn rev(self) -> Iter<T>;
+    fn skip(self, n: usize) -> Iter<T>;
+    fn take(self, n: usize) -> Iter<T>;
+    fn step_by(self, step: usize) -> Iter<T>;
+    fn skip_while<P: FnMut(&T) -> bool>(self, predicate: P) -> Iter<T>;
+    fn take_while<P: FnMut(&T) -> bool>(self, predicate: P) -> Iter<T>;
+    fn count(self) -> usize;
+    fn last(self) -> Option<T>;
+    fn nth(&mut self, n: usize) -> Option<T>;
+    fn any<F: FnMut(T) -> bool>(&mut self, f: F) -> bool;
+    fn all<F: FnMut(T) -> bool>(&mut self, f: F) -> bool;
+    fn find<P: FnMut(&T) -> bool>(&mut self, predicate: P) -> Option<T>;
+    fn position<P: FnMut(T) -> bool>(&mut self, predicate: P) -> Option<usize>;
+    fn for_each<F: FnMut(T)>(self, f: F);
+    fn fold<B, F: FnMut(B, T) -> B>(self, init: B, f: F) -> B;
+    fn max(self) -> Option<T>;
+    fn min(self) -> Option<T>;
+    fn max_by_key<B, F: FnMut(&T) -> B>(self, f: F) -> Option<T>;
+    fn min_by_key<B, F: FnMut(&T) -> B>(self, f: F) -> Option<T>;
+    fn into_iter(self) -> Iter<T>;
+}
+
+impl<T> Iter<&T> {
+    fn cloned(self) -> Iter<T>;
+    fn copied(self) -> Iter<T>;
 }
