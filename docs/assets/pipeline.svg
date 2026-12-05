@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 250" width="1040" height="250" role="img" aria-label="gorust pipeline: source, lexer and parser, macro expansion and name resolution, static checks, interpreter, output">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#8b93a7"/>
+    </marker>
+  </defs>
+  <rect width="1040" height="250" rx="16" fill="#14161b"/>
+  <g font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <!-- boxes -->
+    <g>
+      <rect x="24" y="70" width="130" height="80" rx="10" fill="#1f2430" stroke="#3a4152"/>
+      <text x="89" y="104" font-size="16" font-weight="700" fill="#f74c00">main.rs</text>
+      <text x="89" y="126" font-size="12" fill="#8b93a7">Rust source</text>
+    </g>
+    <g>
+      <rect x="186" y="70" width="150" height="80" rx="10" fill="#1f2430" stroke="#00add8"/>
+      <text x="261" y="100" font-size="16" font-weight="700" fill="#e6e9ef">syntax/</text>
+      <text x="261" y="120" font-size="12" fill="#8b93a7">lexer · parser · cfg</text>
+      <text x="261" y="137" font-size="12" fill="#8b93a7">full Rust grammar</text>
+    </g>
+    <g>
+      <rect x="368" y="70" width="150" height="80" rx="10" fill="#1f2430" stroke="#00add8"/>
+      <text x="443" y="100" font-size="16" font-weight="700" fill="#e6e9ef">load</text>
+      <text x="443" y="120" font-size="12" fill="#8b93a7">macro_rules! · modules</text>
+      <text x="443" y="137" font-size="12" fill="#8b93a7">names · impls · prelude</text>
+    </g>
+    <g>
+      <rect x="550" y="70" width="170" height="80" rx="10" fill="#1f2430" stroke="#f74c00"/>
+      <text x="635" y="100" font-size="16" font-weight="700" fill="#e6e9ef">check</text>
+      <text x="635" y="120" font-size="12" fill="#8b93a7">types · traits · borrows</text>
+      <text x="635" y="137" font-size="12" fill="#8b93a7">rustc's error codes</text>
+    </g>
+    <g>
+      <rect x="752" y="70" width="150" height="80" rx="10" fill="#1f2430" stroke="#00add8"/>
+      <text x="827" y="100" font-size="16" font-weight="700" fill="#e6e9ef">interp</text>
+      <text x="827" y="120" font-size="12" fill="#8b93a7">tree-walking evaluator</text>
+      <text x="827" y="137" font-size="12" fill="#8b93a7">std in Go + prelude.rs</text>
+    </g>
+    <!-- arrows -->
+    <g stroke="#8b93a7" stroke-width="2" marker-end="url(#arr)">
+      <path d="M156 110H182"/><path d="M338 110H364"/><path d="M520 110H546"/><path d="M722 110H748"/>
+      <path d="M904 110H960"/>
+    </g>
+    <text x="968" y="106" font-size="13" text-anchor="start" fill="#e6e9ef">stdout</text>
+    <text x="968" y="122" font-size="13" text-anchor="start" fill="#e6e9ef">exit</text>
+    <text x="520" y="40" font-size="15" fill="#d7dbe4">gorust run main.rs</text>
+    <path d="M635 152V196H24" fill="none" stroke="#ff6b5b" stroke-width="2" stroke-dasharray="5 5"/>
+    <text x="330" y="190" font-size="13" fill="#ff6b5b">error[E0505]: cannot move out of `names` because it is borrowed</text>
+  </g>
+</svg>

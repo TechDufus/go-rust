@@ -4,6 +4,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
 
@@ -11,12 +12,30 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
+// version is set at release build time (-ldflags "-X main.version=v1.2.3").
+var version = "dev"
+
+// buildVersion reports the release version, else the module version of a
+// `go install ...@version` build.
+func buildVersion() string {
+	if version == "dev" {
+		if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+			return bi.Main.Version
+		}
+	}
+	return version
+}
+
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>")
+	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>\n       gorust version")
 	os.Exit(2)
 }
 
 func main() {
+	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version") {
+		fmt.Println("gorust", buildVersion())
+		return
+	}
 	if len(os.Args) < 3 {
 		usage()
 	}
