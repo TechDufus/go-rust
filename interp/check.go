@@ -104,6 +104,10 @@ type checker struct {
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
+	// sigStatic is set while checking a function body whose signature
+	// (or impl header) mentions 'static: the bounds it implies are not
+	// modelled, so E0310 is not judged there.
+	sigStatic bool
 	// closureMarks are the closure bodies being checked (innermost last):
 	// locals below mark are declared outside, and reading one captures it.
 	closureMarks []closureScope
@@ -406,6 +410,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.fields(it.Fields, !it.Union, it.Pos)
 			for _, f := range it.Fields {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
+				ck.staticRefs(f.Type, false)
 			}
 			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.Pos)
 			ck.recursiveItem(it.Name, it, it.Pos)
@@ -419,6 +424,7 @@ func (ck *checker) item(it syntax.Item) {
 					ck.fields(v.Fields, false, it.Pos)
 					for _, f := range v.Fields {
 						ck.checkFieldLifetimes(f.Type, it.Pos)
+						ck.staticRefs(f.Type, false)
 					}
 				}
 			}
@@ -635,6 +641,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	savedFlow := ck.flow
 	ck.flow = flowState{moved: map[int]syntax.Pos{}}
 	defer func() { ck.flow = savedFlow }()
+	savedStatic := ck.sigStatic
+	ck.sigStatic = ck.impliesStatic(sig) || ck.implSelf != nil && ck.impliesStatic(ck.implSelf)
+	defer func() { ck.sigStatic = savedStatic }()
 	ck.withGenerics(&sig.Generics, func() {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {
@@ -698,6 +707,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		ck.expect(at, got, ck.retTy, "E0308")
+		ck.boxedTail(sig.Ret, body)
 		ck.inferFn(sig, body, errsBefore)
 		ck.retTy = savedRet
 		ck.popVars(mark)

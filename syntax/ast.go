@@ -347,6 +347,7 @@ type Type interface{ typeNode() }
 
 type PathType struct{ Path *Path }
 type RefType struct {
+	Pos      Pos // the `&`
 	Lifetime string
 	LtPos    Pos // position of Lifetime
 	Mut      bool
@@ -371,6 +372,7 @@ type DynTraitType struct {
 	Bounds []Bound
 }
 type FnPtrType struct {
+	Pos          Pos // the first token (`for`, `unsafe`, `extern` or `fn`)
 	ForLifetimes []string
 	Unsafe       bool
 	ABI          string

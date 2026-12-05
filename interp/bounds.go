@@ -83,6 +83,10 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 	}
 	for name, a := range bound {
 		for _, b := range paramBounds(&sig.Generics, name) {
+			if b.Trait == nil && b.Lifetime == "'static" && a != nil && a.K == TyParam && !ck.staticOK(a.Name, true) {
+				ck.staticErr(startPos(e), a.Name)
+				continue
+			}
 			if b.Maybe || b.Trait == nil {
 				continue
 			}

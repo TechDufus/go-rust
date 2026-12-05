@@ -1761,8 +1761,9 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		if t.Is("&&") {
 			p.splitPunct("&")
 		}
+		pos := p.tok().Pos
 		p.next()
-		rt := &RefType{}
+		rt := &RefType{Pos: pos}
 		if p.tok().Kind == Lifetime {
 			t := p.next()
 			rt.Lifetime, rt.LtPos = t.Text, t.Pos
@@ -1859,7 +1860,7 @@ func (p *Parser) fnPtrAfterFor() bool {
 }
 
 func (p *Parser) parseFnPtrType() Type {
-	ft := &FnPtrType{}
+	ft := &FnPtrType{Pos: p.tok().Pos}
 	if p.isKw("for") {
 		ft.ForLifetimes = p.parseForLifetimes()
 	}

@@ -890,6 +890,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			ck.ty(s.Type)
 			ck.requireSized(s.Type, s.Pos)
+			ck.staticRefs(s.Type, true)
 			want := ck.resolve(s.Type)
 			var got *Ty
 			if s.Init != nil {
@@ -1435,6 +1436,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	}
 	ft := ck.valuePath(pe.Path)
 	ck.fnMutCall(pe)
+	ck.typeIDOf(pe.Path, startPos(e.Fn))
 	args := make([]*Ty, len(e.Args))
 	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)
