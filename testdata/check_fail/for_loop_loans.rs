@@ -33,4 +33,20 @@ fn main() {
     for (_i, x) in e.iter().enumerate() { e.push(*x); }
     let mut f = vec![1];
     for x in f.iter().cloned().collect::<Vec<i32>>() { f.push(x); }
+    // fine: the iterator is not used again after a break or return
+    let mut g = vec![1];
+    for x in g.iter() {
+        if *x == 1 { g.push(2); break; }
+    }
+    let mut h = vec![1];
+    for x in h.iter() {
+        let _ = x;
+        h.push(3);
+        break;
+    }
+    // ...but continue resumes it
+    let mut k = vec![1];
+    for x in k.iter() {
+        if *x == 1 { k.push(2); continue; }
+    }
 }

@@ -197,8 +197,10 @@ type borrowRec struct {
 	frame       int // index in flow.frames of the block that declared ref
 	origin      int
 	// call is non-zero for a loan an argument of a call holds while the
-	// call's later arguments are evaluated (ref is then -1).
+	// call's later arguments are evaluated (ref is then -1), or that a
+	// for loop's iterator holds (iter set; the loop body is frames[frame]).
 	call int
+	iter bool
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
@@ -444,7 +446,7 @@ func (ck *checker) holdLoans(loans []loan) int {
 	ck.flow.calls++
 	id := ck.flow.calls
 	for _, l := range loans {
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id, iter: true, frame: len(ck.flow.frames)})
 	}
 	return id
 }
@@ -824,6 +826,9 @@ func (ck *checker) dynSized(t *Ty, depth int) bool {
 // borrowLive reports whether the reference of b is certainly used by a
 // statement after the current one (up to the block that declared it).
 func (ck *checker) borrowLive(b borrowRec) bool {
+	if b.iter {
+		return ck.iterLoanLive(b)
+	}
 	if b.call != 0 {
 		return true
 	}
@@ -841,6 +846,33 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 		}
 	}
 	return false
+}
+
+// iterLoanLive reports whether a for loop's iterator, holding loan b, may
+// be used after the current statement: unless a `break` or `return`
+// follows at the top level of the current block or an enclosing one inside
+// the loop body, the next iteration uses it (NLL: `v.push(2); break;` in
+// the body is fine). A `continue` keeps it live.
+func (ck *checker) iterLoanLive(b borrowRec) bool {
+	for f := len(ck.flow.frames) - 1; f >= b.frame && f >= 0; f-- {
+		fr := ck.flow.frames[f]
+		if fr.i+1 > len(fr.stmts) {
+			continue
+		}
+		for _, s := range fr.stmts[fr.i+1:] {
+			es, ok := s.(*syntax.ExprStmt)
+			if !ok {
+				continue
+			}
+			switch unparenExpr(es.Expr).(type) {
+			case *syntax.BreakExpr, *syntax.ReturnExpr:
+				return false
+			case *syntax.ContinueExpr:
+				return true
+			}
+		}
+	}
+	return true
 }
 
 type mention uint8

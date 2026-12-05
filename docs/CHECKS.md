@@ -144,7 +144,8 @@ through `&` references and `*const` pointers and to immutable statics, E0596 inc
 self` methods through a `&` reference and calls of `FnMut` closures or parameters through a
 binding not declared `mut`), uninitialized use (E0381), and borrow conflicts within
 straight-line code and with the loans a `for` loop's iterator holds for its body (`for x in
-v.iter() { v.push(*x) }`, also through lazy adapters) (E0499, E0502, E0505, E0506, E0515,
+v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `break` or `return`
+is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515,
 E0597, also `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
 t: &c }`)), following loans through references, calls of functions returning references, and
