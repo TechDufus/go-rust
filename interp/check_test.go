@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -11,8 +12,8 @@ import (
 )
 
 // TestCheckFail runs the static checker on every testdata/check_fail/*.rs
-// program. Each declares the rustc error codes it must produce on its
-// first line: `//~ E0308 E0425`.
+// program. Each declares, on its first line, exactly the rustc error codes
+// the checker must report: `//~ E0308 E0425`.
 func TestCheckFail(t *testing.T) {
 	files, _ := filepath.Glob("../testdata/check_fail/*.rs")
 	if len(files) == 0 {
@@ -33,9 +34,16 @@ func TestCheckFail(t *testing.T) {
 			if code := Check(f, string(src), syntax.Edition2021, &out); code != 1 {
 				t.Fatalf("exit code %d, want 1; output:\n%s", code, out.String())
 			}
+			want := map[string]bool{}
 			for _, c := range strings.Fields(codes) {
+				want[c] = true
 				if !strings.Contains(out.String(), "error["+c+"]") {
 					t.Errorf("missing %s; output:\n%s", c, out.String())
+				}
+			}
+			for _, m := range regexp.MustCompile(`error\[(E\d+)\]`).FindAllStringSubmatch(out.String(), -1) {
+				if !want[m[1]] {
+					t.Errorf("unexpected %s (rustc does not report it); output:\n%s", m[1], out.String())
 				}
 			}
 		})

@@ -281,7 +281,11 @@ func (ck *checker) guard(f func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			if e, ok := r.(*CompileError); ok && !e.Fatal {
-				ck.errorf(e.Pos, "E0000", "%s", e.Msg)
+				code := e.Code
+				if code == "" {
+					code = "E0000"
+				}
+				ck.errorf(e.Pos, code, "%s", e.Msg)
 				return
 			}
 			panic(r)
@@ -713,7 +717,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	if trait {
 		ck.errorf(path.Pos, "E0405", "cannot find trait `%s` in this scope", name)
 	} else {
-		ck.errorf(path.Pos, "E0412", "cannot find type `%s` in this scope", name)
+		ck.errorf(path.Pos, "E0425", "cannot find type `%s` in this scope", name)
 	}
 }
 

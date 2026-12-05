@@ -45,6 +45,8 @@ type CompileError struct {
 	// Fatal errors (the macro recursion limit) stop the whole check, as
 	// rustc aborts expansion; guards must not swallow them.
 	Fatal bool
+	// Code is rustc's error code when the error certainly has one ("" else).
+	Code string
 }
 
 // methodWantsMut reports whether a call of method name certainly takes
@@ -84,7 +86,12 @@ var stdNonMutNatives = sync.OnceValue(func() map[string]bool {
 	return set
 })
 
-func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
+func (e *CompileError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("error[%s]: %s (at %s)", e.Code, e.Msg, e.Pos)
+	}
+	return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos)
+}
 
 // noteUserMethod records a method name some impl (or implemented trait)
 // of the user crate provides; checks of std receivers leave such names
@@ -259,6 +266,11 @@ func (in *Interp) callerPos(pos syntax.Pos) syntax.Pos {
 
 func fail(pos syntax.Pos, format string, args ...any) {
 	panic(&CompileError{Pos: pos, Msg: fmt.Sprintf(format, args...)})
+}
+
+// failCode is fail for an error rustc reports with the given code.
+func failCode(pos syntax.Pos, code, format string, args ...any) {
+	panic(&CompileError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)})
 }
 
 // Run loads and executes a Rust program of the given edition, returning

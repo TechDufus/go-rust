@@ -1611,7 +1611,7 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 			})
 		}
 	}
-	fail(pos, "no associated item named `%s` found for `%s`", a.Name, t)
+	failCode(pos, "E0599", "no associated item named `%s` found for `%s`", a.Name, t)
 	return unitV
 }
 

@@ -1,8 +1,8 @@
-//~ E0425 E0412 E0405 E0433 E0432 E0422
+//~ E0425 E0405 E0433 E0432 E0422
 use crate::missing::Thing; // E0432
 
 struct Holder {
-    v: Unknown, // E0412
+    v: Unknown, // E0425 (rustc 1.99 reports missing types as E0425)
 }
 
 impl NotATrait for Holder {} // E0405
