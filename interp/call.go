@@ -1694,12 +1694,16 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 	}
 	if m.alts != nil {
 		// Several impls of this type define the method (e.g. `impl Foo for
-		// Vec<i32>` and `impl Foo for Vec<u64>`): pick by the value's type.
+		// Vec<i32>` and `impl Foo for Vec<u64>`), or one whose generic
+		// bounds must hold: pick by the value's type.
 		t := in.valueTy(v)
 		for _, alt := range m.alts {
-			if in.implMatchesTy(alt.impl, t) {
+			if in.implMatchesTy(alt.impl, t) && in.implBoundsHold(alt.impl, t) {
 				return alt
 			}
+		}
+		if dm := in.dynamicMethod(def, name, v); dm != nil {
+			return dm
 		}
 		return m.alts[0]
 	}
@@ -1737,13 +1741,71 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 			}
 		}
 	}
-	switch len(cands) {
-	case 0:
+	switch {
+	case len(cands) == 0:
 		return nil
-	case 1:
+	case len(cands) == 1 && !implHasBounds(cands[0].impl):
 		return cands[0]
 	}
 	return &methodRef{alts: cands}
+}
+
+// implHasBounds reports whether an impl's generic parameters carry trait
+// bounds (so whether it applies depends on the instantiation).
+func implHasBounds(im *Impl) bool {
+	if im == nil || im.Item == nil {
+		return false
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Kind == syntax.TypeParam && len(gp.Bounds) > 0 {
+			return true
+		}
+	}
+	return len(im.Item.Generics.Where) > 0
+}
+
+// implBoundsHold checks an impl's bounds on its type parameters for the
+// instantiation given by matching its self type against t
+// (`impl<T> Downstream for W<T> where T: Foo` does not apply to W<i32>).
+func (in *Interp) implBoundsHold(im *Impl, t *Ty) bool {
+	if !implHasBounds(im) {
+		return true
+	}
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = nil
+	}
+	in.unifyAST(im.SelfAST, t, im.Mod, env)
+	check := func(name string, bounds []syntax.Bound) bool {
+		pt := env[name]
+		if !pt.known() {
+			return true
+		}
+		for _, b := range bounds {
+			if b.Trait == nil || b.Maybe {
+				continue
+			}
+			// std trait impls of runtime types are partly native, so only a
+			// user trait's absence is conclusive.
+			if tr, ok := in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef); ok && tr.Mod.Crate != in.g.std && !in.typeImplements(pt, tr) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Kind == syntax.TypeParam && !check(gp.Name, gp.Bounds) {
+			return false
+		}
+	}
+	for _, wp := range im.Item.Generics.Where {
+		if p, ok := wp.Type.(*syntax.PathType); ok && p.Path.QSelf == nil && len(p.Path.Segments) == 1 {
+			if _, isParam := env[p.Path.Segments[0].Name]; isParam && !check(p.Path.Segments[0].Name, wp.Bounds) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // traitDefaultFn finds a provided method in a trait or its supertraits.
