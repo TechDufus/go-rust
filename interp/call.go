@@ -1,6 +1,8 @@
 package interp
 
 import (
+	"strings"
+
 	"github.com/TechDufus/go-rust/syntax"
 )
 
@@ -110,17 +112,17 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		in.g.Stdout.Flush()
 		panic(&ExitError{Code: 134})
 	}
-	if tc := fn.trackCaller(); tc || in.tracked {
-		prevT, prevL := in.tracked, in.trackLoc
-		if tc {
-			if !prevT {
-				in.trackLoc = pos
-			}
-			in.tracked = true
-		} else {
-			in.tracked = false
+	// Call-scoped interpreter state, restored on return (panics reset it
+	// at the recover sites, see resetCallState).
+	prevT, prevL, prevMut := in.tracked, in.trackLoc, in.mutPlace
+	in.mutPlace = false
+	if fn.trackCaller() {
+		if !prevT {
+			in.trackLoc = pos
 		}
-		defer func() { in.tracked, in.trackLoc = prevT, prevL }()
+		in.tracked = true
+	} else {
+		in.tracked = false
 	}
 	fr := &Frame{mod: fn.Mod, fn: fn, impl: fn.Impl, selfTy: selfTy, args: args, want: want}
 	fr.vars = make([]binding, 0, len(sig.Params)+4)
@@ -215,6 +217,7 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		in.runDrops(fr, 0)
 	}
 	in.depth--
+	in.tracked, in.trackLoc, in.mutPlace = prevT, prevL, prevMut
 	if needsCoerce(v) {
 		v = in.coerce(v, fr.retTy)
 	}
@@ -583,10 +586,8 @@ func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos
 	if c.native != nil {
 		return c.native(in, args, want)
 	}
-	if in.tracked {
-		in.tracked = false
-		defer func() { in.tracked = true }()
-	}
+	prevT, prevMut := in.tracked, in.mutPlace
+	in.tracked, in.mutPlace = false, false
 	e := c.expr
 	fr := &Frame{mod: c.mod, selfTy: c.selfTy, impl: c.impl, tyEnv: c.tyEnv, fn: c.fn}
 	fr.vars = make([]binding, len(c.captured), len(c.captured)+len(e.Params)+4)
@@ -629,6 +630,7 @@ func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos
 		in.runDrops(fr, 0)
 	}
 	in.depth--
+	in.tracked, in.mutPlace = prevT, prevMut
 	if fr.retTy != nil && needsCoerce(v) {
 		v = in.coerce(v, fr.retTy)
 	}
@@ -1357,6 +1359,22 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 		if v, ok := in.callFmtTrait(r, args, pos); ok {
 			return v
 		}
+		// `Trait::m(x)` names the trait: use x's impl of it, not whatever
+		// method lookup would find first (an inherent `len`, say).
+		if def := typeDefOf(unwrapRefs(args[0])); def != nil {
+			for _, im := range def.Impls {
+				if im.Trait != r.Trait {
+					continue
+				}
+				f, ok := im.Fns[r.Name]
+				if !ok {
+					f = in.traitDefaultFn(r.Trait, r.Name)
+				}
+				if f != nil && in.implMatchesTy(im, in.valueTy(unwrapRefs(args[0]))) {
+					return in.invokeMethod(&methodRef{fn: f, impl: im}, args[0], args[1:], want, pos)
+				}
+			}
+		}
 		m := in.lookupMethod(args[0], r.Name, pos)
 		return in.invokeMethod(m, args[0], args[1:], want, pos)
 	}
@@ -1664,6 +1682,13 @@ func (in *Interp) tryLookupMethod(v Value, name string) *methodRef {
 
 func (in *Interp) lookupMethodPlace(p *Value, name string, pos syntax.Pos) (*methodRef, *Value) {
 	m, at := in.findMethodPlace(p, name)
+	if m == nil && in.callerMod != nil {
+		// Privacy only steers autoderef; never turn a miss into an error.
+		saved := in.callerMod
+		in.callerMod = nil
+		m, at = in.findMethodPlace(p, name)
+		in.callerMod = saved
+	}
 	if m == nil {
 		fail(pos, "no method named `%s` found for `%s` in the current scope", name, in.typeName(*p))
 	}
@@ -1828,12 +1853,11 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 			}
 		}
 	}
-	if len(cands) == 0 {
-		// Runtime-provided methods of std types are inherent methods
-		// ([T]::iter, i32::abs): they outrank user trait impls.
-		if nm := nativeMethodFor(def, name); nm != nil {
-			return &methodRef{native: nm}
-		}
+	nm := nativeMethodFor(def, name)
+	if len(cands) == 0 && nm != nil && nativeIsInherent(def, name) {
+		// Runtime-provided inherent methods of std types ([T]::iter,
+		// i32::abs) outrank user trait impls.
+		return &methodRef{native: nm}
 	}
 	for _, im := range def.Impls {
 		if im.Trait != nil {
@@ -1843,6 +1867,9 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 		}
 	}
 	if len(cands) == 0 {
+		if nm != nil {
+			return &methodRef{native: nm}
+		}
 		for _, im := range def.Impls {
 			if im.Trait != nil {
 				if f := in.traitDefaultFn(im.Trait, name); f != nil {
@@ -1858,6 +1885,32 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 		return cands[0]
 	}
 	return &methodRef{alts: cands}
+}
+
+// traitBackedNatives are native methods that model std *trait* methods;
+// a user trait impl's method of the same name is not shadowed by them.
+var traitBackedNatives = map[string]bool{
+	"clone": true, "clone_from": true, "to_owned": true, "to_string": true,
+	"into_iter": true, "into": true, "try_into": true, "from": true,
+	"eq": true, "ne": true, "cmp": true, "partial_cmp": true, "lt": true,
+	"le": true, "gt": true, "ge": true, "max": true, "min": true, "clamp": true,
+	"hash": true, "fmt": true, "next": true, "next_back": true, "map": true,
+	"filter": true, "sum": true, "product": true, "count": true, "fold": true,
+	"extend": true, "as_ref": true, "as_mut": true, "borrow": true,
+	"borrow_mut": true, "deref": true, "deref_mut": true, "index": true,
+	"index_mut": true, "default": true, "add": true, "sub": true, "mul": true,
+	"div": true, "rem": true, "neg": true, "not": true,
+}
+
+// nativeIsInherent reports whether def's native method name is one of the
+// type's own inherent methods. Vec/String/Box natives also cover methods
+// of their deref targets ([T], str, T), which rank after the wrapper's
+// trait methods, so those wrappers never take this shortcut.
+func nativeIsInherent(def *TypeDef, name string) bool {
+	if def == vecDef || def == stringDef || def == boxDef {
+		return false
+	}
+	return !traitBackedNatives[name]
 }
 
 // implHasBounds reports whether an impl's generic parameters carry trait
@@ -2167,6 +2220,16 @@ type LazyDefault struct{}
 
 func (*LazyDefault) TypeName() string { return "_" }
 
+// A deferred default that never met a typed use cannot be printed: rustc
+// would have rejected the program for lack of type information.
+func (*LazyDefault) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fail(pos, "type annotations needed: cannot infer type for Default::default()")
+}
+
+func (*LazyDefault) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fail(pos, "type annotations needed: cannot infer type for Default::default()")
+}
+
 // settleLazy materializes a deferred default v to the type of other.
 func (in *Interp) settleLazy(v, other Value) Value {
 	if v.T != VNative {
@@ -2190,6 +2253,9 @@ func (in *Interp) settleLazy(v, other Value) Value {
 // refImplMethod finds a method of an impl on a k-deep reference to def
 // (`impl Tr for &'a &'b Foo` has k == 2).
 func (in *Interp) refImplMethod(def *TypeDef, name string, k int) *methodRef {
+	if !def.hasRefImpls {
+		return nil
+	}
 	for _, im := range def.Impls {
 		if refDepth(im.SelfAST) != k {
 			continue

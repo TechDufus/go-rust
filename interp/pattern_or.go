@@ -2,14 +2,11 @@ package interp
 
 import "github.com/TechDufus/go-rust/syntax"
 
-// guardAlts returns the patterns to try for a match arm: the pattern
-// itself, or for a guarded arm with nested or-patterns its expansion into
-// alternative-free patterns, so a failing guard backtracks into the next
-// alternative (leftmost or-pattern varying slowest, as rustc does).
+// guardAlts returns the patterns to try for a guarded match arm: its
+// pattern, or with nested or-patterns their expansion into alternative-
+// free patterns, so a failing guard backtracks into the next alternative
+// (leftmost or-pattern varying slowest, as rustc does).
 func (in *Interp) guardAlts(arm *syntax.MatchArm) []syntax.Pat {
-	if arm.Guard == nil {
-		return []syntax.Pat{arm.Pat}
-	}
 	if alts, ok := in.g.armAlts[arm]; ok {
 		return alts
 	}

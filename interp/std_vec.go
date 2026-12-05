@@ -170,7 +170,7 @@ func (in *Interp) sliceIndex(e *syntax.IndexExpr, fr *Frame, mut bool) Value {
 
 func listOf(recv *Value) *List {
 	if recv.T == VBox { // Box<[T]> receiver of a slice method
-		return listOf(&recv.R.(*Box).V)
+		recv = &recv.R.(*Box).V
 	}
 	return recv.R.(*List)
 }

@@ -532,7 +532,7 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		if m := in.userTraitMethod(s.Def, "Clone", "clone"); m != nil {
 			return in.invokeMethod(m, refTo(v), nil, nil, pos)
 		}
-		if s.Def.Derives["Copy"] {
+		if s.Def.Derives["Copy"] && len(s.Def.Generics) == 0 {
 			// #[derive(Clone)] on a Copy type is a bitwise copy.
 			return copyVal(v)
 		}
@@ -546,7 +546,7 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		if m := in.userTraitMethod(en.Def, "Clone", "clone"); m != nil {
 			return in.invokeMethod(m, refTo(v), nil, nil, pos)
 		}
-		if len(en.F) == 0 || en.Def.Derives["Copy"] {
+		if len(en.F) == 0 || en.Def.Derives["Copy"] && len(en.Def.Generics) == 0 {
 			return copyVal(v)
 		}
 		f := make([]Value, len(en.F))

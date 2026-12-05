@@ -985,7 +985,15 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 		if len(arm.Attrs) > 0 && !in.cfgAttrs(arm.Attrs) {
 			continue
 		}
-		for _, pat := range in.guardAlts(arm) {
+		var alts []syntax.Pat
+		if arm.Guard != nil {
+			alts = in.guardAlts(arm)
+		}
+		for ai := 0; ai == 0 || ai < len(alts); ai++ {
+			pat := arm.Pat
+			if alts != nil {
+				pat = alts[ai]
+			}
 			mark := len(fr.vars)
 			mm := len(in.moves)
 			if !in.matchPat(pat, place, bindMove, fr) {

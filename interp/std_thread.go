@@ -709,6 +709,7 @@ func init() {
 			f = f.Struct().F[0]
 		}
 		depth := in.depth
+		tracked, trackLoc, mutPlace, callerMod := in.tracked, in.trackLoc, in.mutPlace, in.callerMod
 		defer func() {
 			if r := recover(); r != nil {
 				e, ok := r.(*RustPanic)
@@ -716,6 +717,7 @@ func init() {
 					panic(r)
 				}
 				in.depth, in.ctl = depth, ctlNone
+				in.tracked, in.trackLoc, in.mutPlace, in.callerMod = tracked, trackLoc, mutPlace, callerMod
 				in.g.Stdout.Flush()
 				fmt.Fprintf(in.g.Stderr, "thread 'main' panicked at %s:%d:%d:\n%s\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n", in.g.file, e.Pos.Line, e.Pos.Col, e.Msg)
 				res = errV2(nativeV(&PanicBox{v: panicPayload(e)}))

@@ -126,10 +126,11 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 	}
 }
 
-// writeUserHash encodes a value through its user `Hash` impl, if any.
-// writeUserHash encodes a value through its user `Hash` impl, if any: the
+// writeUserHash encodes a value through its user `Hash` impl, if any. The
 // key is the canonical stream the impl writes, so an impl delegating to a
 // field (Cow<str> → str) keys like that field (Borrow-compatible lookups).
+// With a derived PartialEq, equality is structural: the fields are
+// appended so values hashing alike but unequal stay distinct keys.
 func (in *Interp) writeUserHash(sb *strings.Builder, def *TypeDef, v Value) bool {
 	m := in.userTraitMethod(def, "Hash", "hash")
 	if m == nil {
@@ -141,6 +142,21 @@ func (in *Interp) writeUserHash(sb *strings.Builder, def *TypeDef, v Value) bool
 	*cell = nativeV(h)
 	in.invokeMethod(m, refTo(v), []Value{refV(cell, true)}, nil, syntax.Pos{})
 	sb.Write(h.buf)
+	if def.Derives["PartialEq"] {
+		sb.WriteString("#")
+		var fields []Value
+		if v.T == VStruct {
+			fields = v.Struct().F
+		} else {
+			en := v.Enum()
+			sb.WriteString(itoa(en.V))
+			fields = en.F
+		}
+		for _, x := range fields {
+			sb.WriteByte(',')
+			in.writeKey(sb, x)
+		}
+	}
 	return true
 }
 

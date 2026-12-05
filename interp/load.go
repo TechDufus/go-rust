@@ -519,6 +519,9 @@ func (in *Interp) registerImpl(im *Impl) {
 		im.SelfDef = selfTy.Def
 		selfTy.Def.Impls = append(selfTy.Def.Impls, im)
 		selfTy.Def.methodCache = nil
+		if refDepth(im.SelfAST) > 0 {
+			selfTy.Def.hasRefImpls = true
+		}
 	case selfTy.K == TyDyn:
 		// impl dyn Trait { ... }: methods callable on any implementor.
 		for _, tr := range selfTy.Traits {

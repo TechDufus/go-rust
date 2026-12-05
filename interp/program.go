@@ -67,7 +67,10 @@ type TypeDef struct {
 	ReprInt    IntKind
 
 	Derives map[string]bool
-	Impls   []*Impl
+	// hasRefImpls is set when an impl's self type is a reference to this
+	// type (`impl Tr for &Foo`), enabling reference-level method lookup.
+	hasRefImpls bool
+	Impls       []*Impl
 
 	// Primitive identity
 	IntK   IntKind
