@@ -181,7 +181,6 @@ var nativeTypeSpecs = []struct {
 	{"num", "ParseFloatError", nil},
 	{"str", "Utf8Error", nil},
 	{"string", "FromUtf8Error", nil},
-	{"cmp", "Reverse", []string{"T"}},
 	{"alloc", "Layout", nil},
 }
 

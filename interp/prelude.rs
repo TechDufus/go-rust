@@ -121,6 +121,21 @@ pub mod cmp {
             (*self as i32).cmp(&(*other as i32))
         }
     }
+
+    #[derive(PartialEq, Eq, Debug, Copy, Clone, Default, Hash)]
+    pub struct Reverse<T>(pub T);
+
+    impl<T: PartialOrd> PartialOrd for Reverse<T> {
+        fn partial_cmp(&self, other: &Reverse<T>) -> Option<Ordering> {
+            other.0.partial_cmp(&self.0)
+        }
+    }
+
+    impl<T: Ord> Ord for Reverse<T> {
+        fn cmp(&self, other: &Reverse<T>) -> Ordering {
+            other.0.cmp(&self.0)
+        }
+    }
 }
 
 pub mod option {
