@@ -1263,6 +1263,17 @@ func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, p
 	case *traitItemRef:
 		return in.traitItemValue(d, fr, want, pos)
 	case *nativeFnEntity:
+		if ga := path.Segments[len(path.Segments)-1].Args; ga != nil {
+			// `size_of::<u16>` as a value keeps its type arguments.
+			tys, f := in.nativeTyArgs(ga, fr), d.Fn
+			return fnV(&Callable{Kind: CNative, Name: d.Name, Native: func(in *Interp, args []Value, want *Ty) Value {
+				saved, savedT := in.tyArgs, in.turbo
+				in.tyArgs, in.turbo = tys, tys
+				v := f(in, args, want)
+				in.tyArgs, in.turbo = saved, savedT
+				return v
+			}})
+		}
 		return fnV(&Callable{Kind: CNative, Native: d.Fn, Name: d.Name})
 	case *nativeConst:
 		return d.V

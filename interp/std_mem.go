@@ -549,6 +549,17 @@ func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
 	if !dst.known() {
 		return v
 	}
+	if v.T == VFn && dst.Def == fnPtrDef {
+		// `transmute::<fn() -> Foo, fn() -> u32>`: the call's result is
+		// reinterpreted as the new return type.
+		out := dst.Assoc["Output"]
+		if !out.known() {
+			return v
+		}
+		return fnV(&Callable{Kind: CNative, Name: "{transmuted}", Native: func(in *Interp, args []Value, _ *Ty) Value {
+			return in.transmuteValue(in.callValue(v, args, nil, syntax.Pos{}), nil, out)
+		}})
+	}
 	dl := in.layoutOf(dst).size
 	var hint uint64 = dl
 	if !src.known() {
