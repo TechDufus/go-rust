@@ -55,8 +55,11 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   (`interp/std_*.go`).
 - **Compile-time checks** (`interp/check.go`, `typeck.go`, `borrowck.go`, `sized.go`,
   `bounds.go`): before running, gorust rejects programs with errors rustc reports, using
-  rustc's error codes. The checks are deliberately lenient (an error is reported only when it
-  is certain): none of them rejects a program of the accept corpora below, but they catch
+  rustc's error codes. The checks are lenient: an error is reported only when the checker
+  can see it is certain. Missing methods on std receivers count as certain only for names
+  that Rust's std does not have (`interp/std_method_names.go`, generated from the toolchain's
+  rustdoc by `scripts/gen-std-methods.sh`); a real std method gorust lacks fails only if it
+  runs. None of the checks rejects a program of the accept corpora below, but they catch
   only part of what rustc rejects:
   - names: unresolved values, types, traits, modules and imports (E0425, E0412, E0405,
     E0433, E0432, E0422);
@@ -85,10 +88,12 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   `tests/ui` suite that need no auxiliary crates or special flags, 2,124 (97.9%) match rustc;
   so do all 47 `run-pass` tests that additionally check run results or need edition 2015/2018,
   and all 12 `run-fail` tests.
-- `paritycheck -check accept` runs `gorust check` over programs rustc accepts (the 2,170
-  run-pass tests and 1,699 `check-pass`/`build-pass` tests: 1,684 accepted, the rest need
-  syntax or std features gorust lacks), and `-check reject` over rustc's 7,180 compile-fail
-  tests, counting a rejection only when it carries one of rustc's error codes: 1,772 (24.7%).
+- `paritycheck -check accept` runs `gorust check` over programs rustc accepts: all 2,170
+  run-pass tests pass, and 1,684 of 1,699 `check-pass`/`build-pass` tests. Ten of the other 15
+  need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
+  rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
+  or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
+  counting a rejection only when it carries one of rustc's error codes: 1,770 (24.7%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

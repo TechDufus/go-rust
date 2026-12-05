@@ -2,32 +2,33 @@ package interp
 
 import (
 	"regexp"
+	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
 
 // stdMissingMethod reports whether a std receiver type (Vec, String, str,
 // slice, array, Option, Result, a primitive) certainly has no method name:
-// neither the runtime nor the Rust-source std provides it (also through
-// Vec -> [T], String -> str, [T; N] -> [T]), no blanket impl does, it is
-// not universal, and no impl or implemented trait of the user crate has a
-// method of that name.
+// Rust's std does not provide it (realStdMethods, generated from rustdoc;
+// a real std method gorust lacks is left to fail at run time, if reached),
+// neither does gorust's runtime (also through Vec -> [T], String -> str,
+// [T; N] -> [T]) or a blanket impl, it is not universal, and no impl or
+// implemented trait of the user crate has a method of that name.
 func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	in := ck.in
 	if in.g.userMethods[name] || universalTable[name] != nil || universalExtra[name] != nil {
 		return false
 	}
-	var chain []*TypeDef
-	switch {
-	case d == vecDef || d == arrayDef:
-		chain = []*TypeDef{d, sliceDef}
-	case d == stringDef:
-		chain = []*TypeDef{d, strDef}
-	case d == sliceDef || d == strDef || d == optionDef || d == resultDef || d == boolDef || d == charDef ||
-		isIntDef(d) && d != litIntDef || isFloatDef(d) && d != litFloatDef:
-		chain = []*TypeDef{d}
-	default:
+	key := stdMethodKey(d)
+	if key == "" || realStdMethods[key][name] {
 		return false
+	}
+	chain := []*TypeDef{d}
+	switch d {
+	case vecDef, arrayDef:
+		chain = append(chain, sliceDef)
+	case stringDef:
+		chain = append(chain, strDef)
 	}
 	for _, c := range chain {
 		found := true
@@ -39,6 +40,49 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 		}
 	}
 	return true
+}
+
+// stdMethodKey is d's key in realStdMethods, or "" for types not covered.
+func stdMethodKey(d *TypeDef) string {
+	switch d {
+	case vecDef:
+		return "Vec"
+	case stringDef:
+		return "String"
+	case strDef:
+		return "str"
+	case sliceDef:
+		return "slice"
+	case arrayDef:
+		return "array"
+	case optionDef:
+		return "Option"
+	case resultDef:
+		return "Result"
+	case boolDef:
+		return "bool"
+	case charDef:
+		return "char"
+	case f32Def:
+		return "f32"
+	case f64Def:
+		return "f64"
+	}
+	if isIntDef(d) && d != litIntDef {
+		if _, ok := realStdMethods[d.Name]; ok {
+			return d.Name
+		}
+	}
+	return ""
+}
+
+// words builds a set from space-separated names.
+func words(s string) map[string]bool {
+	set := map[string]bool{}
+	for _, w := range strings.Fields(s) {
+		set[w] = true
+	}
+	return set
 }
 
 // Sizedness (E0277, "the size for values of type `T` cannot be known at
