@@ -1116,6 +1116,7 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			return errT
 		}
 		t := &term{k: tFn, args: append(params, ret), id: d}
+		in.unconstrainedParams(d, last, startPos(e), sub)
 		if obls := in.boundObligations(d, sub); len(obls) > 0 {
 			if in.fnObls == nil {
 				in.fnObls = map[*term][]*obligation{}

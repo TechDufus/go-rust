@@ -1,0 +1,86 @@
+package interp
+
+import "github.com/TechDufus/go-rust/syntax"
+
+// Unconstrained generic parameters (E0282). A type parameter of a user
+// function that no parameter type, return type, bound or where clause
+// mentions can only be fixed by a turbofish: `foo()` with `fn foo<X>()`
+// leaves X ambiguous, and rustc reports it at the function's name.
+
+// unconstrainedParams records, for the function path at pos ending in
+// segment last that names fd, an ambiguity for each such parameter the
+// path does not supply explicitly.
+func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos syntax.Pos, sub map[string]*term) {
+	if fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+		return
+	}
+	sig := &fd.Item.Sig
+	explicit := 0
+	if last.Args != nil && !last.Args.Paren {
+		for _, a := range last.Args.Args {
+			if a.Lifetime == "" && a.AssocName == "" {
+				explicit++
+			}
+		}
+	}
+	if explicit > 0 {
+		return // a turbofish names them all (or is wrong: reported elsewhere)
+	}
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind != syntax.TypeParam || len(gp.Bounds) > 0 || gp.Default != nil {
+			continue
+		}
+		if sigMentions(sig, gp.Name) {
+			continue
+		}
+		v, ok := sub[gp.Name]
+		if !ok {
+			continue
+		}
+		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v})
+		return // rustc names the first one
+	}
+}
+
+// sigMentions reports whether a parameter type, the return type, a bound
+// of another generic parameter or a where clause of sig mentions the type
+// name.
+func sigMentions(sig *syntax.FnSig, name string) bool {
+	var nodes []any
+	for _, p := range sig.Params {
+		nodes = append(nodes, p.Type)
+	}
+	if sig.SelfParam != nil && sig.SelfParam.Type != nil {
+		nodes = append(nodes, sig.SelfParam.Type)
+	}
+	if sig.Ret != nil {
+		nodes = append(nodes, sig.Ret)
+	}
+	for i := range sig.Generics.Params {
+		nodes = append(nodes, sig.Generics.Params[i].Bounds, sig.Generics.Params[i].Default)
+	}
+	for i := range sig.Generics.Where {
+		nodes = append(nodes, &sig.Generics.Where[i])
+	}
+	for _, n := range nodes {
+		found := false
+		visitSyntax(n, func(x any) bool {
+			if found {
+				return false
+			}
+			switch x := x.(type) {
+			case *syntax.Path:
+				if x.QSelf == nil && len(x.Segments) > 0 && x.Segments[0].Name == name {
+					found = true
+				}
+			case *syntax.MacroType:
+				found = true // unknown contents
+			}
+			return !found
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}

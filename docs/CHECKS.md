@@ -116,7 +116,9 @@ static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, 
 E0054), calls of values that are not functions (E0618), and values whose type nothing can fix,
 such as an unused `let v = Vec::new();`, `let x = [];`, `let x = vec![];`, a never-assigned `let
 x;` or a bare `[];`, also behind `&`, in a tuple pattern, an annotation with `_` (`let x: Vec<_>
-= Vec::new();`) or a `for` loop (E0282, or E0283 when the type parameter has a trait bound).
+= Vec::new();`) or a `for` loop, and calls of a function whose type parameter no parameter,
+return type or bound mentions, without a turbofish (`foo()` with `fn foo<X>()`) (E0282, or
+E0283 when the type parameter has a trait bound).
 
 ## Threads
 
