@@ -1147,6 +1147,10 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 				*p = in.coerce(*p, inner)
 			}
 		}
+	case VFn:
+		if d == fnPtrDef {
+			return reify(v)
+		}
 	case VBox:
 		if d == boxDef {
 			b := v.R.(*Box)

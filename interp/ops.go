@@ -1046,6 +1046,9 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 		return v
 	}
 	d := t.Def
+	if d == fnPtrDef {
+		return reify(v)
+	}
 	switch {
 	case d.IntK != IUnk:
 		switch v.T {
@@ -1086,6 +1089,20 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 		return in.castPtr(v, t)
 	}
 	return v
+}
+
+// reify converts a fn item value to a fn pointer.
+func reify(v Value) Value {
+	if v.T != VFn {
+		return v
+	}
+	c := v.R.(*Callable)
+	if c.Kind != CUser || c.Reified {
+		return v
+	}
+	r := *c
+	r.Reified = true
+	return fnV(&r)
 }
 
 func floatToInt(f float64, k IntKind) Value {

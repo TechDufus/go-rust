@@ -210,6 +210,9 @@ type Callable struct {
 	Closure *Closure
 	Ctor    *TypeDef
 	Variant int // -1 for tuple struct constructors
+	// Reified marks a fn item coerced to a fn pointer: a #[track_caller]
+	// target then reports its own declaration as the caller.
+	Reified bool
 }
 
 // ---------------------------------------------------------------------------

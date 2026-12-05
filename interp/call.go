@@ -52,6 +52,15 @@ const maxDepth = 100000
 func (in *Interp) callFn(c *Callable, args []Value, want *Ty, pos syntax.Pos) Value {
 	switch c.Kind {
 	case CUser:
+		if c.Reified && c.Fn.trackCaller() {
+			// Called through a fn pointer: the reify shim is not tracked, so
+			// Location::caller() is the function's declaration.
+			prevT := in.tracked
+			in.tracked = false
+			v := in.callUser(c.Fn, args, c.TyArgs, c.SelfTy, want, c.Fn.Item.ItemPos())
+			in.tracked = prevT
+			return v
+		}
 		return in.callUser(c.Fn, args, c.TyArgs, c.SelfTy, want, pos)
 	case CNative:
 		return c.Native(in, args, want)
