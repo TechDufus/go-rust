@@ -102,7 +102,9 @@ value (also of a struct whose last field is unsized), `?Sized` parameters and a 
 given to ADT parameters that need Sized, unsized trait arguments and self types in impls of user
 traits, and unsized `extern` statics), unsatisfied trait bounds (E0277) of generic calls and
 inherent method calls (type parameters judged by their declared bounds, untyped literals by
-every type they may become, references by impls written for references,
+every type they may become, references and `Box`es by the impls written for those shapes (`&S`
+needs `impl Tr for &S`, not `for S` or `for &mut S`; explicit type arguments the argument
+coerces to take its place),
 `Option`/`Result`/tuples/arrays by their contents), of user types' parameters where the types
 are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, of
 concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`)

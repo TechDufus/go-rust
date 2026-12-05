@@ -88,7 +88,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 		}
 	}
-	// Explicit type arguments bind the function's own type parameters.
+	// Explicit type arguments bind the function's own type parameters; an
+	// argument is coerced to them (`length::<_, &[i32]>(&arr)`), so they
+	// take the place of the argument's own type (`_` leaves it).
 	if ga := turbo; ga != nil && !ga.Paren {
 		k := 0
 		var own []string
@@ -102,9 +104,11 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				continue
 			}
 			if k < len(own) {
-				if _, seen := bound[own[k]]; !seen {
+				_, infer := g.Type.(*syntax.InferType)
+				if _, seen := bound[own[k]]; !seen || !infer {
 					bound[own[k]] = ck.resolve(g.Type)
 					at[own[k]] = typePos(g.Type)
+					delete(refArg, own[k])
 				}
 			}
 			k++

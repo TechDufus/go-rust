@@ -54,11 +54,11 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 				}
 			}
 			return true
-		case refDef:
-			// Impls on `&T` are registered under T for dispatch: a reference
-			// certainly lacks the trait when no impl is written for one.
-			return ck.noRefImpl(tr)
-		case fnItemDef, closureDef, futureDef, boxDef, ptrDef:
+		case refDef, boxDef:
+			// Impls on `&T` and `Box<T>` are registered under T for
+			// dispatch: the written impls decide.
+			return ck.noWrapperImpl(t, tr)
+		case fnItemDef, closureDef, futureDef, ptrDef:
 			return false
 		}
 		return ck.certainlyNotImpl(t, tr)
@@ -66,10 +66,12 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 	return false
 }
 
-// noRefImpl reports whether user trait tr certainly has no impl for any
-// reference type: every impl names a non-reference, non-generic self type
-// and there is no blanket impl.
-func (ck *checker) noRefImpl(tr *TraitDef) bool {
+// noWrapperImpl reports whether user trait tr certainly has no impl for
+// t, a reference or a Box: no blanket impl, and every impl either names a
+// self type of another shape (a non-reference for `&S`, `&mut S` for `&S`,
+// a non-Box for `Box<S>`) or one whose referent certainly differs from
+// t's. Generic, unresolved and macro-written self types may match.
+func (ck *checker) noWrapperImpl(t *Ty, tr *TraitDef) bool {
 	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
 		return false
 	}
@@ -78,8 +80,9 @@ func (ck *checker) noRefImpl(tr *TraitDef) bool {
 			return false
 		}
 	}
+	inner := t.arg(0)
 	for _, im := range tr.Impls {
-		if im.SelfDef == nil || im.Item == nil {
+		if im.Item == nil {
 			return false
 		}
 		st := im.Item.SelfTy
@@ -90,12 +93,73 @@ func (ck *checker) noRefImpl(tr *TraitDef) bool {
 			}
 			st = p.Elem
 		}
-		switch st.(type) {
-		case *syntax.RefType, *syntax.PtrType, *syntax.MacroType:
+		var elem syntax.Type
+		switch s := st.(type) {
+		case *syntax.MacroType, *syntax.PtrType:
+			return false
+		case *syntax.RefType:
+			if t.Def != refDef || s.Mut != t.Mut {
+				continue
+			}
+			elem = s.Elem
+		case *syntax.PathType:
+			if t.Def != boxDef || im.SelfDef != boxDef {
+				continue
+			}
+			segs := s.Path.Segments
+			args := segs[len(segs)-1].Args
+			if args == nil || len(args.Args) != 1 || args.Args[0].Type == nil {
+				return false
+			}
+			elem = args.Args[0].Type
+		default:
+			continue
+		}
+		if !ck.elemDiffers(im, elem, inner) {
 			return false
 		}
 	}
 	return true
+}
+
+// elemDiffers reports whether the type elem written in impl im certainly
+// differs from t: both resolve to known, different heads, or one is a dyn
+// type and the other a nominal one.
+func (ck *checker) elemDiffers(im *Impl, elem syntax.Type, t *Ty) bool {
+	if t == nil {
+		return false
+	}
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = nil
+	}
+	var w *Ty
+	ck.quiet(func() { w = ck.in.resolveTyIn(elem, im.Mod, env, nil) })
+	return tyHeadsDiffer(w, t)
+}
+
+// tyHeadsDiffer reports whether resolved types w and t certainly differ.
+func tyHeadsDiffer(w, t *Ty) bool {
+	if w == nil || t == nil || w.K == TyParam || t.K == TyParam {
+		return false
+	}
+	if (w.K == TyDyn) != (t.K == TyDyn) {
+		return (w.K == TyDyn && t.known()) || (t.K == TyDyn && w.known())
+	}
+	if w.K == TyDyn || !w.known() || !t.known() {
+		return false
+	}
+	if w.Def == refDef && t.Def == refDef {
+		return w.Mut != t.Mut || tyHeadsDiffer(w.arg(0), t.arg(0))
+	}
+	lit := func(a, b *Ty) bool { // an untyped literal may become b
+		return a.Def == litIntDef && (isIntDef(b.Def) || b.Def == litIntDef) ||
+			a.Def == litFloatDef && (isFloatDef(b.Def) || b.Def == litFloatDef)
+	}
+	if lit(w, t) || lit(t, w) {
+		return false
+	}
+	return w.Def != t.Def
 }
 
 // paramMayHave reports whether the type parameter name in scope may
