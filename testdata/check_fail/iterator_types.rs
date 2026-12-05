@@ -2,6 +2,13 @@
 // Iterator chains are typed: sum/product of the wrong item type, and an
 // iterator where another type is expected.
 use std::collections::HashMap;
+use std::iter::Peekable;
+use std::slice::Iter;
+use std::str::Chars;
+// fine: concrete iterator types named in signatures, fields and lets
+struct P<'a> { c: Peekable<Chars<'a>> }
+fn it(v: &[u8]) -> Iter<'_, u8> { v.iter() }
+fn chars(s: &str) -> Chars<'_> { s.chars() }
 fn main() {
     let _ = vec![(), ()].iter().sum::<i32>();
     let _ = vec![(), ()].iter().product::<i32>();
@@ -30,4 +37,8 @@ fn main() {
     let _ = v.iter().filter(|x| **x > 1).count();
     let _ = v.iter().fold(0, |acc, x| acc + x);
     let _: Option<&i32> = v.iter().max_by_key(|x| **x);
+    let mut p = P { c: "xy".chars().peekable() };
+    let _ = p.c.peek();
+    let _: Iter<'_, u8> = it(&[1]);
+    let _ = chars("a");
 }

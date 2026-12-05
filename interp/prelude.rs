@@ -1033,7 +1033,10 @@ pub mod iter {
     pub trait Product<A = Self> {
         fn product<I>(iter: I) -> Self;
     }
-    pub trait Peekable {}
+    // A type to name (`Peekable<Chars<'a>>`); peekable() returns a native.
+    pub struct Peekable<I> {
+        iter: I,
+    }
 }
 
 pub mod str {
