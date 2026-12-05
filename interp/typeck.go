@@ -941,6 +941,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			mark := len(ck.vars)
 			ck.patT(s.Pat, bt)
+			ck.patNames(s.Pat)
 			if s.Else == nil {
 				ck.refutable(s.Pat, bt, "local binding")
 			}
@@ -1058,6 +1059,7 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		ck.flow.placeOnly = false
 		mark := len(ck.vars)
 		ck.patT(c.Pat, x)
+		ck.patNames(c.Pat)
 		return ck.patternMove(c.X, x, c.Pat, mark)
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" {
@@ -2604,6 +2606,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		}
 		mark := len(ck.vars)
 		ck.patT(arm.Pat, x)
+		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
 		ck.cut(func() {
@@ -2869,6 +2872,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.LetExpr:
 		ck.expr(e.X)
 		ck.patT(e.Pat, nil)
+		ck.patNames(e.Pat)
 		return boolTy
 	case *syntax.WhileExpr:
 		ck.loopMoves(ck.cut(func() {
@@ -2894,6 +2898,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.patT(e.Pat, item)
+			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
 			ck.block(e.Body)
 			ck.popVars(mark)
@@ -2904,10 +2909,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ClosureExpr:
 		mark := len(ck.vars)
 		ck.withBinder(e.BinderNames, func() {
+			pats := make([]syntax.Pat, 0, len(e.Params))
 			for _, p := range e.Params {
 				ck.ty(p.Type)
 				ck.patT(p.Pat, ck.resolve(p.Type))
+				pats = append(pats, p.Pat)
 			}
+			ck.paramNames(pats)
 			ck.ty(e.Ret)
 		})
 		savedRet := ck.retTy

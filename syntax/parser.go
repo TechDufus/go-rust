@@ -1219,6 +1219,7 @@ func (p *Parser) parseNamedFields() []Field {
 		f := Field{Attrs: p.parseOuterAttrs()}
 		f.Vis = p.parseVis()
 		p.eat("unsafe")
+		f.Pos = p.tok().Pos
 		f.Name = p.expectAnyIdent()
 		p.expect(":")
 		f.Type = p.parseType()

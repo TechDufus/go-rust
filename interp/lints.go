@@ -695,6 +695,8 @@ func patStart(p syntax.Pat) syntax.Pos {
 		return p.Path.Pos
 	case *syntax.TuplePat:
 		return p.Pos
+	case *syntax.RefPat:
+		return p.Pos
 	case *syntax.StructPat:
 		return p.Path.Pos
 	case *syntax.OrPat:

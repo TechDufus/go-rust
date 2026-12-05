@@ -159,6 +159,7 @@ func (ck *checker) duplicateImports() {
 	}
 	for _, k := range keys {
 		us := groups[k]
+		ck.importVsItem(us, k.mod, k.name)
 		if len(us) < 2 {
 			continue
 		}
@@ -186,4 +187,47 @@ func (ck *checker) duplicateImports() {
 			taken |= ns
 		}
 	}
+}
+
+// importVsItem reports E0255 at an item of module m named name when an
+// import of m (us) binds the same name in the item's namespace.
+func (ck *checker) importVsItem(us []useRecord, m *Module, name string) {
+	for _, n := range []int{nsType, nsValue} {
+		tab := m.Types
+		if n == nsValue {
+			tab = m.Values
+		}
+		pos, ok := declaredIn(tab[name], m)
+		if !ok {
+			continue
+		}
+		for _, u := range us {
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolveImport(&importRef{Path: u.path, From: u.mod}, n) })
+			if ent != nil && ent != tab[name] {
+				ck.errorf(pos, "E0255", "the name `%s` is defined multiple times", name)
+				return
+			}
+		}
+	}
+}
+
+// declaredIn returns the position of ent when it is an item declared
+// directly in module m.
+func declaredIn(ent any, m *Module) (syntax.Pos, bool) {
+	switch d := ent.(type) {
+	case *FnDef:
+		if d.Mod == m && d.Impl == nil && d.Trait == nil && d.Item != nil {
+			return d.Item.Pos, true
+		}
+	case *TypeDef:
+		if d.Mod == m && d.Item != nil {
+			return itemPos(d.Item), true
+		}
+	case *TraitDef:
+		if d.Mod == m && d.Item != nil {
+			return d.Item.Pos, true
+		}
+	}
+	return syntax.Pos{}, false
 }

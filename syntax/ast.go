@@ -165,6 +165,7 @@ const (
 type Field struct {
 	Attrs   []Attr
 	Vis     Vis
+	Pos     Pos    // the field's name (zero for tuple fields)
 	Name    string // empty for tuple fields
 	Type    Type
 	Default Expr

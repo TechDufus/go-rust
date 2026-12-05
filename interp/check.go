@@ -459,6 +459,7 @@ func (ck *checker) item(it syntax.Item) {
 		})
 		ck.noWF = false
 	case *syntax.ImplItem:
+		ck.dupImplItems(it)
 		saved := ck.scopeTrait
 		defer func() { ck.scopeTrait = saved }()
 		ck.scopeTrait = nil
@@ -674,10 +675,13 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 			ck.bindVar("self", 0, st, sp.Ref || !sp.Mut)
 		}
+		pats := make([]syntax.Pat, 0, len(sig.Params))
 		for _, p := range sig.Params {
 			ck.patT(p.Pat, ck.resolve(p.Type))
 			ck.refutable(p.Pat, ck.resolve(p.Type), "function argument")
+			pats = append(pats, p.Pat)
 		}
+		ck.paramNames(pats)
 		if sig.VarArgs != nil {
 			ck.patT(sig.VarArgs, nil)
 		}
@@ -729,6 +733,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 // fields checks the field types of a struct, union or enum variant. Every
 // field must be Sized, except the last field of a struct (lastMayUnsize).
 func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos) {
+	ck.dupFields(fs)
 	last := -1
 	for i, f := range fs {
 		if ck.in.cfgAttrs(f.Attrs) {
@@ -748,6 +753,7 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 // genericsDecl checks the bounds, defaults and where clauses of declared
 // generic parameters (the parameters themselves are already in scope).
 func (ck *checker) genericsDecl(g *syntax.Generics) {
+	ck.dupGenericParams(g)
 	nonLifetime := false
 	for _, p := range g.Params {
 		if p.Kind != syntax.LifetimeParam {
