@@ -200,7 +200,7 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 			rc.bad = true
 		}
 	}
-	if len(params) > 1 {
+	if len(params) > 1 && len(lts) > 0 && len(lts) != len(params) {
 		rc.bad = true
 	}
 	switch {
@@ -517,6 +517,12 @@ func (rc *regionCk) value(e syntax.Expr, out []valueAt) []valueAt {
 				out = append(out, valueAt{v.t.elem, e.Pos, ""})
 			}
 		}
+	case *syntax.FieldExpr:
+		for _, v := range rc.value(e.X, nil) {
+			if ft := rc.fieldRty(v.t, e.Name); ft != nil {
+				out = append(out, valueAt{ft, e.Pos, ""})
+			}
+		}
 	case *syntax.RefExpr:
 		u, ok := e.X.(*syntax.UnaryExpr)
 		if e.Raw || !ok || u.Op != "*" {
@@ -748,12 +754,10 @@ func (rc *regionCk) within(v, to *rty, co bool) (string, string, bool) {
 		}
 		return rc.within(v.elem, to.elem, co && !to.mut)
 	}
-	if len(v.lts) > 0 {
-		ltCo := co && v.def != nil && adtLifetimeCovariant(v.def)
-		for i := range v.lts {
-			if !related(v.lts[i], to.lts[i], ltCo) {
-				return v.lts[i], to.lts[i], false
-			}
+	for i := range v.lts {
+		ltCo := co && v.def != nil && adtLifetimeCovariant(v.def, i)
+		if !related(v.lts[i], to.lts[i], ltCo) {
+			return v.lts[i], to.lts[i], false
 		}
 	}
 	argCo := co && v.def == nil && covariantStd(to.shape)
@@ -779,21 +783,28 @@ func covariantStd(shape string) bool {
 	return false
 }
 
-// adtLifetimeCovariant reports whether a user ADT's lifetime parameter
-// occurs only in covariant positions of its field types: in the region of
-// a reference, inside shared references, tuples, slices, arrays and the
-// covariant std types. Any other occurrence (behind `&mut`, in a fn
+// adtLifetimeCovariant reports whether a user ADT's k-th lifetime
+// parameter occurs only in covariant positions of its field types: in the
+// region of a reference, inside shared references, tuples, slices, arrays
+// and the covariant std types. Any other occurrence (behind `&mut`, in a fn
 // pointer, trait object or another ADT) leaves the variance unknown.
-func adtLifetimeCovariant(d *TypeDef) bool {
+func adtLifetimeCovariant(d *TypeDef, k int) bool {
 	g := adtGenerics(d)
 	if g == nil {
 		return false
 	}
 	lt := ""
+	n := 0
 	for _, p := range g.Params {
 		if p.Kind == syntax.LifetimeParam {
-			lt = p.Name
+			if n == k {
+				lt = p.Name
+			}
+			n++
 		}
+	}
+	if lt == "" {
+		return false
 	}
 	var lists [][]syntax.Field
 	switch it := d.Item.(type) {
@@ -925,10 +936,13 @@ func (rc *regionCk) push(m *syntax.MethodCallExpr) {
 		return
 	}
 	t := rc.param(m.Recv)
-	if t == nil || !t.ref || !t.mut {
+	if t == nil || t.ref && !t.mut {
 		return
 	}
-	v := t.elem
+	v := t
+	if t.ref {
+		v = t.elem // `&mut Vec<..>`; else a `mut v: Vec<..>` parameter
+	}
 	if !strings.HasPrefix(v.shape, "Vec<") || len(v.args) != 1 || v.def != nil {
 		return
 	}
@@ -949,45 +963,62 @@ func (rc *regionCk) assign(a *syntax.AssignExpr) {
 		}
 	case *syntax.FieldExpr:
 		t := rc.param(l.X)
-		if t == nil {
+		if t == nil || t.ref && !t.mut {
 			return
 		}
-		if t.ref {
-			if !t.mut {
-				return
-			}
-			t = t.elem
-		}
-		if t.def == nil || len(t.lts) != 1 {
-			return
-		}
-		st, ok := t.def.Item.(*syntax.StructItem)
-		if !ok {
-			return
-		}
-		var lt string
-		for _, gp := range st.Generics.Params {
-			if gp.Kind == syntax.LifetimeParam {
-				lt = gp.Name
-			} else {
-				return // field types may mention type parameters
-			}
-		}
-		for _, f := range st.Fields {
-			if f.Name != l.Name {
-				continue
-			}
-			rt, ok := f.Type.(*syntax.RefType)
-			if !ok || rt.Lifetime != lt {
-				return
-			}
-			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
-			ft := sub.typ(f.Type, nil, 0)
-			if sub.bad || len(ft.regions()) != 1 {
-				return
-			}
-			ft.region = t.lts[0]
+		if ft := rc.fieldRty(t, l.Name); ft != nil {
 			rc.flow(a.R, ft, "assignment", startPos(a.L))
 		}
 	}
+}
+
+// fieldRty returns the type, with regions, of field name of a value of
+// type t (a user struct with only lifetime parameters, or a reference to
+// one): the struct's lifetime parameters become t's regions. nil when not
+// modelled.
+func (rc *regionCk) fieldRty(t *rty, name string) *rty {
+	if t.ref {
+		t = t.elem
+	}
+	if t.def == nil {
+		return nil
+	}
+	st, ok := t.def.Item.(*syntax.StructItem)
+	if !ok {
+		return nil
+	}
+	var lts []string
+	for _, gp := range st.Generics.Params {
+		if gp.Kind != syntax.LifetimeParam {
+			return nil // field types may mention type parameters
+		}
+		lts = append(lts, gp.Name)
+	}
+	if len(lts) == 0 || len(lts) != len(t.lts) {
+		return nil
+	}
+	for _, f := range st.Fields {
+		if f.Name != name {
+			continue
+		}
+		sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+		ft := sub.typ(f.Type, nil, 0)
+		if sub.bad || len(ft.regions()) == 0 {
+			return nil
+		}
+		// Rename through placeholders so overlapping names cannot collide.
+		for k, lt := range lts {
+			rc.rename(ft, lt, "'#"+strconv.Itoa(k))
+		}
+		for k := range lts {
+			rc.rename(ft, "'#"+strconv.Itoa(k), t.lts[k])
+		}
+		for _, r := range ft.regions() {
+			if strings.HasPrefix(r, "'#") || sub.anon[r] {
+				return nil
+			}
+		}
+		return ft
+	}
+	return nil
 }
