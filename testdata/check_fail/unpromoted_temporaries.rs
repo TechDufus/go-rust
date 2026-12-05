@@ -1,4 +1,3 @@
-//~ E0716
 // A borrow given a `&'static` type of a value rustc does not promote (a call,
 // a method call, vec![..]) is a temporary dropped while borrowed.
 const fn bar() -> u8 { 1 }

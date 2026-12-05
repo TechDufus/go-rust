@@ -1,4 +1,3 @@
-//~ E0119
 trait Show {}
 trait Pick<T> {}
 trait Gen {}

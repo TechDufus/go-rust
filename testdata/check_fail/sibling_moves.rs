@@ -1,4 +1,3 @@
-//~ E0382
 // A value moved by an operand evaluated left to right (tuple, array and
 // struct-literal elements, call arguments, by-value operators) is moved for
 // the operands after it; a `move` closure capturing a moved value is

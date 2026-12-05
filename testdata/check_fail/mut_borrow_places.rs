@@ -1,4 +1,3 @@
-//~ E0596
 // Mutable borrows of places that are not mutable: parameters, match
 // bindings, `ref mut` on a non-mut scrutinee, data in an `Rc`, `&mut self`
 // methods through `&` fields and references, FnMut closures not bound mut.

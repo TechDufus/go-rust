@@ -1,4 +1,3 @@
-//~ E0658
 // Unstable std items, attributes and macros used without `#![feature]`.
 use std::future::AsyncDrop;
 use std::marker::ConstParamTy_;

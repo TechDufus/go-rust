@@ -1,4 +1,3 @@
-//~ E0308
 struct Foo;
 struct S(u32, u32);
 fn foo(&_a: Foo) {}

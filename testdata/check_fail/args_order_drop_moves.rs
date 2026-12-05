@@ -1,4 +1,3 @@
-//~ E0747 E0509 E0637 E0034
 struct G<'a, T, const N: usize>(&'a [T; N]);
 fn order<'a>(_: G<u8, 'a, 3>) {}
 fn order2<'a>(_: G<'a, 3, u8>) {}
@@ -45,4 +44,10 @@ fn main() {
     1u8.go();
     1u8.solo();
     let _ = take(D { s: String::new(), n: 0 });
+}
+// fine: `_` (also parenthesized) may stand for a const argument
+struct Arr<const N: usize>;
+fn infer_const() {
+    let _: Arr<_> = Arr::<1>;
+    let _: Arr<(_)> = Arr::<1>;
 }

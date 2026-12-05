@@ -1,4 +1,3 @@
-//~ E0618
 struct Unit;
 struct Tup(u8);
 enum E { A, B(u8) }

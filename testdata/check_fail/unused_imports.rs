@@ -1,4 +1,3 @@
-//~ noncode:1
 #![deny(unused_imports)]
 use std::collections::HashMap;
 use std::collections::HashSet;

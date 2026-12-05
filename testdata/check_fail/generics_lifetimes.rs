@@ -1,4 +1,3 @@
-//~ E0107 E0106
 struct Pair<A, B>(A, B);
 struct Plain;
 struct Holder<'a>(&'a str);

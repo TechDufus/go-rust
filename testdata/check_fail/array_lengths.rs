@@ -1,4 +1,3 @@
-//~ E0308
 const SIZE: u32 = 4;
 const OK: usize = 2;
 struct Data([u8; 5_i32]);

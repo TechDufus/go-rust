@@ -1,4 +1,3 @@
-//~ E0423
 struct Named {
     x: i32,
 }

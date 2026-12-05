@@ -1,4 +1,3 @@
-//~ E0782 E0401
 trait Tr {
     fn f(&self) {}
 }

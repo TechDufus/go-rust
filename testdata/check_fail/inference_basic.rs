@@ -1,4 +1,3 @@
-//~ E0308
 struct W<T> { v: T }
 impl<T> W<T> {
     fn get(&self) -> &T { &self.v }

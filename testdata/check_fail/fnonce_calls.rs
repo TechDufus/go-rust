@@ -1,4 +1,3 @@
-//~ E0382
 // Calling a closure that moves a captured value (FnOnce) moves the closure.
 struct S;
 fn take(_: S) {}

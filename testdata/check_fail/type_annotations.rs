@@ -1,4 +1,3 @@
-//~ E0282
 use std::collections::HashMap;
 fn gen<T>() -> T { panic!() }
 fn a() { let v = Vec::new(); }

@@ -134,22 +134,19 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 			switch x := v.Interface().(type) {
 			case syntax.GenericArg:
 				if x.AssocName != "" && x.Const != nil {
-					g.report(syntax.Pos{}, "associated const equality is incomplete")
+					g.report(x.AssocPos, "associated const equality is incomplete")
 				}
 			case syntax.Bound:
 				if x.Async {
-					g.report(syntax.Pos{}, "`async` trait bounds are unstable")
+					g.report(x.AsyncPos, "`async` trait bounds are unstable")
 				}
 				if x.Trait != nil && fnFamilyAngle(x.Trait) {
 					g.report(x.Trait.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
 				}
 			}
-			if f := v.FieldByName("ForLifetimes"); f.IsValid() && f.Type() == reflect.TypeOf([]string(nil)) {
-				for _, name := range f.Interface().([]string) {
-					if !strings.HasPrefix(name, "'") {
-						g.report(syntax.Pos{}, "only lifetime parameters can be used in this context")
-						break
-					}
+			if f := v.FieldByName("ForTyPos"); f.IsValid() && f.Type() == reflect.TypeOf(syntax.Pos{}) {
+				if pos := f.Interface().(syntax.Pos); pos.Line > 0 {
+					g.report(pos, "only lifetime parameters can be used in this context")
 				}
 			}
 		}
@@ -188,7 +185,7 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 	switch n := n.(type) {
 	case *syntax.NeverType:
 		if !neverOK {
-			g.report(syntax.Pos{}, "the `!` type is experimental")
+			g.report(n.Pos, "the `!` type is experimental")
 		}
 	case *syntax.Path:
 		segs := make([]string, len(n.Segments))
@@ -204,7 +201,7 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		}
 	case *syntax.ClosureExpr:
 		if n.Binder {
-			g.report(n.Pos, "`for<...>` binders for closures are experimental")
+			g.report(n.BinderPos, "`for<...>` binders for closures are experimental")
 		}
 	case *syntax.FnItem:
 		*ctx = gateNone // items in a body are not impl or extern items
@@ -308,34 +305,36 @@ func (g *gateWalker) abi(abi string) {
 func (g *gateWalker) attr(a syntax.Attr) {
 	switch {
 	case strings.HasPrefix(a.Path, "rustc_"):
-		g.report(a.Pos, "use of an internal attribute")
+		g.report(attrNamePos(a), "use of an internal attribute")
 	case gatedAttrs[a.Path]:
 		g.report(a.Pos, "the `%s` attribute is an experimental feature", a.Path)
 	case unstableAttrs[a.Path] != "":
-		pos := a.Pos
-		pos.Col += 2 // rustc points at the name, after `#[`
-		if a.Inner {
-			pos.Col++
-		}
+		pos := attrNamePos(a)
 		g.report(pos, "use of unstable library feature `%s`", unstableAttrs[a.Path])
 	case a.Path == "repr":
 		for _, t := range a.Tokens {
 			if t.Kind == syntax.Ident && t.Text == "simd" {
-				g.report(a.Pos, "SIMD types are experimental and possibly buggy")
+				g.report(t.Pos, "SIMD types are experimental and possibly buggy")
 			}
 		}
 	case a.Path == "cfg" || a.Path == "cfg_attr":
 		g.cfgTokens(a.Pos, a.Tokens)
 	case !strings.Contains(a.Path, "::") && a.Path != "" && !builtinAttrs[a.Path]:
-		pos := a.Pos
-		pos.Col += 2 // rustc points at the name, after `#[`
-		if a.Inner {
-			pos.Col++
-		}
-		g.ck.errorf(pos, "", "cannot find attribute `%s` in this scope", a.Path)
+		g.ck.errorf(attrNamePos(a), "", "cannot find attribute `%s` in this scope", a.Path)
 	case strings.Contains(a.Path, "::"):
 		g.attrPath(a)
 	}
+}
+
+// attrNamePos is the position of an attribute's name, after `#[` (`#![`),
+// where rustc points for most attribute errors.
+func attrNamePos(a syntax.Attr) syntax.Pos {
+	pos := a.Pos
+	pos.Col += 2
+	if a.Inner {
+		pos.Col++
+	}
+	return pos
 }
 
 // toolAttrs are the tools whose attributes (`#[rustfmt::skip]`) need no
@@ -357,11 +356,7 @@ func (g *gateWalker) attrPath(a syntax.Attr) {
 	if toolAttrs[first] {
 		return
 	}
-	pos := a.Pos
-	pos.Col += 2 // after `#[`
-	if a.Inner {
-		pos.Col++
-	}
+	pos := attrNamePos(a)
 	ck := g.ck
 	switch m := ck.in.lookupName(ck.mod, first, nsType).(type) {
 	case nil:

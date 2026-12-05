@@ -1,4 +1,3 @@
-//~ E0308
 fn foo<T>(_x: T) {}
 fn pair<A, B>(_a: A, _b: B) -> B {
     _b

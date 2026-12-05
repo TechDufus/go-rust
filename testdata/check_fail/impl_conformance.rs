@@ -1,4 +1,3 @@
-//~ E0050 E0185 E0186 E0049 E0053 E0407 E0437 E0438 E0207 E0046 E0323
 trait T {
     type A;
     const C: u8;

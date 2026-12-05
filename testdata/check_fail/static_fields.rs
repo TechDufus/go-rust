@@ -1,4 +1,3 @@
-//~ E0597
 // Borrows of locals given to fields declared `&'static T` (struct
 // literals, tuple structs and variants).
 struct Foo { x: &'static u32 }

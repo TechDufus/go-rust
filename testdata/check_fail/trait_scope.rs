@@ -1,4 +1,3 @@
-//~ E0599
 mod lib {
     pub trait Tr {
         fn a(&self) -> u8;

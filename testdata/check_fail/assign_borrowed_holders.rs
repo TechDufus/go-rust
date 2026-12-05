@@ -1,4 +1,3 @@
-//~ E0506
 // Assignments to places a live borrow holds: through a Drop holder (live
 // until its scope ends), `ref` bindings of a match, a constructor's loan.
 struct Wrap<'p> { p: &'p mut i32 }

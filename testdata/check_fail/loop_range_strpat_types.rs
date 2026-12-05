@@ -1,4 +1,3 @@
-//~ E0308
 // Loop bodies must be (), range ends share one type, and a string literal
 // pattern is `&str` (no further references are peeled).
 fn returns_i32() -> i32 { 1 }

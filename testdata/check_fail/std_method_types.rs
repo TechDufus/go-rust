@@ -1,4 +1,3 @@
-//~ E0308
 use std::collections::HashMap;
 use std::rc::Rc;
 fn main() {

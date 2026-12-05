@@ -1,4 +1,3 @@
-//~ E0369
 use std::ops::Add;
 
 struct NoOps(i32);

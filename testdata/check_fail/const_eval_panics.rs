@@ -1,4 +1,3 @@
-//~ E0080
 // Constant evaluation that panics: enum discriminants, array lengths (also
 // written by a macro), and const/static initializers that call panic!.
 const ONE: usize = 1;

@@ -1,4 +1,3 @@
-//~ E0505 E0502
 fn two(_a: &mut Vec<i32>, _b: usize) {}
 fn pair(_a: &i32, _b: &mut i32) {}
 fn take(_a: &i32, _b: Box<i32>) {}

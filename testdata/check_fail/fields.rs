@@ -1,4 +1,3 @@
-//~ E0609 E0610 E0615
 struct S { x: u32 }
 impl S { fn method(&self) {} }
 enum E { A, B(u8) }

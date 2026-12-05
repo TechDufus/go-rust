@@ -1,4 +1,3 @@
-//~ E0599
 trait Shout {
     fn shout(&self) -> String;
 }

@@ -1,4 +1,3 @@
-//~ E0507
 struct Person {
     name: String,
     age: u32,

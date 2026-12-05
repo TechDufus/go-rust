@@ -1,4 +1,3 @@
-//~ E0515
 // References returned to by-value parameters and to temporaries rustc does
 // not promote (calls, `&mut` of an rvalue, literals built from locals).
 struct Test<'a> { s: &'a String }

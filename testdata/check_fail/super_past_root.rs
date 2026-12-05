@@ -1,4 +1,3 @@
-//~ E0433
 mod outer {
     mod inner {
         struct Example(super::super::super::Impl);

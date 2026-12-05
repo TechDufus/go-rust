@@ -1,4 +1,3 @@
-//~ E0502 E0506
 use std::mem::swap;
 
 struct S {

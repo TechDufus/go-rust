@@ -1,4 +1,3 @@
-//~ E0308
 fn test<T>(_a: T, _b: T) {}
 fn pairv<T>(_a: Vec<T>, _b: T) {}
 fn refs<T: ?Sized>(_a: &T, _b: &T) {}

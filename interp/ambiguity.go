@@ -73,13 +73,14 @@ func (ck *checker) globAmbiguity(path *syntax.Path, ns int) {
 // useAmbiguity reports E0659 at the last segment of an import that names
 // a glob-ambiguous item.
 func (ck *checker) useAmbiguity(u useRecord) {
-	if u.last.Line == 0 {
+	last := u.segAt(len(u.path) - 1)
+	if last.Line == 0 {
 		return
 	}
 	ir := &importRef{Path: u.path, From: u.mod}
 	for _, ns := range []int{nsType, nsValue} {
 		if ck.importAmbiguous(ir, ns) {
-			ck.errorf(u.last, "E0659", "`%s` is ambiguous", u.path[len(u.path)-1])
+			ck.errorf(last, "E0659", "`%s` is ambiguous", u.path[len(u.path)-1])
 			return
 		}
 	}

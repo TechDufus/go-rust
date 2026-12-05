@@ -1,4 +1,3 @@
-//~ E0015
 fn plain() -> u32 { 1 }
 const fn good() -> u32 { 2 }
 struct S;

@@ -1,4 +1,3 @@
-//~ E0282
 fn a() { let v = &[]; }
 fn b() { let x: Option<_> = None; }
 fn c() { let (x, ) = (vec![], ); }

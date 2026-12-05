@@ -220,7 +220,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 	case *syntax.UseItem:
 		in.addUse(m, it.Tree, nil, it.Vis.Pub)
-		in.recordUses(m, it.Tree, nil, it)
+		in.recordUses(m, it.Tree, nil, nil, it)
 	case *syntax.ExternCrateItem:
 		name := it.Name
 		if it.Rename != "" {
@@ -407,31 +407,41 @@ func privateDecl(it syntax.Item) (string, uint8) {
 type useRecord struct {
 	mod    *Module
 	path   []string
+	segPos []syntax.Pos // the position of each segment of path
 	glob   bool
 	pos    syntax.Pos
 	leaf   syntax.Pos // the use tree naming this import
-	last   syntax.Pos // its last path segment
 	rename string     // `as name` ("" when absent)
 	item   *syntax.UseItem
 }
 
-func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, it *syntax.UseItem) {
+func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, prefixPos []syntax.Pos, it *syntax.UseItem) {
 	if m.Crate == in.g.std {
 		return
 	}
 	path := append(append([]string(nil), prefix...), t.Path...)
+	segPos := append(append([]syntax.Pos(nil), prefixPos...), t.SegPos...)
 	if t.Nested {
 		for _, c := range t.Children {
-			in.recordUses(m, c, path, it)
+			in.recordUses(m, c, path, segPos, it)
 		}
 		return
 	}
 	if len(path) > 0 && path[len(path)-1] == "self" {
-		path = path[:len(path)-1]
+		path, segPos = path[:len(path)-1], segPos[:len(segPos)-1]
 	}
 	if len(path) > 0 {
-		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, leaf: t.Pos, last: t.LastPos, rename: t.Rename, item: it})
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, segPos: segPos, glob: t.Glob, pos: it.Pos, leaf: t.Pos, rename: t.Rename, item: it})
 	}
+}
+
+// segAt returns the position of the i-th segment of u's path (the use
+// tree's when unknown).
+func (u useRecord) segAt(i int) syntax.Pos {
+	if i >= 0 && i < len(u.segPos) && u.segPos[i].Line > 0 {
+		return u.segPos[i]
+	}
+	return u.leaf
 }
 
 // finishModules registers impls once every module has been collected.

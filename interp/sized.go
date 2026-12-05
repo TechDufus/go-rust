@@ -237,25 +237,34 @@ func diagTypeName(t *Ty) string {
 
 var modulePath = regexp.MustCompile(`\b[a-z_][a-z0-9_]*::`)
 
-// typePos is the position of the first path in a written type, if any.
+// typePos is the position of the first token of a written type (zero when
+// it carries none), where rustc's span of the type starts.
 func typePos(t syntax.Type) syntax.Pos {
 	switch t := t.(type) {
 	case *syntax.PathType:
 		return t.Path.Pos
 	case *syntax.ParenType:
-		return typePos(t.Elem)
+		return t.Pos
 	case *syntax.SliceType:
-		return typePos(t.Elem)
+		return t.Pos
 	case *syntax.ArrayType:
-		return typePos(t.Elem)
+		return t.Pos
 	case *syntax.RefType:
-		return typePos(t.Elem)
+		return t.Pos
 	case *syntax.PtrType:
 		return t.Pos
+	case *syntax.TupleType:
+		return t.Pos
+	case *syntax.NeverType:
+		return t.Pos
+	case *syntax.InferType:
+		return t.Pos
+	case *syntax.ImplTraitType:
+		return t.Pos
 	case *syntax.DynTraitType:
-		if len(t.Bounds) > 0 && t.Bounds[0].Trait != nil {
-			return t.Bounds[0].Trait.Pos
-		}
+		return t.Pos
+	case *syntax.FnPtrType:
+		return t.Pos
 	}
 	return syntax.Pos{}
 }
@@ -263,19 +272,28 @@ func typePos(t syntax.Type) syntax.Pos {
 // sizedElems checks the element positions of a written type that require
 // Sized: array and slice elements, tuple elements but the last, and the
 // type arguments of std containers and of user ADT parameters not
-// declared ?Sized. pos is used when the type carries no position.
+// declared ?Sized. Errors are reported at the start of t, as rustc does
+// (pos when t carries no position).
 func (ck *checker) sizedElems(t syntax.Type, pos syntax.Pos) {
 	if ck.noWF {
 		return // rustc does not check the bodies of type aliases
 	}
+	if p := typePos(t); p.Line != 0 {
+		pos = p
+	}
+	elem := func(e syntax.Type) {
+		if u := ck.unsizedTy(e); u != nil {
+			ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+		}
+	}
 	switch t := t.(type) {
 	case *syntax.SliceType:
-		ck.requireSized(t.Elem, pos)
+		elem(t.Elem)
 	case *syntax.ArrayType:
-		ck.requireSized(t.Elem, pos)
+		elem(t.Elem)
 	case *syntax.TupleType:
 		for i := 0; i+1 < len(t.Elems); i++ {
-			ck.requireSized(t.Elems[i], pos)
+			elem(t.Elems[i])
 		}
 	case *syntax.PathType:
 		p := t.Path
@@ -297,9 +315,9 @@ func (ck *checker) sizedElems(t syntax.Type, pos syntax.Pos) {
 			}
 			if ck.paramNeedsSized(r.Def, i) {
 				if u := ck.maybeUnsizedArg(a.Type); u != nil {
-					ck.errorf(p.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", u.Name)
+					ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", u.Name)
 				} else {
-					ck.requireSized(a.Type, p.Pos)
+					elem(a.Type)
 				}
 			}
 			i++

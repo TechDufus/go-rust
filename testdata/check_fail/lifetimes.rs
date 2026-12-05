@@ -1,4 +1,3 @@
-//~ E0004 E0381 E0515 E0597
 enum Dir {
     North,
     South,

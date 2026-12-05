@@ -1,4 +1,3 @@
-//~ noncode:8
 // Returned values whose regions do not outlive the return type's: through
 // covariant user ADTs, tuples, std containers and struct literals.
 struct Direct<'a> { f: &'a isize }

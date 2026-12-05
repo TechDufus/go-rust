@@ -336,12 +336,12 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 		xt := stripRefs(ck.exprTys[ix.X])
 		it := ck.exprTys[ix.Index]
 		if xt.known() && (xt.Def == vecDef || xt.Def == sliceDef) && it.known() && isIntDef(it.Def) {
-			ck.errorf(e.ExprPos(), "E0507", "cannot move out of index of `%s`", diagTypeName(xt))
+			ck.errorf(startPos(e), "E0507", "cannot move out of index of `%s`", diagTypeName(xt))
 		}
 		return
 	}
 	if ck.behindRef(e) {
-		ck.errorf(e.ExprPos(), "E0507", "cannot move out of `%s` which is behind a reference", exprText(e))
+		ck.errorf(startPos(e), "E0507", "cannot move out of `%s` which is behind a reference", exprText(e))
 		return
 	}
 	// A field of a value whose type implements Drop cannot be moved out.
@@ -1056,7 +1056,7 @@ func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
 func (ck *checker) pathPrefixIfQualified(path *syntax.Path) {
 	if path != nil && len(path.Segments) > 1 {
 		ck.pathPrefix(path)
-		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, -1, path.Pos)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), pathSegPos(path), path.Global, -1, path.Pos)
 	}
 }
 
@@ -1135,6 +1135,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.noteIfCtx(s.Init, false)
 				_, whole := s.Pat.(*syntax.IdentPat)
 				ck.flow.scrutRead = bare && !whole
+				ck.flow.scrutAt = ck.lastBindPos(s.Pat)
 				got = ck.expr(s.Init)
 				ck.flow.scrutRead = false
 				ck.checkStaticBorrow(s.Type, s.Init)
@@ -1146,7 +1147,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.noteMove(s.Init)
 					ck.flow.partial = false
 				}
-				ck.expect(startPos(s.Init), got, want, "E0308")
+				ck.expectValue(s.Init, got, want)
 				ip, isIdent := s.Pat.(*syntax.IdentPat)
 				u, isDeref := unparenExpr(s.Init).(*syntax.UnaryExpr)
 				if isIdent && isDeref && u.Op == "*" && s.Type == nil && !ip.ByRef && ip.Sub == nil && got != nil && (got.K == TyDyn || got.known() && (got.Def == strDef || got.Def == sliceDef)) {
@@ -1291,6 +1292,7 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		_, bare := c.X.(*syntax.PathExpr)
 		ck.flow.placeOnly = bare && wildOnly(c.Pat) // `if let _ = x` does not read x
 		ck.flow.scrutRead = bare
+		ck.flow.scrutAt = ck.lastBindPos(c.Pat)
 		x := ck.expr(c.X)
 		ck.flow.scrutRead = false
 		ck.flow.placeOnly = false
@@ -1507,6 +1509,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					v.uninit = false
 				}
 				if mv, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
+					if ck.flow.scrutRead && ck.flow.scrutAt.Line > 0 {
+						at = ck.flow.scrutAt
+					}
 					if ck.refAt.Line > 0 {
 						at = ck.refAt
 					}
@@ -1549,15 +1554,15 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		}
 	} else {
 		ck.pathPrefix(path)
-		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, nsValue, path.Pos)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), pathSegPos(path), path.Global, nsValue, path.Pos)
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
 	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil && path.QSelf == nil {
 		if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
-			at := path.Pos
-			if ai.Ty.Def.Kind == TDPrim {
-				at = path.Segments[len(path.Segments)-1].Pos // rustc points at the name
+			at := path.Segments[len(path.Segments)-1].Pos // rustc points at the name
+			if at.Line == 0 {
+				at = path.Pos
 			}
 			ck.errorf(at, "E0599", "no %s named `%s` found for %s in the current scope", kind, ai.Name, assocTypeWord(ai.Ty))
 			return nil
@@ -2195,7 +2200,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	for i, f := range e.Fields {
 		j, ok := idx[f.Name]
 		if !ok {
-			ck.errorf(e.Pos, "E0560", "struct `%s` has no field named `%s`", def.Name, f.Name)
+			ck.errorf(f.Pos, "E0560", "struct `%s` has no field named `%s`", def.Name, f.Name)
 			continue
 		}
 		seen[f.Name] = true
@@ -3026,6 +3031,13 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	}
 	ck.flow.placeOnly = allWild // `match x { _ => .. }` does not read x
 	ck.flow.scrutRead = bare
+	ck.flow.scrutAt = syntax.Pos{}
+	for _, arm := range e.Arms {
+		if at := ck.lastBindPos(arm.Pat); at.Line > 0 {
+			ck.flow.scrutAt = at
+			break
+		}
+	}
 	x := ck.expr(e.X)
 	ck.flow.scrutRead = false
 	ck.flow.placeOnly = false
@@ -4074,4 +4086,17 @@ func (ck *checker) captureAccess(cl *syntax.ClosureExpr) {
 			}
 		}
 	}
+}
+
+// expectValue checks the value of e (of type got) against the expected
+// type want (E0308). A tuple expression checked against a tuple type of
+// its arity is checked element by element, as rustc reports the elements.
+func (ck *checker) expectValue(e syntax.Expr, got, want *Ty) {
+	if te, ok := unparenExpr(e).(*syntax.TupleExpr); ok && want.known() && want.Def == tupleDef && len(want.Args) == len(te.Elems) && got.known() && got.Def == tupleDef && len(got.Args) == len(te.Elems) {
+		for i, el := range te.Elems {
+			ck.expectValue(el, got.Args[i], want.Args[i])
+		}
+		return
+	}
+	ck.expect(startPos(e), got, want, "E0308")
 }

@@ -1,4 +1,3 @@
-//~ E0382
 // Moving a field out of a local leaves the other fields usable; a later use
 // of the moved field or of the whole local is E0382.
 struct S { name: String, n: u8 }

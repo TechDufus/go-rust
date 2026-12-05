@@ -1,4 +1,3 @@
-//~ E0599
 #[derive(Default, Clone)]
 struct S;
 impl S {

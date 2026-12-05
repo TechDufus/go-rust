@@ -1,4 +1,3 @@
-//~ E0109
 mod module {
     pub enum E { Variant }
 }

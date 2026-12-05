@@ -1,4 +1,3 @@
-//~ E0609 E0615
 // Fields on raw pointers (not auto-dereferenced), str, arrays and slices.
 struct P { x: u8 }
 fn main() {

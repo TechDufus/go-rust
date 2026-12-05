@@ -1,4 +1,3 @@
-//~ E0308 E0317
 struct S;
 fn returns_i32() -> i32 { 1 }
 fn foo() {}

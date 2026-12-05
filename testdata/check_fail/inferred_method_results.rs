@@ -1,4 +1,3 @@
-//~ E0599 E0308
 // Results of method calls typed by the inference pass: a missing method on
 // a chained result, mismatched std method results.
 struct E;

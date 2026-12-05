@@ -1,4 +1,3 @@
-//~ E0277
 // `?` on the wrong carrier for the function, `{}` on types without
 // Display (also through a Display bound), and `for` over an unsized slice.
 use std::fmt::Display;

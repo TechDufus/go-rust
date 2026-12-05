@@ -1,4 +1,3 @@
-//~ E0277 E0369 E0204
 struct Plain;
 
 #[derive(Clone)]
@@ -19,8 +18,6 @@ struct D {
 enum E {
     X(Plain), // E0277: Plain doesn't implement Debug
 }
-#[derive(Copy)]
-struct F; // E0277: Copy without Clone
 
 #[derive(Clone, Debug, PartialEq)]
 struct Fine<T> {

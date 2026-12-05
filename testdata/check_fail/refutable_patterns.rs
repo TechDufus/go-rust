@@ -1,4 +1,3 @@
-//~ E0005
 enum Void {}
 fn void() { let a: Option<Void> = None; let None = a; }
 enum E { A(u8), B }

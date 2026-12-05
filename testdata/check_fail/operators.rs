@@ -1,4 +1,3 @@
-//~ E0277 E0308 E0369
 fn main() {
     let a: i32 = 1;
     let b: u8 = 2;

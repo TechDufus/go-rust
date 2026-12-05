@@ -1,4 +1,3 @@
-//~ E0716
 use std::collections::HashMap;
 struct S {
     v: Vec<u8>,

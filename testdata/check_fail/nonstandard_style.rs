@@ -1,4 +1,3 @@
-//~ noncode:17
 #![deny(nonstandard_style)]
 struct foo_bar { BadField: u8 }
 enum my_enum { lower_variant, Fine }

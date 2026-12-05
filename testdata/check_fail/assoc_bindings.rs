@@ -1,4 +1,3 @@
-//~ E0271
 trait Tr {
     type Out;
 }

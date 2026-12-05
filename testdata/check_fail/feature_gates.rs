@@ -1,4 +1,3 @@
-//~ E0658
 #[rustc_dummy]
 fn internal() {}
 

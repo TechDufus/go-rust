@@ -1,4 +1,3 @@
-//~ noncode:8
 // Constants whose value is not structural-match used as patterns.
 #[derive(PartialEq, Eq)]
 struct Derived(u8);

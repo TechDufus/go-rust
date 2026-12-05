@@ -1,4 +1,3 @@
-//~ E0308
 // Const generic arguments of the wrong type, tuple patterns against a
 // non-tuple or a tuple of another length, and or-pattern alternatives
 // binding a name at different types.

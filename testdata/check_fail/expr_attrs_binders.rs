@@ -1,4 +1,3 @@
-//~ E0658
 fn f(_a: u8, _b: u8) {}
 fn g<T>() where for<U> U: Clone {}
 fn main() {

@@ -575,7 +575,7 @@ func (ck *checker) unusedImports(count map[string]int, strs []string) {
 			continue
 		}
 		if ck.lintDenied("unused_imports", u.item.Attrs) {
-			ck.errorf(u.pos, "", "unused import: `%s`", strings.Join(u.path, "::"))
+			ck.errorf(u.leaf, "", "unused import: `%s`", strings.Join(u.path, "::"))
 		}
 	}
 }

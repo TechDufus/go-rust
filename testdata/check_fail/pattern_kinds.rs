@@ -1,4 +1,3 @@
-//~ E0532 E0164 E0533 E0530
 enum E { A, B(u8), S { x: u8 } }
 struct T(u8);
 struct U;

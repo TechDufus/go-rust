@@ -1,4 +1,3 @@
-//~ E0277
 trait Get {
     type Value;
 }

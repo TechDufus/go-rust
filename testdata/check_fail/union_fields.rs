@@ -1,4 +1,3 @@
-//~ E0133
 // Union fields read outside unsafe code. rustc reports E0133 only for
 // bodies that type-check, so the field-type errors are in their own file.
 #[derive(Clone, Copy)]

@@ -1,4 +1,3 @@
-//~ E0503 E0506 E0499 E0502
 fn main() {
     let c = std::env::args().count() > 5;
     let mut x = 1;

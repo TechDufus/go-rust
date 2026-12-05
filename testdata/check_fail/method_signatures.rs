@@ -1,4 +1,3 @@
-//~ E0053
 // Impl methods whose receiver, safety, parameter or return types differ
 // from the trait's declaration.
 trait T {

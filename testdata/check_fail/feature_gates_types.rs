@@ -1,4 +1,3 @@
-//~ E0658
 trait Tr {
     const K: u32;
 }

@@ -1,4 +1,3 @@
-//~ noncode:7
 // Integer literals out of range for their inferred type (overflowing_literals
 // is an error by default; `allow(warnings)` does not cover it).
 #![allow(warnings)]

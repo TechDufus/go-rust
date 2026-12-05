@@ -1,4 +1,3 @@
-//~ noncode:13
 #![deny(unused_parens)]
 struct S { a: u8 }
 fn f(x: u8) -> u8 {

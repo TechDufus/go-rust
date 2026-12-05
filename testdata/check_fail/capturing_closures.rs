@@ -1,4 +1,3 @@
-//~ E0308
 // Closures that mention locals do not coerce to fn pointers.
 fn add(a: i32, b: i32) -> i32 {
     a + b

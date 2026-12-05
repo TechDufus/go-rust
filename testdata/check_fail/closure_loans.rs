@@ -1,4 +1,3 @@
-//~ E0502 E0506
 // Non-move closures hold loans of the locals they capture by reference,
 // and creating one borrows its captures (reported at the closure).
 fn get(x: &isize) -> isize { *x }

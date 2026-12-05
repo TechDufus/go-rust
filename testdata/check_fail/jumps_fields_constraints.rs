@@ -1,4 +1,3 @@
-//~ E0268 E0267 E0562 E0229 E0616
 mod m {
     pub struct S {
         pub a: u8,

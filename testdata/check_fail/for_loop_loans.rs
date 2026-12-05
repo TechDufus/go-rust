@@ -1,4 +1,3 @@
-//~ E0499 E0502
 // The iterator of a for loop holds its loans (also through lazy adapters)
 // for the whole body.
 fn main() {

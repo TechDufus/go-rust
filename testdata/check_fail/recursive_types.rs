@@ -1,4 +1,3 @@
-//~ E0072
 struct A { next: A }
 enum List<T> { Cons(T, List<T>), Nil }
 struct B { c: C }

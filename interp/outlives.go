@@ -86,19 +86,6 @@ func bareParam(t syntax.Type) string {
 	return ""
 }
 
-// typeStart is the position of the first token of a written type.
-func typeStart(t syntax.Type) syntax.Pos {
-	switch t := t.(type) {
-	case *syntax.RefType:
-		if t.Pos.Line > 0 {
-			return t.Pos
-		}
-	case *syntax.FnPtrType:
-		return t.Pos
-	}
-	return typePos(t)
-}
-
 // staticRefs reports E0310 once for the written type top (a field type or
 // a let annotation) when it contains `&'static T` for a type parameter T
 // not known to outlive 'static.
@@ -119,7 +106,7 @@ func (ck *checker) staticRefs(top syntax.Type, inBody bool) {
 		return true
 	})
 	if culprit != "" {
-		if pos := typeStart(top); pos.Line > 0 {
+		if pos := typePos(top); pos.Line > 0 {
 			ck.staticErr(pos, culprit)
 		}
 	}

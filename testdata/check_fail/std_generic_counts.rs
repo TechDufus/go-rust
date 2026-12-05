@@ -1,4 +1,3 @@
-//~ E0107
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;

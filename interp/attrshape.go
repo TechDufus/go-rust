@@ -167,12 +167,7 @@ func (ck *checker) attrShape(a syntax.Attr) {
 	if code == "" {
 		return
 	}
-	pos := a.Pos
-	pos.Col += 2 // rustc points at the name, after `#[` (or `#![`)
-	if a.Inner {
-		pos.Col++
-	}
-	ck.errorf(pos, code, "malformed `%s` attribute input", a.Path)
+	ck.errorf(attrNamePos(a), code, "malformed `%s` attribute input", a.Path)
 }
 
 func reprShape(list [][]syntax.Token, isList bool) string {

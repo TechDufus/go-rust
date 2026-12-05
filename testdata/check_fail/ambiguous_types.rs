@@ -1,4 +1,3 @@
-//~ E0282 E0283
 fn make<T: Default>() -> T {
     T::default()
 }

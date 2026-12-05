@@ -1,4 +1,3 @@
-//~ E0597
 struct A;
 fn named<'a>(_p: &'a u32) {
     let x = A;

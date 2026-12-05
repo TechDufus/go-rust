@@ -1,4 +1,3 @@
-//~ noncode:2
 #[foo]
 fn f() {}
 #[derive(Default)]

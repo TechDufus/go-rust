@@ -1,4 +1,3 @@
-//~ E0277
 // Defaults that break their parameter's bound, and qualified paths naming
 // a trait the self type lacks (reported at the self type after the `<`).
 trait Foo { fn foo() {} }

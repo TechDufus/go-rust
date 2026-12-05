@@ -1,4 +1,3 @@
-//~ E0261
 fn foo(x: &'a str) {}
 struct S { x: &'b str }
 fn bar<'other: 'a>() -> impl Sized + 'a {}

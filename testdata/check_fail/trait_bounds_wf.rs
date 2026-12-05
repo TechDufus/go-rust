@@ -1,4 +1,3 @@
-//~ E0277
 trait Trait {}
 trait Complete: Copy {}
 struct MustBeCopy<T: Copy>(T);

@@ -275,6 +275,10 @@ type flowState struct {
 	// destructuring let, match or if-let: the pattern uses only the parts
 	// it binds, so a partially moved local is not used whole there.
 	scrutRead bool
+	// scrutAt is the last binding (in written order) of the pattern such a
+	// scrutinee is matched against: rustc reports a use of a moved
+	// scrutinee there.
+	scrutAt syntax.Pos
 	// loopReported holds move positions already reported as moves in a
 	// previous loop iteration.
 	loopReported map[syntax.Pos]bool
@@ -412,14 +416,31 @@ func (ck *checker) imports() {
 			found = true
 		}
 		if !found {
-			ck.errorf(u.pos, "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
+			ck.errorf(ck.unresolvedImportPos(u), "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
 		} else if !u.glob {
-			ck.checkPathPrivacy(u.mod, u.path, false, -1, u.pos)
+			ck.checkPathPrivacy(u.mod, u.path, u.segPos, false, -1, u.leaf)
 			ck.useAmbiguity(u)
 		} else {
-			ck.checkPathPrivacy(u.mod, u.path, false, nsType, u.pos)
+			ck.checkPathPrivacy(u.mod, u.path, u.segPos, false, nsType, u.leaf)
 		}
 	}
+}
+
+// unresolvedImportPos is where rustc reports an unresolved import: the
+// first segment of its path that names nothing, or the use tree when only
+// the last one does.
+func (ck *checker) unresolvedImportPos(u useRecord) syntax.Pos {
+	for k := 1; k < len(u.path); k++ {
+		if u.path[k-1] == "" {
+			continue
+		}
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolveImport(&importRef{Path: u.path[:k], From: u.mod}, nsType) })
+		if ent == nil {
+			return u.segAt(k - 1)
+		}
+	}
+	return u.leaf
 }
 
 // macroDefined reports whether a macro_rules! macro named name is defined
@@ -822,6 +843,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		at := body.Pos
+		if t := typePos(sig.Ret); t.Line > 0 {
+			at = t // a body without a tail value: rustc points at the return type
+		}
 		if n := len(body.Stmts); n > 0 {
 			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
 				at = es.Expr.ExprPos() // rustc points at the tail expression
@@ -1039,7 +1063,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	}
 	if len(path.Segments) > 1 || path.Global {
 		ck.pathPrefix(path)
-		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, nsType, path.Pos)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), pathSegPos(path), path.Global, nsType, path.Pos)
 		return
 	}
 	name := path.Segments[0].Name

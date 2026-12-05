@@ -1,4 +1,3 @@
-//~ E0382
 // Moves by closures (move closures, by-value uses in plain ones), dbg!,
 // and a for loop's iterable seen by the loop body.
 #[derive(Debug)]

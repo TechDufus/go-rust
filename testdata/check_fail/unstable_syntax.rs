@@ -1,4 +1,3 @@
-//~ E0658
 //@ edition: 2018
 // Unstable syntax rustc gates before expansion: pinned references, named Fn
 // sugar parameters, guard patterns, unsafe binders, move(expr), try bikeshed.

@@ -1,4 +1,3 @@
-//~ E0605 E0606 E0604 E0054
 struct S { a: u8 }
 #[derive(Clone, Copy)]
 enum E { A, B }

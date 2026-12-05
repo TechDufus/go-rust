@@ -84,6 +84,7 @@ type GenericParam struct {
 
 type WherePredicate struct {
 	ForLifetimes []string
+	ForTyPos     Pos    // the first non-lifetime parameter of the for<..> binder
 	Lifetime     string // 'a: 'b + 'c
 	LtPos        Pos    // position of Lifetime
 	Type         Type
@@ -97,7 +98,9 @@ type Bound struct {
 	Maybe        bool // ?Sized
 	Const        bool // ~const / const
 	Async        bool // async Fn() (unstable)
+	AsyncPos     Pos  // the `async` keyword
 	ForLifetimes []string
+	ForTyPos     Pos // the first non-lifetime parameter of the for<..> binder
 	Trait        *Path
 }
 
@@ -261,8 +264,8 @@ type ModItem struct {
 
 type UseTree struct {
 	Pos      Pos      // first token of this (sub)tree
-	LastPos  Pos      // the last segment of Path
 	Path     []string // prefix segments (may start with "" for global ::)
+	SegPos   []Pos    // the position of each segment of Path
 	Glob     bool
 	Children []*UseTree // { ... }
 	Nested   bool
@@ -388,6 +391,7 @@ type SliceType struct {
 	Elem Type
 }
 type ArrayType struct {
+	Pos  Pos // the `[`
 	Elem Type
 	Len  Expr
 }
@@ -395,7 +399,7 @@ type TupleType struct {
 	Pos   Pos // the `(`
 	Elems []Type
 }
-type NeverType struct{}
+type NeverType struct{ Pos Pos }
 type InferType struct{ Pos Pos } // Pos is zero for a 2015 anonymous parameter's implied type
 type ImplTraitType struct {
 	Pos    Pos // the `impl` keyword
@@ -409,6 +413,7 @@ type DynTraitType struct {
 type FnPtrType struct {
 	Pos          Pos // the first token (`for`, `unsafe`, `extern` or `fn`)
 	ForLifetimes []string
+	ForTyPos     Pos // the first non-lifetime parameter of the for<..> binder
 	Unsafe       bool
 	ABI          string
 	Params       []Type
@@ -416,7 +421,10 @@ type FnPtrType struct {
 	Ret          Type
 }
 type MacroType struct{ Mac *MacroCall }
-type ParenType struct{ Elem Type }
+type ParenType struct {
+	Pos  Pos // the `(`
+	Elem Type
+}
 
 func (*PathType) typeNode()      {}
 func (*RefType) typeNode()       {}
@@ -699,6 +707,7 @@ type ArrayRepeatExpr struct {
 }
 
 type FieldInit struct {
+	Pos       Pos // the field name
 	Name      string
 	Value     Expr
 	Shorthand bool
@@ -782,7 +791,9 @@ type ClosureExpr struct {
 	Move        bool
 	Async       bool
 	Binder      bool     // for<'a> |x| ... (unstable)
+	BinderPos   Pos      // the `for` keyword
 	BinderNames []string // the binder's parameters
+	ForTyPos    Pos      // the first non-lifetime parameter of the binder
 	Params      []ClosureParam
 	Ret         Type
 	Body        Expr

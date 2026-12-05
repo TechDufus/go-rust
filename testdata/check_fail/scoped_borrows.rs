@@ -1,4 +1,3 @@
-//~ E0597
 // Borrows of block locals stored in outer locals (directly, in a
 // constructor or struct literal, through a holder, or as a borrowing
 // method chain) or pushed into an outer collection, used after the block.

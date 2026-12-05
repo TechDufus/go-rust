@@ -1,4 +1,3 @@
-//~ E0594 E0596
 use std::collections::{BTreeMap, HashMap};
 fn main() {
     let mut m: HashMap<u32, u32> = HashMap::new();

@@ -1,4 +1,3 @@
-//~ E0659
 mod moon {
     pub fn foo() {}
     pub struct S {}

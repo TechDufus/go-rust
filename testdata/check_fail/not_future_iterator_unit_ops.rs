@@ -1,4 +1,3 @@
-//~ E0277
 fn boo() {}
 async fn fut() {}
 async fn f() {

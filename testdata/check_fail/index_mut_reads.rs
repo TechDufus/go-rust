@@ -1,4 +1,3 @@
-//~ E0502
 use std::collections::HashMap;
 fn main() {
     let mut vec = vec![1, 2, 3];

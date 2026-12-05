@@ -1,4 +1,3 @@
-//~ E0503
 fn g(x: i32) -> i32 { x }
 fn main() {
     let mut a = 1;

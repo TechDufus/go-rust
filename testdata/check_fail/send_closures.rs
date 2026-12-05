@@ -1,4 +1,3 @@
-//~ E0277
 use std::cell::Cell;
 use std::rc::Rc;
 use std::thread;

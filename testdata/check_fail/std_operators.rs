@@ -1,4 +1,3 @@
-//~ E0369
 // Operators std does not implement for the left operand's type: arithmetic on
 // Vec, Box, (), Option, String (but +), &str, &&{integer}, bool, char; ==
 // on fn items and on containers of types without PartialEq.

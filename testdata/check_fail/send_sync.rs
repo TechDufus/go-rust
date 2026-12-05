@@ -1,4 +1,3 @@
-//~ E0277
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;

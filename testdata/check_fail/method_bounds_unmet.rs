@@ -1,4 +1,3 @@
-//~ E0599
 struct NonClone;
 #[derive(Clone)]
 struct Foo<T> {

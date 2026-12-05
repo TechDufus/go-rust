@@ -1,4 +1,3 @@
-//~ E0658
 // Syntax rustc gates before cfg-stripping: reported even in #[cfg(false)] code.
 mod m {
     pub fn f() -> u8 { 1 }

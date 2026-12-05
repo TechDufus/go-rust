@@ -1,4 +1,3 @@
-//~ E0223
 trait Tr { type Ty; fn mk() -> Self::Ty; }
 struct S;
 impl Tr for S {

@@ -1,4 +1,3 @@
-//~ E0596
 struct S {
     s: &'static String,
     v: Vec<u8>,

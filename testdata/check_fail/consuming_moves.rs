@@ -1,4 +1,3 @@
-//~ E0382
 struct S;
 impl S {
     fn eat(self) {}

@@ -1,4 +1,3 @@
-//~ E0119
 trait Even {}
 trait Odd {}
 trait MyTrait {}

@@ -1,4 +1,3 @@
-//~ E0599
 use std::ops::Deref;
 fn main() {
     let x = Some(1i32);

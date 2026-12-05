@@ -1,4 +1,3 @@
-//~ E0425 E0405 E0433 E0432 E0422
 use crate::missing::Thing; // E0432
 
 struct Holder {

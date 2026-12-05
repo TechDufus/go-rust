@@ -1,4 +1,3 @@
-//~ E0562
 struct S {
     f: impl Copy,
 }

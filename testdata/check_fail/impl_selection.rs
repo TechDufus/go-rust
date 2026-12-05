@@ -1,4 +1,3 @@
-//~ E0308
 trait Convert<Target> {
     fn convert(&self) -> Target;
 }

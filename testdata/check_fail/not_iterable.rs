@@ -1,4 +1,3 @@
-//~ E0277
 fn main() {
     for _c in "asdf" {}
     let mut v = vec![1];

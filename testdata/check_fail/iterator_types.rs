@@ -1,4 +1,3 @@
-//~ E0277 E0308
 // Iterator chains are typed: sum/product of the wrong item type, and an
 // iterator where another type is expected.
 use std::collections::HashMap;

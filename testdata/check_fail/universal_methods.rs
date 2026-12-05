@@ -1,4 +1,3 @@
-//~ E0599
 use std::fmt;
 
 struct Plain;

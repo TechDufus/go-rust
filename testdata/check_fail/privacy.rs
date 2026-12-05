@@ -1,4 +1,3 @@
-//~ E0603
 mod outer {
     fn hidden() {}
     pub fn shown() {

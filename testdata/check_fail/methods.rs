@@ -1,4 +1,3 @@
-//~ E0599
 #[derive(Clone, PartialEq)]
 struct P {
     x: i32,

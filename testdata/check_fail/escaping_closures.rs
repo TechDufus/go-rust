@@ -1,4 +1,3 @@
-//~ E0373
 use std::thread;
 fn needs_static<F: Fn() + 'static>(_f: F) {}
 fn needs_where<F>(_f: F) where F: FnOnce() + 'static {}

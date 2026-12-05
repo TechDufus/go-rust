@@ -1,4 +1,3 @@
-//~ E0499 E0502 E0506 E0505
 fn main() {
     let mut a = vec![1];
     let r = &mut a;

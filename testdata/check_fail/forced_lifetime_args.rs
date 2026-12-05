@@ -1,4 +1,3 @@
-//~ E0597
 struct SomeStruct<T> {
     t: T,
 }

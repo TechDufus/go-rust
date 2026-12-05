@@ -1,4 +1,3 @@
-//~ E0310
 use std::any::{Any, TypeId};
 use std::fmt::Debug;
 trait Tr {}

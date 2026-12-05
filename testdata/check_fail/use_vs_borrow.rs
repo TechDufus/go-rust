@@ -1,4 +1,3 @@
-//~ E0503 E0502 E0381
 // A mutably borrowed place read by value is a use (E0503); a format macro
 // argument or an autoref method receiver is a borrow (E0502). A struct
 // update base reads only the fields not written out.

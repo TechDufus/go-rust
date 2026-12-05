@@ -1,4 +1,3 @@
-//~ E0308 noncode:1
 struct S {
     a: u8,
 }

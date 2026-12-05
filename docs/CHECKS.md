@@ -13,8 +13,9 @@ Like rustc, `gorust check` recovers from syntax errors in items and block statem
 past unknown characters (reading Unicode lookalikes of ASCII punctuation as ASCII): it reports
 them and checks the rest of the file.
 
-Every check has a test under `testdata/check_fail/` whose errors match rustc's codes, lines and
-columns, together with valid look-alikes that must stay accepted.
+Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
+and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
+accepted.
 
 ## Names
 

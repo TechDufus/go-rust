@@ -1,4 +1,3 @@
-//~ noncode:7
 #![deny(unused, while_true)]
 #![allow(unused_imports)]
 

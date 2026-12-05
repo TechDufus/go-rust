@@ -1,4 +1,3 @@
-//~ E0277
 trait Foo {
     const ID: usize;
     type Out;

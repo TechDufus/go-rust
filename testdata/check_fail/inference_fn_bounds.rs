@@ -1,4 +1,3 @@
-//~ E0308
 fn apply<F: Fn(u8) -> u8>(f: F) -> u8 { f(1) }
 fn each<F>(f: F) where F: FnMut(&str) { let mut f = f; f("x"); }
 fn run(f: impl FnOnce() -> String) -> String { f() }

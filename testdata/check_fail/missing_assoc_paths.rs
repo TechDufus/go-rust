@@ -1,4 +1,3 @@
-//~ E0599
 // Associated paths naming nothing: on primitives, type parameters (an
 // associated type used as a value), and in patterns.
 struct Foo;

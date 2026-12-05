@@ -1,4 +1,3 @@
-//~ E0252 E0428
 mod bar {
     pub fn baz() {}
     pub struct A;

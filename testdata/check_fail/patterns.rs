@@ -1,4 +1,3 @@
-//~ E0308
 enum Color {
     Red,
     Green(u8),

@@ -1,4 +1,3 @@
-//~ E0433
 mod existent {
     pub fn f() {}
 }

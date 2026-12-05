@@ -66,8 +66,8 @@ func (ck *checker) argOrder(path *syntax.Path) {
 }
 
 // genericArgKind classifies a generic argument: "lifetime", "type",
-// "constant", or "path" for a single-segment path that may be a type or
-// a constant; it returns the argument's position.
+// "constant", or "path" for a single-segment path or `_`, which may be a
+// type or a constant; it returns the argument's position.
 func genericArgKind(a syntax.GenericArg) (string, syntax.Pos) {
 	switch {
 	case a.Lifetime != "":
@@ -79,11 +79,18 @@ func genericArgKind(a syntax.GenericArg) (string, syntax.Pos) {
 			len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Args == nil {
 			return "path", pt.Path.Pos
 		}
-		pos := typePos(a.Type)
-		if tt, ok := a.Type.(*syntax.TupleType); ok {
-			pos = tt.Pos
+		inner := a.Type
+		for {
+			p, ok := inner.(*syntax.ParenType)
+			if !ok {
+				break
+			}
+			inner = p.Elem
 		}
-		return "type", pos
+		if _, ok := inner.(*syntax.InferType); ok {
+			return "path", typePos(a.Type) // `_`, also parenthesized
+		}
+		return "type", typePos(a.Type)
 	}
 	return "", syntax.Pos{}
 }

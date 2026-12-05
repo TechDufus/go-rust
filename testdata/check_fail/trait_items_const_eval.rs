@@ -1,4 +1,3 @@
-//~ E0046 E0080
 trait Shape {
     const SIDES: u32;
     type Unit;

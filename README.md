@@ -91,8 +91,9 @@ go run ./cmd/paritycheck -check reject -dir <corpus> -j 16     # compile-fail te
 ```
 
 Each program under [`testdata/`](testdata/) carries the output recorded from rustc
-(`scripts/gen-expected.sh`); each file under `testdata/check_fail/` lists the error codes rustc
-gives it and includes valid look-alikes that must stay accepted.
+(`scripts/gen-expected.sh`); each file under `testdata/check_fail/` carries rustc's errors by
+line, column and code (`scripts/gen-check-expected.sh`), which `gorust check` must match exactly,
+and includes valid look-alikes that must stay accepted.
 
 ## Roadmap
 

@@ -1,4 +1,3 @@
-//~ E0277
 trait SomeTrait {}
 impl SomeTrait for String {}
 fn takes<T: SomeTrait>(_: T) {}

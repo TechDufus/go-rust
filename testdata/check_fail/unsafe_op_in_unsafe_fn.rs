@@ -1,4 +1,3 @@
-//~ E0133
 #![deny(unsafe_op_in_unsafe_fn)]
 unsafe fn danger() {}
 static mut N: u32 = 0;

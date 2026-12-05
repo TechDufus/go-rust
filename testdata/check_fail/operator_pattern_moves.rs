@@ -1,4 +1,3 @@
-//~ E0382
 use std::ops::Add;
 fn add<A: Add<B, Output = ()>, B>(lhs: A, rhs: B) {
     lhs + rhs;

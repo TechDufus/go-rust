@@ -1,4 +1,3 @@
-//~ E0506 E0502
 fn flatten<'a, 'b, T>(x: &'a &'b T) -> &'a T {
     x
 }

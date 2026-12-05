@@ -1,4 +1,3 @@
-//~ E0004
 enum E { A, B(u8), C { x: Option<bool> } }
 struct P(u8, bool);
 fn ints(n: i32, b: u8, c: char, u: usize) {

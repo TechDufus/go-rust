@@ -1,4 +1,3 @@
-//~ E0277
 trait Shape {
     fn area(&self) -> f64;
 }

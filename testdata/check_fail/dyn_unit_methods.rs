@@ -1,4 +1,3 @@
-//~ E0599
 // Methods no trait of a trait object (or its supertraits) declares, and
 // methods `()` does not have.
 trait Foo { fn bar(&self) {} }

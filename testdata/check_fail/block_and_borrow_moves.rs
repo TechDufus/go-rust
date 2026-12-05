@@ -1,4 +1,3 @@
-//~ E0382
 // A one-statement block used by value moves its tail local, and a borrow of
 // a moved local is reported at the `&`.
 fn main() {

@@ -1,4 +1,3 @@
-//~ E0080
 use std::i8;
 extern "C" {
     static symbol: u32;

@@ -1,4 +1,3 @@
-//~ E0425
 macro_rules! f {
     () => {
         n
@@ -13,6 +12,18 @@ macro_rules! g {
 macro_rules! def {
     ($i:ident) => {
         let $i = 5;
+    };
+}
+// fine: a macro defined by another macro's expansion inside a body
+macro_rules! nested {
+    () => {
+        let x = 1;
+        macro_rules! inner {
+            () => {
+                x
+            };
+        }
+        let _ = inner!();
     };
 }
 fn main() {
@@ -30,16 +41,4 @@ fn main() {
     }
     let _ = local_m!();
     nested!();
-}
-// fine: a macro defined by another macro's expansion inside a body
-macro_rules! nested {
-    () => {
-        let x = 1;
-        macro_rules! inner {
-            () => {
-                x
-            };
-        }
-        let _ = inner!();
-    };
 }

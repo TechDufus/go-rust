@@ -1,4 +1,3 @@
-//~ E0277
 struct Fat<T: ?Sized> { ptr: T }
 struct Plain<T>(T);
 trait Foo<T> {}

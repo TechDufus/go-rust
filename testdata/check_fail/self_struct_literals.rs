@@ -1,4 +1,3 @@
-//~ E0308
 struct Foo<A> {
     inner: A,
 }

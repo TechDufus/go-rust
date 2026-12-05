@@ -1,4 +1,3 @@
-//~ E0317 E0308
 fn stmt(c: bool) {
     if c {
         1u8

@@ -1,4 +1,3 @@
-//~ E0539 E0565
 #![crate_type = "bin"]
 #[cold = true]
 fn a1() {}

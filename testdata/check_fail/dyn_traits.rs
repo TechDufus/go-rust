@@ -1,4 +1,3 @@
-//~ E0038 E0191
 trait HasAssoc {
     type Out;
     fn get(&self) -> Self::Out;

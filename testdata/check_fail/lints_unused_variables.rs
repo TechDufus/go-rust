@@ -1,4 +1,3 @@
-//~ noncode:7
 #![deny(unused_variables)]
 struct P { x: i32, y: i32 }
 fn f(a: i32, _b: i32, used: i32) -> i32 { used }

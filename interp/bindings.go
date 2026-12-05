@@ -10,6 +10,17 @@ import (
 // parameter list (E0415), and or-pattern alternatives that do not all
 // bind the same names (E0408).
 
+// lastBindPos returns the position of the last binding of p in written
+// order (zero when it binds nothing).
+func (ck *checker) lastBindPos(p syntax.Pat) syntax.Pos {
+	var bs []patBind
+	ck.patBinds(p, &bs)
+	if len(bs) == 0 {
+		return syntax.Pos{}
+	}
+	return bs[len(bs)-1].pos
+}
+
 type patBind struct {
 	name string
 	mark uint32 // hygiene: same-named bindings of different expansions differ

@@ -108,9 +108,6 @@ func argKinds(ga *syntax.GenericArgs) (string, syntax.Pos) {
 			lt, p = true, a.LtPos
 		case a.Type != nil:
 			ty, p = true, typePos(a.Type)
-			if tt, ok := a.Type.(*syntax.TupleType); ok {
-				p = tt.Pos
-			}
 		case a.Const != nil:
 			cn, p = true, startPos(a.Const)
 		}

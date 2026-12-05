@@ -1,4 +1,3 @@
-//~ E0308 E0317
 struct S;
 struct Bob;
 fn a() {

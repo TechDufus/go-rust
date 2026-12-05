@@ -1,4 +1,3 @@
-//~ E0382
 fn take(_: String) {}
 fn main() {
     let c = std::env::args().count() > 5;

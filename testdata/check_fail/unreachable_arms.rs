@@ -1,4 +1,3 @@
-//~ noncode:8
 #![deny(unreachable_patterns)]
 // Match arms and alternatives no value can reach, by pattern usefulness.
 enum Foo { A(u8, u8), B }

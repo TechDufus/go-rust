@@ -1,4 +1,3 @@
-//~ E0716
 // Temporaries borrowed by call and method arguments whose result carries
 // the borrow (a returned reference, or a named lifetime in the result type)
 // and is used later or dropped by a Drop impl.

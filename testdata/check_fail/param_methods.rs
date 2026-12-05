@@ -1,4 +1,3 @@
-//~ E0599
 trait Speak {
     fn speak(&self) -> u8;
 }

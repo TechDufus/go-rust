@@ -1,4 +1,3 @@
-//~ E0597
 static G: u32 = 1;
 fn main() {
     let x = 22_u32;

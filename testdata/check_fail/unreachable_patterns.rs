@@ -1,4 +1,3 @@
-//~ noncode:4
 #![deny(unreachable_patterns)]
 fn f(x: u8, o: Option<u8>, t: (u8, bool)) -> u8 {
     let a = match x {

@@ -1,4 +1,3 @@
-//~ E0392
 use std::marker::PhantomData;
 struct A<T>;
 struct B<'a, T> {

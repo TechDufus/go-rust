@@ -981,8 +981,9 @@ func (p *Parser) parseMacroRules(body []Token) []MacroRule {
 
 func (p *Parser) parseUseTree() *UseTree {
 	ut := &UseTree{Pos: p.tok().Pos}
-	if p.eat("::") {
+	if t := p.tok(); p.eat("::") {
 		ut.Path = append(ut.Path, "")
+		ut.SegPos = append(ut.SegPos, t.Pos)
 	}
 	for {
 		if p.eat("*") {
@@ -1007,9 +1008,10 @@ func (p *Parser) parseUseTree() *UseTree {
 				p.next()
 				if path.Global && len(ut.Path) == 0 {
 					ut.Path = append(ut.Path, "")
+					ut.SegPos = append(ut.SegPos, t.Pos)
 				}
 				for _, s := range path.Segments {
-					ut.LastPos = s.Pos
+					ut.SegPos = append(ut.SegPos, s.Pos)
 					ut.Path = append(ut.Path, s.Name)
 				}
 				if !p.eat("::") {
@@ -1018,7 +1020,7 @@ func (p *Parser) parseUseTree() *UseTree {
 				continue
 			}
 		}
-		ut.LastPos = p.tok().Pos
+		ut.SegPos = append(ut.SegPos, p.tok().Pos)
 		ut.Path = append(ut.Path, p.expectAnyIdent())
 		if !p.eat("::") {
 			break
@@ -1509,7 +1511,7 @@ func (p *Parser) parseWhere(g *Generics) {
 		}
 		var wp WherePredicate
 		if p.isKw("for") {
-			wp.ForLifetimes = p.parseForLifetimes()
+			wp.ForLifetimes, wp.ForTyPos = p.parseForLifetimes()
 		}
 		if p.tok().Kind == Lifetime {
 			t := p.next()
@@ -1536,14 +1538,21 @@ func (p *Parser) parseWhere(g *Generics) {
 	}
 }
 
-func (p *Parser) parseForLifetimes() []string {
+// parseForLifetimes parses a for<..> binder, returning its parameter names
+// and the position of its first non-lifetime parameter (zero when none).
+func (p *Parser) parseForLifetimes() ([]string, Pos) {
 	p.expect("for")
 	p.expect("<")
 	var lts []string
+	var tyPos Pos
 	for !p.isSplit(">") {
 		p.parseOuterAttrs()
 		isConst := p.eat("const")
-		lts = append(lts, p.next().Text)
+		t := p.next()
+		if t.Kind != Lifetime && tyPos.Line == 0 {
+			tyPos = t.Pos
+		}
+		lts = append(lts, t.Text)
 		if p.eat(":") {
 			if isConst {
 				p.parseType()
@@ -1564,7 +1573,7 @@ func (p *Parser) parseForLifetimes() []string {
 		}
 	}
 	p.expect(">")
-	return lts
+	return lts, tyPos
 }
 
 func (p *Parser) parseBounds() []Bound {
@@ -1626,12 +1635,14 @@ func (p *Parser) parseBound() Bound {
 		p.next()
 		b.Const = true
 	}
-	b.Async = p.eat("async")
+	if t := p.tok(); p.eat("async") {
+		b.Async, b.AsyncPos = true, t.Pos
+	}
 	if p.eat("?") {
 		b.Maybe = true
 	}
 	if p.isKw("for") {
-		b.ForLifetimes = p.parseForLifetimes()
+		b.ForLifetimes, b.ForTyPos = p.parseForLifetimes()
 	}
 	b.Trait = p.parsePath(pathType)
 	if paren {
@@ -1884,9 +1895,9 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 				for p.eat("+") {
 					bounds = append(bounds, p.parseBound())
 				}
-				return &DynTraitType{Bounds: bounds, Bare: true}
+				return &DynTraitType{Pos: t.Pos, Bounds: bounds, Bare: true}
 			}
-			return &ParenType{Elem: first}
+			return &ParenType{Pos: t.Pos, Elem: first}
 		}
 		elems := []Type{first}
 		for p.eat(",") {
@@ -1899,7 +1910,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		return &TupleType{Pos: t.Pos, Elems: elems}
 	case t.Is("!"):
 		p.next()
-		return &NeverType{}
+		return &NeverType{Pos: t.Pos}
 	case t.Is("_"):
 		p.next()
 		return &InferType{Pos: t.Pos}
@@ -1937,7 +1948,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		if p.eat(";") {
 			n := p.parseExpr()
 			p.expect("]")
-			return &ArrayType{Elem: elem, Len: n}
+			return &ArrayType{Pos: t.Pos, Elem: elem, Len: n}
 		}
 		p.expect("]")
 		return &SliceType{Pos: t.Pos, Elem: elem}
@@ -1965,8 +1976,8 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		return p.parseFnPtrType()
 	case p.isKw("for"):
 		// for<'a> Trait<'a> bare trait object
-		lts := p.parseForLifetimes()
-		b := Bound{ForLifetimes: lts, Trait: p.parsePath(pathType)}
+		lts, tyPos := p.parseForLifetimes()
+		b := Bound{ForLifetimes: lts, ForTyPos: tyPos, Trait: p.parsePath(pathType)}
 		bounds := []Bound{b}
 		for allowPlus && p.eat("+") {
 			bounds = append(bounds, p.parseBound())
@@ -2018,7 +2029,7 @@ func (p *Parser) fnPtrAfterFor() bool {
 func (p *Parser) parseFnPtrType() Type {
 	ft := &FnPtrType{Pos: p.tok().Pos}
 	if p.isKw("for") {
-		ft.ForLifetimes = p.parseForLifetimes()
+		ft.ForLifetimes, ft.ForTyPos = p.parseForLifetimes()
 	}
 	if p.eat("unsafe") {
 		ft.Unsafe = true
@@ -3094,10 +3105,11 @@ func (p *Parser) parsePrimary() Expr {
 		case "for":
 			if p.isAt(1, "<") {
 				// for<'a> |x| closure
-				names := p.parseForLifetimes()
+				at := p.tok().Pos
+				names, tyPos := p.parseForLifetimes()
 				e := p.parsePrimary()
 				if c, ok := e.(*ClosureExpr); ok {
-					c.Binder, c.BinderNames = true, names
+					c.Binder, c.BinderPos, c.BinderNames, c.ForTyPos = true, at, names, tyPos
 				}
 				return e
 			}
@@ -3295,10 +3307,10 @@ func (p *Parser) parseStructLit(path *Path) Expr {
 			name = p.expectAnyIdent()
 		}
 		if p.eat(":") {
-			se.Fields = append(se.Fields, FieldInit{Name: name, Value: p.parseExpr()})
+			se.Fields = append(se.Fields, FieldInit{Pos: t.Pos, Name: name, Value: p.parseExpr()})
 		} else {
 			pe := &PathExpr{ExprBase: ExprBase{t.Pos}, Path: &Path{Pos: t.Pos, Segments: []PathSegment{{Pos: t.Pos, Name: name, Mark: t.Mark}}}}
-			se.Fields = append(se.Fields, FieldInit{Name: name, Value: pe, Shorthand: true})
+			se.Fields = append(se.Fields, FieldInit{Pos: t.Pos, Name: name, Value: pe, Shorthand: true})
 		}
 		if !p.eat(",") {
 			break

@@ -539,8 +539,9 @@ func firstCall(e syntax.Expr) syntax.Pos {
 }
 
 // panicSite is where rustc reports a panic raised at pos while evaluating
-// e: an overflowing or dividing operator is reported at the start of its
-// whole expression (outermost parentheses included), anything else at pos.
+// e: an overflowing or dividing operator, or an out-of-bounds index, is
+// reported at the start of its whole expression (outermost parentheses
+// included), anything else at pos.
 func panicSite(e syntax.Expr, pos syntax.Pos) syntax.Pos {
 	var op syntax.Expr
 	visitSyntax(e, func(n any) bool {
@@ -550,6 +551,10 @@ func panicSite(e syntax.Expr, pos syntax.Pos) syntax.Pos {
 				op = x
 			}
 		case *syntax.UnaryExpr:
+			if x.ExprPos() == pos {
+				op = x
+			}
+		case *syntax.IndexExpr:
 			if x.ExprPos() == pos {
 				op = x
 			}

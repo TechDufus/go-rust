@@ -1,4 +1,3 @@
-//~ noncode:5
 struct A<const N: usize>([u8; N]);
 struct B<const N: usize>([u8; N + 1]);
 fn f<const N: usize>() -> [u8; { N }] { [0; N] }

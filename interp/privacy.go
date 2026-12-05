@@ -9,10 +9,15 @@ import (
 // checkPathPrivacy reports E0603 when a multi-segment path, resolved from
 // module from, reaches through a module a name that module declares or
 // imports without `pub`, from outside that module's tree. ns is the
-// namespace of the last segment (-1: any, for `use` and patterns).
-func (ck *checker) checkPathPrivacy(from *Module, segs []string, global bool, ns int, pos syntax.Pos) {
+// namespace of the last segment (-1: any, for `use` and patterns). It is
+// reported at the private segment (segPos holds each segment's position;
+// pos is used when unknown).
+func (ck *checker) checkPathPrivacy(from *Module, segs []string, segPos []syntax.Pos, global bool, ns int, pos syntax.Pos) {
 	if len(segs) > 0 && segs[0] == "" {
 		segs, global = segs[1:], true
+		if len(segPos) > 0 {
+			segPos = segPos[1:]
+		}
 	}
 	if len(segs) < 2 || strings.HasPrefix(segs[0], "$crate") {
 		return
@@ -32,10 +37,23 @@ func (ck *checker) checkPathPrivacy(from *Module, segs []string, global bool, ns
 		}
 		name := segs[i]
 		if m.isPrivate(name, segNS) && !from.within(m) {
-			ck.errorf(pos, "E0603", "%s `%s` is private", privateKind(m, name, segNS), name)
+			at := pos
+			if i < len(segPos) && segPos[i].Line > 0 {
+				at = segPos[i]
+			}
+			ck.errorf(at, "E0603", "%s `%s` is private", privateKind(m, name, segNS), name)
 			return
 		}
 	}
+}
+
+// pathSegPos returns the positions of the segments of a path.
+func pathSegPos(p *syntax.Path) []syntax.Pos {
+	out := make([]syntax.Pos, len(p.Segments))
+	for i, s := range p.Segments {
+		out[i] = s.Pos
+	}
+	return out
 }
 
 // pathSegNames returns the segment names of a path.

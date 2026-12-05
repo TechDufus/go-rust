@@ -1,4 +1,3 @@
-//~ E0499 E0502
 struct S {
     a: Vec<u8>,
     b: Vec<u8>,

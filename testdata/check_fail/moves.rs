@@ -1,4 +1,3 @@
-//~ E0382
 struct Token(u32);
 
 fn consume(_t: Token) {}

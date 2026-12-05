@@ -1,4 +1,3 @@
-//~ noncode:3
 #![deny(unused_must_use)]
 #[must_use]
 struct Token(u8);

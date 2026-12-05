@@ -1,4 +1,3 @@
-//~ E0507
 use std::rc::Rc;
 struct Foo;
 impl Foo {

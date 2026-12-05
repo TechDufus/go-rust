@@ -1,4 +1,3 @@
-//~ E0603 E0423 E0532
 mod m {
     pub struct Priv(u8);
     pub struct Half(pub u8, u8);
