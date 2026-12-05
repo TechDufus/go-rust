@@ -146,13 +146,67 @@ func hasProjection(t syntax.Type, isParam func(string) bool) bool {
 
 // cut runs f, a part of an expression that may not be evaluated (a
 // branch, loop body, closure, ...): divergence inside it does not make the
-// enclosing statement diverge.
-func (ck *checker) cut(f func()) {
+// enclosing statement diverge. Moves made in f of locals declared before
+// it count as "maybe moved" once the enclosing statement ends (rustc
+// rejects a later use), unless f unconditionally diverges; sibling
+// branches do not see each other's moves.
+func (ck *checker) cut(f func()) []moveAt {
 	saved := ck.div
+	ck.div = false
 	ck.flow.cond++
+	if ck.flow.moved == nil {
+		f()
+		ck.flow.cond--
+		ck.div = saved
+		return nil
+	}
+	mark := len(ck.vars)
+	before := make(map[int]syntax.Pos, len(ck.flow.moved))
+	for k, v := range ck.flow.moved {
+		before[k] = v
+	}
+	// The branch gets its own move lists: statements inside it commit
+	// theirs, and must not commit the enclosing statement's or a sibling
+	// branch's.
+	outerPending, outerBranch := ck.flow.pending, ck.flow.branchMoves
+	ck.flow.pending, ck.flow.branchMoves = nil, nil
 	f()
 	ck.flow.cond--
+	diverged := ck.div
+	var moves []moveAt
+	if !diverged {
+		for k, v := range ck.flow.moved {
+			if _, old := before[k]; !old && k < mark {
+				moves = append(moves, moveAt{k, v})
+			}
+		}
+		for _, m := range append(ck.flow.pending, ck.flow.branchMoves...) {
+			if m.idx < mark {
+				moves = append(moves, m)
+			}
+		}
+	}
+	ck.flow.pending = outerPending
+	ck.flow.branchMoves = append(outerBranch, moves...)
+	ck.flow.moved = before
 	ck.div = saved
+	return moves
+}
+
+// loopMoves reports E0382 for moves of locals declared outside a loop
+// body that survive one iteration: the next iteration uses the moved
+// value (rustc: "value moved here, in previous iteration of loop").
+func (ck *checker) loopMoves(moves []moveAt) {
+	for _, m := range moves {
+		if ck.flow.loopReported[m.pos] {
+			continue // an enclosing loop sees the same move
+		}
+		if ck.flow.loopReported == nil {
+			ck.flow.loopReported = map[syntax.Pos]bool{}
+		}
+		ck.flow.loopReported[m.pos] = true
+		ck.errorf(m.pos, "E0382", "use of moved value: `%s`", ck.vars[m.idx].name)
+	}
 }
 
 // moveAt is a move of the local at vars[idx].
@@ -181,15 +235,17 @@ func (ck *checker) varIdx(e syntax.Expr) int {
 }
 
 // noteMove records that e, evaluated by value, moves a local of a type
-// that is certainly not Copy. Moves in conditionally evaluated code are
-// ignored.
+// that is certainly not Copy. Moves in conditionally evaluated code become
+// "maybe moved" (see cut) and take no part in borrow-conflict checks.
 func (ck *checker) noteMove(e syntax.Expr) {
 	ck.moveOutOfBorrow(e)
-	if ck.flow.cond > 0 || ck.flow.moved == nil {
-		return
+	if ck.flow.moved == nil || ck.flow.partial {
+		return // a destructuring let moves only the fields it binds
 	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
-		ck.access(i, accMove, e.ExprPos())
+		if ck.flow.cond == 0 {
+			ck.access(i, accMove, e.ExprPos())
+		}
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
 	}
 }
@@ -723,6 +779,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				_, bare := s.Init.(*syntax.PathExpr)
 				ck.flow.placeOnly = wild && bare
 				got = ck.expr(s.Init)
+				ck.checkStaticBorrow(s.Type, s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
 					// A destructuring pattern moves only the fields it binds.
@@ -804,12 +861,13 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.flow.unreachable = true
 		}
 		ck.div = saved || ck.div
-		for _, m := range ck.flow.pending {
+		for _, m := range append(ck.flow.pending, ck.flow.branchMoves...) {
 			if _, ok := ck.flow.moved[m.idx]; !ok && m.idx < len(ck.vars) {
 				ck.flow.moved[m.idx] = m.pos
 			}
 		}
 		ck.flow.pending = ck.flow.pending[:0]
+		ck.flow.branchMoves = ck.flow.branchMoves[:0]
 	}
 	switch {
 	case hasTail:
@@ -1950,6 +2008,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return unitTy
 	case *syntax.CastExpr:
 		ck.expr(e.X)
+		ck.checkStaticBorrow(e.Type, e.X)
 		ck.ty(e.Type)
 		return ck.resolve(e.Type)
 	case *syntax.TypeAscribeExpr:
@@ -2029,27 +2088,27 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.patT(e.Pat, nil)
 		return boolTy
 	case *syntax.WhileExpr:
-		ck.cut(func() {
+		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.cond(e.Cond)
 			ck.block(e.Body)
 			ck.popVars(mark)
-		})
+		}))
 		return unitTy
 	case *syntax.LoopExpr:
-		ck.cut(func() { ck.block(e.Body) })
+		ck.loopMoves(ck.cut(func() { ck.block(e.Body) }))
 		return nil
 	case *syntax.ForExpr:
 		if it := ck.expr(e.Iter); ck.notIterable(it) {
 			ck.errorf(e.Iter.ExprPos(), "E0277", "`%s` is not an iterator", diagTypeName(it))
 		}
 		ck.noteMove(e.Iter)
-		ck.cut(func() {
+		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.patT(e.Pat, nil)
 			ck.block(e.Body)
 			ck.popVars(mark)
-		})
+		}))
 		return unitTy
 	case *syntax.MatchExpr:
 		return ck.match(e)

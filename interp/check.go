@@ -101,8 +101,14 @@ type flowState struct {
 	moved map[int]syntax.Pos
 	// pending holds moves of the current statement, recorded at its end.
 	pending []moveAt
+	// branchMoves are moves made in conditionally evaluated parts of the
+	// current statement (maybe moved), recorded at its end.
+	branchMoves []moveAt
 	// placeOnly is set while evaluating `x` in `let _ = x;`, not a use.
 	placeOnly bool
+	// loopReported holds move positions already reported as moves in a
+	// previous loop iteration.
+	loopReported map[syntax.Pos]bool
 	// partial is set while a destructuring let moves its initializer
 	// (only the bound fields move).
 	partial bool

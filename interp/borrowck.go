@@ -68,6 +68,26 @@ func (ck *checker) checkEscape(e syntax.Expr) {
 	}
 }
 
+// checkStaticBorrow reports E0597 when a borrow of a local (`&x`) is given
+// a `&'static` type by an annotation or a cast: the local is dropped at
+// the end of its scope, long before 'static ends.
+func (ck *checker) checkStaticBorrow(t syntax.Type, e syntax.Expr) {
+	for {
+		p, ok := t.(*syntax.ParenType)
+		if !ok {
+			break
+		}
+		t = p.Elem
+	}
+	rt, ok := t.(*syntax.RefType)
+	if !ok || rt.Lifetime != "'static" {
+		return
+	}
+	if v := ck.escapingLocal(e); v != nil {
+		ck.errorf(e.ExprPos(), "E0597", "`%s` does not live long enough", v.name)
+	}
+}
+
 // escapeRec is `r = &x;` assigning a borrow of local x to an outer local r.
 type escapeRec struct {
 	ref, target int
