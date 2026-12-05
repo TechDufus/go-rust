@@ -67,7 +67,9 @@ returns, operators, conditions and patterns, array lengths that are not `usize`,
 discriminants of another type than the repr, arguments fixed by a turbofish or by the only impl
 of a bound trait (`T: Convert<U>`), or by an earlier argument of the same type parameter,
 distinct closure types, and closures that capture locals where a fn pointer is expected, `&`
-patterns on values that are not references, range pattern endpoints of another type, and an `if`
+patterns on values that are not references, range pattern endpoints of another type, range
+expression ends of two types (`0u32..10i32`), string literal patterns against `&&str`, loop
+bodies whose tail has a value, and an `if`
 without `else` whose block has a value (E0317 or E0308 by position, as rustc decides) (E0308,
 E0317, E0369, E0277 for operators), `sum`/`product` into a number from items that are not that
 number or a reference to it (E0277), operators on user types without the trait (E0369), missing

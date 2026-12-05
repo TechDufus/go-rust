@@ -908,6 +908,18 @@ func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
 	if !u.known() || !l.known() {
 		return
 	}
+	// A string literal pattern has type `&str`: match ergonomics does not
+	// peel further references (`"a"` against `&&str` is a mismatch).
+	if lit.Kind == syntax.LitStr && u.Def == strDef {
+		refs := 0
+		for r := t; r.known() && r.Def == refDef; r = r.arg(0) {
+			refs++
+		}
+		if refs > 1 {
+			ck.errorf(lit.Pos, "E0308", "mismatched types: expected `%s`, found `&str`", diagTypeName(t))
+			return
+		}
+	}
 	d := u.Def
 	structured := d == boxDef || d == vecDef || d == optionDef || d == resultDef || d == tupleDef || (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion) && d.Mod != nil && d.Mod.Crate == ck.in.g.main
 	if structured {
@@ -2857,6 +2869,26 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	return nil
 }
 
+// loopBody checks the body of a loop, whose value must be `()`: a tail
+// expression (not an if/match/block, whose arms are judged on their own)
+// of a scalar type is a mismatch.
+func (ck *checker) loopBody(b *syntax.BlockExpr) {
+	t := ck.block(b)
+	n := len(b.Stmts)
+	if n == 0 || t == nil || !t.known() || !scalarTy(t) {
+		return
+	}
+	es, ok := b.Stmts[n-1].(*syntax.ExprStmt)
+	if !ok || es.Semi {
+		return
+	}
+	switch es.Expr.(type) {
+	case *syntax.IfExpr, *syntax.MatchExpr, *syntax.BlockExpr, *syntax.LoopExpr, *syntax.WhileExpr, *syntax.ForExpr, *syntax.MacroExpr:
+		return
+	}
+	ck.errorf(tailPos(es.Expr), "E0308", "mismatched types: expected `()`, found `%s`", diagTypeName(t))
+}
+
 // expr checks an expression and returns its type (nil when unknown). An
 // expression of type `!` marks the enclosing statement as diverging.
 func (ck *checker) expr(e syntax.Expr) *Ty {
@@ -3003,8 +3035,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return nil
 	case *syntax.RangeExpr:
-		ck.expr(e.Lo)
-		ck.expr(e.Hi)
+		lo, hi := ck.expr(e.Lo), ck.expr(e.Hi)
+		if lo != nil && hi != nil && scalarTy(lo) && scalarTy(hi) && ck.strictMismatch(hi, lo) {
+			// Both ends are one type parameter of the range struct.
+			ck.errorf(startPos(e.Hi), "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(lo), diagTypeName(hi))
+		}
 		return nil
 	case *syntax.TupleExpr:
 		args := make([]*Ty, len(e.Elems))
@@ -3074,12 +3109,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
-			ck.inLoop(func() { ck.block(e.Body) })
+			ck.inLoop(func() { ck.loopBody(e.Body) })
 			ck.popVars(mark)
 		}))
 		return unitTy
 	case *syntax.LoopExpr:
-		ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.block(e.Body) }) }))
+		ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.loopBody(e.Body) }) }))
 		return nil
 	case *syntax.ForExpr:
 		it := ck.expr(e.Iter)
@@ -3099,7 +3134,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.patT(e.Pat, item)
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
-			ck.inLoop(func() { ck.block(e.Body) })
+			ck.inLoop(func() { ck.loopBody(e.Body) })
 			ck.popVars(mark)
 		}))
 		return unitTy
