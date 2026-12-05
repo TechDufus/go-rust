@@ -200,3 +200,84 @@ func (ck *checker) certainlyNotImpl(t *Ty, tr *TraitDef) bool {
 	}
 	return true
 }
+
+// derivedMethodTraits maps methods of derivable std traits to the trait.
+var derivedMethodTraits = map[string]string{
+	"clone": "Clone", "clone_from": "Clone", "eq": "PartialEq", "ne": "PartialEq",
+	"partial_cmp": "PartialOrd", "lt": "PartialOrd", "le": "PartialOrd", "gt": "PartialOrd", "ge": "PartialOrd",
+	"cmp": "Ord", "max": "Ord", "min": "Ord", "clamp": "Ord", "hash": "Hash",
+}
+
+// methodBoundsUnmet reports whether method name, called on recv (a value
+// of user ADT d with type arguments, not a reference), exists for d only
+// under bounds recv's type arguments certainly break (E0599): a derived
+// trait's method (the derive bounds every type parameter by the trait),
+// or the method of the single inherent impl defining it (fd, when single)
+// whose bounds on its own parameters the arguments break.
+func (ck *checker) methodBoundsUnmet(d *TypeDef, recv *Ty, name string, single bool, fd *FnDef) bool {
+	g, ok := declGenerics(d.Item)
+	if !ok {
+		return false
+	}
+	if tr := derivedMethodTraits[name]; tr != "" && d.Derives[tr] && fd == nil {
+		for _, im := range d.Impls {
+			if _, ok := im.Fns[name]; ok {
+				return false
+			}
+		}
+		for _, bi := range ck.in.g.blanketImpls {
+			if _, ok := bi.Fns[name]; ok {
+				return false
+			}
+		}
+		k := 0
+		for _, p := range g.Params {
+			if p.Kind == syntax.LifetimeParam {
+				continue
+			}
+			if p.Kind == syntax.TypeParam && k < len(recv.Args) && ck.fieldLacks(recv.Args[k], tr) {
+				return true
+			}
+			k++
+		}
+		return false
+	}
+	if !single || fd.Impl == nil || fd.Impl.Item == nil {
+		return false
+	}
+	im := fd.Impl
+	pt, ok := im.SelfAST.(*syntax.PathType)
+	if !ok || len(pt.Path.Segments) == 0 {
+		return false
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return false
+	}
+	bound := map[string]*Ty{}
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" {
+			continue
+		}
+		if at, ok := a.Type.(*syntax.PathType); ok && at.Path.QSelf == nil && len(at.Path.Segments) == 1 && at.Path.Segments[0].Args == nil && k < len(recv.Args) {
+			if n := at.Path.Segments[0].Name; isTypeParam(&im.Item.Generics, n) {
+				bound[n] = recv.Args[k]
+			}
+		}
+		k++
+	}
+	for n, a := range bound {
+		for _, b := range paramBounds(&im.Item.Generics, n) {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef) })
+			if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(a, tr) {
+				return true
+			}
+		}
+	}
+	return false
+}

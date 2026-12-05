@@ -1884,7 +1884,50 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 			}
 		}
 	}
+	if variant == nil && len(def.Generics) > 0 {
+		if args := ck.litTypeArgs(def, fields, idx, e, vals); args != nil {
+			return defTy(def, args...)
+		}
+	}
 	return defTy(def)
+}
+
+// litTypeArgs binds the type parameters of a struct literal's type from
+// fields declared as a bare parameter, when every parameter is bound by a
+// value whose type no coercion can change (a user type without arguments,
+// a scalar, String); nil otherwise.
+func (ck *checker) litTypeArgs(def *TypeDef, fields []FieldDef, idx map[string]int, e *syntax.StructExpr, vals []*Ty) []*Ty {
+	if p := e.Path; p == nil || len(p.Segments) == 0 || p.Segments[len(p.Segments)-1].Args != nil {
+		return nil
+	}
+	bound := map[string]*Ty{}
+	for i, f := range e.Fields {
+		j, ok := idx[f.Name]
+		if !ok {
+			continue
+		}
+		pt, ok := fields[j].Type.(*syntax.PathType)
+		if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+			continue
+		}
+		v := vals[i]
+		if !v.known() {
+			continue
+		}
+		d := v.Def
+		plain := len(v.Args) == 0 && (d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum) ||
+			isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == stringDef)
+		if plain {
+			bound[pt.Path.Segments[0].Name] = v
+		}
+	}
+	args := make([]*Ty, len(def.Generics))
+	for i, g := range def.Generics {
+		if args[i] = bound[g]; args[i] == nil {
+			return nil
+		}
+	}
+	return args
 }
 
 func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
@@ -2215,6 +2258,10 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 				args[i] = ck.exprTys[a]
 			}
 			ck.argBounds(fd, e, e.Args, args, e.Turbo)
+		}
+		if recv.Def == d && len(recv.Args) > 0 && ck.methodBoundsUnmet(d, recv, e.Method, n == 1, fd) {
+			ck.errorf(e.Pos, "E0599", "the method `%s` exists for %s `%s`, but its trait bounds were not satisfied", e.Method, kindWord(d), diagTypeName(recv))
+			return nil
 		}
 	}
 	native := d.Kind == TDPrim || d == stringDef || d == vecDef
