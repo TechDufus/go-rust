@@ -657,6 +657,39 @@ func (ck *checker) typeNameKnown(name string) bool {
 // preludeExtras are std prelude names gorust's runtime does not define.
 var preludeExtras = map[string]bool{"AsyncFn": true, "AsyncFnMut": true, "AsyncFnOnce": true}
 
+// typeOnlyName returns the kind of entity name denotes when it is used as
+// a value but exists only in the type namespace (a primitive type, or a
+// user struct with named fields, enum, union, trait, module or type
+// alias), else "".
+func (ck *checker) typeOnlyName(name string) string {
+	in := ck.in
+	if ck.isGeneric(name) || name == "Self" || preludeExtras[name] || in.lookupName(ck.mod, name, nsValue) != nil {
+		return ""
+	}
+	if primitiveTypeNames[name] {
+		return "builtin type"
+	}
+	switch d := in.lookupName(ck.mod, name, nsType).(type) {
+	case *TypeDef:
+		if d.Mod != nil && d.Mod.Crate == in.g.main && (d.Kind != TDStruct || d.SKind == syntax.NamedFields) {
+			return kindWord(d)
+		}
+	case *TraitDef:
+		if d.Mod != nil && d.Mod.Crate == in.g.main {
+			return "trait"
+		}
+	case *Module:
+		if d.Crate == in.g.main {
+			return "module"
+		}
+	case *TypeAlias:
+		if d.Mod != nil && d.Mod.Crate == in.g.main {
+			return "type alias"
+		}
+	}
+	return ""
+}
+
 // ---------------------------------------------------------------------------
 // Scopes
 

@@ -962,6 +962,10 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first.Name)
 			return nil
 		}
+		if k := ck.typeOnlyName(first.Name); k != "" {
+			ck.errorf(path.Pos, "E0423", "cannot find value `%s` in this scope (found %s)", first.Name, k)
+			return nil
+		}
 	} else {
 		ck.pathPrefix(path)
 		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, nsValue, path.Pos)
