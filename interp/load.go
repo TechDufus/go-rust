@@ -87,6 +87,18 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 		in.g.deferring = true
 	}
 	in.collectItems(root, f.Items)
+	// A #[macro_export] macro defined anywhere (a fn body, an anonymous
+	// const in a type) is at the crate root.
+	if name != "std" {
+		visitSyntax(f, func(n any) bool {
+			if it, ok := n.(*syntax.MacroRulesItem); ok && hasAttr(it.Attrs, "macro_export") && root.Macros[it.Name] == nil && in.cfgAttrs(it.Attrs) {
+				md := in.newMacroDef(it.Name, it.Rules, root)
+				md.item = it
+				root.Macros[it.Name] = md
+			}
+			return true
+		})
+	}
 	// A deferred macro may expand into more deferred macros; bound the
 	// rounds so mutually deferring macros cannot loop forever.
 	for round, progress := 0, true; progress && len(in.g.deferred) > 0 && round < 64; round++ {

@@ -119,7 +119,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   It parses all 15,000 files of the local crates.io cache.
 - `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour, passing each
   test's `//@ edition:` header on. On the 2,170 runnable `run-pass` tests of rustc's own
-  `tests/ui` suite that need no auxiliary crates or special flags, 2,139 (98.6%) match rustc;
+  `tests/ui` suite that need no auxiliary crates or special flags, 2,140 (98.6%) match rustc;
   so do all 47 `run-pass` tests that additionally check run results or need edition 2015/2018,
   and all 12 `run-fail` tests.
 - `paritycheck -check accept` runs `gorust check` over programs rustc accepts: all 2,170
