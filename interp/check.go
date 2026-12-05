@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -67,6 +68,7 @@ type checker struct {
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root}
 	ck.items(f.Items)
+	ck.imports()
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -76,6 +78,54 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 
 func (ck *checker) errorf(pos syntax.Pos, code, format string, args ...any) {
 	ck.errs = append(ck.errs, CheckError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)})
+}
+
+// imports reports `use` paths into the user crate that resolve to nothing
+// (E0432). Paths into std are not checked: gorust's std is incomplete.
+func (ck *checker) imports() {
+	in := ck.in
+	for _, u := range in.g.uses {
+		if strings.HasPrefix(u.path[0], "$") {
+			continue
+		}
+		if len(u.path) == 1 {
+			// `use m;` naming a textually scoped macro_rules! macro.
+			if md, ok := u.mod.Crate.Root.Macros[u.path[0]]; ok && md.importPath == nil {
+				continue
+			}
+		}
+		head := &importRef{Path: u.path[:1], From: u.mod}
+		if u.path[0] == "" && len(u.path) > 1 {
+			head.Path = u.path[:2]
+		}
+		intoStd := false
+		ck.guard(func() {
+			switch h := in.resolveImport(head, nsType).(type) {
+			case *Module:
+				intoStd = h.Crate == in.g.std
+			case *TypeDef:
+				intoStd = h.Mod == nil || h.Mod.Crate == in.g.std
+			case *TraitDef:
+				intoStd = h.Mod == nil || h.Mod.Crate == in.g.std
+			}
+		})
+		if intoStd {
+			continue
+		}
+		ir := &importRef{Path: u.path, From: u.mod}
+		found := false
+		ck.guard(func() {
+			if u.glob {
+				found = in.resolveImport(ir, nsType) != nil
+				return
+			}
+			found = in.resolveImport(ir, nsType) != nil || in.resolveImport(ir, nsValue) != nil ||
+				in.resolveMacroDef(&MacroDef{Name: u.path[len(u.path)-1], importPath: u.path, importFrom: u.mod}) != nil
+		})
+		if !found {
+			ck.errorf(u.pos, "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
+		}
+	}
 }
 
 // guard runs f, turning a compile error raised by the interpreter's
@@ -115,25 +165,62 @@ func (ck *checker) item(it syntax.Item) {
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		ck.fn(&it.Sig, it.Body)
+	case *syntax.StructItem:
+		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			ck.fields(it.Fields)
+		})
+	case *syntax.EnumItem:
+		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			for _, v := range it.Variants {
+				if ck.in.cfgAttrs(v.Attrs) {
+					ck.fields(v.Fields)
+				}
+			}
+		})
+	case *syntax.TypeAliasItem:
+		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			ck.bounds(it.Bounds)
+			ck.ty(it.Type)
+		})
 	case *syntax.ImplItem:
 		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			ck.ty(it.SelfTy)
+			if it.Trait != nil {
+				ck.typePath(it.Trait, true)
+			}
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
 		})
 	case *syntax.TraitItem:
 		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			ck.bounds(it.Supertraits)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
 		})
 	case *syntax.ConstItem:
-		if it.Value != nil {
-			ck.withGenerics(&it.Generics, func() { ck.expr(it.Value) })
-		}
+		ck.withGenerics(&it.Generics, func() {
+			ck.ty(it.Type)
+			if it.Value != nil {
+				ck.expr(it.Value)
+			}
+		})
 	case *syntax.StaticItem:
+		ck.ty(it.Type)
 		if it.Value != nil {
 			ck.expr(it.Value)
+		}
+	case *syntax.ExternBlockItem:
+		for _, sub := range it.Items {
+			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
+				ck.fn(&f.Sig, nil)
+			}
 		}
 	case *syntax.ModItem:
 		if !it.Inline {
@@ -160,16 +247,21 @@ func (ck *checker) assocItem(it syntax.Item) {
 	}
 	switch it := it.(type) {
 	case *syntax.FnItem:
-		if it.Body != nil {
-			saved := ck.vars
-			ck.vars = nil
-			ck.fn(&it.Sig, it.Body)
-			ck.vars = saved
-		}
+		saved := ck.vars
+		ck.vars = nil
+		ck.fn(&it.Sig, it.Body)
+		ck.vars = saved
 	case *syntax.ConstItem:
+		ck.ty(it.Type)
 		if it.Value != nil {
 			ck.expr(it.Value)
 		}
+	case *syntax.TypeAliasItem:
+		ck.withGenerics(&it.Generics, func() {
+			ck.genericsDecl(&it.Generics)
+			ck.bounds(it.Bounds)
+			ck.ty(it.Type)
+		})
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
@@ -191,6 +283,16 @@ func (ck *checker) withGenerics(g *syntax.Generics, f func()) {
 }
 
 func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
+	ck.withGenerics(&sig.Generics, func() {
+		ck.genericsDecl(&sig.Generics)
+		if sig.SelfParam != nil {
+			ck.ty(sig.SelfParam.Type)
+		}
+		for _, p := range sig.Params {
+			ck.ty(p.Type)
+		}
+		ck.ty(sig.Ret)
+	})
 	if body == nil {
 		return
 	}
@@ -213,6 +315,155 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.expr(body)
 		ck.vars = ck.vars[:mark]
 	})
+}
+
+func (ck *checker) fields(fs []syntax.Field) {
+	for _, f := range fs {
+		if ck.in.cfgAttrs(f.Attrs) {
+			ck.ty(f.Type)
+		}
+	}
+}
+
+// genericsDecl checks the bounds, defaults and where clauses of declared
+// generic parameters (the parameters themselves are already in scope).
+func (ck *checker) genericsDecl(g *syntax.Generics) {
+	for _, p := range g.Params {
+		ck.bounds(p.Bounds)
+		ck.ty(p.Default)
+		ck.ty(p.Type)
+	}
+	for _, w := range g.Where {
+		ck.ty(w.Type)
+		ck.bounds(w.Bounds)
+	}
+}
+
+func (ck *checker) bounds(bs []syntax.Bound) {
+	for _, b := range bs {
+		if b.Trait != nil {
+			ck.typePath(b.Trait, true)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Types
+
+var primitiveTypeNames = map[string]bool{
+	"u8": true, "u16": true, "u32": true, "u64": true, "u128": true, "usize": true,
+	"i8": true, "i16": true, "i32": true, "i64": true, "i128": true, "isize": true,
+	"f32": true, "f64": true, "bool": true, "char": true, "str": true, "Self": true,
+}
+
+// ty checks the paths named by a type.
+func (ck *checker) ty(t syntax.Type) {
+	switch t := t.(type) {
+	case nil:
+	case *syntax.PathType:
+		ck.typePath(t.Path, false)
+	case *syntax.RefType:
+		ck.ty(t.Elem)
+	case *syntax.PtrType:
+		ck.ty(t.Elem)
+	case *syntax.SliceType:
+		ck.ty(t.Elem)
+	case *syntax.ArrayType:
+		ck.ty(t.Elem)
+	case *syntax.ParenType:
+		ck.ty(t.Elem)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			ck.ty(e)
+		}
+	case *syntax.FnPtrType:
+		for _, p := range t.Params {
+			ck.ty(p)
+		}
+		ck.ty(t.Ret)
+	case *syntax.ImplTraitType:
+		ck.bounds(t.Bounds)
+	case *syntax.DynTraitType:
+		ck.bounds(t.Bounds)
+	}
+}
+
+// typePath checks a path in type (or trait, when trait is set) position:
+// a single segment must name a type, trait, generic parameter or import.
+func (ck *checker) typePath(path *syntax.Path, trait bool) {
+	if path == nil {
+		return
+	}
+	if path.QSelf != nil {
+		ck.ty(path.QSelf)
+		if path.QTrait != nil {
+			ck.typePath(path.QTrait, true)
+		}
+	}
+	for i := range path.Segments {
+		ck.genericArgs(path.Segments[i].Args)
+	}
+	if path.QSelf != nil || len(path.Segments) == 0 {
+		return
+	}
+	if len(path.Segments) > 1 || path.Global {
+		ck.pathPrefix(path)
+		return
+	}
+	name := path.Segments[0].Name
+	if ck.typeNameKnown(name) {
+		return
+	}
+	if trait {
+		ck.errorf(path.Pos, "E0405", "cannot find trait `%s` in this scope", name)
+	} else {
+		ck.errorf(path.Pos, "E0412", "cannot find type `%s` in this scope", name)
+	}
+}
+
+func (ck *checker) genericArgs(a *syntax.GenericArgs) {
+	if a == nil {
+		return
+	}
+	for _, g := range a.Args {
+		ck.ty(g.Type)
+		ck.genericArgs(g.AssocArgs)
+		ck.bounds(g.AssocBound)
+	}
+	for _, t := range a.Inputs {
+		ck.ty(t)
+	}
+	ck.ty(a.Output)
+}
+
+// typeNameKnown reports whether a single-segment type name resolves. Names
+// brought in by a `use` (or a glob import from std) are accepted even when
+// gorust's std lacks them; unresolved user imports are reported as E0432.
+func (ck *checker) typeNameKnown(name string) bool {
+	if primitiveTypeNames[name] || ck.isGeneric(name) || len(name) > 0 && name[0] == '$' {
+		return true
+	}
+	in := ck.in
+	if in.lookupName(ck.mod, name, nsType) != nil || in.lookupName(ck.mod, name, nsValue) != nil {
+		return true
+	}
+	for scope := ck.mod; scope != nil; scope = scope.Parent {
+		if _, ok := scope.Types[name].(*importRef); ok {
+			return true
+		}
+		for _, g := range scope.Globs {
+			if len(g.Path) > 0 {
+				switch g.Path[0] {
+				case "std", "core", "alloc", "":
+					return true
+				}
+			}
+		}
+		if !scope.isBlock {
+			break
+		}
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -245,7 +496,17 @@ func (ck *checker) isGeneric(name string) bool {
 
 // valuePath checks a path used as a value (`x`, `foo::bar`, `Some`).
 func (ck *checker) valuePath(path *syntax.Path) {
-	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
+	if path == nil || len(path.Segments) == 0 {
+		return
+	}
+	for i := range path.Segments {
+		ck.genericArgs(path.Segments[i].Args)
+	}
+	if path.QSelf != nil {
+		ck.ty(path.QSelf)
+		if path.QTrait != nil {
+			ck.typePath(path.QTrait, true)
+		}
 		return
 	}
 	first := path.Segments[0].Name
@@ -274,15 +535,10 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 	}
 	first := path.Segments[0].Name
 	switch first {
-	case "self", "Self", "super", "crate", "std", "core", "alloc",
-		"u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-		"f32", "f64", "bool", "char", "str":
+	case "self", "super", "crate", "std", "core", "alloc":
 		return
 	}
-	if len(first) > 0 && first[0] == '$' || ck.isGeneric(first) {
-		return
-	}
-	if ck.in.lookupName(ck.mod, first, nsType) != nil || ck.in.lookupName(ck.mod, first, nsValue) != nil {
+	if ck.typeNameKnown(first) {
 		return
 	}
 	ck.errorf(path.Pos, "E0433", "failed to resolve: use of undeclared type or module `%s`", first)
@@ -382,6 +638,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) {
 			if s.Else != nil {
 				ck.block(s.Else)
 			}
+			ck.ty(s.Type)
 			ck.pat(s.Pat)
 		case *syntax.ExprStmt:
 			ck.expr(s.Expr)
@@ -454,6 +711,7 @@ func (ck *checker) expr(e syntax.Expr) {
 		ck.expr(e.R)
 	case *syntax.CastExpr:
 		ck.expr(e.X)
+		ck.ty(e.Type)
 	case *syntax.TypeAscribeExpr:
 		ck.expr(e.X)
 	case *syntax.CallExpr:
@@ -461,6 +719,7 @@ func (ck *checker) expr(e syntax.Expr) {
 		ck.exprs(e.Args)
 	case *syntax.MethodCallExpr:
 		ck.expr(e.Recv)
+		ck.genericArgs(e.Turbo)
 		ck.exprs(e.Args)
 	case *syntax.FieldExpr:
 		ck.expr(e.X)
@@ -484,7 +743,14 @@ func (ck *checker) expr(e syntax.Expr) {
 		ck.expr(e.Elem)
 		ck.expr(e.Len)
 	case *syntax.StructExpr:
-		ck.pathPrefixIfQualified(e.Path)
+		if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
+			ck.genericArgs(p.Segments[0].Args)
+			if !ck.typeNameKnown(p.Segments[0].Name) {
+				ck.errorf(p.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
+			}
+		} else {
+			ck.typePath(p, false)
+		}
 		for _, f := range e.Fields {
 			ck.expr(f.Value)
 		}
@@ -528,8 +794,10 @@ func (ck *checker) expr(e syntax.Expr) {
 	case *syntax.ClosureExpr:
 		mark := len(ck.vars)
 		for _, p := range e.Params {
+			ck.ty(p.Type)
 			ck.pat(p.Pat)
 		}
+		ck.ty(e.Ret)
 		ck.expr(e.Body)
 		ck.vars = ck.vars[:mark]
 	case *syntax.ReturnExpr:

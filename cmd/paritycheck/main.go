@@ -135,6 +135,10 @@ func checkStatic(bin, file, mode string, timeout time.Duration) result {
 		return result{name: name, status: "timeout", reason: "timeout"}
 	}
 	rejected := runErr != nil
+	if strings.Contains(errOut.String(), "goroutine ") {
+		// A crash of gorust itself is never a correct rejection.
+		return result{name: name, status: "fail", reason: "crash: " + firstErrorLine(errOut.String())}
+	}
 	if rejected == (mode == "reject") {
 		return result{name: name, status: "pass"}
 	}

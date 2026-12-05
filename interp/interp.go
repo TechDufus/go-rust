@@ -48,6 +48,8 @@ func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", 
 
 // Global holds state shared by all threads of a running program.
 type Global struct {
+	// uses lists the user crate's imports (checked statically).
+	uses     []useRecord
 	std      *Crate
 	main     *Crate
 	file     string

@@ -182,6 +182,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 	case *syntax.UseItem:
 		in.addUse(m, it.Tree, nil, it.Vis.Pub)
+		in.recordUses(m, it.Tree, nil, it.Pos)
 	case *syntax.ExternCrateItem:
 		name := it.Name
 		if it.Rename != "" {
@@ -289,6 +290,33 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 	}
 	if _, exists := m.Macros[name]; !exists {
 		m.Macros[name] = &MacroDef{Name: name, importPath: importPath, importFrom: m}
+	}
+}
+
+// useRecord is one imported path, kept for the static checker.
+type useRecord struct {
+	mod  *Module
+	path []string
+	glob bool
+	pos  syntax.Pos
+}
+
+func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, pos syntax.Pos) {
+	if m.Crate == in.g.std {
+		return
+	}
+	path := append(append([]string(nil), prefix...), t.Path...)
+	if t.Nested {
+		for _, c := range t.Children {
+			in.recordUses(m, c, path, pos)
+		}
+		return
+	}
+	if len(path) > 0 && path[len(path)-1] == "self" {
+		path = path[:len(path)-1]
+	}
+	if len(path) > 0 {
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: pos})
 	}
 }
 
