@@ -199,6 +199,10 @@ func (ck *checker) imports() {
 		}
 		if !found {
 			ck.errorf(u.pos, "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
+		} else if !u.glob {
+			ck.checkPathPrivacy(u.mod, u.path, false, -1, u.pos)
+		} else {
+			ck.checkPathPrivacy(u.mod, u.path, false, nsType, u.pos)
 		}
 	}
 }
@@ -573,6 +577,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	}
 	if len(path.Segments) > 1 || path.Global {
 		ck.pathPrefix(path)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, nsType, path.Pos)
 		return
 	}
 	name := path.Segments[0].Name

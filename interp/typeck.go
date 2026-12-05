@@ -654,6 +654,7 @@ func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
 func (ck *checker) pathPrefixIfQualified(path *syntax.Path) {
 	if path != nil && len(path.Segments) > 1 {
 		ck.pathPrefix(path)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, -1, path.Pos)
 	}
 }
 
@@ -957,6 +958,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		}
 	} else {
 		ck.pathPrefix(path)
+		ck.checkPathPrivacy(ck.mod, pathSegNames(path), path.Global, nsValue, path.Pos)
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })

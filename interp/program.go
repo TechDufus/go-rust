@@ -244,6 +244,35 @@ type Module struct {
 	// pendingEnums have discriminants that wait until every item exists.
 	pendingEnums []*TypeDef
 	isBlock      bool // scope of items declared inside a block
+	// private holds, per name, a bit (1<<ns) for each namespace in which
+	// the user crate declares or imports the name without `pub`.
+	private map[string]uint8
+}
+
+func (m *Module) markPrivate(name string, bits uint8) {
+	if m.private == nil {
+		m.private = map[string]uint8{}
+	}
+	m.private[name] |= bits
+}
+
+// isPrivate reports whether name, as seen in namespace ns of m, is private
+// (ns < 0: in every namespace where m defines it).
+func (m *Module) isPrivate(name string, ns int) bool {
+	bits := m.private[name]
+	if bits == 0 {
+		return false
+	}
+	if ns >= 0 {
+		return bits&(1<<ns) != 0
+	}
+	if _, ok := m.Types[name]; ok && bits&(1<<nsType) == 0 {
+		return false
+	}
+	if _, ok := m.Values[name]; ok && bits&(1<<nsValue) == 0 {
+		return false
+	}
+	return true
 }
 
 // Crate is a compilation unit (the user program or the runtime prelude).

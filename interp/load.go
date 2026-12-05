@@ -130,6 +130,11 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	if !in.cfgAttrs(attrs) || hasAttr(attrs, "test") {
 		return
 	}
+	if m.Crate.Name != "std" {
+		if name, bits := privateDecl(it); bits != 0 {
+			m.markPrivate(name, bits)
+		}
+	}
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		fd := &FnDef{Name: it.Name, Item: it, Mod: m}
@@ -325,15 +330,65 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 	if name == "_" {
 		return
 	}
+	var bits uint8
 	if _, exists := m.Types[name]; !exists {
 		m.Types[name] = &importRef{Path: importPath, From: m, ns: nsType}
+		bits |= 1 << nsType
 	}
 	if _, exists := m.Values[name]; !exists {
 		m.Values[name] = &importRef{Path: importPath, From: m, ns: nsValue}
+		bits |= 1 << nsValue
+	}
+	if !pub && m.Crate.Name != "std" && bits != 0 {
+		m.markPrivate(name, bits)
 	}
 	if _, exists := m.Macros[name]; !exists {
 		m.Macros[name] = &MacroDef{Name: name, importPath: importPath, importFrom: m}
 	}
+}
+
+// privateDecl returns the name an item declares without `pub`, with a bit
+// per namespace it occupies (0 for public items and unnamed ones).
+func privateDecl(it syntax.Item) (string, uint8) {
+	const ty, val = 1 << nsType, 1 << nsValue
+	switch it := it.(type) {
+	case *syntax.FnItem:
+		if !it.Vis.Pub {
+			return it.Name, val
+		}
+	case *syntax.StructItem:
+		if !it.Vis.Pub {
+			if it.Kind == syntax.NamedFields {
+				return it.Name, ty
+			}
+			return it.Name, ty | val
+		}
+	case *syntax.EnumItem:
+		if !it.Vis.Pub {
+			return it.Name, ty
+		}
+	case *syntax.TraitItem:
+		if !it.Vis.Pub {
+			return it.Name, ty
+		}
+	case *syntax.TypeAliasItem:
+		if !it.Vis.Pub {
+			return it.Name, ty
+		}
+	case *syntax.ConstItem:
+		if !it.Vis.Pub && it.Name != "_" {
+			return it.Name, val
+		}
+	case *syntax.StaticItem:
+		if !it.Vis.Pub {
+			return it.Name, val
+		}
+	case *syntax.ModItem:
+		if !it.Vis.Pub {
+			return it.Name, ty
+		}
+	}
+	return "", 0
 }
 
 // useRecord is one imported path, kept for the static checker.
