@@ -1417,7 +1417,14 @@ func (in *Interp) staticCell(c *ConstDef) *Value {
 	}
 	cell := new(Value)
 	in.g.statics[c] = cell
+	done := false
+	defer func() {
+		if !done {
+			delete(in.g.statics, c) // abandoned (e.g. a check-time evaluation): retry on next use
+		}
+	}()
 	*cell = in.evalConstExpr(c.Expr, c.Mod, in.resolveTyIn(c.Type, c.Mod, nil, nil))
+	done = true
 	return cell
 }
 
@@ -1429,12 +1436,12 @@ func (in *Interp) constValue(c *ConstDef) Value {
 		fail(syntax.Pos{}, "cycle detected when evaluating constant `%s`", c.Name)
 	}
 	c.evaluating = true
+	defer func() { c.evaluating = false }() // also when the evaluation is abandoned
 	var t *Ty
 	if c.Type != nil {
 		t = in.resolveTyIn(c.Type, c.Mod, nil, nil)
 	}
 	v := in.evalConstExpr(c.Expr, c.Mod, t)
-	c.evaluating = false
 	c.val = &v
 	return v
 }

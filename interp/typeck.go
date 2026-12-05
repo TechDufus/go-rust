@@ -1307,6 +1307,10 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 }
 
 func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
+	// `&raw const *p` only computes a place: the deref directly under the
+	// raw borrow is safe; any other deref (inner, projected) still reads.
+	exempt := ck.rawDeref == e
+	ck.rawDeref = nil
 	x := ck.expr(e.X)
 	if !x.known() {
 		return nil
@@ -1330,7 +1334,7 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 			return x
 		}
 	case "*":
-		if d == ptrDef && ck.unsafeCtx == 0 && !ck.rawBorrow {
+		if d == ptrDef && ck.unsafeCtx == 0 && !exempt {
 			ck.errorf(e.Pos, "E0133", "dereference of raw pointer is unsafe and requires unsafe function or block")
 		}
 		if d == refDef || d == boxDef || d == ptrDef {
@@ -1911,10 +1915,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.access(ck.rootVar(e.X), accShared, e.Pos)
 			}
 		}
-		savedRaw := ck.rawBorrow
-		ck.rawBorrow = e.Raw
+		savedRaw, savedDeref := ck.rawBorrow, ck.rawDeref
+		ck.rawBorrow, ck.rawDeref = e.Raw, nil
+		if e.Raw {
+			ck.rawDeref = rawDerefOperand(e.X)
+		}
 		x := ck.expr(e.X)
-		ck.rawBorrow = savedRaw
+		ck.rawBorrow, ck.rawDeref = savedRaw, savedDeref
 		if e.Raw {
 			return nil
 		}
@@ -2428,4 +2435,22 @@ func exprText(e syntax.Expr) string {
 		return exprText(e.X)
 	}
 	return "_"
+}
+
+// rawDerefOperand returns the `*p` that is the direct operand (through
+// parentheses) of a raw borrow, or nil.
+func rawDerefOperand(x syntax.Expr) *syntax.UnaryExpr {
+	for {
+		switch e := x.(type) {
+		case *syntax.ParenExpr:
+			x = e.X
+		case *syntax.UnaryExpr:
+			if e.Op == "*" {
+				return e
+			}
+			return nil
+		default:
+			return nil
+		}
+	}
 }

@@ -80,9 +80,11 @@ type checker struct {
 	// statement diverges (has type `!`).
 	div bool
 	// unsafeCtx counts enclosing unsafe blocks and unsafe fn bodies;
-	// rawBorrow is set while checking the operand of `&raw const/mut`.
+	// rawBorrow is set while checking the operand of `&raw const/mut`, and
+	// rawDeref is the `*p` that operand is (its deref is safe).
 	unsafeCtx int
 	rawBorrow bool
+	rawDeref  *syntax.UnaryExpr
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
