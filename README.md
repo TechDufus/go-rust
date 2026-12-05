@@ -10,8 +10,12 @@ interpreter emulates `rustc`'s observable behaviour for a debug build on
 ```sh
 go build -o bin/gorust ./cmd/gorust
 bin/gorust run program.rs [args...]   # exit status and stdout/stderr as rustc's binary would produce
+bin/gorust run --edition 2015 program.rs
 bin/gorust parse program.rs           # syntax check only
 ```
+
+The edition defaults to 2021; 2015, 2018 and 2024 select that edition's keywords, `use` path
+rules and `panic!` semantics.
 
 `GORUST_CPUPROFILE=file` writes a Go CPU profile of a run.
 
@@ -41,7 +45,9 @@ bin/gorust parse program.rs           # syntax check only
     `VecDeque`/`BinaryHeap`;
   - `Option`/`Result`, `Box`/`Rc`/`Arc`/`Weak`, `Cell`/`RefCell`/`OnceCell`;
   - threads, `Mutex`/`RwLock`/`Condvar`, atomics, channels;
-  - `std::io` (stdin, stdout, `BufRead`, `Cursor`), `env`, `process`, `time`, `mem`, `ptr`.
+  - `std::io` (stdin, stdout, `BufRead`, `Cursor`), `env`, `process`, `time`, `mem`, `ptr`,
+    `alloc::Layout`, `num::NonZero`, `task` (`Poll`, `Waker`, `Context`) with futures that
+    complete synchronously.
 
   Parts of std written in Rust live in `interp/prelude.rs`; the rest are Go natives
   (`interp/std_*.go`).
@@ -57,9 +63,11 @@ bin/gorust parse program.rs           # syntax check only
   ```
 
   It parses all 15,000 files of the local crates.io cache.
-- `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour. On the
-  2,170 runnable `run-pass` tests of rustc's own `tests/ui` suite that need no
-  auxiliary crates or special flags, 2,118 (97.6%) match rustc.
+- `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour, passing each
+  test's `//@ edition:` header on. On the 2,170 runnable `run-pass` tests of rustc's own
+  `tests/ui` suite that need no auxiliary crates or special flags, 2,118 (97.6%) match rustc;
+  so do all 47 `run-pass` tests that additionally check run results or need edition 2015/2018,
+  and all 12 `run-fail` tests.
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
