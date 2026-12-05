@@ -1023,8 +1023,12 @@ func (in *Interp) not(v Value, pos syntax.Pos) Value {
 // ---------------------------------------------------------------------------
 // Casts
 
-func (in *Interp) evalCast(e *syntax.CastExpr, fr *Frame) Value {
+func (in *Interp) evalCast(e *syntax.CastExpr, fr *Frame, want *Ty) Value {
 	t := in.resolveTy(e.Type, fr)
+	// `0 as _` / `p as *const _`: the target comes from the expected type.
+	if want.known() && (!t.known() || t.Def == want.Def && len(t.Args) > 0 && !t.arg(0).known()) {
+		t = want
+	}
 	var hint *Ty
 	if t.known() && t.Def.Kind == TDPrim && (t.Def.IntK != IUnk || t.Def.FloatK != 0) {
 		// `5 as u64` - literal typed by the cast target is fine either way.

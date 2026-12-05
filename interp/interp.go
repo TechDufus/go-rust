@@ -640,7 +640,7 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 	case *syntax.RangeExpr:
 		return in.evalRange(e, fr, want)
 	case *syntax.CastExpr:
-		return in.evalCast(e, fr)
+		return in.evalCast(e, fr, want)
 	case *syntax.ReturnExpr:
 		v := unitV
 		if e.X != nil {
