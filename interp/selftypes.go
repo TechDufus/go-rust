@@ -66,3 +66,52 @@ func selfTypeReachable(t syntax.Type, d *TypeDef, refs int) bool {
 	}
 	return true
 }
+
+// anyMethodNamed reports whether name is a method some impl or trait of
+// the user crate provides, or a universal or trait-provided std method:
+// such a method may reach any receiver.
+func (ck *checker) anyMethodNamed(name string) bool {
+	return ck.in.g.userMethods[name] || traitProvidedUniversal[name] || universalTable[name] != nil || universalExtra[name] != nil
+}
+
+// unitMethods are the methods of the std traits `()` implements (Clone,
+// Copy, comparisons, Hash, Debug, Default, Extend, ...).
+var unitMethods = map[string]bool{
+	"clone": true, "clone_from": true, "eq": true, "ne": true, "cmp": true, "partial_cmp": true,
+	"lt": true, "le": true, "gt": true, "ge": true, "max": true, "min": true, "clamp": true,
+	"hash": true, "fmt": true, "extend": true, "extend_one": true, "extend_reserve": true,
+	"to_owned": true, "clone_into": true, "into": true, "try_into": true, "borrow": true,
+	"borrow_mut": true, "type_id": true, "report": true,
+}
+
+// dynLacksMethod reports whether a trait object of type t certainly has no
+// method name: its traits (with their supertraits) are all of the user
+// crate and none declares it, no `impl dyn Trait` block defines it, and
+// no user, universal or trait-provided method of that name exists.
+func (ck *checker) dynLacksMethod(t *Ty, name string) bool {
+	if len(t.Traits) == 0 || ck.anyMethodNamed(name) {
+		return false
+	}
+	for _, tr := range t.Traits {
+		if tr == nil {
+			return false
+		}
+		for _, s := range append([]*TraitDef{tr}, ck.in.supertraits(tr)...) {
+			if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+				if s.Name == "Send" || s.Name == "Sync" || s.Name == "Unpin" {
+					continue // auto traits have no methods
+				}
+				return false
+			}
+			if _, ok := s.Fns[name]; ok {
+				return false
+			}
+			for _, im := range s.dynImpls {
+				if _, ok := im.Fns[name]; ok {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}

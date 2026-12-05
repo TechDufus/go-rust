@@ -2583,7 +2583,15 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	e.DynRecv = b != nil && b.K == TyDyn
+	if e.DynRecv && !viaRef && ck.dynLacksMethod(b, e.Method) {
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for `%s` in the current scope", e.Method, rustTypeName(recv))
+		return nil
+	}
 	if !b.known() {
+		return nil
+	}
+	if b.Def == tupleDef && len(b.Args) == 0 && !unitMethods[e.Method] && !ck.anyMethodNamed(e.Method) {
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for unit type `()` in the current scope", e.Method)
 		return nil
 	}
 	d := b.Def

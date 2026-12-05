@@ -80,7 +80,8 @@ and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types with
 (E0369, also on std types std gives no operator: arithmetic on `Vec`, `Box`, `()`, `Option`,
 `&str`, `&&{integer}`, `String` except `+`; `==` on fn items, closures and containers of types
 without `PartialEq`), missing
-methods and associated items (also on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
+methods and associated items (also on trait objects whose traits do not declare the method, on
+`()`, on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), methods whose explicit self
 type (`self: Box<Self>`, `self: &&A`)
 the receiver cannot reach, trait methods whose trait is not in scope, methods none of a type
