@@ -22,6 +22,17 @@ type FieldDef struct {
 	Name    string
 	Type    syntax.Type
 	Default syntax.Expr
+	Private bool // no `pub`: visible only inside the defining module tree
+}
+
+// within reports whether m is mod or one of its descendants.
+func (m *Module) within(mod *Module) bool {
+	for ; m != nil; m = m.Parent {
+		if m == mod {
+			return true
+		}
+	}
+	return false
 }
 
 // VariantDef describes one enum variant.

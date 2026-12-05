@@ -108,6 +108,19 @@ type Interp struct {
 	// expected type of the field expression at fieldWantPos (union reads)
 	fieldWant    *Ty
 	fieldWantPos syntax.Pos
+	// mutPlace is set while evaluating a place that is borrowed or written
+	// mutably; user Deref/Index then dispatch to DerefMut/IndexMut.
+	mutPlace bool
+}
+
+// matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.
+func matchHasRefMut(e *syntax.MatchExpr) bool {
+	for i := range e.Arms {
+		if patHasRefMut(e.Arms[i].Pat) {
+			return true
+		}
+	}
+	return false
 }
 
 type binding struct {
@@ -427,7 +440,11 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	// borrows from `pair`, and by-value bindings copy out of it.
 	var place *Value
 	if ip, simple := s.Pat.(*syntax.IdentPat); (!simple || ip.ByRef) && ty == nil && isPlaceExpr(s.Init) {
-		place = in.evalPlace(s.Init, fr)
+		if patHasRefMut(s.Pat) {
+			place = in.evalPlaceMut(s.Init, fr)
+		} else {
+			place = in.evalPlace(s.Init, fr)
+		}
 		if in.ctl != ctlNone {
 			in.flushExt(fr, ext0)
 			return
@@ -951,7 +968,12 @@ func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
 }
 
 func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
-	place := in.evalPlace(e.X, fr)
+	var place *Value
+	if matchHasRefMut(e) {
+		place = in.evalPlaceMut(e.X, fr)
+	} else {
+		place = in.evalPlace(e.X, fr)
+	}
 	if in.ctl != ctlNone {
 		return unitV
 	}
@@ -1182,7 +1204,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 		var p *Value
 		var old, v Value
 		if pureLHS(e.L) {
-			p = in.evalPlace(e.L, fr)
+			p = in.evalPlaceMut(e.L, fr)
 			if in.ctl != ctlNone {
 				return
 			}
@@ -1196,7 +1218,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			if in.ctl != ctlNone {
 				return
 			}
-			p = in.evalPlace(e.L, fr)
+			p = in.evalPlaceMut(e.L, fr)
 			if in.ctl != ctlNone {
 				in.dropTemp(v)
 				return
@@ -1221,7 +1243,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 	if isSimpleOperand(e.R) {
 		// Side-effect-free RHS: evaluate the place first so a literal RHS
 		// can take the place's numeric type.
-		p = in.evalPlace(e.L, fr)
+		p = in.evalPlaceMut(e.L, fr)
 		if in.ctl != ctlNone {
 			return
 		}
@@ -1233,7 +1255,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 		if in.ctl != ctlNone {
 			return
 		}
-		p = in.evalPlace(e.L, fr)
+		p = in.evalPlaceMut(e.L, fr)
 		old = *p
 		r = coerceLike(r, deref(old))
 	}
@@ -1354,7 +1376,12 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		inner = want.arg(0)
 	}
 	if isPlaceExpr(e.X) {
-		p := in.evalPlace(e.X, fr)
+		var p *Value
+		if e.Mut {
+			p = in.evalPlaceMut(e.X, fr)
+		} else {
+			p = in.evalPlace(e.X, fr)
+		}
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -1429,10 +1456,18 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 			if in.ctl != ctlNone {
 				return new(Value)
 			}
+			if p.T == VStruct || p.T == VEnum {
+				if q := in.userDeref(p, e.Pos); q != nil {
+					return q
+				}
+			}
 			return in.derefPlace(*p, e.Pos)
 		}
 	}
+	saved := in.mutPlace
+	in.mutPlace = false
 	v := in.eval(e, fr, nil)
+	in.mutPlace = saved
 	if in.g.anyDrop && in.g.extended[e] {
 		cell := new(Value)
 		*cell = v
@@ -1474,7 +1509,9 @@ func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
 		return cell
 	}
 	// User Deref impl
-	if p := in.userDeref(v, pos); p != nil {
+	cell := new(Value)
+	*cell = v
+	if p := in.userDeref(cell, pos); p != nil {
 		return p
 	}
 	in.panicf(pos, "type %s cannot be dereferenced", in.typeName(v))
@@ -1501,7 +1538,7 @@ func (in *Interp) autoderefPlace(p *Value, pos syntax.Pos) *Value {
 			}
 			return p
 		case VStruct:
-			if q := in.userDeref(*p, pos); q != nil {
+			if q := in.userDeref(p, pos); q != nil {
 				p = q
 				continue
 			}
@@ -1518,13 +1555,15 @@ func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame
 		switch p.T {
 		case VStruct:
 			s := p.Struct()
-			if i, ok := s.Def.FieldIdx[name]; ok {
+			// A private field is invisible outside its module: autoderef
+			// continues through a user Deref (rustc's field probing).
+			if i, ok := s.Def.FieldIdx[name]; ok && !(s.Def.Fields[i].Private && fr != nil && !fr.mod.within(s.Def.Mod) && in.userTraitMethod(s.Def, "Deref", "deref") != nil) {
 				if s.Def.Kind == TDUnion {
 					return in.unionFieldHint(s, i, in.takeFieldHint(pos))
 				}
 				return &s.F[i]
 			}
-			if q := in.userDeref(*p, pos); q != nil {
+			if q := in.userDeref(p, pos); q != nil {
 				p = q
 				continue
 			}

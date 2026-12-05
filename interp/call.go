@@ -1645,7 +1645,7 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 				continue
 			}
 		case VStruct:
-			if q := in.userDeref(v, syntax.Pos{}); q != nil {
+			if q := in.userDeref(p, syntax.Pos{}); q != nil {
 				p = q
 				continue
 			}
@@ -1912,30 +1912,78 @@ func (in *Interp) rhsMatches(im *Impl, rhs Value) bool {
 	return typeDefOf(rhs) == want.Def || (rhs.T == VInt && rhs.K == uint8(IUnk) && want.Def.IntK != IUnk) || (rhs.T == VFloat && rhs.K == FUnk && want.Def.FloatK != 0)
 }
 
-// userDeref applies a user Deref impl, returning the target place.
-func (in *Interp) userDeref(v Value, pos syntax.Pos) *Value {
+// userDeref applies a user Deref impl to the place p, returning the target
+// place. In a mutable place context (`&mut *x`, assignment targets, `ref
+// mut` patterns) DerefMut::deref_mut is used, as rustc does.
+func (in *Interp) userDeref(p *Value, pos syntax.Pos) *Value {
 	var def *TypeDef
-	switch v.T {
+	switch p.T {
 	case VStruct:
-		def = v.Struct().Def
+		def = p.Struct().Def
 	case VEnum:
-		def = v.Enum().Def
+		def = p.Enum().Def
 	default:
 		return nil
 	}
-	m := in.userTraitMethod(def, "Deref", "deref")
-	if m == nil {
+	var r Value
+	if m := in.userTraitMethod(def, "DerefMut", "deref_mut"); m != nil && in.mutPlace {
+		r = in.invokeMethod(m, refV(p, true), nil, nil, pos)
+	} else if m := in.userTraitMethod(def, "Deref", "deref"); m != nil {
+		r = in.invokeMethod(m, refV(p, false), nil, nil, pos)
+	} else {
 		return nil
 	}
-	cell := new(Value)
-	*cell = v
-	r := in.invokeMethod(m, refV(cell, false), nil, nil, pos)
 	if r.T == VRef {
 		return r.Ref()
 	}
 	out := new(Value)
 	*out = r
 	return out
+}
+
+// evalPlaceMut evaluates a place that will be borrowed or written mutably.
+func (in *Interp) evalPlaceMut(e syntax.Expr, fr *Frame) *Value {
+	saved := in.mutPlace
+	in.mutPlace = true
+	p := in.evalPlace(e, fr)
+	in.mutPlace = saved
+	return p
+}
+
+// patHasRefMut reports whether a pattern binds by `ref mut`.
+func patHasRefMut(p syntax.Pat) bool {
+	switch p := p.(type) {
+	case *syntax.IdentPat:
+		return p.ByRef && p.Mut || p.Sub != nil && patHasRefMut(p.Sub)
+	case *syntax.TuplePat:
+		return anyRefMut(p.Elems)
+	case *syntax.SlicePat:
+		return anyRefMut(p.Elems)
+	case *syntax.TupleStructPat:
+		return anyRefMut(p.Elems)
+	case *syntax.StructPat:
+		for _, f := range p.Fields {
+			if patHasRefMut(f.Pat) {
+				return true
+			}
+		}
+	case *syntax.OrPat:
+		return anyRefMut(p.Alts)
+	case *syntax.ParenPat:
+		return patHasRefMut(p.Elem)
+	case *syntax.BoxPat:
+		return patHasRefMut(p.Elem)
+	}
+	return false
+}
+
+func anyRefMut(ps []syntax.Pat) bool {
+	for _, p := range ps {
+		if p != nil && patHasRefMut(p) {
+			return true
+		}
+	}
+	return false
 }
 
 // LazyDefault is a `Default::default()` whose type was not known where it

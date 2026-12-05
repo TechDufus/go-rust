@@ -313,7 +313,7 @@ func (in *Interp) newStructDef(m *Module, it *syntax.StructItem) *TypeDef {
 		if name == "" {
 			name = itoa(i)
 		}
-		def.Fields = append(def.Fields, FieldDef{Name: name, Type: f.Type, Default: f.Default})
+		def.Fields = append(def.Fields, FieldDef{Name: name, Type: f.Type, Default: f.Default, Private: !f.Vis.Pub})
 		def.FieldIdx[name] = i
 	}
 	def.Derives = derives(it.Attrs)

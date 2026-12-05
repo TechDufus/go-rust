@@ -31,7 +31,10 @@ func (in *Interp) indexPlace(e *syntax.IndexExpr, fr *Frame) *Value {
 	if in.ctl != ctlNone {
 		return new(Value)
 	}
+	saved := in.mutPlace
+	in.mutPlace = false
 	idx := in.eval(e.Index, fr, usizeTy)
+	in.mutPlace = saved
 	if in.ctl != ctlNone {
 		return new(Value)
 	}
@@ -83,7 +86,7 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 			fail(pos, "cannot index into a value of type `%s`", in.typeName(*p))
 		case VStruct, VEnum:
 			def := typeDefOf(*p)
-			if m := in.userTraitMethod(def, "IndexMut", "index_mut"); m != nil {
+			if m := in.userTraitMethod(def, "IndexMut", "index_mut"); m != nil && (in.mutPlace || in.userTraitMethod(def, "Index", "index") == nil) {
 				r := in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos)
 				return in.derefPlace(r, pos)
 			}
@@ -91,7 +94,7 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 				r := in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos)
 				return in.derefPlace(r, pos)
 			}
-			if q := in.userDeref(*p, pos); q != nil {
+			if q := in.userDeref(p, pos); q != nil {
 				p = q
 				continue
 			}
