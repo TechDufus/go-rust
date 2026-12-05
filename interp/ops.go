@@ -1057,7 +1057,7 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 			return truncInt(d.IntK, v.N)
 		case VEnum:
 			en := v.Enum()
-			return castInt(intV(I64, en.Def.Variants[en.V].Disc), d.IntK)
+			return castInt(intV(I64, in.discOf(en.Def.Variants[en.V])), d.IntK)
 		case VRef, VPtr, VFn, VBox:
 			return uintV(d.IntK, in.regAddr(v))
 		}

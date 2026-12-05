@@ -646,10 +646,7 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 			for _, it := range items {
 				in.collectItem(fr.mod, it)
 			}
-			for _, im := range fr.mod.pendingImpls {
-				in.registerImpl(im)
-			}
-			fr.mod.pendingImpls = nil
+			in.settleModule(fr.mod)
 		}
 		ex.stmts = stmts
 	}

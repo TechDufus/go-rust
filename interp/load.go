@@ -298,10 +298,7 @@ func (in *Interp) finishModules(root *Module) {
 			return
 		}
 		seen[m] = true
-		for _, im := range m.pendingImpls {
-			in.registerImpl(im)
-		}
-		m.pendingImpls = nil
+		in.settleModule(m)
 		for _, t := range m.Types {
 			if c, ok := t.(*Module); ok && c.Parent == m {
 				walk(c)
@@ -361,6 +358,7 @@ func (in *Interp) newEnumDef(m *Module, it *syntax.EnumItem) *TypeDef {
 		}
 	}
 	var next int64
+	pending := false
 	for _, v := range it.Variants {
 		if !in.cfgAttrs(v.Attrs) {
 			continue
@@ -379,12 +377,19 @@ func (in *Interp) newEnumDef(m *Module, it *syntax.EnumItem) *TypeDef {
 			vd.Fields = append(vd.Fields, FieldDef{Name: name, Type: f.Type})
 			vd.FieldIdx[name] = j
 		}
-		if v.Discriminant != nil {
-			dv := in.evalConstExpr(v.Discriminant, m, nil)
-			next = dv.Int64()
+		switch {
+		case pending || v.Discriminant != nil && !isLiteralDisc(v.Discriminant):
+			// Settled once the module's items all exist (see settleModule).
+			pending = true
+			vd.discExpr = v.Discriminant
+			vd.discState = discDeferred
+		case v.Discriminant != nil:
+			next = in.evalConstExpr(v.Discriminant, m, nil).Int64()
+			fallthrough
+		default:
+			vd.Disc = next
+			next++
 		}
-		vd.Disc = next
-		next++
 		if vd.Kind == syntax.UnitStruct {
 			vd.unit = &Enum{Def: def, V: i}
 		}
@@ -392,7 +397,65 @@ func (in *Interp) newEnumDef(m *Module, it *syntax.EnumItem) *TypeDef {
 		def.VariantIdx[v.Name] = i
 	}
 	def.Derives = derives(it.Attrs)
+	if pending {
+		m.pendingEnums = append(m.pendingEnums, def)
+	}
 	return def
+}
+
+// isLiteralDisc reports whether a discriminant is a plain (possibly
+// negated) literal that can be evaluated before other items exist.
+func isLiteralDisc(e syntax.Expr) bool {
+	if u, ok := e.(*syntax.UnaryExpr); ok && u.Op == "-" {
+		e = u.X
+	}
+	_, ok := e.(*syntax.LitExpr)
+	return ok
+}
+
+// settleModule registers m's collected impls and evaluates its deferred
+// enum discriminants.
+func (in *Interp) settleModule(m *Module) {
+	for _, im := range m.pendingImpls {
+		in.registerImpl(im)
+	}
+	m.pendingImpls = nil
+	enums := m.pendingEnums
+	m.pendingEnums = nil
+	for _, def := range enums {
+		for _, vd := range def.Variants {
+			in.discOf(vd)
+		}
+	}
+}
+
+// Variant discriminant states.
+const (
+	discKnown      = iota // Disc holds the value
+	discDeferred          // not yet evaluated
+	discEvaluating        // being evaluated (a repeat is a cycle)
+)
+
+// discOf returns a variant's discriminant, evaluating a deferred one, which
+// may refer to later variants (`X = Boo::Y as isize * 2`).
+func (in *Interp) discOf(vd *VariantDef) int64 {
+	switch vd.discState {
+	case discKnown:
+		return vd.Disc
+	case discEvaluating:
+		fail(vd.Def.Item.ItemPos(), "cycle evaluating the discriminant of `%s::%s`", vd.Def.Name, vd.Name)
+	}
+	vd.discState = discEvaluating
+	switch {
+	case vd.discExpr != nil:
+		vd.Disc = in.evalConstExpr(vd.discExpr, vd.Def.Mod, nil).Int64()
+	case vd.Idx == 0:
+		vd.Disc = 0
+	default:
+		vd.Disc = in.discOf(vd.Def.Variants[vd.Idx-1]) + 1
+	}
+	vd.discState = discKnown
+	return vd.Disc
 }
 
 func derives(attrs []syntax.Attr) map[string]bool {
@@ -574,10 +637,7 @@ func (in *Interp) blockModule(b *syntax.BlockExpr, fr *Frame) *Module {
 	m.isBlock = true
 	in.g.blockMods[b] = m
 	in.collectItems(m, items)
-	for _, im := range m.pendingImpls {
-		in.registerImpl(im)
-	}
-	m.pendingImpls = nil
+	in.settleModule(m)
 	return m
 }
 

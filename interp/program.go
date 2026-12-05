@@ -44,7 +44,11 @@ type VariantDef struct {
 	Fields   []FieldDef
 	FieldIdx map[string]int
 	Disc     int64
-	unit     *Enum // shared value for unit variants
+	// discExpr is an explicit discriminant awaiting evaluation (it may name
+	// items or variants declared later); see discOf for discState.
+	discExpr  syntax.Expr
+	discState uint8
+	unit      *Enum // shared value for unit variants
 }
 
 // TypeDef is a nominal type: user ADTs, primitives and runtime natives.
@@ -224,6 +228,8 @@ type Module struct {
 	Globs  []*importRef
 	// impls declared in this module (resolved in a later pass)
 	pendingImpls []*Impl
+	// pendingEnums have discriminants that wait until every item exists.
+	pendingEnums []*TypeDef
 	isBlock      bool // scope of items declared inside a block
 }
 
