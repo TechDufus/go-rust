@@ -1101,9 +1101,23 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	return t
 }
 
-// sigTypes resolves a function's parameter and return types (with its
-// generic parameters, and those of its impl, left unbound).
-func (ck *checker) sigTypes(fd *FnDef) (params []*Ty, ret *Ty, ok bool) {
+// sigTypes resolves a function's parameter and return types, with its
+// generic parameters bound to the explicit type arguments of turbo
+// (`f::<u32>`) and otherwise, like those of its impl, left unbound.
+func (ck *checker) sigTypes(fd *FnDef, turbo *syntax.GenericArgs) (params []*Ty, ret *Ty, ok bool) {
+	var bound []*Ty // explicit type arguments, in order (nil: `_` or a lifetime)
+	if turbo != nil && !turbo.Paren {
+		for _, a := range turbo.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			var t *Ty
+			if a.Type != nil {
+				t = ck.resolve(a.Type)
+			}
+			bound = append(bound, t)
+		}
+	}
 	ck.quiet(func() {
 		sig := &fd.Item.Sig
 		env := map[string]*Ty{}
@@ -1116,10 +1130,16 @@ func (ck *checker) sigTypes(fd *FnDef) (params []*Ty, ret *Ty, ok bool) {
 		} else if fd.Trait != nil {
 			return
 		}
+		k := 0
 		for _, p := range sig.Generics.Params {
-			if p.Kind != syntax.LifetimeParam {
-				env[p.Name] = nil
+			if p.Kind == syntax.LifetimeParam {
+				continue
 			}
+			env[p.Name] = nil
+			if k < len(bound) && p.Kind == syntax.TypeParam && bound[k].known() {
+				env[p.Name] = bound[k]
+			}
+			k++
 		}
 		isParam := func(n string) bool {
 			_, ok := env[n]
@@ -1209,7 +1229,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if (d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe) && ck.unsafeCtx == 0 {
 			ck.errorf(e.Pos, "E0133", "call to unsafe function `%s` is unsafe and requires unsafe function or block", d.Name)
 		}
-		params, ret, ok := ck.sigTypes(d)
+		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
 			return nil
 		}
