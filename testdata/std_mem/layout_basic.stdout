@@ -1,0 +1,17 @@
+primitives: 1 2 4 8 4 1 8
+u128: 16 16
+unit: 0 0
+reordered: 8 4
+repr(C): 12 4
+packed: 5 1
+packed(2): 6 2
+aligned: 16 16
+transparent: 8 8
+tuples: 8 4 16
+arrays: 10 0 4
+pointers: 8 8 8 8
+fat: 16 16 16 16
+std: 24 24 24
+generic: 2 8 16
+nested: 12
+refcell/cell: 4 16

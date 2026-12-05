@@ -250,9 +250,6 @@ func init() {
 		}
 		return unitV
 	}
-	freeFns["std::mem::size_of"] = func(in *Interp, args []Value, want *Ty) Value {
-		return usizeV(0)
-	}
 	freeFns["std::mem::discriminant"] = func(in *Interp, args []Value, want *Ty) Value {
 		v := deref(args[0])
 		if v.T == VEnum {
@@ -334,6 +331,9 @@ type Discriminant struct {
 func (*Discriminant) TypeName() string { return "Discriminant" }
 
 func samePtr(a, b Value) bool {
+	if a.T == VPtr || b.T == VPtr {
+		return a.T != VUnit && b.T != VUnit && ptrKey(a) == ptrKey(b)
+	}
 	for a.T == VRef && b.T == VRef {
 		if a.R.(*Value) == b.R.(*Value) {
 			return true

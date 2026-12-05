@@ -751,11 +751,20 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 	case *traitItemRef:
 		return in.callTraitItem(d, argExprs, fr, want, pos)
 	case *nativeFnEntity:
+		var turbo []*Ty
+		if ga := path.Segments[len(path.Segments)-1].Args; ga != nil {
+			for _, a := range ga.Args {
+				if a.Type != nil {
+					turbo = append(turbo, in.resolveTy(a.Type, fr))
+				}
+			}
+		}
 		args := in.evalArgs(argExprs, fr, nil)
 		if in.ctl != ctlNone {
 			return unitV
 		}
 		in.tyArgs = in.nativeTyArgs(path.Segments[len(path.Segments)-1].Args, fr)
+		in.turbo = turbo
 		in.callPos = pos
 		v := d.Fn(in, args, want)
 		in.tyArgs = nil
@@ -1582,7 +1591,7 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 		}
 		switch v.T {
 		case VRef, VPtr:
-			if v.R.(*Value) == nil {
+			if v.Ref() == nil {
 				return nil, nil
 			}
 			// `impl Tr for &T`: the reference itself is the receiver.

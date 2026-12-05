@@ -1216,6 +1216,33 @@ pub mod f32 {
 pub mod f64 {
     pub mod consts {}
 }
+pub mod ffi {
+    pub type c_char = i8;
+    pub type c_schar = i8;
+    pub type c_uchar = u8;
+    pub type c_short = i16;
+    pub type c_ushort = u16;
+    pub type c_int = i32;
+    pub type c_uint = u32;
+    pub type c_long = i64;
+    pub type c_ulong = u64;
+    pub type c_longlong = i64;
+    pub type c_ulonglong = u64;
+    pub type c_float = f32;
+    pub type c_double = f64;
+    pub enum c_void {
+        __variant1,
+        __variant2,
+    }
+}
+pub mod os {
+    pub mod raw {
+        pub use crate::ffi::{
+            c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong,
+            c_ulonglong, c_ushort, c_void,
+        };
+    }
+}
 
 pub mod prelude {
     pub mod v1 {
@@ -1227,7 +1254,7 @@ pub mod prelude {
         pub use crate::default::Default;
         pub use crate::iter::{DoubleEndedIterator, ExactSizeIterator, Extend, FromIterator, IntoIterator, Iterator};
         pub use crate::marker::{Copy, Send, Sized, Sync, Unpin};
-        pub use crate::mem::drop;
+        pub use crate::mem::{align_of, align_of_val, drop, size_of, size_of_val};
         pub use crate::ops::{Drop, Fn, FnMut, FnOnce};
         pub use crate::option::Option::{self, None, Some};
         pub use crate::result::Result::{self, Err, Ok};

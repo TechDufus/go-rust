@@ -1,0 +1,14 @@
+empty/one: 0 0
+c-like: 1 2 1
+repr: 1 4 4 4
+data: 8 16 8
+repr data: 8 8
+niche option: 8 8 8 4
+option scalars: 2 8 16 1
+option bool/char: 1 4 1
+option option ref: 16 4
+nested: 1 8
+two boxes: 16
+result: 8 8 2
+vec/string options: 24 24
+ordering: 1 1

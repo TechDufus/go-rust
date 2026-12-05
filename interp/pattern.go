@@ -181,6 +181,7 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 		place, mode = derefForPattern(place, mode)
 		v := *place
 		def, variant, _ := in.resolveStructPath(p.Path, fr)
+		var un *Struct
 		var fields []Value
 		var idx map[string]int
 		if variant != nil {
@@ -197,13 +198,20 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 				return false
 			}
 			fields, idx = v.Struct().F, def.FieldIdx
+			if def.Kind == TDUnion {
+				un = v.Struct()
+			}
 		}
 		for _, f := range p.Fields {
 			i, ok := idx[f.Name]
 			if !ok {
 				fail(p.Path.Pos, "struct `%s` does not have a field named `%s`", def.Name, f.Name)
 			}
-			if !in.matchPat(f.Pat, &fields[i], mode, fr) {
+			fp := &fields[i]
+			if un != nil {
+				fp = in.unionField(un, i)
+			}
+			if !in.matchPat(f.Pat, fp, mode, fr) {
 				return false
 			}
 		}

@@ -298,7 +298,11 @@ func (in *Interp) newStructDef(m *Module, it *syntax.StructItem) *TypeDef {
 	if it.Union {
 		def.Kind = TDUnion
 	}
-	for i, f := range it.Fields {
+	for _, f := range it.Fields {
+		if !in.cfgAttrs(f.Attrs) {
+			continue
+		}
+		i := len(def.Fields)
 		name := f.Name
 		if name == "" {
 			name = itoa(i)
@@ -326,9 +330,17 @@ func (in *Interp) newEnumDef(m *Module, it *syntax.EnumItem) *TypeDef {
 		}
 	}
 	var next int64
-	for i, v := range it.Variants {
+	for _, v := range it.Variants {
+		if !in.cfgAttrs(v.Attrs) {
+			continue
+		}
+		i := len(def.Variants)
 		vd := &VariantDef{Def: def, Name: v.Name, Idx: i, Kind: v.Kind, FieldIdx: map[string]int{}}
-		for j, f := range v.Fields {
+		for _, f := range v.Fields {
+			if !in.cfgAttrs(f.Attrs) {
+				continue
+			}
+			j := len(vd.Fields)
 			name := f.Name
 			if name == "" {
 				name = itoa(j)

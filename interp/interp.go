@@ -70,6 +70,7 @@ type Global struct {
 	anyDrop     bool
 	extended    map[syntax.Expr]bool // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement
 	extScanned  map[*syntax.LetStmt]bool
+	mem         memState
 
 	prelude       *Module
 	iteratorTrait *TraitDef
@@ -99,6 +100,12 @@ type Interp struct {
 	trackLoc syntax.Pos
 	// callPos is the call site of the native function being called.
 	callPos syntax.Pos
+	// turbo holds the resolved turbofish arguments of the native free
+	// function being called (see takeTurbo).
+	turbo []*Ty
+	// expected type of the field expression at fieldWantPos (union reads)
+	fieldWant    *Ty
+	fieldWantPos syntax.Pos
 }
 
 type binding struct {
@@ -521,6 +528,7 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 	case *syntax.CallExpr:
 		return in.evalCall(e, fr, want)
 	case *syntax.FieldExpr:
+		in.fieldWant, in.fieldWantPos = want, e.Pos
 		p := in.evalPlace(e, fr)
 		if in.ctl != ctlNone {
 			return unitV
@@ -1433,7 +1441,7 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
 	switch v.T {
 	case VRef, VPtr:
-		if v.R.(*Value) == nil {
+		if v.Ref() == nil {
 			in.panicf(pos, "null pointer dereference")
 		}
 		return v.Ref()
@@ -1504,6 +1512,9 @@ func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame
 		case VStruct:
 			s := p.Struct()
 			if i, ok := s.Def.FieldIdx[name]; ok {
+				if s.Def.Kind == TDUnion {
+					return in.unionFieldHint(s, i, in.takeFieldHint(pos))
+				}
 				return &s.F[i]
 			}
 			if q := in.userDeref(*p, pos); q != nil {
@@ -1541,6 +1552,9 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 		fields, idx = variant.Fields, variant.FieldIdx
 	} else {
 		fields, idx = def.Fields, def.FieldIdx
+	}
+	if def.Kind == TDUnion {
+		return in.evalUnionLit(e, def, selfTy, want, fr)
 	}
 	vals := make([]Value, len(fields))
 	set := make([]bool, len(fields))

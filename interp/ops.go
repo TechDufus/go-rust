@@ -645,6 +645,9 @@ func refTo(v Value) Value {
 
 // valEq implements ==.
 func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
+	if a.T == VPtr && b.T == VRef || a.T == VRef && b.T == VPtr {
+		return ptrKey(a) == ptrKey(b)
+	}
 	a, b = unwrapRefs(a), unwrapRefs(b)
 	if a.T != b.T {
 		if isStrLike(a) && isStrLike(b) {
@@ -710,7 +713,7 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 	case VFn:
 		return sameCallable(a.R.(*Callable), b.R.(*Callable))
 	case VPtr:
-		return a.R.(*Value) == b.R.(*Value)
+		return ptrKey(a) == ptrKey(b)
 	case VNative:
 		if eq, ok := in.nativeEq(a, b, pos); ok {
 			return eq
@@ -787,6 +790,8 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 			return 0, true
 		}
 		return cmpU64(a.N, b.N), true
+	case VPtr:
+		return cmpU64(ptrAddr(a), ptrAddr(b)), true
 	case VFloat:
 		x, y := a.Float(), b.Float()
 		switch {
@@ -1041,7 +1046,7 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 			en := v.Enum()
 			return castInt(intV(I64, en.Def.Variants[en.V].Disc), d.IntK)
 		case VRef, VPtr, VFn, VBox:
-			return uintV(d.IntK, ptrAddr(v))
+			return uintV(d.IntK, in.regAddr(v))
 		}
 	case d.FloatK != 0:
 		switch v.T {
@@ -1065,15 +1070,7 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 	case d == boolDef:
 		return v
 	case d == ptrDef:
-		switch v.T {
-		case VRef:
-			return Value{T: VPtr, R: v.R}
-		case VInt:
-			if v.N == 0 {
-				return Value{T: VPtr, R: (*Value)(nil)}
-			}
-		}
-		return v
+		return in.castPtr(v, t)
 	}
 	return v
 }
@@ -1094,21 +1091,6 @@ func floatToInt(f float64, k IntKind) Value {
 	}
 	b, _ := new(big.Float).SetFloat64(f).Int(nil)
 	return fromBig(k, b)
-}
-
-var ptrIDs = map[any]uint64{}
-
-func ptrAddr(v Value) uint64 {
-	key := v.R
-	if p, ok := key.(*Value); ok && p == nil {
-		return 0
-	}
-	if id, ok := ptrIDs[key]; ok {
-		return id
-	}
-	id := uint64(0x5000_0000) + uint64(len(ptrIDs))*16
-	ptrIDs[key] = id
-	return id
 }
 
 // sameCallable compares function values: fn items and constructors by

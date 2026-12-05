@@ -216,7 +216,13 @@ func (v Value) Float() float64  { return math.Float64frombits(v.N) }
 func (v Value) List() *List     { return v.R.(*List) }
 func (v Value) Struct() *Struct { return v.R.(*Struct) }
 func (v Value) Enum() *Enum     { return v.R.(*Enum) }
-func (v Value) Ref() *Value     { return v.R.(*Value) }
+// Ref returns the place a reference or raw pointer points to.
+func (v Value) Ref() *Value {
+	if p, ok := v.R.(*Value); ok {
+		return p
+	}
+	return v.R.(*ElemPtr).place()
+}
 func (v Value) StrBuf() *StrBuf { return v.R.(*StrBuf) }
 
 // Str returns the text of a &str or String without copying.

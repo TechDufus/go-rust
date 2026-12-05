@@ -1,0 +1,1177 @@
+package interp
+
+import (
+	"strings"
+	"unsafe"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// std::mem, std::ptr and raw-pointer support: size_of & friends, transmute,
+// zeroed, ManuallyDrop, MaybeUninit, NonNull, UnsafeCell, unions and
+// pointer arithmetic over array/slice/Vec storage.
+
+// ElemPtr is a raw pointer to element I of a list's backing storage, so
+// that add/sub/offset work.
+type ElemPtr struct {
+	L      *List
+	I      int
+	Stride uint64 // size_of::<T>() (at least 1), for synthetic addresses
+}
+
+func (p *ElemPtr) place() *Value {
+	full := p.L.E[:cap(p.L.E)]
+	if p.I < 0 || p.I >= len(full) {
+		panic(&RustPanic{Msg: "raw pointer is out of bounds of its allocation"})
+	}
+	return &full[p.I]
+}
+
+func (p *ElemPtr) key() uintptr {
+	base := uintptr(unsafe.Pointer(unsafe.SliceData(p.L.E)))
+	if base == 0 {
+		base = uintptr(unsafe.Pointer(p.L))
+	}
+	return uintptr(int(base) + p.I*int(unsafe.Sizeof(Value{})))
+}
+
+func (p *ElemPtr) addr() uint64 {
+	stride := p.Stride
+	if stride == 0 {
+		stride = 1
+	}
+	var key any = p.L
+	if len(p.L.E) > 0 {
+		key = &p.L.E[0]
+	}
+	base, ok := ptrIDs[key]
+	if !ok {
+		base = ptrNext
+		ptrNext += alignUp(uint64(cap(p.L.E)+1)*stride+16, ptrAlign)
+		ptrIDs[key] = base
+	}
+	return base + uint64(int64(p.I)*int64(stride))
+}
+
+var (
+	ptrIDs          = map[any]uint64{}
+	ptrNext  uint64 = 0x5000_0000
+	ptrAlign        = uint64(0x10000)
+)
+
+// ptrAddr returns a stable synthetic address for a pointer-like value.
+func ptrAddr(v Value) uint64 {
+	key := v.R
+	switch r := key.(type) {
+	case *Value:
+		if r == nil {
+			return 0
+		}
+	case *ElemPtr:
+		return r.addr()
+	}
+	if id, ok := ptrIDs[key]; ok {
+		return id
+	}
+	id := ptrNext
+	ptrNext += ptrAlign
+	ptrIDs[key] = id
+	return id
+}
+
+// ptrKey identifies the pointee of a reference or raw pointer.
+func ptrKey(v Value) uintptr {
+	switch r := v.R.(type) {
+	case *Value:
+		return uintptr(unsafe.Pointer(r))
+	case *ElemPtr:
+		return r.key()
+	}
+	return 0
+}
+
+// regAddr is ptrAddr that also records the pointer so that a cast back from
+// the integer address can recover it.
+func (in *Interp) regAddr(v Value) uint64 { return in.remember(v) }
+
+func (in *Interp) takeTurbo() []*Ty {
+	t := in.turbo
+	in.turbo = nil
+	return t
+}
+
+func (in *Interp) turboArg(i int, want *Ty, fn string) *Ty {
+	t := in.takeTurbo()
+	if i < len(t) && t[i] != nil && t[i].K != TyInfer {
+		return t[i]
+	}
+	if want != nil && i == 0 {
+		return want
+	}
+	return nil
+}
+
+func nullPtr() Value { return Value{T: VPtr, R: (*Value)(nil)} }
+
+func (in *Interp) elemStride(l *List) uint64 {
+	var sz uint64
+	if l.Elem != nil {
+		sz = in.layoutOf(l.Elem).size
+	} else if len(l.E) > 0 {
+		sz = in.layoutOfValue(l.E[0]).size
+	}
+	if sz == 0 {
+		sz = 1
+	}
+	return sz
+}
+
+func (in *Interp) elemPtr(l *List, i int) Value {
+	return Value{T: VPtr, R: &ElemPtr{L: l, I: i, Stride: in.elemStride(l)}}
+}
+
+// danglingPtr makes the pointer standing for integer address addr; its place
+// holds a zero value of the pointee type (so reading a ZST works).
+func (in *Interp) danglingPtr(addr uint64, elem *Ty) Value {
+	var key danglingKey
+	key.addr = addr
+	if elem.known() {
+		key.def, key.n = elem.Def, elem.Len
+	}
+	if p, ok := in.g.mem.dang[key]; ok {
+		return p
+	}
+	cell := new(Value)
+	if elem.known() && !in.unsized(elem) {
+		*cell = in.zeroValue(elem)
+	}
+	p := Value{T: VPtr, R: cell}
+	if in.g.mem.dang == nil {
+		in.g.mem.dang = map[danglingKey]Value{}
+	}
+	in.g.mem.dang[key] = p
+	ptrIDs[cell] = addr
+	return p
+}
+
+type danglingKey struct {
+	addr uint64
+	def  *TypeDef
+	n    int
+}
+
+// castPtr implements `expr as *const T` / `as *mut T`.
+func (in *Interp) castPtr(v Value, t *Ty) Value {
+	elem := t.arg(0)
+	elemKnown := elem.known() && elem.Def != arrayDef && elem.Def != sliceDef && elem.Def != vecDef && elem.Def != strDef
+	switch v.T {
+	case VInt:
+		if v.N == 0 {
+			return nullPtr()
+		}
+		if o, ok := in.g.mem.reg[v.N]; ok {
+			if o.T == VRef {
+				return Value{T: VPtr, R: o.R}
+			}
+			return o
+		}
+		return in.danglingPtr(v.N, elem)
+	case VRef, VPtr:
+		if v.T == VPtr && v.Ref0Nil() {
+			return v
+		}
+		if p := v.Ref0(); p != nil && elemKnown {
+			switch p.T {
+			case VArray, VVec:
+				return in.elemPtr(p.List(), 0)
+			case VSlice:
+				return in.elemPtr(p.List(), 0)
+			}
+		}
+		if v.T == VRef {
+			return Value{T: VPtr, R: v.R}
+		}
+		return v
+	case VSlice:
+		if elemKnown {
+			return in.elemPtr(v.List(), 0)
+		}
+	case VStr:
+		if elemKnown {
+			s := v.Str()
+			e := make([]Value, len(s))
+			for i := range e {
+				e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
+			}
+			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[U8])}, 0)
+		}
+	}
+	return v
+}
+
+// Ref0Nil reports a null raw pointer.
+func (v Value) Ref0Nil() bool {
+	p, ok := v.R.(*Value)
+	return ok && p == nil
+}
+
+// ---------------------------------------------------------------------------
+// Native wrapper types
+
+type ManuallyDropObj struct{ val Value }
+
+func (*ManuallyDropObj) TypeName() string     { return "ManuallyDrop" }
+func (m *ManuallyDropObj) derefPlace() *Value { return &m.val }
+func (m *ManuallyDropObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	debugStructLike(in, sb, st, pos, "ManuallyDrop", []string{"value"}, []Value{m.val})
+}
+func (m *ManuallyDropObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&ManuallyDropObj{val: in.cloneValue(m.val, pos)})
+}
+func (m *ManuallyDropObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	o, ok := unwrapRefs(other).R.(*ManuallyDropObj)
+	if !ok {
+		return false, false
+	}
+	return in.valEq(m.val, o.val, pos), true
+}
+func (m *ManuallyDropObj) cmp(in *Interp, other Value, pos syntax.Pos) (int, bool) {
+	o, ok := unwrapRefs(other).R.(*ManuallyDropObj)
+	if !ok {
+		return 0, false
+	}
+	return in.valCmp(m.val, o.val, pos)
+}
+func (m *ManuallyDropObj) coerceElems(in *Interp, t *Ty) {
+	if t.known() && len(t.Args) > 0 {
+		m.val = in.coerce(m.val, t.Args[0])
+	}
+}
+func (m *ManuallyDropObj) valueTy(in *Interp) *Ty {
+	return defTy(nativeDefs["ManuallyDrop"], in.valueTy(m.val))
+}
+
+type MaybeUninitObj struct {
+	val  Value
+	init bool
+	ty   *Ty
+}
+
+func (*MaybeUninitObj) TypeName() string { return "MaybeUninit" }
+func (m *MaybeUninitObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("core::mem::maybe_uninit::MaybeUninit<" + in.valueTy(m.val).String() + ">")
+}
+func (m *MaybeUninitObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&MaybeUninitObj{val: in.cloneValue(m.val, pos), init: m.init, ty: m.ty})
+}
+func (m *MaybeUninitObj) valueTy(in *Interp) *Ty {
+	if m.ty.known() {
+		return defTy(nativeDefs["MaybeUninit"], m.ty)
+	}
+	return defTy(nativeDefs["MaybeUninit"], in.valueTy(m.val))
+}
+
+type UnsafeCellObj struct{ val Value }
+
+func (*UnsafeCellObj) TypeName() string { return "UnsafeCell" }
+func (c *UnsafeCellObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("UnsafeCell { .. }")
+}
+func (c *UnsafeCellObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&UnsafeCellObj{val: in.cloneValue(c.val, pos)})
+}
+func (c *UnsafeCellObj) coerceElems(in *Interp, t *Ty) {
+	if t.known() && len(t.Args) > 0 {
+		c.val = in.coerce(c.val, t.Args[0])
+	}
+}
+func (c *UnsafeCellObj) valueTy(in *Interp) *Ty {
+	return defTy(nativeDefs["UnsafeCell"], in.valueTy(c.val))
+}
+func (c *UnsafeCellObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(c.val, depth+1) }
+func (c *UnsafeCellObj) drop(in *Interp)                      { in.dropValue(c.val) }
+
+// NonNullObj is NonNull<T>; p is a raw pointer value.
+type NonNullObj struct{ p Value }
+
+func (*NonNullObj) TypeName() string { return "NonNull" }
+func (n *NonNullObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("0x" + strconvHex(ptrAddr(n.p)))
+}
+func (n *NonNullObj) clone(in *Interp, pos syntax.Pos) Value { return nativeV(n) }
+func (n *NonNullObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	o, ok := unwrapRefs(other).R.(*NonNullObj)
+	if !ok {
+		return false, false
+	}
+	return ptrKey(n.p) == ptrKey(o.p), true
+}
+func (n *NonNullObj) cmp(in *Interp, other Value, pos syntax.Pos) (int, bool) {
+	o, ok := unwrapRefs(other).R.(*NonNullObj)
+	if !ok {
+		return 0, false
+	}
+	return cmpU64(ptrAddr(n.p), ptrAddr(o.p)), true
+}
+func (n *NonNullObj) hashKey(in *Interp, sb *strings.Builder) {
+	sb.WriteString("p" + itoa(int(ptrAddr(n.p))))
+}
+func (n *NonNullObj) valueTy(in *Interp) *Ty {
+	t := inferTy
+	if p := n.p.Ref0(); p != nil && !n.p.Ref0Nil() {
+		t = in.valueTy(*p)
+	}
+	return defTy(nativeDefs["NonNull"], t)
+}
+
+func strconvHex(x uint64) string {
+	const digits = "0123456789abcdef"
+	if x == 0 {
+		return "0"
+	}
+	var b [16]byte
+	i := len(b)
+	for x > 0 {
+		i--
+		b[i] = digits[x&15]
+		x >>= 4
+	}
+	return string(b[i:])
+}
+
+// Discriminant equality, hashing and formatting.
+func (d *Discriminant) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	o, ok := unwrapRefs(other).R.(*Discriminant)
+	if !ok {
+		return false, false
+	}
+	return d.def == o.def && d.idx == o.idx, true
+}
+func (d *Discriminant) hashKey(in *Interp, sb *strings.Builder) {
+	sb.WriteString("disc" + itoa(d.idx))
+}
+func (d *Discriminant) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	var disc int64
+	if d.def != nil && d.idx < len(d.def.Variants) {
+		disc = d.def.Variants[d.idx].Disc
+	}
+	sb.WriteString("Discriminant(" + itoa(int(disc)) + ")")
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+func (in *Interp) ptrPlace(p Value, pos syntax.Pos) *Value {
+	if p.T == VRef || p.T == VPtr {
+		if r, ok := p.R.(*Value); ok && r == nil {
+			in.panicf(pos, "null pointer dereference")
+		}
+		return p.Ref()
+	}
+	if p.T == VNative {
+		if nn, ok := p.R.(*NonNullObj); ok {
+			return in.ptrPlace(nn.p, pos)
+		}
+	}
+	return in.derefPlace(p, pos)
+}
+
+// pointee returns the value a reference/pointer argument points to (the
+// value itself for unsized str and slice references).
+func (in *Interp) pointee(v Value) Value {
+	switch v.T {
+	case VRef, VPtr:
+		if r, ok := v.R.(*Value); ok && r == nil {
+			return unitV
+		}
+		return *v.Ref()
+	case VBox:
+		return v.R.(*Box).V
+	}
+	return v
+}
+
+func refOfPlace(p *Value, mut bool) Value {
+	if p.T == VSlice || p.T == VStr {
+		r := *p
+		if p.T == VSlice {
+			if mut {
+				r.K = 1
+			} else {
+				r.K = 0
+			}
+		}
+		return r
+	}
+	return refV(p, mut)
+}
+
+func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
+	switch r := p.R.(type) {
+	case *ElemPtr:
+		return Value{T: VPtr, R: &ElemPtr{L: r.L, I: r.I + int(n), Stride: r.Stride}}
+	case *Value:
+		if n == 0 {
+			return Value{T: VPtr, R: r}
+		}
+		if r == nil {
+			in.panicf(pos, "arithmetic on a null pointer")
+		}
+		if r.T == VArray || r.T == VVec || r.T == VSlice {
+			l := r.List()
+			if len(l.E) > 0 {
+				return in.elemPtr(l, int(n))
+			}
+		}
+	}
+	in.panicf(pos, "pointer arithmetic on a pointer that does not point into an array")
+	return p
+}
+
+// ptrSlice returns the n elements starting at pointer p.
+func (in *Interp) ptrSlice(p Value, n int, pos syntax.Pos) []Value {
+	if n == 0 && p.T == VPtr && p.Ref0Nil() {
+		return nil
+	}
+	switch r := p.R.(type) {
+	case *ElemPtr:
+		full := r.L.E[:cap(r.L.E)]
+		if r.I < 0 || r.I+n > len(full) {
+			in.panicf(pos, "slice out of bounds of its allocation")
+		}
+		return full[r.I : r.I+n]
+	case *Value:
+		if r == nil {
+			in.panicf(pos, "null pointer dereference")
+		}
+		if r.T == VArray || r.T == VVec || r.T == VSlice {
+			l := r.List()
+			if n <= len(l.E) {
+				return l.E[:n]
+			}
+		}
+		if n <= 1 {
+			return unsafe.Slice(r, 1)[:n]
+		}
+	}
+	in.panicf(pos, "pointer does not point to %d contiguous elements", n)
+	return nil
+}
+
+func unwrapNonNull(v Value) Value {
+	if v.T == VNative {
+		if nn, ok := v.R.(*NonNullObj); ok {
+			return nn.p
+		}
+	}
+	return v
+}
+
+func (in *Interp) tyNeedsDrop(t *Ty, depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	switch t.K {
+	case TyDyn:
+		return true
+	case TyDef:
+	default:
+		return false
+	}
+	d := t.Def
+	switch {
+	case d.IntK != IUnk, d.FloatK != 0, d == boolDef, d == charDef, d == strDef, d == refDef, d == ptrDef, d == fnPtrDef:
+		return false
+	case d == tupleDef:
+		for _, a := range t.Args {
+			if in.tyNeedsDrop(a, depth+1) {
+				return true
+			}
+		}
+		return false
+	case d == arrayDef:
+		return t.Len > 0 && in.tyNeedsDrop(t.arg(0), depth+1)
+	case d == sliceDef:
+		return in.tyNeedsDrop(t.arg(0), depth+1)
+	case d == boxDef:
+		return true
+	}
+	switch d.Kind {
+	case TDNative:
+		switch d.Name {
+		case "ManuallyDrop", "MaybeUninit", "NonNull", "PhantomData", "Wrapping", "Duration", "Instant",
+			"SystemTime", "TypeId", "Layout", "Mutex", "RwLock", "Pin":
+			return false
+		case "Cell", "UnsafeCell", "RefCell", "OnceCell":
+			return in.tyNeedsDrop(t.arg(0), depth+1)
+		}
+		if strings.HasPrefix(d.Name, "Atomic") || strings.HasPrefix(d.Name, "NonZero") {
+			return false
+		}
+		return true
+	case TDStruct:
+		if in.defHasDrop(d) {
+			return true
+		}
+		for _, ft := range in.adtFieldTys(d, d.Fields, t) {
+			if in.tyNeedsDrop(ft, depth+1) {
+				return true
+			}
+		}
+	case TDUnion:
+		return in.defHasDrop(d)
+	case TDEnum:
+		if in.defHasDrop(d) {
+			return true
+		}
+		for _, v := range d.Variants {
+			for _, ft := range in.adtFieldTys(d, v.Fields, t) {
+				if in.tyNeedsDrop(ft, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
+	if !dst.known() {
+		return v
+	}
+	dl := in.layoutOf(dst).size
+	var hint uint64 = dl
+	if !src.known() {
+		src = in.srcTy(nil, v, hint)
+	}
+	sl := in.layoutOf(src).size
+	if v.T == VInt && v.K == uint8(IUnk) && src.known() && src.Def.IntK == IUnk {
+		src = in.srcTy(nil, v, dl)
+		sl = in.layoutOf(src).size
+	}
+	buf := make([]byte, max(sl, dl))
+	in.enc(v, src, buf, 0)
+	return in.dec(dst, buf, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Registration
+
+func init() {
+	nativeTypeSpecs = append(nativeTypeSpecs, []typeSpec{
+		{"mem", "ManuallyDrop", []string{"T"}},
+		{"mem", "MaybeUninit", []string{"T"}},
+		{"ptr", "NonNull", []string{"T"}},
+		{"cell", "UnsafeCell", []string{"T"}},
+	}...)
+
+	freeFns["std::mem::size_of"] = func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, nil, "size_of")
+		return usizeV(int(in.layoutOf(t).size))
+	}
+	freeFns["std::mem::align_of"] = func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, nil, "align_of")
+		return usizeV(int(in.layoutOf(t).align))
+	}
+	freeFns["std::mem::min_align_of"] = freeFns["std::mem::align_of"]
+	freeFns["std::mem::size_of_val"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		return usizeV(int(in.layoutOfValue(in.pointee(args[0])).size))
+	}
+	freeFns["std::mem::align_of_val"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		return usizeV(int(in.layoutOfValue(in.pointee(args[0])).align))
+	}
+	freeFns["std::mem::needs_drop"] = func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, nil, "needs_drop")
+		return boolV(in.tyNeedsDrop(t, 0))
+	}
+	zeroed := func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, want, "zeroed")
+		if !t.known() {
+			return unitV
+		}
+		return in.zeroValue(t)
+	}
+	freeFns["std::mem::zeroed"] = zeroed
+	freeFns["std::mem::uninitialized"] = zeroed
+	freeFns["std::mem::transmute"] = func(in *Interp, args []Value, want *Ty) Value {
+		tt := in.takeTurbo()
+		var src, dst *Ty
+		if len(tt) > 0 && tt[0].known() {
+			src = tt[0]
+		}
+		if len(tt) > 1 && tt[1].known() {
+			dst = tt[1]
+		}
+		if dst == nil {
+			dst = want
+		}
+		return in.transmuteValue(args[0], src, dst)
+	}
+	freeFns["std::mem::transmute_copy"] = func(in *Interp, args []Value, want *Ty) Value {
+		tt := in.takeTurbo()
+		var src, dst *Ty
+		if len(tt) > 0 && tt[0].known() {
+			src = tt[0]
+		}
+		if len(tt) > 1 && tt[1].known() {
+			dst = tt[1]
+		}
+		if dst == nil {
+			dst = want
+		}
+		return in.transmuteValue(copyVal(in.pointee(args[0])), src, dst)
+	}
+
+	// --- std::ptr ---
+	freeFns["std::ptr::read"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		return copyVal(*in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{}))
+	}
+	freeFns["std::ptr::read_volatile"] = freeFns["std::ptr::read"]
+	freeFns["std::ptr::read_unaligned"] = freeFns["std::ptr::read"]
+	freeFns["std::ptr::write"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		p := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
+		*p = coerceLike(args[1], *p)
+		return unitV
+	}
+	freeFns["std::ptr::write_volatile"] = freeFns["std::ptr::write"]
+	freeFns["std::ptr::write_unaligned"] = freeFns["std::ptr::write"]
+	freeFns["std::ptr::replace"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		p := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
+		old := *p
+		*p = coerceLike(args[1], old)
+		return old
+	}
+	freeFns["std::ptr::swap"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		a := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
+		b := in.ptrPlace(unwrapNonNull(args[1]), syntax.Pos{})
+		*a, *b = *b, *a
+		return unitV
+	}
+	copyFn := func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		n := args[2].Int()
+		src := in.ptrSlice(unwrapNonNull(args[0]), n, syntax.Pos{})
+		dst := in.ptrSlice(unwrapNonNull(args[1]), n, syntax.Pos{})
+		tmp := make([]Value, n)
+		for i, v := range src {
+			tmp[i] = copyVal(v)
+		}
+		copy(dst, tmp)
+		return unitV
+	}
+	freeFns["std::ptr::copy"] = copyFn
+	freeFns["std::ptr::copy_nonoverlapping"] = copyFn
+	freeFns["std::ptr::write_bytes"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		in.writeBytes(unwrapNonNull(args[0]), byte(args[1].N), args[2].Int())
+		return unitV
+	}
+	freeFns["std::ptr::drop_in_place"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		p := unwrapNonNull(args[0])
+		if p.T == VPtr && p.Ref0Nil() {
+			return unitV
+		}
+		if q := in.ptrPlace(p, syntax.Pos{}); in.g.anyDrop {
+			v := *q
+			*q = movedV
+			in.dropValue(v)
+		}
+		return unitV
+	}
+	freeFns["std::ptr::from_ref"] = func(in *Interp, args []Value, want *Ty) Value {
+		return Value{T: VPtr, R: args[0].Ref()}
+	}
+	freeFns["std::ptr::from_mut"] = freeFns["std::ptr::from_ref"]
+	freeFns["std::ptr::dangling"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		return Value{T: VPtr, R: new(Value)}
+	}
+	freeFns["std::ptr::dangling_mut"] = freeFns["std::ptr::dangling"]
+	freeFns["std::ptr::addr_eq"] = func(in *Interp, args []Value, want *Ty) Value {
+		return boolV(ptrKey(unwrapNonNull(args[0])) == ptrKey(unwrapNonNull(args[1])))
+	}
+	sliceFromRaw := func(mut bool) NativeFn {
+		return func(in *Interp, args []Value, want *Ty) Value {
+			in.takeTurbo()
+			p := unwrapNonNull(args[0])
+			n := args[1].Int()
+			if p.T == VPtr && p.Ref0Nil() {
+				return sliceV(nil, mut)
+			}
+			return sliceV(in.ptrSlice(p, n, syntax.Pos{}), mut)
+		}
+	}
+	freeFns["std::slice::from_raw_parts"] = sliceFromRaw(false)
+	freeFns["std::slice::from_raw_parts_mut"] = sliceFromRaw(true)
+	rawSlice := func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		cell := new(Value)
+		p := unwrapNonNull(args[0])
+		if p.T == VPtr && p.Ref0Nil() {
+			*cell = sliceV(nil, true)
+		} else {
+			*cell = sliceV(in.ptrSlice(p, args[1].Int(), syntax.Pos{}), true)
+		}
+		return Value{T: VPtr, R: cell}
+	}
+	freeFns["std::ptr::slice_from_raw_parts"] = rawSlice
+	freeFns["std::ptr::slice_from_raw_parts_mut"] = rawSlice
+
+	// --- raw pointer methods ---
+	methods("ptr", map[string]NativeMethod{
+		"is_null": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.Ref0Nil())
+		},
+		"add": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAdd(in, *recv, args[0].Int64(), c.pos)
+		},
+		"sub": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAdd(in, *recv, -args[0].Int64(), c.pos)
+		},
+		"offset": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAdd(in, *recv, args[0].Int64(), c.pos)
+		},
+		"offset_from": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrOffsetFrom(in, *recv, args[0], c.pos)
+		},
+		"read": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return copyVal(*in.ptrPlace(*recv, c.pos))
+		},
+		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			p := in.ptrPlace(*recv, c.pos)
+			*p = coerceLike(args[0], *p)
+			return unitV
+		},
+		"replace": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			p := in.ptrPlace(*recv, c.pos)
+			old := *p
+			*p = coerceLike(args[0], old)
+			return old
+		},
+		"swap": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			a, b := in.ptrPlace(*recv, c.pos), in.ptrPlace(args[0], c.pos)
+			*a, *b = *b, *a
+			return unitV
+		},
+		"as_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if recv.Ref0Nil() {
+				return noneV()
+			}
+			return someV(refOfPlace(in.ptrPlace(*recv, c.pos), false))
+		},
+		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if recv.Ref0Nil() {
+				return noneV()
+			}
+			return someV(refOfPlace(in.ptrPlace(*recv, c.pos), true))
+		},
+		"cast":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"cast_mut":   func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"cast_const": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"addr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return usizeV(int(in.regAddr(*recv)))
+		},
+		"is_aligned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return boolV(true) },
+		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if p := recv.Ref0(); p != nil && !recv.Ref0Nil() {
+				switch p.T {
+				case VSlice, VArray, VVec:
+					return usizeV(len(p.List().E))
+				case VStr, VString:
+					return usizeV(len(p.Str()))
+				}
+			}
+			return usizeV(0)
+		},
+		"drop_in_place": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if in.g.anyDrop && !recv.Ref0Nil() {
+				p := in.ptrPlace(*recv, c.pos)
+				v := *p
+				*p = movedV
+				in.dropValue(v)
+			}
+			return unitV
+		},
+		"copy_from": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[1].Int()
+			src := in.ptrSlice(args[0], n, c.pos)
+			dst := in.ptrSlice(*recv, n, c.pos)
+			tmp := make([]Value, n)
+			for i, v := range src {
+				tmp[i] = copyVal(v)
+			}
+			copy(dst, tmp)
+			return unitV
+		},
+		"copy_to": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[1].Int()
+			src := in.ptrSlice(*recv, n, c.pos)
+			dst := in.ptrSlice(args[0], n, c.pos)
+			tmp := make([]Value, n)
+			for i, v := range src {
+				tmp[i] = copyVal(v)
+			}
+			copy(dst, tmp)
+			return unitV
+		},
+		"write_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			in.writeBytes(*recv, byte(args[0].N), args[1].Int())
+			return unitV
+		},
+	})
+	ptrAlias := func(dst, src string) {
+		methodTables["ptr"][dst] = methodTables["ptr"][src]
+	}
+	for _, n := range []string{"wrapping_add", "byte_add"} {
+		ptrAlias(n, "add")
+	}
+	for _, n := range []string{"wrapping_sub", "byte_sub"} {
+		ptrAlias(n, "sub")
+	}
+	for _, n := range []string{"wrapping_offset", "byte_offset"} {
+		ptrAlias(n, "offset")
+	}
+	ptrAlias("offset_from_unsigned", "offset_from")
+	ptrAlias("sub_ptr", "offset_from")
+	ptrAlias("read_volatile", "read")
+	ptrAlias("read_unaligned", "read")
+	ptrAlias("write_volatile", "write")
+	ptrAlias("write_unaligned", "write")
+	ptrAlias("copy_from_nonoverlapping", "copy_from")
+	ptrAlias("copy_to_nonoverlapping", "copy_to")
+	ptrAlias("expose_provenance", "addr")
+	ptrAlias("to_bits", "addr")
+
+	// as_ptr on sequences and strings
+	asPtr := func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		switch recv.T {
+		case VVec, VArray, VSlice:
+			return in.elemPtr(recv.List(), 0)
+		case VStr, VString:
+			s := recv.Str()
+			e := make([]Value, len(s))
+			for i := range e {
+				e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
+			}
+			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[U8])}, 0)
+		}
+		return Value{T: VPtr, R: recv}
+	}
+	methods("slice", map[string]NativeMethod{"as_ptr": asPtr, "as_mut_ptr": asPtr})
+	methods("str", map[string]NativeMethod{"as_ptr": asPtr, "as_mut_ptr": asPtr})
+	assocFns("Vec", map[string]NativeFn{
+		"from_raw_parts": func(in *Interp, args []Value, want *Ty) Value {
+			p := args[0]
+			n, capa := args[1].Int(), args[2].Int()
+			if r, ok := p.R.(*ElemPtr); ok {
+				full := r.L.E[:cap(r.L.E)]
+				if capa > len(full)-r.I {
+					capa = len(full) - r.I
+				}
+				return vecV(full[r.I : r.I+n : r.I+capa])
+			}
+			return vecV(in.ptrSlice(p, n, syntax.Pos{}))
+		},
+	})
+	methods("Vec", map[string]NativeMethod{
+		"set_len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := recv.List()
+			n := args[0].Int()
+			if n > cap(l.E) {
+				in.panicf(c.pos, "set_len beyond capacity")
+			}
+			l.E = l.E[:n]
+			return unitV
+		},
+	})
+
+	// --- ManuallyDrop ---
+	assocFns("ManuallyDrop", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&ManuallyDropObj{val: coerceArg(in, args[0], want)})
+		},
+		"into_inner": func(in *Interp, args []Value, want *Ty) Value {
+			return args[0].R.(*ManuallyDropObj).val
+		},
+		"take": func(in *Interp, args []Value, want *Ty) Value {
+			return in.pointee(args[0]).R.(*ManuallyDropObj).val
+		},
+		"drop": func(in *Interp, args []Value, want *Ty) Value {
+			m := in.pointee(args[0]).R.(*ManuallyDropObj)
+			v := m.val
+			if in.g.anyDrop {
+				in.dropValue(v)
+			}
+			return unitV
+		},
+	})
+
+	// --- MaybeUninit ---
+	assocFns("MaybeUninit", map[string]NativeFn{
+		"uninit": func(in *Interp, args []Value, want *Ty) Value {
+			var ty *Ty
+			if want.known() && want.Def == nativeDefs["MaybeUninit"] {
+				ty = want.arg(0)
+			}
+			m := &MaybeUninitObj{ty: ty}
+			if ty.known() {
+				m.val = in.zeroValue(ty)
+			}
+			return nativeV(m)
+		},
+		"zeroed": func(in *Interp, args []Value, want *Ty) Value {
+			var ty *Ty
+			if want.known() && want.Def == nativeDefs["MaybeUninit"] {
+				ty = want.arg(0)
+			}
+			m := &MaybeUninitObj{ty: ty, init: true}
+			if ty.known() {
+				m.val = in.zeroValue(ty)
+			}
+			return nativeV(m)
+		},
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			var ty *Ty
+			if want.known() && want.Def == nativeDefs["MaybeUninit"] {
+				ty = want.arg(0)
+			}
+			return nativeV(&MaybeUninitObj{val: coerceArg(in, args[0], want), init: true, ty: ty})
+		},
+	})
+	methods("MaybeUninit", map[string]NativeMethod{
+		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			m := recv.R.(*MaybeUninitObj)
+			m.val = coerceLike(args[0], m.val)
+			if m.ty.known() {
+				m.val = in.coerce(m.val, m.ty)
+			}
+			m.init = true
+			return refV(&m.val, true)
+		},
+		"assume_init": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			m := recv.R.(*MaybeUninitObj)
+			if !m.init && m.val.T == VUnit && c.want.known() && c.want.Def != tupleDef {
+				return in.zeroValue(c.want)
+			}
+			return m.val
+		},
+		"assume_init_read": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return copyVal(recv.R.(*MaybeUninitObj).val)
+		},
+		"assume_init_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(&recv.R.(*MaybeUninitObj).val, false)
+		},
+		"assume_init_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(&recv.R.(*MaybeUninitObj).val, true)
+		},
+		"assume_init_drop": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if in.g.anyDrop {
+				in.dropValue(recv.R.(*MaybeUninitObj).val)
+			}
+			return unitV
+		},
+		"as_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VPtr, R: &recv.R.(*MaybeUninitObj).val}
+		},
+		"as_mut_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VPtr, R: &recv.R.(*MaybeUninitObj).val}
+		},
+	})
+
+	// --- UnsafeCell ---
+	assocFns("UnsafeCell", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&UnsafeCellObj{val: coerceArg(in, args[0], want)})
+		},
+		"default": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&UnsafeCellObj{val: in.defaultFor(want.arg(0), syntax.Pos{})})
+		},
+		"from": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&UnsafeCellObj{val: args[0]})
+		},
+		"raw_get": func(in *Interp, args []Value, want *Ty) Value {
+			p := in.ptrPlace(args[0], syntax.Pos{})
+			return Value{T: VPtr, R: &p.R.(*UnsafeCellObj).val}
+		},
+	})
+	methods("UnsafeCell", map[string]NativeMethod{
+		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return Value{T: VPtr, R: &recv.R.(*UnsafeCellObj).val}
+		},
+		"get_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refV(&recv.R.(*UnsafeCellObj).val, true)
+		},
+		"into_inner": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return recv.R.(*UnsafeCellObj).val
+		},
+	})
+
+	// --- NonNull ---
+	nn := func(p Value) Value { return nativeV(&NonNullObj{p: p}) }
+	toRawPtr := func(v Value) Value {
+		switch v.T {
+		case VRef:
+			return Value{T: VPtr, R: v.R}
+		case VSlice, VStr:
+			cell := new(Value)
+			*cell = v
+			return Value{T: VPtr, R: cell}
+		case VBox:
+			return Value{T: VPtr, R: &v.R.(*Box).V}
+		}
+		return v
+	}
+	assocFns("NonNull", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			p := toRawPtr(args[0])
+			if p.T == VPtr && p.Ref0Nil() {
+				return noneV()
+			}
+			return someV(nn(p))
+		},
+		"new_unchecked": func(in *Interp, args []Value, want *Ty) Value { return nn(toRawPtr(args[0])) },
+		"from":          func(in *Interp, args []Value, want *Ty) Value { return nn(toRawPtr(args[0])) },
+		"dangling": func(in *Interp, args []Value, want *Ty) Value {
+			return nn(Value{T: VPtr, R: new(Value)})
+		},
+		"slice_from_raw_parts": func(in *Interp, args []Value, want *Ty) Value {
+			cell := new(Value)
+			*cell = sliceV(in.ptrSlice(unwrapNonNull(args[0]), args[1].Int(), syntax.Pos{}), true)
+			return nn(Value{T: VPtr, R: cell})
+		},
+	})
+	methods("NonNull", map[string]NativeMethod{
+		"as_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return recv.R.(*NonNullObj).p
+		},
+		"as_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(in.ptrPlace(recv.R.(*NonNullObj).p, c.pos), false)
+		},
+		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(in.ptrPlace(recv.R.(*NonNullObj).p, c.pos), true)
+		},
+		"cast": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"add": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nn(ptrAdd(in, recv.R.(*NonNullObj).p, args[0].Int64(), c.pos))
+		},
+		"sub": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nn(ptrAdd(in, recv.R.(*NonNullObj).p, -args[0].Int64(), c.pos))
+		},
+		"offset": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nn(ptrAdd(in, recv.R.(*NonNullObj).p, args[0].Int64(), c.pos))
+		},
+		"read": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return copyVal(*in.ptrPlace(recv.R.(*NonNullObj).p, c.pos))
+		},
+		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			p := in.ptrPlace(recv.R.(*NonNullObj).p, c.pos)
+			*p = coerceLike(args[0], *p)
+			return unitV
+		},
+		"addr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return usizeV(int(in.regAddr(recv.R.(*NonNullObj).p)))
+		},
+		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if p := recv.R.(*NonNullObj).p.Ref0(); p != nil && (p.T == VSlice || p.T == VArray || p.T == VVec) {
+				return usizeV(len(p.List().E))
+			}
+			return usizeV(0)
+		},
+	})
+}
+
+func ptrOffsetFrom(in *Interp, p, q Value, pos syntax.Pos) Value {
+	q = unwrapNonNull(q)
+	a, aok := p.R.(*ElemPtr)
+	b, bok := q.R.(*ElemPtr)
+	switch {
+	case aok && bok && (a.L == b.L || sameBacking(a.L, b.L)):
+		return Value{T: VInt, K: uint8(Isize), N: uint64(int64(a.I - b.I))}
+	case ptrKey(p) == ptrKey(q):
+		return Value{T: VInt, K: uint8(Isize)}
+	}
+	in.panicf(pos, "offset_from on pointers into different allocations")
+	return unitV
+}
+
+func sameBacking(a, b *List) bool {
+	if cap(a.E) == 0 || cap(b.E) == 0 {
+		return false
+	}
+	return unsafe.SliceData(a.E) == unsafe.SliceData(b.E)
+}
+
+func (in *Interp) writeBytes(p Value, b byte, n int) {
+	slots := in.ptrSlice(p, n, syntax.Pos{})
+	for i := range slots {
+		t := in.valueTy(slots[i])
+		if !t.known() {
+			continue
+		}
+		buf := make([]byte, in.layoutOf(t).size)
+		for j := range buf {
+			buf[j] = b
+		}
+		slots[i] = in.dec(t, buf, 0)
+	}
+}
+
+// evalUnionLit evaluates `U { field: expr }`.
+func (in *Interp) evalUnionLit(e *syntax.StructExpr, def *TypeDef, selfTy, want *Ty, fr *Frame) Value {
+	n := len(def.Fields)
+	if len(e.Fields) != 1 {
+		fail(e.Pos, "union expressions should have exactly one field")
+	}
+	f := make([]Value, n+1)
+	for i := range n {
+		f[i] = unionInactive
+	}
+	if ga := e.Path.Segments[len(e.Path.Segments)-1].Args; ga != nil && selfTy == nil {
+		var args []*Ty
+		for _, a := range ga.Args {
+			if a.Type != nil {
+				args = append(args, in.resolveTy(a.Type, fr))
+			}
+		}
+		if len(args) == len(def.Generics) {
+			selfTy = defTy(def, args...)
+		}
+	}
+	st := &unionState{}
+	switch {
+	case selfTy.known() && selfTy.Def == def && len(selfTy.Args) > 0:
+		st.ty = selfTy
+	case want.known() && want.Def == def:
+		st.ty = want
+	}
+	f[n] = nativeV(st)
+	i, ok := def.FieldIdx[e.Fields[0].Name]
+	if !ok {
+		fail(e.Pos, "union `%s` has no field named `%s`", def.Name, e.Fields[0].Name)
+	}
+	ft := in.resolveTyIn(def.Fields[i].Type, def.Mod, in.adtTyEnv(def, selfTy, want), selfTy)
+	v := in.eval(e.Fields[0].Value, fr, ft)
+	if in.ctl != ctlNone {
+		return unitV
+	}
+	f[i] = in.coerce(v, ft)
+	return Value{T: VStruct, R: &Struct{Def: def, F: f}}
+}
+
+func init() {
+	methods("Box", map[string]NativeMethod{
+		"as_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(&recv.R.(*Box).V, false)
+		},
+		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refOfPlace(&recv.R.(*Box).V, true)
+		},
+	})
+}

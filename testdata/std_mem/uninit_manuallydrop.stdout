@@ -1,0 +1,20 @@
+Config { id: 0, ratio: 0.0, on: false, tag: [0, 0, 0] }
+0 (0, 0, 0.0) [0, 0, 0, 0]
+true None None
+77
+Config { id: 0, ratio: 0.0, on: false, tag: [0, 0, 0] }
+hello
+5
+[0, 10, 20, 30]
+-5
+-5
+quiet in scope
+dropped by hand
+drop dropped by hand
+got taken
+drop taken
+4 [1, 2, 3, 4]
+[1, 2, 3, 4]
+false true true false true
+false true false
+end
