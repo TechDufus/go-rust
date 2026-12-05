@@ -1779,6 +1779,13 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 			}
 		}
 	}
+	if len(cands) == 0 {
+		// Runtime-provided methods of std types are inherent methods
+		// ([T]::iter, i32::abs): they outrank user trait impls.
+		if nm := nativeMethodFor(def, name); nm != nil {
+			return &methodRef{native: nm}
+		}
+	}
 	for _, im := range def.Impls {
 		if im.Trait != nil {
 			if f, ok := im.Fns[name]; ok && f.HasSelf() {
@@ -1787,9 +1794,6 @@ func (in *Interp) staticMethodOf(def *TypeDef, name string) *methodRef {
 		}
 	}
 	if len(cands) == 0 {
-		if nm := nativeMethodFor(def, name); nm != nil {
-			return &methodRef{native: nm}
-		}
 		for _, im := range def.Impls {
 			if im.Trait != nil {
 				if f := in.traitDefaultFn(im.Trait, name); f != nil {
