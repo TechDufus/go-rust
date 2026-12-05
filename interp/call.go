@@ -1746,13 +1746,21 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 		// Vec<i32>` and `impl Foo for Vec<u64>`), or one whose generic
 		// bounds must hold: pick by the value's type.
 		t := in.valueTy(v)
+		boundsFailed := false
 		for _, alt := range m.alts {
-			if in.implMatchesTy(alt.impl, t) && in.implBoundsHold(alt.impl, t) {
-				return alt
+			if in.implMatchesTy(alt.impl, t) {
+				if in.implBoundsHold(alt.impl, t) {
+					return alt
+				}
+				boundsFailed = true
 			}
 		}
 		if dm := in.dynamicMethod(def, name, v); dm != nil {
 			return dm
+		}
+		if boundsFailed {
+			// The impl provably does not apply: let autoderef continue.
+			return nil
 		}
 		return m.alts[0]
 	}
