@@ -2150,6 +2150,9 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 		ck.unionAccess(startPos(e))
 	}
 	if f := &d.Fields[i]; f.Private && user && !ck.mod.within(d.Mod) {
+		if ck.hasDeref(d) {
+			return nil // autoderef goes on to the Deref target's field
+		}
 		kind := "struct"
 		if d.Kind == TDUnion {
 			kind = "union"

@@ -179,8 +179,11 @@ E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r =
 used after the block, `&local` given to a field declared `&'static T` (`Foo { x: &a }`, `T(&s)`),
 and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
-t: &c }`), and block tail expressions whose temporaries outlive the block's locals before edition
-2024 (a `RefCell` guard `c.borrow().len()`, or a `Drop` value `D(&t).end()`)), following loans
+t: &c }`), block tail expressions whose temporaries outlive the block's locals before edition
+2024 (a `RefCell` guard `c.borrow().len()`, or a `Drop` value `D(&t).end()`), and holders
+dropped after the local they borrow whose destructor can see it (`let (h, x); x = ..; h =
+Foo(&x);` with `Foo: Drop`, also inside `Rc`/`Arc`/`Box`/`Option`/`Vec`, a holder in an outer
+block, or a user `Drop` collection's `push(&x)`)), following loans
 through references, constructors and struct literals (`Some(&y)`,
 `Wrap { p: &mut x }`), non-`move` closures (which hold loans of the locals they capture by
 reference and borrow them where written), `ref`/`ref mut` bindings of a whole matched place, holders whose type

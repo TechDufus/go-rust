@@ -293,6 +293,18 @@ type escapeRec struct {
 // value assigned by `r = value` stores.
 func (ck *checker) noteEscape(l, r syntax.Expr) {
 	if ref := ck.varIdx(l); ref >= 0 {
+		// A whole reassignment replaces what ref held. Unless the old value
+		// is dropped by user Drop code (which still uses its borrows), the
+		// earlier borrows end there.
+		if !ck.dropSees(ref) {
+			kept := ck.flow.escapes[:0]
+			for _, es := range ck.flow.escapes {
+				if es.ref != ref {
+					kept = append(kept, es)
+				}
+			}
+			ck.flow.escapes = kept
+		}
 		ck.noteStored(ref, r)
 	}
 }
@@ -327,6 +339,7 @@ func (ck *checker) noteStoreCall(e *syntax.MethodCallExpr) {
 		t = t.arg(0)
 	}
 	if !t.known() || t.Def != vecDef && (t.Def.Kind != TDNative || !stdCollections[t.Def.Name]) {
+		ck.noteUserStore(i, e)
 		return
 	}
 	for _, a := range e.Args {
@@ -393,6 +406,11 @@ func (ck *checker) storedLoans(e syntax.Expr, out []storedLoan, depth int) []sto
 			for _, a := range x.Args {
 				out = ck.storedLoans(a, out, depth+1)
 			}
+		}
+		// std wrappers keep their argument: `Arc::new(Foo(&x))`.
+		if last := pe.Path.Segments[len(pe.Path.Segments)-1].Name; last == "new" && len(x.Args) == 1 &&
+			ck.stdCtor(pe.Path, make([]*Ty, 1)) != nil {
+			out = ck.storedLoans(x.Args[0], out, depth+1)
 		}
 	case *syntax.MethodCallExpr:
 		if i := ck.chainRoot(x); i >= 0 {
@@ -463,11 +481,30 @@ func (ck *checker) chainRoot(m *syntax.MethodCallExpr) int {
 // to go out of scope, that outer references still use afterwards.
 func (ck *checker) endScope(mark int) {
 	kept := ck.flow.escapes[:0]
+	// rustc reports a dying local once, at its first borrow a destructor
+	// still uses.
+	dropReported := map[int]bool{}
+	dropReport := func(es escapeRec) {
+		if !dropReported[es.target] {
+			dropReported[es.target] = true
+			ck.errorf(es.pos, "E0597", "`%s` does not live long enough", ck.vars[es.target].name)
+		}
+	}
 	for _, es := range ck.flow.escapes {
 		switch {
 		case es.ref >= mark:
-			continue // the reference dies too
+			// Both die here, the later-declared target first: a holder
+			// whose destructor sees its contents still borrows it.
+			if es.ref < es.target && ck.dropSees(es.ref) {
+				dropReport(es)
+			}
+			continue
 		case es.target >= mark:
+			if ck.dropSees(es.ref) {
+				// The outer holder's destructor uses the borrow later.
+				dropReport(es)
+				continue
+			}
 			name := ck.vars[es.ref].name
 			for f := len(ck.flow.frames) - 1; f >= 0; f-- {
 				fr := ck.flow.frames[f]

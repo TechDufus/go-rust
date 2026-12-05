@@ -1155,6 +1155,25 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			}
 			return &term{k: tFn, args: append(args, it), id: d}
 		}
+	case *assocItem:
+		// `Type::f` naming a function of an inherent impl of a user type.
+		fd := in.inherentFn(d)
+		if fd == nil || fd.Item == nil || fd.Item.Sig.Async {
+			return errT
+		}
+		params, ret, sub, ok := in.fnInstance(fd, last.Args)
+		if !ok {
+			return errT
+		}
+		in.try(in.implSelf(fd, sub), in.fromTy(d.Ty, nil))
+		t := &term{k: tFn, args: append(params, ret), id: fd}
+		if obls := in.boundObligations(fd, sub); len(obls) > 0 {
+			if in.fnObls == nil {
+				in.fnObls = map[*term][]*obligation{}
+			}
+			in.fnObls[t] = obls
+		}
+		return t
 	case *ConstDef:
 		if d.Type == nil {
 			return errT
@@ -1164,6 +1183,31 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 		return in.fromTy(t, nil)
 	}
 	return errT
+}
+
+// inherentFn returns the function named by the type-relative path ai when
+// it is the only item of that name among the impls of a user type and
+// declared in an inherent impl, or nil.
+func (in *inferer) inherentFn(ai *assocItem) *FnDef {
+	if ai.Trait != nil || !ai.Ty.known() {
+		return nil
+	}
+	d := ai.Ty.Def
+	if d.Mod == nil || d.Mod.Crate != in.ck.in.g.main {
+		return nil
+	}
+	var fd *FnDef
+	for _, im := range d.Impls {
+		f, ok := im.Fns[ai.Name]
+		if !ok {
+			continue
+		}
+		if fd != nil || im.Trait != nil {
+			return nil
+		}
+		fd = f
+	}
+	return fd
 }
 
 // paramAssocFn types `T::f` where T is a generic parameter in scope and f
