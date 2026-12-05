@@ -640,15 +640,34 @@ func (ck *checker) implementsTrait(def *TypeDef, td *TraitDef) bool {
 }
 
 // notIterable reports whether a `for` loop over a value of type t cannot
-// compile: t is a primitive scalar, or a user struct, enum or union with
-// no Iterator or IntoIterator impl.
+// compile: t is a primitive scalar, a string (`str`, `String` or a reference
+// to one: no crate may give them IntoIterator), a reference to a reference
+// to a std vector, array, slice or string (std iterates neither), or a user
+// struct, enum or union with no Iterator or IntoIterator impl.
 func (ck *checker) notIterable(t *Ty) bool {
 	if !t.known() {
 		return false
 	}
 	d := t.Def
-	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef {
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef || d == stringDef {
 		return true
+	}
+	if d == refDef {
+		in := t.arg(0)
+		if !in.known() {
+			return false
+		}
+		if in.Def == strDef || in.Def == stringDef {
+			return true
+		}
+		if in.Def == refDef {
+			switch x := in.arg(0); {
+			case !x.known():
+			case x.Def == vecDef, x.Def == arrayDef, x.Def == sliceDef, x.Def == strDef, x.Def == stringDef:
+				return true
+			}
+		}
+		return false
 	}
 	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion {
 		return false
