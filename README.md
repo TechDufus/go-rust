@@ -54,7 +54,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   Parts of std written in Rust live in `interp/prelude.rs`; the rest are Go natives
   (`interp/std_*.go`).
 - **Compile-time checks** (`interp/check.go`, `typeck.go`, `borrowck.go`, `sized.go`,
-  `bounds.go`): before running, gorust rejects programs with errors rustc reports, using
+  `bounds.go`, `generics_check.go`, `privacy.go`, `coherence.go`): before running, gorust
+  rejects programs with errors rustc reports, using
   rustc's error codes. The checks are lenient: an error is reported only when the checker
   can see it is certain. Missing methods on std receivers count as certain only for names
   that Rust's std does not have (`interp/std_method_names.go`, generated from the toolchain's
@@ -62,14 +63,19 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   runs. None of the checks rejects a program of the accept corpora below, but they catch
   only part of what rustc rejects:
   - names: unresolved values, types, traits, modules and imports (E0425, E0412, E0405,
-    E0433, E0432, E0422);
+    E0433, E0432, E0422), types used as values (E0423), private items (E0603);
+  - items: generic argument counts (E0107), missing lifetime specifiers (E0106), missing
+    trait items (E0046), conflicting impls (E0119), constants whose evaluation panics
+    (E0080), derives over fields that lack the trait (E0277, E0369, E0204);
   - types: mismatches in annotations, arguments, returns, operators, conditions and patterns
-    (E0308, E0317, E0369, E0277 for operators), missing methods (E0599), unsized values and
-    unsatisfied user-trait bounds of generic calls (E0277), argument counts (E0061), missing
+    (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
+    (E0369), missing methods (E0599), unsized values, unsatisfied user-trait bounds of
+    generic calls and `for` over non-iterables (E0277), argument counts (E0061), missing
     match arms (E0004);
   - ownership: use after move (E0382), moving out of a borrow (E0507), mutability (E0384,
     E0594, E0596), uninitialized use (E0381), and borrow conflicts within straight-line code
     (E0499, E0502, E0505, E0506, E0515, E0597);
+  - unsafe operations outside unsafe code (E0133);
   - macro recursion limit and empty-matching repetitions.
 
 ## Verification
@@ -85,7 +91,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   It parses all 15,000 files of the local crates.io cache.
 - `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour, passing each
   test's `//@ edition:` header on. On the 2,170 runnable `run-pass` tests of rustc's own
-  `tests/ui` suite that need no auxiliary crates or special flags, 2,124 (97.9%) match rustc;
+  `tests/ui` suite that need no auxiliary crates or special flags, 2,135 (98.4%) match rustc;
   so do all 47 `run-pass` tests that additionally check run results or need edition 2015/2018,
   and all 12 `run-fail` tests.
 - `paritycheck -check accept` runs `gorust check` over programs rustc accepts: all 2,170
@@ -93,7 +99,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 1,770 (24.7%).
+  counting a rejection only when it carries one of rustc's error codes: 1,992 (27.7%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
