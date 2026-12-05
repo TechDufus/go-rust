@@ -310,22 +310,26 @@ func (in *Interp) literalText(toks []syntax.Token, pos syntax.Pos, m *Module) st
 	p := syntax.NewParser(in.g.file, toks)
 	e, err := p.ParseExprAll()
 	if err == nil {
-		if me, ok := e.(*syntax.MacroExpr); ok {
+		for depth := 0; depth < 64; depth++ {
+			me, ok := e.(*syntax.MacroExpr)
+			if !ok {
+				break
+			}
 			md := in.findMacro(me.Mac.Path, m)
-			if md != nil {
-				var ex syntax.Expr
-				if md.builtin != "" {
-					ex = in.expandBuiltin(md.builtin, me.Mac, m)
-				} else {
-					etoks := in.expandUser(md, me.Mac)
-					ex = in.parseExprToks(etoks, pos)
+			if md == nil {
+				break
+			}
+			// foo!() may expand to another macro call (foo2!()): keep going.
+			if md.builtin != "" {
+				e = in.expandBuiltin(md.builtin, me.Mac, m)
+			} else {
+				e = in.parseExprToks(in.expandUser(md, me.Mac), pos)
+			}
+			if l, ok := e.(*syntax.LitExpr); ok {
+				if l.Kind == syntax.LitStr {
+					return l.Val
 				}
-				if l, ok := ex.(*syntax.LitExpr); ok {
-					if l.Kind == syntax.LitStr {
-						return l.Val
-					}
-					return l.Text
-				}
+				return l.Text
 			}
 		}
 		if l, ok := e.(*syntax.LitExpr); ok {

@@ -143,9 +143,15 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 				return
 			}
 			in.collectItems(child, it.Items)
-			return
+		} else {
+			in.loadModFile(m, child, it)
 		}
-		in.loadModFile(m, child, it)
+		if hasAttr(it.Attrs, "macro_use") {
+			// Textual macro scope continues past a #[macro_use] module.
+			for name, md := range child.Macros {
+				m.Macros[name] = md
+			}
+		}
 	case *syntax.UseItem:
 		in.addUse(m, it.Tree, nil, it.Vis.Pub)
 	case *syntax.ExternCrateItem:

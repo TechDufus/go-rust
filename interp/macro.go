@@ -327,26 +327,57 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 // expandUser expands a macro_rules! invocation into tokens.
 func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token {
 	mm := &macroMatcher{in: in, file: in.g.file}
-	for _, r := range md.rules {
-		binds := map[string]*mmatch{}
-		if mm.matchNodes(r.matcher, mac.Tokens, 0, len(mac.Tokens), binds) == len(mac.Tokens) {
-			in.g.nextMark++
-			if md.item != nil {
-				if in.g.markMacro == nil {
-					in.g.markMacro = map[uint32]*MacroDef{}
+	toks := mac.Tokens
+	for attempt := 0; attempt < 2; attempt++ {
+		for _, r := range md.rules {
+			binds := map[string]*mmatch{}
+			if mm.matchNodes(r.matcher, toks, 0, len(toks), binds) == len(toks) {
+				in.g.nextMark++
+				if md.item != nil {
+					if in.g.markMacro == nil {
+						in.g.markMacro = map[uint32]*MacroDef{}
+					}
+					in.g.markMacro[in.g.nextMark] = md
 				}
-				in.g.markMacro[in.g.nextMark] = md
+				crateName := "main"
+				if md.mod != nil && md.mod.Crate == in.g.std {
+					crateName = "std"
+				}
+				return in.transcribe(r.body, binds, in.g.nextMark, crateName)
 			}
-			crateName := "main"
-			if md.mod != nil && md.mod.Crate == in.g.std {
-				crateName = "std"
-			}
-			out := in.transcribe(r.body, binds, in.g.nextMark, crateName)
-			return out
 		}
+		// `m!(<Vec<i32>>)` against `(<$t:ty>)`: the type ends inside `>>`.
+		// Retry with compound `>` tokens broken up, as rustc's parser does.
+		split, ok := splitAngleTokens(toks)
+		if !ok {
+			break
+		}
+		toks = split
 	}
 	fail(mac.Pos, "no rules expected this token in macro call `%s!`", md.Name)
 	return nil
+}
+
+// splitAngleTokens breaks `>>`, `>=` and `>>=` into single-char puncts.
+func splitAngleTokens(toks []syntax.Token) ([]syntax.Token, bool) {
+	var out []syntax.Token
+	changed := false
+	for _, t := range toks {
+		if t.Kind == syntax.Punct && len(t.Text) > 1 && t.Text[0] == '>' {
+			changed = true
+			for i := range len(t.Text) {
+				p := syntax.Token{Kind: syntax.Punct, Text: t.Text[i : i+1], Pos: t.Pos, Joint: true}
+				p.Pos.Col += int32(i)
+				if i == len(t.Text)-1 {
+					p.Joint = t.Joint
+				}
+				out = append(out, p)
+			}
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, changed
 }
 
 func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string) []syntax.Token {
@@ -625,7 +656,14 @@ func (in *Interp) expandPatMacro(mac *syntax.MacroCall, fr *Frame) syntax.Pat {
 	}
 	md := in.macroFor(mac, fr.mod)
 	if md.builtin != "" {
-		fail(mac.Pos, "macro `%s!` cannot be used in pattern position", md.Name)
+		// concat!/stringify!/... expand to a literal pattern.
+		l, ok := in.expandBuiltin(md.builtin, mac, fr.mod).(*syntax.LitExpr)
+		if !ok {
+			fail(mac.Pos, "macro `%s!` cannot be used in pattern position", md.Name)
+		}
+		pat := &syntax.LitPat{Lit: l}
+		in.g.macroCache[mac] = pat
+		return pat
 	}
 	toks := in.expandUser(md, mac)
 	p := syntax.NewParser(in.g.file, toks)
