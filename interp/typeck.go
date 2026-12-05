@@ -1278,6 +1278,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	first := path.Segments[0]
 	ck.argsNotAllowed(path, true)
+	ck.ambiguousAssoc(path, true)
 	ck.noImplTraitArgs(path)
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)

@@ -76,7 +76,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     method name), `break`/`continue` outside a loop or inside a closure (E0268, E0267),
     tuple struct constructors with private fields used outside their module (E0603, E0423, E0532),
     names that two glob imports provide with different items of the crate, used in a path,
-    pattern, struct literal or import (E0659);
+    pattern, struct literal or import (E0659), associated types named through a concrete
+    type without a trait (`S::Ty`, `<S>::Ty`, `Self::Ty` in an inherent impl,
+    `f32::consts::PI`: E0223);
   - items: generic arguments in the wrong order (`G<u8, 'a>`: E0747), `'_` and `&` without a
     lifetime in bounds and where clauses (E0637), methods two traits in scope provide for a
     primitive (E0034), generic arguments where none are allowed (on a module, builtin type, type parameter,
@@ -198,7 +200,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,356 (46.7%).
+  counting a rejection only when it carries one of rustc's error codes: 3,366 (46.9%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

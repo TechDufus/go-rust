@@ -890,6 +890,7 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.bareTrait(t.Path, t.Path.Pos)
 		ck.checkTypeArgCount(t.Path)
 		ck.argOrder(t.Path)
+		ck.ambiguousAssoc(t.Path, false)
 		ck.wfPath(t)
 	case *syntax.RefType:
 		if t.Lifetime == "" && ck.inBounds > 0 && t.Pos.Line > 0 {
