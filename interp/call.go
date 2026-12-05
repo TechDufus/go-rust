@@ -1043,6 +1043,20 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 	if v := enumVariant(t, a.Name); v != nil {
 		return in.callEntity(v, &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: a.Name}}}, argExprs, fr, want, pos)
 	}
+	if t != nil && t.K == TyDyn {
+		// `impl dyn Trait { fn baz(..) }` called as `<dyn Trait>::baz(..)`.
+		for _, tr := range t.Traits {
+			for _, im := range tr.dynImpls {
+				if f, ok := im.Fns[a.Name]; ok {
+					args := in.evalArgs(argExprs, fr, in.paramWants(f, fr, nil))
+					if in.ctl != ctlNone {
+						return unitV
+					}
+					return in.callUser(f, args, nil, t, want, pos)
+				}
+			}
+		}
+	}
 	if !t.known() {
 		// Generic parameter or unknown type: dispatch on the first argument
 		// for methods, else on the expected type.
@@ -1600,11 +1614,16 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			if v.Ref() == nil {
 				return nil, nil
 			}
-			// `impl Tr for &T`: the reference itself is the receiver.
+			// `impl Tr for &&T`: a reference whose depth matches the impl's
+			// self type is itself the receiver, before autoderef reaches T.
 			if v.T == VRef {
-				pv := *v.Ref()
-				if def := typeDefOf(pv); def != nil {
-					if m := in.methodOf(def, name, pv); m != nil && m.impl != nil && isRefTypeAST(m.impl.SelfAST) {
+				base, k := v, 0
+				for base.T == VRef && base.Ref() != nil {
+					base = *base.Ref()
+					k++
+				}
+				if def := typeDefOf(base); def != nil {
+					if m := in.refImplMethod(def, name, k); m != nil {
 						return m, p
 					}
 				}
@@ -1943,4 +1962,35 @@ func (in *Interp) settleLazy(v, other Value) Value {
 		return in.defaultFor(t, syntax.Pos{})
 	}
 	return v
+}
+
+// refImplMethod finds a method of an impl on a k-deep reference to def
+// (`impl Tr for &'a &'b Foo` has k == 2).
+func (in *Interp) refImplMethod(def *TypeDef, name string, k int) *methodRef {
+	for _, im := range def.Impls {
+		if refDepth(im.SelfAST) != k {
+			continue
+		}
+		if f, ok := im.Fns[name]; ok && f.HasSelf() {
+			return &methodRef{fn: f, impl: im}
+		}
+		if im.Trait != nil {
+			if f := in.traitDefaultFn(im.Trait, name); f != nil {
+				return &methodRef{fn: f, impl: im}
+			}
+		}
+	}
+	return nil
+}
+
+func refDepth(t syntax.Type) int {
+	n := 0
+	for {
+		rt, ok := t.(*syntax.RefType)
+		if !ok {
+			return n
+		}
+		t = rt.Elem
+		n++
+	}
 }

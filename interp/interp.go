@@ -60,6 +60,8 @@ type Global struct {
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef
+	// armAlts caches guarded match arms' or-pattern expansions.
+	armAlts map[*syntax.MatchArm][]syntax.Pat
 
 	pathCache   map[*syntax.Path]any
 	identCache  map[*syntax.IdentPat]any
@@ -958,9 +960,15 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 		if len(arm.Attrs) > 0 && !in.cfgAttrs(arm.Attrs) {
 			continue
 		}
-		mark := len(fr.vars)
-		mm := len(in.moves)
-		if in.matchPat(arm.Pat, place, bindMove, fr) {
+		for _, pat := range in.guardAlts(arm) {
+			mark := len(fr.vars)
+			mm := len(in.moves)
+			if !in.matchPat(pat, place, bindMove, fr) {
+				in.discardMoves(mm)
+				clear(fr.vars[mark:])
+				fr.vars = fr.vars[:mark]
+				continue
+			}
 			if arm.Guard != nil {
 				ok := in.evalCond(arm.Guard, fr)
 				if in.ctl != ctlNone {
@@ -969,6 +977,8 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 					return unitV
 				}
 				if !ok {
+					// A failed guard retries the arm's remaining
+					// or-pattern alternatives.
 					in.discardMoves(mm)
 					clear(fr.vars[mark:])
 					fr.vars = fr.vars[:mark]
@@ -989,9 +999,6 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 			fr.vars = fr.vars[:mark]
 			return v
 		}
-		in.discardMoves(mm)
-		clear(fr.vars[mark:])
-		fr.vars = fr.vars[:mark]
 	}
 	in.panicf(e.Pos, "internal error: entered unreachable code: no match arm matched %s", in.debugString(*place))
 	return unitV
