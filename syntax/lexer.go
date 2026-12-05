@@ -281,7 +281,20 @@ func (lx *lexer) docAttr(p Pos, inner bool, text string) {
 	lx.emit(Token{Kind: Punct, Text: "[", Pos: p})
 	lx.emit(Token{Kind: Ident, Text: "doc", Pos: p})
 	lx.emit(Token{Kind: Punct, Text: "=", Pos: p})
-	lx.emit(Token{Kind: Str, Text: strconv.Quote(text), Val: text, Pos: p})
+	// rustc spells the desugared doc string as a raw string literal with
+	// just enough `#`s to enclose the text.
+	hashes := 0
+	for i := 0; i < len(text); i++ {
+		if text[i] == '"' {
+			n := 1
+			for i+n < len(text) && text[i+n] == '#' {
+				n++
+			}
+			hashes = max(hashes, n)
+		}
+	}
+	h := strings.Repeat("#", hashes)
+	lx.emit(Token{Kind: Str, Raw: true, Text: "r" + h + "\"" + text + "\"" + h, Val: text, Pos: p})
 	lx.emit(Token{Kind: Punct, Text: "]", Pos: p})
 }
 
