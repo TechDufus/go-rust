@@ -1360,6 +1360,11 @@ func (in *inferer) field(e *syntax.FieldExpr) *term {
 		if !ok {
 			return errT
 		}
+		if f := &d.Fields[i]; f.Private && !in.ck.mod.within(d.Mod) {
+			// Inaccessible here: autoderef may go on to a Deref target's
+			// field of that name (and without one the checker reports E0616).
+			return errT
+		}
 		sub := map[string]*term{}
 		for j, g := range d.Generics {
 			if j < len(x.args) {

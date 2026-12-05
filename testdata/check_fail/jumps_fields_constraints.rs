@@ -61,3 +61,31 @@ mod n {
 impl m::S {
     fn unused(&self) {}
 }
+// fine: a private field behind a Deref is skipped, autoderef reaches the
+// target's public field of the same name
+mod p {
+    pub struct Inner {
+        pub x: u8,
+    }
+    pub struct W {
+        x: bool,
+        inner: Inner,
+    }
+    impl W {
+        pub fn new(inner: Inner) -> W {
+            W { x: true, inner }
+        }
+    }
+    impl std::ops::Deref for W {
+        type Target = Inner;
+        fn deref(&self) -> &Inner {
+            let _ = self.x;
+            &self.inner
+        }
+    }
+}
+fn through_deref() -> u8 {
+    let w = p::W::new(p::Inner { x: 1 });
+    let a: u8 = w.x;
+    a + (*w).x
+}
