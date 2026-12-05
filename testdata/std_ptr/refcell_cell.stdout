@@ -1,0 +1,35 @@
+10 Cell { value: 10 }
+10 1
+"abc" ""
+2 1
+2
+RefCell { value: [1, 2, 3] }
+3 1 true
+try_borrow_mut while shared: true
+err: RefCell already borrowed / BorrowMutError
+try_borrow while mut: true
+err: RefCell already mutably borrowed / BorrowError
+RefCell { value: <borrowed> }
+after: [1, 2, 3, 4]
+RefCell {
+    value: [
+        1,
+        2,
+        3,
+        4,
+    ],
+}
+[1, 2, 3, 4] [9]
+[9] []
+10 15
+16
+Counter { hits: Cell { value: 2 }, log: RefCell { value: ["a hit", "b hit"] } }
+2 ["a hit", "b hit"]
+6 (strong 4)
+strong 1
+None
+init
+Err("again")
+Some("init")
+RefCell { value: 2 } RefCell { value: 1 } false
+true

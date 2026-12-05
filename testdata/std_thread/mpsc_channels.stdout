@@ -1,0 +1,22 @@
+[0, 10, 20, 30, 40]
+[0, 1, 2, 100, 101, 102, 200, 201, 202, 300, 301, 302]
+Err(Empty)
+Ok(1)
+true
+Err(Disconnected)
+Err(RecvError)
+Err(SendError { .. })
+sending on a closed channel / 5
+Err(Timeout)
+Ok(99)
+true
+producer done
+[0, 1, 2, 3, 4, 5]
+Ok(())
+Err(TrySendError::Full(..))
+Ok(1)
+Err(TrySendError::Disconnected(..))
+1^2 = 1
+2^2 = 4
+3^2 = 9
+["a", "b"]

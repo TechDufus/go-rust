@@ -79,6 +79,13 @@ func (in *Interp) renderFormat(e *syntax.FormatArgsExpr, fr *Frame) (string, boo
 		}
 		in.fmtValue(&sb, args[pc.Arg], pc.Spec.Trait, &st, e.Pos)
 	}
+	if in.g.anyDrop {
+		for i, a := range e.Args {
+			if !isPlaceExpr(a) {
+				in.dropTemp(args[i])
+			}
+		}
+	}
 	return sb.String(), true
 }
 

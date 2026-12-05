@@ -835,15 +835,32 @@ pub mod io {
     pub trait Write {}
     pub trait BufRead {}
     pub trait Seek {}
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum SeekFrom {
+        Start(u64),
+        End(i64),
+        Current(i64),
+    }
     pub type Result<T, E = Error> = crate::result::Result<T, E>;
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
     pub enum ErrorKind {
         NotFound,
         PermissionDenied,
+        ConnectionRefused,
+        ConnectionReset,
+        BrokenPipe,
+        AlreadyExists,
+        WouldBlock,
         InvalidInput,
         InvalidData,
+        TimedOut,
+        WriteZero,
+        Interrupted,
+        Unsupported,
         UnexpectedEof,
+        OutOfMemory,
         Other,
     }
 }
@@ -940,11 +957,148 @@ pub mod sync {
             SeqCst,
         }
     }
-    pub mod mpsc {}
+    pub mod mpsc {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct RecvError;
+        impl crate::fmt::Display for RecvError {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                f.write_str("receiving on a closed channel")
+            }
+        }
+        impl crate::error::Error for RecvError {}
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub struct SendError<T>(pub T);
+        impl<T> crate::fmt::Debug for SendError<T> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                f.debug_struct("SendError").finish_non_exhaustive()
+            }
+        }
+        impl<T> crate::fmt::Display for SendError<T> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                f.write_str("sending on a closed channel")
+            }
+        }
+        impl<T> crate::error::Error for SendError<T> {}
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum TryRecvError {
+            Empty,
+            Disconnected,
+        }
+        impl crate::fmt::Display for TryRecvError {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                match self {
+                    TryRecvError::Empty => f.write_str("receiving on an empty channel"),
+                    TryRecvError::Disconnected => f.write_str("receiving on a closed channel"),
+                }
+            }
+        }
+        impl crate::error::Error for TryRecvError {}
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum RecvTimeoutError {
+            Timeout,
+            Disconnected,
+        }
+        impl crate::fmt::Display for RecvTimeoutError {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                match self {
+                    RecvTimeoutError::Timeout => f.write_str("timed out waiting on channel"),
+                    RecvTimeoutError::Disconnected => f.write_str("channel is empty and sending half is closed"),
+                }
+            }
+        }
+        impl crate::error::Error for RecvTimeoutError {}
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub enum TrySendError<T> {
+            Full(T),
+            Disconnected(T),
+        }
+        impl<T> crate::fmt::Debug for TrySendError<T> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                match self {
+                    TrySendError::Full(_) => f.write_str("TrySendError::Full(..)"),
+                    TrySendError::Disconnected(_) => f.write_str("TrySendError::Disconnected(..)"),
+                }
+            }
+        }
+        impl<T> crate::fmt::Display for TrySendError<T> {
+            fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+                match self {
+                    TrySendError::Full(_) => f.write_str("sending on a full channel"),
+                    TrySendError::Disconnected(_) => f.write_str("sending on a closed channel"),
+                }
+            }
+        }
+        impl<T> crate::error::Error for TrySendError<T> {}
+    }
+
+    pub struct PoisonError<T> {
+        guard: T,
+    }
+    impl<T> PoisonError<T> {
+        pub fn new(guard: T) -> PoisonError<T> { PoisonError { guard } }
+        pub fn into_inner(self) -> T { self.guard }
+        pub fn get_ref(&self) -> &T { &self.guard }
+        pub fn get_mut(&mut self) -> &mut T { &mut self.guard }
+    }
+    impl<T> crate::fmt::Debug for PoisonError<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("PoisonError").finish_non_exhaustive()
+        }
+    }
+    impl<T> crate::fmt::Display for PoisonError<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("poisoned lock: another task failed inside")
+        }
+    }
+    impl<T> crate::error::Error for PoisonError<T> {}
+
+    pub enum TryLockError<T> {
+        Poisoned(PoisonError<T>),
+        WouldBlock,
+    }
+    impl<T> crate::fmt::Debug for TryLockError<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                TryLockError::Poisoned(_) => f.write_str("Poisoned(..)"),
+                TryLockError::WouldBlock => f.write_str("WouldBlock"),
+            }
+        }
+    }
+    impl<T> crate::fmt::Display for TryLockError<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                TryLockError::Poisoned(_) => f.write_str("poisoned lock: another task failed inside"),
+                TryLockError::WouldBlock => f.write_str("try_lock failed because the operation would block"),
+            }
+        }
+    }
+    impl<T> crate::error::Error for TryLockError<T> {}
 }
 pub mod thread {}
 pub mod time {}
-pub mod env {}
+pub mod env {
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub enum VarError {
+        NotPresent,
+        NotUnicode(String),
+    }
+    impl crate::fmt::Display for VarError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            match self {
+                VarError::NotPresent => f.write_str("environment variable not found"),
+                VarError::NotUnicode(_) => f.write_str("environment variable was not valid unicode"),
+            }
+        }
+    }
+    impl crate::error::Error for VarError {}
+}
+pub mod panic {
+    pub struct AssertUnwindSafe<T>(pub T);
+}
 pub mod fs {}
 pub mod char {}
 pub mod f32 {

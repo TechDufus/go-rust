@@ -1,0 +1,9 @@
+read 11 bytes: "first line\n"
+read 12 bytes: "second line\n"
+stop marker after 5 lines
+["alpha", "beta", "", "gamma"]
+rest 18 bytes: "tail one\ntail two\n"
+at eof: 0 ""
+no newline yet
+locked 1
+a-2

@@ -1,0 +1,16 @@
+circle 12.0
+rect 12.0
+total 24
+-10
+Add(Num(2), Mul(Num(3), Neg(Num(4))))
+[40, 30, 20, 10] len=4 peek=Some(40)
+Some(40) Some(30)
+[20, 10] len=2
+41 42
+[1, 2, 3] 3
+boxed
+15
+8
+raw
+4
+Some(1)

@@ -887,11 +887,16 @@ func cmpInt(a, b int) int {
 func (in *Interp) evalUnary(e *syntax.UnaryExpr, fr *Frame, want *Ty) Value {
 	switch e.Op {
 	case "*":
-		v := in.eval(e.X, fr, nil)
+		p := in.evalPlace(e.X, fr)
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		return copyVal(*in.derefPlace(v, e.Pos))
+		dp := in.derefPlace(*p, e.Pos)
+		v := copyVal(*dp)
+		if in.g.anyDrop && p.T == VBox {
+			in.markMoved(dp) // `*boxed` moves the contents out of the box
+		}
+		return v
 	case "-":
 		// Fold negative literals so that i8::MIN etc. are representable.
 		if lit, ok := e.X.(*syntax.LitExpr); ok && lit.Kind == syntax.LitInt {

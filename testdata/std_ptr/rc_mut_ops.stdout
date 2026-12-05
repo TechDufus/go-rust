@@ -1,0 +1,43 @@
+Some(3)
+true
+[1, 2, 3, 4] [1, 2, 3]
+1 1
+false
+Ok([1, 2, 3, 4])
+Err([1, 2, 3])
+Some([1, 2, 3])
+true false true
+P { x: 1, y: 2 } 3
+P {
+    x: 1,
+    y: 2,
+}
+Some("found")
+      42|7    |  mid  |
+2.5
+2 6
+true
+Ok(5)
+5
+6
+RefCell { value: 12 }
+100 12
+100
+RefCell { value: 0 }
+[1, 2]
+4 10
+10 Cell { value: 0 }
+2 1
+2
+None
+5
+Err(6) Some(5)
+OnceCell(5)
+1 1 true
+RefCell { value: 1 }
+true true
+RefCell { value: <borrowed> }
+Ok(2)
+RefCell already mutably borrowed
+RefCell already borrowed
+BorrowMutError

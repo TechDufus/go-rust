@@ -163,7 +163,7 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 			fr.selfTy = defTy(typeDefOf(deref(self)))
 		}
 		cell := fr.bind("self", 0, self)
-		in.trackDrop(fr, cell, self)
+		in.trackSelfDrop(fr, cell, self)
 		i = 1
 	}
 	params := sig.Params
@@ -366,6 +366,9 @@ func (in *Interp) makeClosure(e *syntax.ClosureExpr, fr *Frame, want *Ty) Value 
 			cell := new(Value)
 			*cell = copyVal(*b.cell)
 			c.captured[i] = binding{name: b.name, mark: b.mark, cell: cell}
+		}
+		if in.g.anyDrop {
+			in.moveCaptures(c, e, fr)
 		}
 	} else {
 		c.captured = append([]binding(nil), fr.vars...)
@@ -1092,6 +1095,9 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		if v, ok := in.callFmtTrait(r, args, pos); ok {
+			return v
+		}
 		m := in.lookupMethod(args[0], r.Name, pos)
 		return in.invokeMethod(m, args[0], args[1:], want, pos)
 	}
@@ -1163,6 +1169,9 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		return m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, turbo: e.Turbo, fr: fr, name: e.Method})
 	}
 	fn := m.fn
+	if in.g.anyDrop && fn.Item.Sig.SelfParam != nil && fn.Item.Sig.SelfParam.Ref && recvPlace.T != VRef && !isPlaceExpr(e.Recv) && in.needsDrop(*recvPlace, 0) {
+		fr.temps = append(fr.temps, recvPlace) // `temp().by_ref_method()`: the temporary dies with the statement
+	}
 	var tyArgs map[string]*Ty
 	if e.Turbo != nil {
 		tyArgs = in.turbofish(fn.Item.Sig.Generics, e.Turbo, fr)
@@ -1202,24 +1211,33 @@ func (in *Interp) selfArg(fn *FnDef, selfPlace, recvPlace *Value) Value {
 		case *syntax.PathType:
 			name := st.Path.Segments[len(st.Path.Segments)-1].Name
 			if name == "Self" {
-				return copyVal(*selfPlace)
+				return in.moveSelf(selfPlace)
 			}
 			// Find the wrapper (Box/Rc) in the receiver's deref chain.
 			p := recvPlace
-			for i := 0; i < 8; i++ {
+			for range 8 {
 				if p.T == VBox || p.T == VNative {
-					return copyVal(*p)
+					return in.moveSelf(p)
 				}
 				if p.T != VRef {
 					break
 				}
 				p = p.Ref()
 			}
-			return copyVal(*selfPlace)
+			return in.moveSelf(selfPlace)
 		}
-		return copyVal(*selfPlace)
+		return in.moveSelf(selfPlace)
 	}
-	return copyVal(*selfPlace)
+	return in.moveSelf(selfPlace)
+}
+
+// moveSelf passes the by-value receiver at p: the place no longer owns it.
+func (in *Interp) moveSelf(p *Value) Value {
+	v := copyVal(*p)
+	if in.g.anyDrop {
+		in.markMoved(p)
+	}
+	return v
 }
 
 // invokeMethod calls a resolved method with an explicit receiver value.

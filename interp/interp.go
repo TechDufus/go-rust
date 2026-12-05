@@ -78,6 +78,11 @@ type Interp struct {
 	label  string
 	ctlVal Value
 	depth  int
+	moves  []*Value // by-move pattern bindings pending commit (see commitMoves)
+	// Lock guards created by the current statement that no binding owns yet
+	// (see tempGuard); claiming is set while a binding takes ownership.
+	tempGuards []tempGuard
+	claiming   bool
 }
 
 type binding struct {
@@ -99,6 +104,7 @@ type Frame struct {
 	args  []Value
 	want  *Ty
 	drops []dropEntry
+	temps []*Value
 }
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
@@ -134,6 +140,7 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 	defer g.Stdout.Flush()
 	in := &Interp{g: g}
 	g.gil.Lock()
+	g.anyDrop = needsDropTracking(src)
 	code := in.protect(func() int {
 		if err := in.loadStd(); err != nil {
 			fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
@@ -164,6 +171,7 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 		}
 		return 0
 	})
+	g.shutdownThreads()
 	g.gil.Unlock()
 	return code
 }
@@ -230,11 +238,15 @@ func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
 	mark := len(fr.vars)
 	dmark := len(fr.drops)
 	savedMod := fr.mod
+	tmark := len(fr.temps)
 	if m := in.blockModule(b, fr); m != nil {
 		fr.mod = m
 	}
 	v := in.evalStmts(b.Stmts, fr, want)
 	fr.mod = savedMod
+	if len(fr.temps) > tmark {
+		in.dropTemps(fr, tmark)
+	}
 	if len(fr.drops) > dmark {
 		in.runDrops(fr, dmark)
 	}
@@ -251,12 +263,17 @@ func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
 func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
 	for i, s := range stmts {
 		last := i == len(stmts)-1
+		tm := len(fr.temps)
+		gm := len(in.tempGuards)
 		switch s := s.(type) {
 		case *syntax.LetStmt:
 			if !in.cfgAttrs(s.Attrs) {
 				continue
 			}
 			in.execLet(s, fr)
+			if _, ok := s.Init.(*syntax.RefExpr); ok {
+				tm = len(fr.temps)
+			}
 		case *syntax.ExprStmt:
 			if last && !s.Semi {
 				return in.eval(s.Expr, fr, want)
@@ -286,6 +303,12 @@ func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
 				}
 			}
 		case *syntax.ItemStmt, *syntax.EmptyStmt:
+		}
+		if len(fr.temps) > tm {
+			in.dropTemps(fr, tm)
+		}
+		if len(in.tempGuards) > gm && in.ctl == ctlNone {
+			in.sweepGuards(gm)
 		}
 		if in.ctl != ctlNone {
 			return unitV
@@ -342,9 +365,12 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 		place = &v
 	}
 	mark := len(fr.vars)
+	mm := len(in.moves)
 	if in.matchPat(s.Pat, place, bindMove, fr) {
+		in.commitMoves(mm)
 		return
 	}
+	in.discardMoves(mm)
 	fr.vars = fr.vars[:mark]
 	if s.Else == nil {
 		in.panicf(s.Pos, "refutable pattern did not match")
@@ -740,7 +766,14 @@ func (in *Interp) evalCond(e syntax.Expr, fr *Frame) bool {
 		if in.ctl != ctlNone {
 			return false
 		}
-		return in.matchPat(c.Pat, p, bindMove, fr)
+		mm := len(in.moves)
+		ok := in.matchPat(c.Pat, p, bindMove, fr)
+		if ok {
+			in.commitMoves(mm)
+		} else {
+			in.discardMoves(mm)
+		}
+		return ok
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" && hasLet(c) {
 			if !in.evalCond(c.L, fr) || in.ctl != ctlNone {
@@ -767,7 +800,11 @@ func hasLet(e syntax.Expr) bool {
 
 func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
 	mark := len(fr.vars)
+	gm := len(in.tempGuards)
 	cond := in.evalCond(e.Cond, fr)
+	if len(in.tempGuards) > gm && in.ctl == ctlNone && !hasLet(e.Cond) {
+		in.sweepGuards(gm)
+	}
 	if in.ctl != ctlNone {
 		fr.vars = fr.vars[:mark]
 		return unitV
@@ -799,24 +836,29 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 			continue
 		}
 		mark := len(fr.vars)
+		mm := len(in.moves)
 		if in.matchPat(arm.Pat, place, bindMove, fr) {
 			if arm.Guard != nil {
 				ok := in.evalCond(arm.Guard, fr)
 				if in.ctl != ctlNone {
+					in.discardMoves(mm)
 					fr.vars = fr.vars[:mark]
 					return unitV
 				}
 				if !ok {
+					in.discardMoves(mm)
 					clear(fr.vars[mark:])
 					fr.vars = fr.vars[:mark]
 					continue
 				}
 			}
+			in.commitMoves(mm)
 			v := in.eval(arm.Body, fr, want)
 			clear(fr.vars[mark:])
 			fr.vars = fr.vars[:mark]
 			return v
 		}
+		in.discardMoves(mm)
 		clear(fr.vars[mark:])
 		fr.vars = fr.vars[:mark]
 	}
@@ -868,16 +910,23 @@ func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
 func (in *Interp) evalWhile(e *syntax.WhileExpr, fr *Frame) Value {
 	for {
 		mark := len(fr.vars)
+		gm := len(in.tempGuards)
 		cond := in.evalCond(e.Cond, fr)
 		if in.ctl != ctlNone {
 			fr.vars = fr.vars[:mark]
 			return unitV
+		}
+		if len(in.tempGuards) > gm && (!cond || !hasLet(e.Cond)) {
+			in.sweepGuards(gm)
 		}
 		if !cond {
 			fr.vars = fr.vars[:mark]
 			return unitV
 		}
 		in.evalBlock(e.Body, fr, nil)
+		if len(in.tempGuards) > gm && in.ctl == ctlNone {
+			in.sweepGuards(gm)
+		}
 		clear(fr.vars[mark:])
 		fr.vars = fr.vars[:mark]
 		if in.ctl != ctlNone && in.loopCtl(e.Label) {
@@ -952,6 +1001,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 		if in.ctl != ctlNone {
 			return
 		}
+		in.claimGuards(v)
 		v = coerceLike(v, old)
 		if in.g.anyDrop && old.T != VUnit {
 			in.dropValue(old)
@@ -1091,6 +1141,9 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	}
 	cell := new(Value)
 	*cell = v
+	if in.g.anyDrop && v.T != VRef && in.needsDrop(v, 0) {
+		fr.temps = append(fr.temps, cell)
+	}
 	return refV(cell, e.Mut)
 }
 
@@ -1136,11 +1189,11 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 		return in.indexPlace(e, fr)
 	case *syntax.UnaryExpr:
 		if e.Op == "*" {
-			v := in.eval(e.X, fr, nil)
+			p := in.evalPlace(e.X, fr)
 			if in.ctl != ctlNone {
 				return new(Value)
 			}
-			return in.derefPlace(v, e.Pos)
+			return in.derefPlace(*p, e.Pos)
 		}
 	}
 	v := in.eval(e, fr, nil)

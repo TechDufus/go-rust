@@ -86,6 +86,9 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 			v = refV(place, true)
 		default:
 			v = copyVal(*place)
+			if in.g.anyDrop && place.T != VRef && place.T != VUnit && place.T != VInt {
+				in.moves = append(in.moves, place)
+			}
 		}
 		fr.bind(p.Name, p.Mark, v)
 		return true

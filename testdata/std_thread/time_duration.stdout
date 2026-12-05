@@ -1,0 +1,31 @@
+1.5s
+250ms
+3s
+1.5ms
+42ns
+2.5s
+5.00000003s
+0ns
+1 1500 500
+1.5 1.5
+2.1s
+1s
+4.5s
+750ms
+None
+0ns
+true
+Equal
+1.23s
+18446744073709551615
+2.25s
+false
+300ms
+elapsed >= 30ms: true
+elapsed < 5s: true
+monotonic: true
+duration_since ok: true
+1s
+Some(1s)
+None
+0ns

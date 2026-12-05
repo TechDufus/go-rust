@@ -1050,6 +1050,11 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			// fixes the type of `count` itself.
 			if inner := t.arg(0); inner.known() {
 				p := v.Ref()
+				if inner.Def == sliceDef && (p.T == VArray || p.T == VVec) {
+					// &[T; N] / &Vec<T> -> &[T]: a slice value shares the storage.
+					*p = in.coerce(*p, defTy(vecDef, inner.arg(0)))
+					return Value{T: VSlice, K: v.K, R: p.R}
+				}
 				*p = in.coerce(*p, inner)
 			}
 		}

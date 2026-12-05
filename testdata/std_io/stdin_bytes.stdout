@@ -1,0 +1,16 @@
+read_to_end: 53
+newlines=3 spaces=9
+first bytes: [116, 104, 101, 32, 113]
+last byte: Some(10)
+"one\n"
+"two\r\n"
+"three"
+["a", "b", "", "c"]
+[104, 101, 108, 108]
+[111, 32, 119, 111, 114, 108, 100]
+UnexpectedEof failed to fill whole buffer
+chunk [107, 49, 61, 118, 49, 59]
+chunk [107, 50, 61, 118, 50, 59]
+pos 12
+[[120], [121], [122]]
+Some(97) 2

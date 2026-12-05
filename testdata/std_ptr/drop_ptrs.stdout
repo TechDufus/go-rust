@@ -1,0 +1,25 @@
+woof from rex
+meow from tom
+drop rex
+drop tom
+-- animals gone
+count 2
+drop h.a
+count 1
+pass x
+pass y
+drop x
+-- x dropped
+taken true
+drop in cell
+cell now true
+drop replacement
+-- replaced
+unboxed boxed
+v still alive: 2
+-- end of main
+drop v1
+drop v2
+drop boxed
+drop y
+drop shared

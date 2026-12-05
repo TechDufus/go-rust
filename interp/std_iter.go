@@ -1238,8 +1238,9 @@ func init() {
 		"size_hint": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			it := itOf(recv)
 			if l, ok := it.(lenIter); ok {
-				n := l.Len()
-				return tupleV(usizeV(n), someV(usizeV(n)))
+				if n := l.Len(); n < 1<<62 {
+					return tupleV(usizeV(n), someV(usizeV(n)))
+				}
 			}
 			return tupleV(usizeV(0), noneV())
 		},
@@ -1729,7 +1730,11 @@ func (in *Interp) sumProduct(it Iter, op string, c *callCtx) Value {
 			acc, have = v, true
 			continue
 		}
-		acc = in.binaryArith(op, acc, v, c.pos)
+		if isPrimitiveArith(acc) && isPrimitiveArith(v) {
+			acc = in.binaryArith(op, acc, v, c.pos)
+		} else {
+			acc = in.binaryOp(op, acc, v, c.pos, c.fr)
+		}
 	}
 	if !have {
 		var zero Value

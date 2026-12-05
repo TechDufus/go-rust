@@ -1,0 +1,28 @@
+Result: 800
+strong = 1
+Mutex { data: 800, poisoned: false, .. }
+[1, 2, 3, 4] len 4
+try_lock while held: true
+try_lock after: true
+[1, 2, 3, 4]
+Mutex { data: 6, poisoned: false, .. }
+6
+readers 5 5
+try_write while read: true
+RwLock { data: 15, poisoned: false, .. }
+15
+1000 true
+10
+Ok(20)
+Err(30)
+30
+25
+100
+100
+after withdraw: 70
+balance: 70
+join err: true
+is_poisoned: true
+poisoned, value = 1
+Mutex { data: 1, poisoned: true, .. }
+[(0, 0), (1, 1), (2, 4), (3, 9)]

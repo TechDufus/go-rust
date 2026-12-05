@@ -1,0 +1,10 @@
+argc = 1
+extra = []
+count = 1
+Err(NotPresent)
+error: environment variable not found
+fallback
+true
+true
+4 lines, last before end: "ccc"
+2

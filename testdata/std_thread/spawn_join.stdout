@@ -1,0 +1,13 @@
+fib(15) = 610
+sum=6 back=[1, 2, 3]
+[0, 1, 4, 9, 16]
+thread panicked with: boom in thread
+is_err=true
+Some("code 7")
+Some("worker")
+main name: Some("main")
+thread body
+drop in-thread
+joined
+ids differ: true
+finished: true

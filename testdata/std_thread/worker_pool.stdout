@@ -1,0 +1,8 @@
+[1, 2, 6, 24, 120, 720, 5040, 40320] jobs=8
+[1, 4, 9, 16, 25]
+12 entries, first Some((0, 0)), last Some((32, 3))
+arc strong = 1
+main=5 other=1
+[Ok(0), Ok(10), Err("worker 2 failed"), Ok(30)]
+[(0, false), (1, true), (2, false)]
+woken

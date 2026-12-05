@@ -1,0 +1,17 @@
+custom failure
+Custom { kind: Other, error: "custom failure" }
+Other
+permission denied | PermissionDenied
+true
+Ok(4)
+Err("missing header")
+io error kind UnexpectedEof: failed to fill whole buffer
+io failure: failed to fill whole buffer
+boxed: no such thing
+is io::Error NotFound
+boxed: plain message
+not an io::Error
+[NotFound, UnexpectedEof, InvalidData, WriteZero]
+Err(UnexpectedEof)
+true
+missing everything

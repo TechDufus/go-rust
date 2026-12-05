@@ -1,0 +1,15 @@
+header = "HEADER\n"
+first = "one"
+second = "two"
+rest = ["three", "four"]
+3
+2
+[97, 98, 99]
+[97, 98, 99, 100]
+[52, 51, 50, 49]
+[1, 2] pos=2
+[5]
+buffered 0
+buffered 1
+buffered 2
+done

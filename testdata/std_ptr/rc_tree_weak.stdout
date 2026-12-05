@@ -1,0 +1,19 @@
+leaf parent = None
+leaf strong = 1, weak = 0
+branch strong = 1, weak = 1
+leaf strong = 2, weak = 0
+leaf parent = Some(5)
+kids = [3]
+drop node 5
+leaf parent after scope = None
+leaf strong = 1, weak = 0
+None 0
+2 1 2
+true
+(Weak)
+None 0
+[1, 2, 3] strong=3
+strong=2
+strong=1
+end
+drop node 3

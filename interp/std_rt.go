@@ -36,6 +36,12 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 				return unitV
 			}
 			msg = s
+			for _, pc := range e.Fmt.Pieces {
+				if pc.IsArg {
+					payload = stringV(s) // panic!("x {}", y) carries a String
+					break
+				}
+			}
 		} else if len(e.Args) > 0 {
 			payload = in.eval(e.Args[0], fr, nil)
 			if in.ctl != ctlNone {
@@ -156,17 +162,21 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 type LocalKey struct {
 	init  syntax.Expr
 	mod   *Module
-	cell  *Value
+	cells map[*Interp]*Value // one lazily initialised value per Rust thread
 }
 
 func (*LocalKey) TypeName() string { return "LocalKey" }
 
 func (k *LocalKey) get(in *Interp) *Value {
-	if k.cell == nil {
-		v := in.evalConstExpr(k.init, k.mod, nil)
-		k.cell = &v
+	if c := k.cells[in]; c != nil {
+		return c
 	}
-	return k.cell
+	v := in.evalConstExpr(k.init, k.mod, nil)
+	if k.cells == nil {
+		k.cells = map[*Interp]*Value{}
+	}
+	k.cells[in] = &v
+	return &v
 }
 
 func init() {
@@ -638,6 +648,9 @@ func (in *Interp) derivedMethod(def *TypeDef, name string) *methodRef {
 // Into, comparison helpers, Borrow, ...).
 func universalMethod(in *Interp, name string, v Value) *methodRef {
 	if m := universalTable[name]; m != nil {
+		return &methodRef{native: m}
+	}
+	if m := universalExtra[name]; m != nil {
 		return &methodRef{native: m}
 	}
 	return nil

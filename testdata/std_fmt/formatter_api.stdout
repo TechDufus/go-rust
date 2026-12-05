@@ -1,0 +1,54 @@
+[abc] [     abc] [abc     ] [  abc   ] [***abc***] [ab]
+[42] [   42] [+42] [0x42] [-0000042] [7     ] [0x000255]
+w=None p=None fill=' ' align=none alt=false plus=false minus=false zero=false
+w=Some(10) p=Some(3) fill=' ' align=right alt=false plus=false minus=false zero=false
+w=Some(7) p=None fill='*' align=left alt=false plus=false minus=false zero=false
+w=Some(12) p=Some(1) fill=' ' align=center alt=true plus=true minus=false zero=true
+w=None p=None fill=' ' align=none alt=false plus=false minus=true zero=false
+Point { x: 1, y: -2 }
+Point {
+    x: 1,
+    y: -2,
+}
+Pair(3, "s") Pair(
+    3,
+    "s",
+)
+[1, 2, 3]
+[
+    1,
+    2,
+]
+[]
+{5, 6} {}
+{"a": 1, "b": 2}
+{
+    "a": 1,
+    "b": 2,
+}
+Opaque { id: 9, .. } Opaque {
+    id: 9,
+    ..
+}
+<mid> <mid>|
+Derived {
+    p: Point {
+        x: 0,
+        y: 1,
+    },
+    pair: Pair(
+        1,
+        "z",
+    ),
+    bag: [
+        7,
+    ],
+    t: {
+        "a": 1,
+        "b": 2,
+    },
+}
+"    r|l    |  c  !\nPair(0, \"\")"
+1-002
+[   3.14] [     6] [2.718]
+"é    " "日本  "

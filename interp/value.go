@@ -260,7 +260,8 @@ func (v Value) Big() *big.Int {
 // Int returns an integer value as a Go int (used for indices and lengths).
 func (v Value) Int() int { return int(v.Int64()) }
 
-// deref follows references and boxes to the underlying value.
+// deref follows references, boxes and smart pointers (Rc, guards) to the
+// underlying value.
 func deref(v Value) Value {
 	for {
 		switch v.T {
@@ -268,6 +269,12 @@ func deref(v Value) Value {
 			v = *v.Ref()
 		case VBox:
 			v = v.R.(*Box).V
+		case VNative:
+			d, ok := v.R.(derefer)
+			if !ok {
+				return v
+			}
+			v = *d.derefPlace()
 		default:
 			return v
 		}

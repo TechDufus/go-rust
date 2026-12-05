@@ -1,0 +1,28 @@
+count after creating a = 1
+count after creating b = 2
+count after creating c = 3
+count after c goes out of scope = 2
+count after drop(b) = 1
+2 0
+in consume: 2
+consume -> 20
+after consume: 1
+ptr_eq: true
+weak count 1 strong 1
+upgrade: Some("hello")
+upgrade after drop: None
+n1 count 2
+dropped n1 handle, count 1
+drop one
+dropped all
+Gadget 1 owned by Gizmo
+Gadget 2 owned by Gizmo
+owner strong 3 weak 0
+alive gadgets: 1
+owner strong 2
+[1, 2, 3, 4] [1, 2, 3]
+1 1
+unwrapped [1, 2, 3]
+Err(7)
+8
+true
