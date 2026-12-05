@@ -157,7 +157,8 @@ parameters that must outlive `'static` (`&'static T` in a field or annotation,
 `TypeId::of::<T>()`, a `'static`-bounded call, `Box::new(v)` returned as `Box<dyn Trait>`)
 (E0310); temporaries a later-used binding, assignment or pushed element still borrows through a
 call argument or an autoref'd receiver (`let p = id(&String::new());`,
-`String::from("x").as_str()`) (E0716).
+`String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
+them (`let x: &'static u8 = &id(3);`, `&vec![..]`, `&(5_i32.wrapping_add(3))`) (E0716).
 
 ## Unsafe code
 

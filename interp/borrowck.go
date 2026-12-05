@@ -95,7 +95,95 @@ func (ck *checker) checkStaticBorrow(t syntax.Type, e syntax.Expr) {
 	if v != nil && !v.shortLived {
 		v.shortLived = true
 		ck.errorf(e.ExprPos(), "E0597", "`%s` does not live long enough", v.name)
+		return
 	}
+	if x := ck.unpromotedBorrow(e); x != nil {
+		ck.errorf(startPos(x), "E0716", "temporary value dropped while borrowed")
+	}
+}
+
+// unpromotedBorrow returns the operand of `&x` (also as the tail of an
+// `unsafe` block) when x is a value rustc does not promote to a static:
+// a call of a function (const fns included) or method, or `vec![..]`,
+// also inside arithmetic, tuples and arrays. Literals, constants and
+// constructors of them are promoted.
+func (ck *checker) unpromotedBorrow(e syntax.Expr) syntax.Expr {
+	for {
+		e = unparenExpr(e)
+		b, ok := e.(*syntax.BlockExpr)
+		if !ok || !b.Unsafe || len(b.Stmts) != 1 {
+			break
+		}
+		es, ok := b.Stmts[0].(*syntax.ExprStmt)
+		if !ok || es.Semi {
+			return nil
+		}
+		e = es.Expr
+	}
+	r, ok := e.(*syntax.RefExpr)
+	if !ok || r.Raw || !ck.unpromotable(r.X, 0) {
+		return nil
+	}
+	return r.X
+}
+
+func (ck *checker) unpromotable(e syntax.Expr, depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	switch x := unparenExpr(e).(type) {
+	case *syntax.MethodCallExpr:
+		return true
+	case *syntax.BuiltinExpr:
+		return x.Name == "vec" || x.Name == "format"
+	case *syntax.MacroExpr:
+		if p := x.Mac.Path; p != nil && len(p.Segments) == 1 {
+			n := p.Segments[0].Name
+			return n == "vec" || n == "format"
+		}
+		return false
+	case *syntax.CallExpr:
+		pe, ok := x.Fn.(*syntax.PathExpr)
+		if !ok {
+			return false
+		}
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+		switch ent.(type) {
+		case nil:
+			return false // unresolved: not judged
+		case *VariantDef, *TypeDef:
+			for _, a := range x.Args {
+				if ck.unpromotable(a, depth+1) {
+					return true
+				}
+			}
+			return false
+		}
+		// std's #[rustc_promotable] functions: the integer types'
+		// max_value / min_value.
+		if segs := pe.Path.Segments; len(segs) == 2 && (segs[1].Name == "max_value" || segs[1].Name == "min_value") {
+			return false
+		}
+		return true // a user, const or std function
+	case *syntax.BinaryExpr:
+		return ck.unpromotable(x.L, depth+1) || ck.unpromotable(x.R, depth+1)
+	case *syntax.UnaryExpr:
+		return ck.unpromotable(x.X, depth+1)
+	case *syntax.TupleExpr:
+		for _, a := range x.Elems {
+			if ck.unpromotable(a, depth+1) {
+				return true
+			}
+		}
+	case *syntax.ArrayExpr:
+		for _, a := range x.Elems {
+			if ck.unpromotable(a, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // borrowedOwnedVar returns the variable e borrows when e is `&x` of a bare
