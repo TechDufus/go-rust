@@ -317,6 +317,19 @@ func init() {
 		"count_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return usizeV(len(recv.R.(*CStrObj).S))
 		},
+		"as_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			// c_char (i8) data with its nul terminator.
+			s := recv.R.(*CStrObj).S
+			e := make([]Value, len(s)+1)
+			for i := range e {
+				var b byte
+				if i < len(s) {
+					b = s[i]
+				}
+				e[i] = Value{T: VInt, K: uint8(I8), N: uint64(int64(int8(b)))}
+			}
+			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[I8])}, 0)
+		},
 		"is_empty": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return boolV(recv.R.(*CStrObj).S == "")
 		},
