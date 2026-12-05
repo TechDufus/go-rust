@@ -391,6 +391,8 @@ func (lx *lexer) number(start Pos) error {
 			kind = Float
 			lx.advance(j)
 			lx.digits()
+		} else if s := lx.peekByte(1); kind == Float || s == '+' || s == '-' {
+			return lx.errf(start, "expected at least one digit in exponent")
 		}
 	}
 	text := lx.src[begin:lx.off]

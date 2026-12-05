@@ -2029,6 +2029,9 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			}
 			return ip
 		}
+		if t.IsKeyword() && !t.Is("self") && !t.Is("Self") && !t.Is("super") && !t.Is("crate") {
+			p.fail("expected identifier, found keyword `%s`", t.Text)
+		}
 		if p.macroCallAhead() {
 			path := p.parsePath(pathMod)
 			return &MacroPat{Mac: p.parseMacroCallFromPath(path)}
@@ -2513,6 +2516,9 @@ func (p *Parser) parseBinaryRest(lhs Expr, min int) Expr {
 		prec := binPrec(*t)
 		if prec < 0 || prec < min {
 			return lhs
+		}
+		if t.Is("<") && t.Joint && p.isAt(1, "-") {
+			p.fail("unexpected token: `<-`") // rustc's placement-syntax token
 		}
 		pos := t.Pos
 		switch {
