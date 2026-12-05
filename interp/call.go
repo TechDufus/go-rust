@@ -736,6 +736,10 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 		return in.construct(&Callable{Kind: CCtor, Ctor: d.Def, Variant: d.Idx}, args, want)
 	case *TypeDef:
 		if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
+			if ga := path.Segments[len(path.Segments)-1].Args; ga != nil && !ga.Paren {
+				// `Foo::<isize>(3)`: the explicit arguments type the fields.
+				want = in.resolveTy(&syntax.PathType{Path: path}, fr)
+			}
 			args := in.evalArgs(argExprs, fr, in.fieldWants(d, d.Fields, want))
 			if in.ctl != ctlNone {
 				return unitV

@@ -29,15 +29,6 @@ func (in *Interp) identIsBinding(p *syntax.IdentPat, fr *Frame) bool {
 }
 
 func (in *Interp) identEntity(p *syntax.IdentPat, fr *Frame) any {
-	first := p.Name[0]
-	if first >= 'a' && first <= 'z' && p.Name != "self" {
-		// Lower-case names are almost always bindings; still honour consts.
-		e := in.lookupName(fr.mod, p.Name, nsValue)
-		if c, ok := e.(*ConstDef); ok && !c.Static {
-			return c
-		}
-		return nil
-	}
 	e := in.lookupName(fr.mod, p.Name, nsValue)
 	switch d := e.(type) {
 	case *VariantDef:
