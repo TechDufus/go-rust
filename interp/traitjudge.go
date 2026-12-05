@@ -34,12 +34,66 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 		// Impls on `&T`, `Box<T>` and pointers are registered under T (for
 		// dispatch), so those heads are not judged either.
 		switch t.Def {
-		case litIntDef, litFloatDef, fnItemDef, closureDef, futureDef, refDef, boxDef, ptrDef:
+		case litIntDef, litFloatDef:
+			// An untyped literal lacks the trait when no type it may
+			// become implements it.
+			cands := []*TypeDef{f32Def, f64Def}
+			if t.Def == litIntDef {
+				cands = nil
+				for _, d := range intDefs {
+					if d != nil {
+						cands = append(cands, d)
+					}
+				}
+			}
+			for _, d := range cands {
+				if !ck.certainlyNotImpl(defTy(d), tr) {
+					return false
+				}
+			}
+			return true
+		case refDef:
+			// Impls on `&T` are registered under T for dispatch: a reference
+			// certainly lacks the trait when no impl is written for one.
+			return ck.noRefImpl(tr)
+		case fnItemDef, closureDef, futureDef, boxDef, ptrDef:
 			return false
 		}
 		return ck.certainlyNotImpl(t, tr)
 	}
 	return false
+}
+
+// noRefImpl reports whether user trait tr certainly has no impl for any
+// reference type: every impl names a non-reference, non-generic self type
+// and there is no blanket impl.
+func (ck *checker) noRefImpl(tr *TraitDef) bool {
+	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
+		return false
+	}
+	for _, bi := range ck.in.g.blanketImpls {
+		if bi.Trait == tr {
+			return false
+		}
+	}
+	for _, im := range tr.Impls {
+		if im.SelfDef == nil || im.Item == nil {
+			return false
+		}
+		st := im.Item.SelfTy
+		for {
+			p, ok := st.(*syntax.ParenType)
+			if !ok {
+				break
+			}
+			st = p.Elem
+		}
+		switch st.(type) {
+		case *syntax.RefType, *syntax.PtrType, *syntax.MacroType:
+			return false
+		}
+	}
+	return true
 }
 
 // paramMayHave reports whether the type parameter name in scope may

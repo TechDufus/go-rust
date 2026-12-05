@@ -12,8 +12,23 @@ import (
 // callBounds checks the user-trait bounds of fd's type parameters against
 // the argument types.
 func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
+	if fd.Impl != nil || fd.Trait != nil {
+		return
+	}
+	var turbo *syntax.GenericArgs
+	if pe, ok := e.Fn.(*syntax.PathExpr); ok && len(pe.Path.Segments) > 0 {
+		turbo = pe.Path.Segments[len(pe.Path.Segments)-1].Args
+	}
+	ck.argBounds(fd, e, e.Args, args, turbo)
+}
+
+// argBounds checks the bounds of fd's own type parameters (a free
+// function's, or an inherent method's: the impl's are not judged) against
+// the types of the arguments argExprs (typed args) and the explicit type
+// arguments turbo, of the call site.
+func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr, args []*Ty, turbo *syntax.GenericArgs) {
 	sig := &fd.Item.Sig
-	if fd.Impl != nil || fd.Trait != nil || len(sig.Generics.Params) == 0 {
+	if len(sig.Generics.Params) == 0 {
 		return
 	}
 	bound := map[string]*Ty{}
@@ -46,45 +61,43 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		}
 		if _, seen := bound[name]; !seen {
 			bound[name] = a
-			at[name] = startPos(e.Args[i])
-			if r, ok := e.Args[i].(*syntax.RefExpr); ok {
+			at[name] = startPos(argExprs[i])
+			if r, ok := argExprs[i].(*syntax.RefExpr); ok {
 				refArg[name] = startPos(r.X) // rustc points past the `&`
 			}
 			if t == p.Type {
-				if cl, limit := ck.closureOf(e.Args[i]); cl != nil {
+				if cl, limit := ck.closureOf(argExprs[i]); cl != nil {
 					clArg[name] = closureRef{cl, limit}
 				}
 			}
 		}
 	}
 	// Explicit type arguments bind the function's own type parameters.
-	if pe, ok := e.Fn.(*syntax.PathExpr); ok && len(pe.Path.Segments) > 0 {
-		if ga := pe.Path.Segments[len(pe.Path.Segments)-1].Args; ga != nil && !ga.Paren {
-			k := 0
-			var own []string
-			for _, p := range sig.Generics.Params {
-				if p.Kind == syntax.TypeParam {
-					own = append(own, p.Name)
+	if ga := turbo; ga != nil && !ga.Paren {
+		k := 0
+		var own []string
+		for _, p := range sig.Generics.Params {
+			if p.Kind == syntax.TypeParam {
+				own = append(own, p.Name)
+			}
+		}
+		for _, g := range ga.Args {
+			if g.Lifetime != "" || g.AssocName != "" || g.Type == nil {
+				continue
+			}
+			if k < len(own) {
+				if _, seen := bound[own[k]]; !seen {
+					bound[own[k]] = ck.resolve(g.Type)
+					at[own[k]] = typePos(g.Type)
 				}
 			}
-			for _, g := range ga.Args {
-				if g.Lifetime != "" || g.AssocName != "" || g.Type == nil {
-					continue
-				}
-				if k < len(own) {
-					if _, seen := bound[own[k]]; !seen {
-						bound[own[k]] = ck.resolve(g.Type)
-						at[own[k]] = typePos(g.Type)
-					}
-				}
-				k++
-			}
+			k++
 		}
 	}
 	for name, a := range bound {
 		for _, b := range paramBounds(&sig.Generics, name) {
 			if b.Trait == nil && b.Lifetime == "'static" && a != nil && a.K == TyParam && !ck.staticOK(a.Name, true) {
-				ck.staticErr(startPos(e), a.Name)
+				ck.staticErr(startPos(site), a.Name)
 				continue
 			}
 			if b.Maybe || b.Trait == nil {

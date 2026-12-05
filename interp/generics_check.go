@@ -610,10 +610,30 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 		return !ck.userImplements(d, tr)
 	case d == f32Def || d == f64Def || d == litFloatDef:
 		return tr == "Eq" || tr == "Ord" || tr == "Hash"
-	case tr == "Copy":
-		return d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut
-	case tr == "Clone":
-		return d == strDef || d == sliceDef // unsized
+	case tr == "Copy" && (d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut):
+		return true
+	case tr == "Clone" && (d == strDef || d == sliceDef): // unsized
+		return true
+	}
+	// std containers implement a derivable trait exactly when their
+	// contents do (Option, Result, tuples and arrays for all of them; Vec
+	// and Box for all but Copy and Default; Default is not judged for
+	// Result and arrays, whose rules differ).
+	structural := false
+	switch {
+	case d == optionDef || d == tupleDef:
+		structural = true
+	case d == resultDef || d == arrayDef:
+		structural = tr != "Default"
+	case d == vecDef || d == boxDef:
+		structural = tr != "Default" && tr != "Copy"
+	}
+	if structural {
+		for _, a := range t.Args {
+			if ck.fieldLacks(a, tr) {
+				return true
+			}
+		}
 	}
 	return false
 }

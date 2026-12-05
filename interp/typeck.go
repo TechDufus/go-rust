@@ -2197,6 +2197,26 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 		}
 	}
+	if recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+		// Bounds of an inherent method's own type parameters (one impl
+		// defining it: several would leave the choice to the receiver's
+		// type arguments).
+		var fd *FnDef
+		n := 0
+		for _, im := range d.Impls {
+			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil {
+				fd = f
+				n++
+			}
+		}
+		if n == 1 && len(fd.Item.Sig.Params) == len(e.Args) {
+			args := make([]*Ty, len(e.Args))
+			for i, a := range e.Args {
+				args[i] = ck.exprTys[a]
+			}
+			ck.argBounds(fd, e, e.Args, args, e.Turbo)
+		}
+	}
 	native := d.Kind == TDPrim || d == stringDef || d == vecDef
 	if !native {
 		return nil
