@@ -120,6 +120,9 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// patSource names the pattern position for E0530 ("let bindings",
+	// "function parameters"; empty: "match bindings").
+	patSource string
 	// ifCtx records, for an `if` without `else` in a position whose
 	// expectation is certain, whether it is `()` (true: rustc checks the
 	// block against `()`, E0308) or none (false: E0317).
@@ -680,7 +683,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		pats := make([]syntax.Pat, 0, len(sig.Params))
 		for _, p := range sig.Params {
+			ck.patSource = "function parameters"
 			ck.patT(p.Pat, ck.resolve(p.Type))
+			ck.patSource = ""
 			ck.refutable(p.Pat, ck.resolve(p.Type), "function argument")
 			pats = append(pats, p.Pat)
 		}

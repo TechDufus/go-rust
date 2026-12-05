@@ -659,6 +659,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			// glob-ambiguous, rustc cannot tell (unless `mut`/`ref` make it
 			// a fresh binding).
 			ck.globAmbiguity(&syntax.Path{Pos: p.Pos, Segments: []syntax.PathSegment{{Pos: p.Pos, Name: p.Name, Mark: p.Mark}}}, nsValue)
+			ck.shadowErr(p)
 		}
 		if ck.in.identIsBinding(p, ck.frame()) {
 			bt := t
@@ -721,6 +722,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		if ck.patKindErr(p.Path, ent, true) {
+			ent = nil
+		}
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
 		rest := false
 		for _, e := range p.Elems {
@@ -759,7 +763,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
-		ck.patEntity(p.Path.Pos, ent, t)
+		if !ck.patKindErr(p.Path, ent, false) {
+			ck.patEntity(p.Path.Pos, ent, t)
+		}
 	case *syntax.LitPat:
 		ck.litPat(p, t)
 	case *syntax.OrPat:
@@ -949,7 +955,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				bt = nil
 			}
 			mark := len(ck.vars)
+			ck.patSource = "let bindings"
 			ck.patT(s.Pat, bt)
+			ck.patSource = ""
 			ck.patNames(s.Pat)
 			if s.Else == nil {
 				ck.refutable(s.Pat, bt, "local binding")
