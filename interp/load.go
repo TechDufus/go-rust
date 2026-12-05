@@ -83,7 +83,26 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 	if !in.cfgAttrs(f.Attrs) {
 		return c, nil
 	}
+	if name != "std" {
+		in.g.deferring = true
+	}
 	in.collectItems(root, f.Items)
+	for progress := true; progress && len(in.g.deferred) > 0; {
+		progress = false
+		pending := in.g.deferred
+		in.g.deferred = nil
+		for _, d := range pending {
+			if in.findMacro(d.it.Mac.Path, d.m) != nil {
+				progress = true
+			}
+			in.collectItem(d.m, d.it)
+		}
+	}
+	in.g.deferring = false
+	for _, d := range in.g.deferred {
+		in.collectItem(d.m, d.it) // reports the unresolved macro
+	}
+	in.g.deferred = nil
 	if name != "std" {
 		// std impls are registered by loadStd once natives and the prelude exist.
 		in.finishModules(root)
@@ -216,10 +235,22 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	case *syntax.Macro2Item:
 		m.Macros[it.Name] = in.newMacroDef(it.Name, it.Rules, m)
 	case *syntax.MacroItem:
+		if in.g.deferring && in.findMacro(it.Mac.Path, m) == nil {
+			// The macro may come from a later expansion (a #[macro_export]
+			// inside another macro); retry once the crate is collected.
+			in.g.deferred = append(in.g.deferred, deferredMacro{m, it})
+			return
+		}
 		for _, sub := range in.expandItemMacro(it.Mac, m) {
 			in.collectItem(m, sub)
 		}
 	}
+}
+
+// deferredMacro is an item macro whose definition was not yet visible.
+type deferredMacro struct {
+	m  *Module
+	it *syntax.MacroItem
 }
 
 func attrString(attrs []syntax.Attr, name string) string {

@@ -108,6 +108,11 @@ func parseMatcher(toks []syntax.Token) []*mnode {
 	var nodes []*mnode
 	for i := 0; i < len(toks); i++ {
 		t := toks[i]
+		if isDocComment(toks[i:]) {
+			// rustc ignores doc comments in matchers (rust-lang/rust#95267).
+			i += 5
+			continue
+		}
 		if t.Is("$") && i+1 < len(toks) {
 			n := toks[i+1]
 			if n.Kind == syntax.Ident && i+3 < len(toks) && toks[i+2].Is(":") {
@@ -141,6 +146,20 @@ func parseMatcher(toks []syntax.Token) []*mnode {
 		nodes = append(nodes, &mnode{kind: mTok, tok: t})
 	}
 	return nodes
+}
+
+// isDocComment reports whether toks starts with the `#[doc = "..."]`
+// tokens the lexer makes of a doc comment (all at the comment's position).
+func isDocComment(toks []syntax.Token) bool {
+	if len(toks) < 6 || !toks[0].Is("#") || !toks[1].Is("[") || !toks[2].Is("doc") || !toks[3].Is("=") || toks[4].Kind != syntax.Str || !toks[5].Is("]") {
+		return false
+	}
+	for _, t := range toks[1:6] {
+		if t.Pos != toks[0].Pos {
+			return false
+		}
+	}
+	return true
 }
 
 type macroMatcher struct {

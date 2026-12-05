@@ -49,17 +49,20 @@ func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", 
 // Global holds state shared by all threads of a running program.
 type Global struct {
 	// uses lists the user crate's imports (checked statically).
-	uses     []useRecord
-	std      *Crate
-	main     *Crate
-	file     string
-	edition  syntax.Edition // of the user program
-	Stdout   *bufio.Writer
-	Stderr   io.Writer
-	Stdin    *bufio.Reader
-	Args     []string
-	gil      sync.Mutex
-	nextMark uint32
+	uses []useRecord
+	// deferring delays item macros not yet defined during crate collection.
+	deferring bool
+	deferred  []deferredMacro
+	std       *Crate
+	main      *Crate
+	file      string
+	edition   syntax.Edition // of the user program
+	Stdout    *bufio.Writer
+	Stderr    io.Writer
+	Stdin     *bufio.Reader
+	Args      []string
+	gil       sync.Mutex
+	nextMark  uint32
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef
