@@ -2,6 +2,7 @@ package interp
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -69,8 +70,9 @@ func (ck *checker) checkEscape(e syntax.Expr) {
 }
 
 // checkStaticBorrow reports E0597 when a borrow of a local (`&x`) is given
-// a `&'static` type by an annotation or a cast: the local is dropped at
-// the end of its scope, long before 'static ends.
+// a `&'static` type, or one with a lifetime parameter of an enclosing item
+// (`&'a T`), by an annotation or a cast: such lifetimes outlive the body,
+// and the local is dropped at the end of its scope.
 func (ck *checker) checkStaticBorrow(t syntax.Type, e syntax.Expr) {
 	for {
 		p, ok := t.(*syntax.ParenType)
@@ -80,13 +82,55 @@ func (ck *checker) checkStaticBorrow(t syntax.Type, e syntax.Expr) {
 		t = p.Elem
 	}
 	rt, ok := t.(*syntax.RefType)
-	if !ok || rt.Lifetime != "'static" {
+	if !ok || rt.Lifetime == "" || rt.Lifetime == "'_" {
 		return
 	}
-	if v := ck.escapingLocal(e); v != nil && !v.shortLived {
+	if rt.Lifetime != "'static" && !slices.Contains(ck.ltScope, rt.Lifetime) {
+		return
+	}
+	v := ck.escapingLocal(e)
+	if v == nil {
+		v = ck.borrowedOwnedVar(e)
+	}
+	if v != nil && !v.shortLived {
 		v.shortLived = true
 		ck.errorf(e.ExprPos(), "E0597", "`%s` does not live long enough", v.name)
 	}
+}
+
+// borrowedOwnedVar returns the variable e borrows when e is `&x` of a bare
+// variable (a parameter included) whose type is a type parameter or an
+// owned non-reference type: the borrow points at the variable itself, and
+// no deref coercion can give it a longer lifetime.
+func (ck *checker) borrowedOwnedVar(e syntax.Expr) *checkVar {
+	for {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.X
+	}
+	re, ok := e.(*syntax.RefExpr)
+	if !ok || re.Raw || ck.flow.closure > 0 {
+		return nil
+	}
+	if _, bare := re.X.(*syntax.PathExpr); !bare {
+		return nil
+	}
+	i := ck.varIdx(re.X)
+	if i < 0 {
+		return nil
+	}
+	v := &ck.vars[i]
+	switch {
+	case v.ty == nil:
+		return nil
+	case v.ty.K == TyParam:
+		return v
+	case v.ty.known() && v.ty.Def != refDef && v.ty.Def != ptrDef && v.ty.Def != boxDef && v.ty.Def.Kind != TDNative && v.ty.Def != litIntDef && v.ty.Def != litFloatDef:
+		return v
+	}
+	return nil
 }
 
 // escapeRec is `r = &x;` assigning a borrow of local x to an outer local r.
