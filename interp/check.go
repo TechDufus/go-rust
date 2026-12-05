@@ -634,7 +634,13 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 // genericsDecl checks the bounds, defaults and where clauses of declared
 // generic parameters (the parameters themselves are already in scope).
 func (ck *checker) genericsDecl(g *syntax.Generics) {
+	nonLifetime := false
 	for _, p := range g.Params {
+		if p.Kind != syntax.LifetimeParam {
+			nonLifetime = true
+		} else if nonLifetime && p.Pos.Line > 0 {
+			ck.errorf(p.Pos, "", "lifetime parameters must be declared prior to type and const parameters")
+		}
 		ck.bounds(p.Bounds)
 		ck.ty(p.Default)
 		ck.ty(p.Type)
@@ -696,6 +702,7 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.ty(t.Elem)
 	case *syntax.ArrayType:
 		ck.ty(t.Elem)
+		ck.constOperand(t.Len, true)
 	case *syntax.ParenType:
 		ck.ty(t.Elem)
 	case *syntax.TupleType:
@@ -756,6 +763,9 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 		ck.ty(g.Type)
 		ck.genericArgs(g.AssocArgs)
 		ck.bounds(g.AssocBound)
+		if g.AssocName == "" {
+			ck.constOperand(g.Const, true)
+		}
 	}
 	for _, t := range a.Inputs {
 		ck.ty(t)

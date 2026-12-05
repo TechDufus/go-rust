@@ -1289,7 +1289,7 @@ func (p *Parser) parseGenericParams() Generics {
 	p.next()
 	for !p.isSplit(">") {
 		p.parseOuterAttrs()
-		var gp GenericParam
+		gp := GenericParam{Pos: p.tok().Pos}
 		switch {
 		case p.tok().Kind == Lifetime:
 			gp.Kind = LifetimeParam

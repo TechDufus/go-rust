@@ -70,6 +70,7 @@ const (
 )
 
 type GenericParam struct {
+	Pos          Pos
 	Kind         GenericParamKind
 	Name         string
 	Bounds       []Bound // for lifetimes, bounds use Lifetime field

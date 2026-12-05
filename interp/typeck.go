@@ -687,6 +687,9 @@ func (ck *checker) patEntity(pos syntax.Pos, ent any, t *Ty) (*TypeDef, []FieldD
 			return nil, nil
 		}
 		d, fields = e, e.Fields
+	case *ConstDef:
+		ck.nonStructuralConst(pos, e)
+		return nil, nil
 	default:
 		return nil, nil
 	}
@@ -2293,6 +2296,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ArrayRepeatExpr:
 		elem := ck.expr(e.Elem)
 		ck.expr(e.Len)
+		ck.constOperand(e.Len, false)
 		a := defTy(arrayDef, elem)
 		if l, ok := e.Len.(*syntax.LitExpr); ok && l.Kind == syntax.LitInt && l.UOK {
 			a.Len = int(l.U)
