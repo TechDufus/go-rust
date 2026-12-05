@@ -376,3 +376,142 @@ func blockOf(e syntax.Expr) *syntax.BlockExpr {
 	b, _ := e.(*syntax.BlockExpr)
 	return b
 }
+
+// unreachableArms reports match arms (or alternatives) that certainly
+// cannot match: every arm after an unguarded catch-all, and a literal or
+// path pattern repeating an alternative of an earlier unguarded arm.
+func (ck *checker) unreachableArms(e *syntax.MatchExpr) {
+	if !ck.lintDenied("unreachable_patterns") {
+		return
+	}
+	caught := false
+	seen := map[string]bool{}
+	for _, arm := range e.Arms {
+		if !ck.in.cfgAttrs(arm.Attrs) {
+			continue
+		}
+		report := func(p syntax.Pat) {
+			if pos := patStart(p); pos.Line > 0 && ck.lintDenied("unreachable_patterns", arm.Attrs) {
+				ck.errorf(pos, "", "unreachable pattern")
+			}
+		}
+		if caught {
+			report(arm.Pat)
+			continue
+		}
+		var keys []string
+		for _, alt := range orAlts(arm.Pat) {
+			k := ck.patKey(alt)
+			if k != "" && seen[k] {
+				report(alt)
+			}
+			keys = append(keys, k)
+		}
+		if arm.Guard != nil {
+			continue
+		}
+		for _, k := range keys {
+			if k != "" {
+				seen[k] = true
+			}
+		}
+		if ck.catchAll(arm.Pat) {
+			caught = true
+		}
+	}
+}
+
+// orAlts flattens the alternatives of an or-pattern.
+func orAlts(p syntax.Pat) []syntax.Pat {
+	switch p := p.(type) {
+	case *syntax.OrPat:
+		var out []syntax.Pat
+		for _, a := range p.Alts {
+			out = append(out, orAlts(a)...)
+		}
+		return out
+	case *syntax.ParenPat:
+		return orAlts(p.Elem)
+	}
+	return []syntax.Pat{p}
+}
+
+// catchAll reports whether p matches every value of its type.
+func (ck *checker) catchAll(p syntax.Pat) bool {
+	switch p := p.(type) {
+	case *syntax.WildPat:
+		return true
+	case *syntax.ParenPat:
+		return ck.catchAll(p.Elem)
+	case *syntax.IdentPat:
+		if p.Sub != nil {
+			return ck.catchAll(p.Sub)
+		}
+		return ck.in.identIsBinding(p, ck.frame())
+	case *syntax.TuplePat:
+		for _, e := range p.Elems {
+			if _, rest := e.(*syntax.RestPat); !rest && !ck.catchAll(e) {
+				return false
+			}
+		}
+		return true
+	case *syntax.OrPat:
+		for _, a := range p.Alts {
+			if ck.catchAll(a) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// patKey identifies a literal or path pattern ("" for other patterns).
+// A single identifier naming a unit variant, unit struct or constant is a
+// path pattern.
+func (ck *checker) patKey(p syntax.Pat) string {
+	switch p := p.(type) {
+	case *syntax.LitPat:
+		switch l := p.Lit.(type) {
+		case *syntax.LitExpr:
+			return "lit:" + l.Text + l.Suffix
+		case *syntax.UnaryExpr:
+			if v, ok := l.X.(*syntax.LitExpr); ok && l.Op == "-" {
+				return "lit:-" + v.Text + v.Suffix
+			}
+		}
+	case *syntax.PathPat:
+		if p.Path.QSelf == nil {
+			return "path:" + pathText(p.Path)
+		}
+	case *syntax.IdentPat:
+		if p.Sub == nil && !p.ByRef && !p.Mut && !ck.in.identIsBinding(p, ck.frame()) {
+			return "path:" + p.Name
+		}
+	}
+	return ""
+}
+
+// patStart returns the position of the start of p, when known.
+func patStart(p syntax.Pat) syntax.Pos {
+	switch p := p.(type) {
+	case *syntax.WildPat:
+		return p.Pos
+	case *syntax.IdentPat:
+		return p.Pos
+	case *syntax.LitPat:
+		return startPos(p.Lit)
+	case *syntax.PathPat:
+		return p.Path.Pos
+	case *syntax.TupleStructPat:
+		return p.Path.Pos
+	case *syntax.TuplePat:
+		return p.Pos
+	case *syntax.StructPat:
+		return p.Path.Pos
+	case *syntax.OrPat:
+		if len(p.Alts) > 0 {
+			return patStart(p.Alts[0])
+		}
+	}
+	return syntax.Pos{}
+}

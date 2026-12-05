@@ -389,7 +389,7 @@ func (*ParenType) typeNode()     {}
 
 type Pat interface{ patNode() }
 
-type WildPat struct{}
+type WildPat struct{ Pos Pos }
 type RestPat struct{}
 type IdentPat struct {
 	ByRef bool
@@ -408,7 +408,10 @@ type RefPat struct {
 	Mut  bool
 	Elem Pat
 }
-type TuplePat struct{ Elems []Pat }
+type TuplePat struct {
+	Elems []Pat
+	Pos   Pos
+}
 type SlicePat struct{ Elems []Pat }
 type PathPat struct{ Path *Path }
 type TupleStructPat struct {

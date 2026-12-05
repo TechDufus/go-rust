@@ -1937,7 +1937,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 	switch {
 	case t.Is("_"):
 		p.next()
-		return &WildPat{}
+		return &WildPat{Pos: t.Pos}
 	case t.Is(".."):
 		p.next()
 		if p.canStartRangeEnd() {
@@ -1971,7 +1971,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 				return &ParenPat{Elem: elems[0]}
 			}
 		}
-		return &TuplePat{Elems: elems}
+		return &TuplePat{Elems: elems, Pos: t.Pos}
 	case t.Is("["):
 		p.next()
 		var elems []Pat

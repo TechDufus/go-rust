@@ -1968,6 +1968,7 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 }
 
 func (ck *checker) match(e *syntax.MatchExpr) *Ty {
+	ck.unreachableArms(e)
 	_, bare := e.X.(*syntax.PathExpr)
 	allWild := bare
 	for _, arm := range e.Arms {
