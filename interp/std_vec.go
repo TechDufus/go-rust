@@ -447,10 +447,10 @@ func init() {
 		"capacity": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return usizeV(cap(listOf(recv).E))
 		},
-		"reserve":        func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"reserve_exact":  func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"shrink_to_fit":  func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"shrink_to":      func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"shrink_to_fit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"shrink_to":     func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"into_boxed_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return boxV(Value{T: VSlice, R: recv.R})
 		},

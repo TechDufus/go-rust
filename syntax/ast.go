@@ -70,11 +70,11 @@ const (
 )
 
 type GenericParam struct {
-	Kind    GenericParamKind
-	Name    string
-	Bounds  []Bound // for lifetimes, bounds use Lifetime field
-	Default Type    // type param default
-	Type    Type    // const param type
+	Kind         GenericParamKind
+	Name         string
+	Bounds       []Bound // for lifetimes, bounds use Lifetime field
+	Default      Type    // type param default
+	Type         Type    // const param type
 	ConstDefault Expr
 }
 
@@ -111,18 +111,18 @@ type ItemBase struct {
 func (b *ItemBase) ItemPos() Pos { return b.Pos }
 
 type FnSig struct {
-	Const    bool
-	Async    bool
-	Unsafe   bool
-	Extern   bool
-	ABI      string
-	Generics Generics
+	Const     bool
+	Async     bool
+	Unsafe    bool
+	Extern    bool
+	ABI       string
+	Generics  Generics
 	SelfParam *SelfParam
-	Params   []Param
-	Variadic bool
+	Params    []Param
+	Variadic  bool
 	// VarArgs is the binding of a C-variadic definition (`mut ap: ...`).
 	VarArgs Pat
-	Ret      Type // nil means ()
+	Ret     Type // nil means ()
 }
 
 type SelfParam struct {
@@ -140,10 +140,10 @@ type Param struct {
 
 type FnItem struct {
 	ItemBase
-	Name string
-	Sig  FnSig
-	Body *BlockExpr // nil for trait method declarations / extern fns
-	Default bool    // `default fn` (specialization)
+	Name    string
+	Sig     FnSig
+	Body    *BlockExpr // nil for trait method declarations / extern fns
+	Default bool       // `default fn` (specialization)
 }
 
 type StructKind uint8
@@ -155,10 +155,10 @@ const (
 )
 
 type Field struct {
-	Attrs []Attr
-	Vis   Vis
-	Name  string // empty for tuple fields
-	Type  Type
+	Attrs   []Attr
+	Vis     Vis
+	Name    string // empty for tuple fields
+	Type    Type
 	Default Expr
 }
 
@@ -220,10 +220,10 @@ type TypeAliasItem struct {
 
 type ConstItem struct {
 	ItemBase
-	Name  string // "_" allowed
+	Name     string // "_" allowed
 	Generics Generics
-	Type  Type
-	Value Expr // may be nil in traits
+	Type     Type
+	Value    Expr // may be nil in traits
 }
 
 type StaticItem struct {
@@ -236,10 +236,10 @@ type StaticItem struct {
 
 type ModItem struct {
 	ItemBase
-	Name     string
-	Unsafe   bool
-	Inline   bool // has a body
-	Items    []Item
+	Name       string
+	Unsafe     bool
+	Inline     bool // has a body
+	Items      []Item
 	InnerAttrs []Attr
 }
 
@@ -456,6 +456,7 @@ type ExprStmt struct {
 }
 type ItemStmt struct{ Item Item }
 type EmptyStmt struct{}
+
 // MacroStmt is a macro invocation in statement position.
 type MacroStmt struct {
 	Attrs []Attr
@@ -502,7 +503,7 @@ type LitExpr struct {
 	Bool   bool
 	Suffix string
 	// Precomputed numeric values (set by the parser).
-	U   uint64  // integer literal value when it fits in 64 bits
+	U   uint64 // integer literal value when it fits in 64 bits
 	UOK bool
 	F   float64 // float literal value (as f64)
 	FOK bool
@@ -754,10 +755,10 @@ type FormatArgsExpr struct {
 
 // FmtPiece is either literal text or a formatting placeholder.
 type FmtPiece struct {
-	Lit       string
-	IsArg     bool
-	Arg       int // index into Args
-	Spec      FmtSpec
+	Lit   string
+	IsArg bool
+	Arg   int // index into Args
+	Spec  FmtSpec
 }
 
 // FmtSpec is a parsed format specification.
@@ -768,9 +769,9 @@ type FmtSpec struct {
 	Alternate bool
 	Zero      bool
 	Width     int
-	WidthArg  int // -1 when absent; index into Args
-	Prec      int // -1 when absent
-	PrecArg   int // -1 when absent
+	WidthArg  int    // -1 when absent; index into Args
+	Prec      int    // -1 when absent
+	PrecArg   int    // -1 when absent
 	Trait     string // "", "?", "x", "X", "o", "b", "e", "E", "p", "x?", "X?"
 }
 

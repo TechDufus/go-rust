@@ -166,7 +166,7 @@ func uintV(k IntKind, v uint64) Value {
 }
 
 func usizeV(n int) Value { return Value{T: VInt, K: uint8(Usize), N: uint64(n)} }
-func i32V(n int64) Value  { return Value{T: VInt, K: uint8(I32), N: uint64(n)} }
+func i32V(n int64) Value { return Value{T: VInt, K: uint8(I32), N: uint64(n)} }
 
 func bigV(k IntKind, b *big.Int) Value { return Value{T: VInt, K: uint8(k), R: b} }
 
@@ -202,9 +202,9 @@ func refV(p *Value, mut bool) Value {
 	}
 	return v
 }
-func boxV(v Value) Value      { return Value{T: VBox, R: &Box{V: v}} }
-func nativeV(n Native) Value  { return Value{T: VNative, R: n} }
-func fnV(c *Callable) Value   { return Value{T: VFn, R: c} }
+func boxV(v Value) Value     { return Value{T: VBox, R: &Box{V: v}} }
+func nativeV(n Native) Value { return Value{T: VNative, R: n} }
+func fnV(c *Callable) Value  { return Value{T: VFn, R: c} }
 
 // ---------------------------------------------------------------------------
 // Accessors
@@ -216,6 +216,7 @@ func (v Value) Float() float64  { return math.Float64frombits(v.N) }
 func (v Value) List() *List     { return v.R.(*List) }
 func (v Value) Struct() *Struct { return v.R.(*Struct) }
 func (v Value) Enum() *Enum     { return v.R.(*Enum) }
+
 // Ref returns the place a reference or raw pointer points to.
 func (v Value) Ref() *Value {
 	if p, ok := v.R.(*Value); ok {

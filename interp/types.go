@@ -39,10 +39,10 @@ var (
 
 	nativeDefs = map[string]*TypeDef{}
 
-	usizeTy *Ty
-	boolTy  *Ty
-	unitTy  *Ty
-	strTy   *Ty
+	usizeTy  *Ty
+	boolTy   *Ty
+	unitTy   *Ty
+	strTy    *Ty
 	stringTy *Ty
 )
 

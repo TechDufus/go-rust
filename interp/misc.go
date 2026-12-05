@@ -109,7 +109,9 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 	case VBox:
 		in.writeKey(sb, v.R.(*Box).V)
 	case VNative:
-		if k, ok := v.R.(interface{ hashKey(*Interp, *strings.Builder) }); ok {
+		if k, ok := v.R.(interface {
+			hashKey(*Interp, *strings.Builder)
+		}); ok {
 			k.hashKey(in, sb)
 			return
 		}

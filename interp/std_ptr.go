@@ -636,7 +636,7 @@ func (c *CellObj) valueTy(in *Interp) *Ty {
 }
 
 func (c *CellObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(c.val, depth+1) }
-func (c *CellObj) drop(in *Interp)                    { in.dropValue(c.val) }
+func (c *CellObj) drop(in *Interp)                      { in.dropValue(c.val) }
 
 // debugStructLike renders `Name { field: value, .. }` the way derive(Debug)
 // does (honouring {:#?}).
@@ -706,7 +706,7 @@ func (c *RefCellObj) valueTy(in *Interp) *Ty {
 }
 
 func (c *RefCellObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(c.val, depth+1) }
-func (c *RefCellObj) drop(in *Interp)                    { in.dropValue(c.val) }
+func (c *RefCellObj) drop(in *Interp)                      { in.dropValue(c.val) }
 
 // RefGuard is Ref<T> / RefMut<T>.
 //

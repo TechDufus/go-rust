@@ -797,7 +797,7 @@ func (r *revIter) Next(in *Interp, want *Ty) (Value, bool) {
 }
 
 func (r *revIter) NextBack(in *Interp, want *Ty) (Value, bool) { return r.src.Next(in, want) }
-func (r *revIter) Len() int                                      { return iterLen(r.src) }
+func (r *revIter) Len() int                                    { return iterLen(r.src) }
 func (r *revIter) cloneIt() Iter {
 	if c, ok := r.src.(cloneIter); ok {
 		return &revIter{src: c.cloneIt()}
@@ -893,9 +893,9 @@ func deref1(v Value) Value {
 }
 
 type flatMapIter struct {
-	src Iter
-	f   Value // may be unit for flatten
-	cur Iter
+	src  Iter
+	f    Value // may be unit for flatten
+	cur  Iter
 	back Iter
 }
 

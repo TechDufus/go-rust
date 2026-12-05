@@ -73,8 +73,8 @@ type TypeDef struct {
 	IntK   IntKind
 	FloatK uint8
 
-	isCopy   int8 // 0 unknown, 1 yes, -1 no
-	hasDrop  int8 // 0 unknown, 1 yes, -1 no
+	isCopy      int8 // 0 unknown, 1 yes, -1 no
+	hasDrop     int8 // 0 unknown, 1 yes, -1 no
 	methodCache map[string]*methodRef
 	plainTy     *Ty
 }
@@ -162,12 +162,12 @@ func hasTrackCaller(attrs []syntax.Attr) bool {
 
 // ConstDef is a const or static item.
 type ConstDef struct {
-	Name     string
-	Type     syntax.Type
-	Expr     syntax.Expr
-	Mod      *Module
-	Static   bool
-	val      *Value
+	Name       string
+	Type       syntax.Type
+	Expr       syntax.Expr
+	Mod        *Module
+	Static     bool
+	val        *Value
 	evaluating bool
 }
 

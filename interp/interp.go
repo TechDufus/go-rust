@@ -62,25 +62,27 @@ type Global struct {
 	markMacro map[uint32]*MacroDef
 	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
 	exports map[string]*FnDef
+	// implBodies are function bodies declaring impls, registered at load.
+	implBodies []fnBody
 	// armAlts caches guarded match arms' or-pattern expansions.
 	armAlts map[*syntax.MatchArm][]syntax.Pat
 
-	pathCache   map[*syntax.Path]any
-	identCache  map[*syntax.IdentPat]any
-	blockMods   map[*syntax.BlockExpr]*Module
-	macroCache  map[*syntax.MacroCall]any
-	tyCache     map[syntax.Type]*Ty
-	statics     map[*ConstDef]*Value
-	anyDrop     bool
-	extended    map[syntax.Expr]bool // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement
-	extScanned  map[*syntax.LetStmt]bool
-	mem         memState
+	pathCache  map[*syntax.Path]any
+	identCache map[*syntax.IdentPat]any
+	blockMods  map[*syntax.BlockExpr]*Module
+	macroCache map[*syntax.MacroCall]any
+	tyCache    map[syntax.Type]*Ty
+	statics    map[*ConstDef]*Value
+	anyDrop    bool
+	extended   map[syntax.Expr]bool // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement
+	extScanned map[*syntax.LetStmt]bool
+	mem        memState
 
 	prelude       *Module
 	iteratorTrait *TraitDef
 	blanketImpls  []*Impl
 	loadingRoot   *Module
-	threads     sync.WaitGroup
+	threads       sync.WaitGroup
 }
 
 // Interp is the per-thread interpreter state.
@@ -177,17 +179,17 @@ func Run(file string, src string, args []string, stdin io.Reader, stdout, stderr
 	}
 	defer runMu.Unlock()
 	g := &Global{
-		file:        file,
-		Stdout:      bufio.NewWriterSize(stdout, 64*1024),
-		Stderr:      stderr,
-		Stdin:       bufio.NewReader(stdin),
-		Args:        append([]string{file}, args...),
-		pathCache:   map[*syntax.Path]any{},
-		identCache:  map[*syntax.IdentPat]any{},
-		blockMods:   map[*syntax.BlockExpr]*Module{},
-		macroCache:  map[*syntax.MacroCall]any{},
-		tyCache:     map[syntax.Type]*Ty{},
-		statics:     map[*ConstDef]*Value{},
+		file:       file,
+		Stdout:     bufio.NewWriterSize(stdout, 64*1024),
+		Stderr:     stderr,
+		Stdin:      bufio.NewReader(stdin),
+		Args:       append([]string{file}, args...),
+		pathCache:  map[*syntax.Path]any{},
+		identCache: map[*syntax.IdentPat]any{},
+		blockMods:  map[*syntax.BlockExpr]*Module{},
+		macroCache: map[*syntax.MacroCall]any{},
+		tyCache:    map[syntax.Type]*Ty{},
+		statics:    map[*ConstDef]*Value{},
 	}
 	defer g.Stdout.Flush()
 	in := &Interp{g: g}
@@ -1774,7 +1776,6 @@ func (in *Interp) evalTry(e *syntax.TryExpr, fr *Frame, want *Ty) Value {
 	return unitV
 }
 
-
 // ---------------------------------------------------------------------------
 // Output helpers
 
@@ -1805,4 +1806,3 @@ func isSimpleOperand(e syntax.Expr) bool {
 	}
 	return false
 }
-

@@ -557,7 +557,9 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 	case VBox:
 		return boxV(in.cloneValue(v.R.(*Box).V, pos))
 	case VNative:
-		if c, ok := v.R.(interface{ clone(*Interp, syntax.Pos) Value }); ok {
+		if c, ok := v.R.(interface {
+			clone(*Interp, syntax.Pos) Value
+		}); ok {
 			return c.clone(in, pos)
 		}
 		return v

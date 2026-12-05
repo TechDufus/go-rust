@@ -792,6 +792,22 @@ func (p *Parser) parseUseTree() *UseTree {
 			p.expect("}")
 			return ut
 		}
+		if t := p.tok(); t.Kind == Interp {
+			// `use $p::{Z};` with `$p:path`.
+			if path := interpPath(t.Node); path != nil {
+				p.next()
+				if path.Global && len(ut.Path) == 0 {
+					ut.Path = append(ut.Path, "")
+				}
+				for _, s := range path.Segments {
+					ut.Path = append(ut.Path, s.Name)
+				}
+				if !p.eat("::") {
+					break
+				}
+				continue
+			}
+		}
 		ut.Path = append(ut.Path, p.expectAnyIdent())
 		if !p.eat("::") {
 			break
@@ -805,6 +821,19 @@ func (p *Parser) parseUseTree() *UseTree {
 		}
 	}
 	return ut
+}
+
+// interpPath extracts the path of an interpolated path/type/expr fragment.
+func interpPath(n any) *Path {
+	switch n := n.(type) {
+	case *Path:
+		return n
+	case *PathExpr:
+		return n.Path
+	case *PathType:
+		return n.Path
+	}
+	return nil
 }
 
 func (p *Parser) parseFn(base ItemBase) *FnItem {

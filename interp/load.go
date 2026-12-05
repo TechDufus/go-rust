@@ -84,6 +84,12 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 	if name != "std" {
 		// std impls are registered by loadStd once natives and the prelude exist.
 		in.finishModules(root)
+		// Impls inside function bodies are global: register them now, not
+		// when the body first runs.
+		for _, fb := range in.g.implBodies {
+			in.blockModule(fb.body, &Frame{mod: fb.mod})
+		}
+		in.g.implBodies = nil
 	}
 	return c, nil
 }
@@ -103,6 +109,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		fd := &FnDef{Name: it.Name, Item: it, Mod: m}
+		in.noteImplBody(it, m)
 		m.Values[it.Name] = fd
 		if it.Body != nil {
 			// `#[no_mangle]` / `#[export_name = ".."]` define a symbol that
@@ -408,7 +415,7 @@ func (in *Interp) newTraitDef(m *Module, it *syntax.TraitItem) *TraitDef {
 		Name: it.Name, Path: it.Name, Item: it, Mod: m,
 		Params: genericNames(it.Generics),
 		Fns:    map[string]*FnDef{}, Consts: map[string]*syntax.ConstItem{},
-		Types:  map[string]*syntax.TypeAliasItem{},
+		Types: map[string]*syntax.TypeAliasItem{},
 	}
 	for _, sub := range it.Items {
 		if !in.cfgAttrs(itemAttrs(sub)) {
@@ -448,6 +455,7 @@ func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {
 			switch s := sub.(type) {
 			case *syntax.FnItem:
 				im.Fns[s.Name] = &FnDef{Name: s.Name, Item: s, Mod: m, Impl: im}
+				in.noteImplBody(s, m)
 			case *syntax.ConstItem:
 				im.Consts[s.Name] = s
 			case *syntax.TypeAliasItem:
@@ -459,6 +467,27 @@ func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {
 	}
 	add(it.Items)
 	return im
+}
+
+// fnBody is a function body that declares impls (see loadCrate).
+type fnBody struct {
+	body *syntax.BlockExpr
+	mod  *Module
+}
+
+// noteImplBody records f's body if it declares impls at its top level.
+func (in *Interp) noteImplBody(f *syntax.FnItem, m *Module) {
+	if f.Body == nil {
+		return
+	}
+	for _, s := range f.Body.Stmts {
+		if is, ok := s.(*syntax.ItemStmt); ok {
+			if _, ok := is.Item.(*syntax.ImplItem); ok {
+				in.g.implBodies = append(in.g.implBodies, fnBody{f.Body, m})
+				return
+			}
+		}
+	}
 }
 
 // registerImpl resolves an impl's trait and self type and attaches it.

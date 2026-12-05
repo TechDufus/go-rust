@@ -12,13 +12,13 @@ import (
 
 // fmtState is a resolved format specification.
 type fmtState struct {
-	fill  rune
-	align byte // 0 (default), '<', '^', '>'
-	sign  byte
-	alt   bool
-	zero  bool
-	width int // -1 when absent
-	prec  int // -1 when absent
+	fill     rune
+	align    byte // 0 (default), '<', '^', '>'
+	sign     byte
+	alt      bool
+	zero     bool
+	width    int  // -1 when absent
+	prec     int  // -1 when absent
 	debugHex byte // 'x' / 'X' for {:x?}
 }
 

@@ -13,14 +13,14 @@ import (
 // Integer representation helpers
 
 var (
-	big1     = big.NewInt(1)
-	two128   = new(big.Int).Lsh(big1, 128)
-	two127   = new(big.Int).Lsh(big1, 127)
-	maxU128  = new(big.Int).Sub(two128, big1)
-	maxI128  = new(big.Int).Sub(two127, big1)
-	minI128  = new(big.Int).Neg(two127)
-	two64    = new(big.Int).Lsh(big1, 64)
-	maskU64  = new(big.Int).Sub(two64, big1)
+	big1    = big.NewInt(1)
+	two128  = new(big.Int).Lsh(big1, 128)
+	two127  = new(big.Int).Lsh(big1, 127)
+	maxU128 = new(big.Int).Sub(two128, big1)
+	maxI128 = new(big.Int).Sub(two127, big1)
+	minI128 = new(big.Int).Neg(two127)
+	two64   = new(big.Int).Lsh(big1, 64)
+	maskU64 = new(big.Int).Sub(two64, big1)
 )
 
 func newBigInt(s string, base int) (*big.Int, bool) {

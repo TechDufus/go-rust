@@ -889,7 +889,7 @@ type MutexObj struct {
 func (*MutexObj) TypeName() string { return "Mutex" }
 
 func (m *MutexObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(m.val, depth+1) }
-func (m *MutexObj) drop(in *Interp)                    { in.dropValue(m.val) }
+func (m *MutexObj) drop(in *Interp)                      { in.dropValue(m.val) }
 
 func (m *MutexObj) coerceElems(in *Interp, t *Ty) {
 	if t.known() && len(t.Args) > 0 {
@@ -1006,7 +1006,7 @@ type RwObj struct {
 func (*RwObj) TypeName() string { return "RwLock" }
 
 func (r *RwObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(r.val, depth+1) }
-func (r *RwObj) drop(in *Interp)                    { in.dropValue(r.val) }
+func (r *RwObj) drop(in *Interp)                      { in.dropValue(r.val) }
 
 func (r *RwObj) coerceElems(in *Interp, t *Ty) {
 	if t.known() && len(t.Args) > 0 {
@@ -1474,11 +1474,11 @@ func initAtomics() {
 				a.v = a.conv(args[0])
 				return old
 			},
-			"fetch_add": arith(func(a, b uint64) uint64 { return a + b }),
-			"fetch_sub": arith(func(a, b uint64) uint64 { return a - b }),
-			"fetch_and": arith(func(a, b uint64) uint64 { return a & b }),
-			"fetch_or":  arith(func(a, b uint64) uint64 { return a | b }),
-			"fetch_xor": arith(func(a, b uint64) uint64 { return a ^ b }),
+			"fetch_add":  arith(func(a, b uint64) uint64 { return a + b }),
+			"fetch_sub":  arith(func(a, b uint64) uint64 { return a - b }),
+			"fetch_and":  arith(func(a, b uint64) uint64 { return a & b }),
+			"fetch_or":   arith(func(a, b uint64) uint64 { return a | b }),
+			"fetch_xor":  arith(func(a, b uint64) uint64 { return a ^ b }),
 			"fetch_nand": arith(func(a, b uint64) uint64 { return ^(a & b) }),
 			"fetch_max": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 				a := recv.R.(*AtomicObj)
@@ -1540,11 +1540,11 @@ func initAtomics() {
 // Channels
 
 type chanState struct {
-	queue         []Value
-	senders       int
-	recvAlive     bool
-	cap           int // -1 unbounded, 0 rendezvous
-	recvQ, sendQ  waitq
+	queue          []Value
+	senders        int
+	recvAlive      bool
+	cap            int // -1 unbounded, 0 rendezvous
+	recvQ, sendQ   waitq
 	pushed, popped int
 }
 
