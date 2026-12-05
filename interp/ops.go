@@ -1062,7 +1062,7 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 			en := v.Enum()
 			return castInt(intV(I64, in.discOf(en.Def.Variants[en.V])), d.IntK)
 		case VRef, VPtr, VFn, VBox:
-			return uintV(d.IntK, in.regAddr(v))
+			return truncInt(d.IntK, in.regAddr(v))
 		}
 	case d.FloatK != 0:
 		switch v.T {

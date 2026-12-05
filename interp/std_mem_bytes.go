@@ -3,6 +3,7 @@ package interp
 import (
 	"math"
 	"math/big"
+	"unsafe"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -17,6 +18,7 @@ type memState struct {
 	dang map[danglingKey]Value
 	lay  map[*TypeDef]*layout
 	reg  map[uint64]Value
+	strs map[any]*List // u8 views of str data (see strBytes)
 }
 
 var unionInactive = Value{T: VUnit, K: 2}
@@ -58,7 +60,35 @@ func (in *Interp) addrOf(v Value) uint64 {
 	if a, ok := in.zstAddr(v); ok {
 		return a
 	}
+	if k, ok := dataKey(v); ok {
+		return ptrAddr(Value{T: VPtr, R: k})
+	}
 	return ptrAddr(v)
+}
+
+// dataKey identifies a pointer to a str or slice by its backing data, so
+// pointers made from different copies of one `&'static str` / `&[T]`
+// constant compare and print equal, as their data is one allocation.
+func dataKey(v Value) (any, bool) {
+	if (v.T != VRef && v.T != VPtr) || v.R == nil {
+		return nil, false
+	}
+	p := v.Ref()
+	if p == nil {
+		return nil, false
+	}
+	switch p.T {
+	case VStr:
+		if s := p.Str(); len(s) > 0 {
+			return unsafe.StringData(s), true
+		}
+	case VSlice, VArray:
+		// A slice or array is at its first element's address.
+		if l := p.List(); len(l.E) > 0 {
+			return &l.E[0], true
+		}
+	}
+	return nil, false
 }
 
 // samePlace reports whether two pointers are equal.
@@ -67,7 +97,28 @@ func (in *Interp) samePlace(a, b Value) bool {
 		y, ok := in.zstAddr(b)
 		return ok && x == y
 	}
-	return ptrKey(a) == ptrKey(b)
+	return placeKey(a) == placeKey(b)
+}
+
+// placeKey is the identity of the place a pointer addresses.
+func placeKey(v Value) any {
+	if k, ok := dataKey(v); ok {
+		if p, ok := k.(*Value); ok {
+			return canonPlace(p)
+		}
+		return k
+	}
+	switch r := v.R.(type) {
+	case *Value:
+		return canonPlace(r)
+	case *ElemPtr:
+		full := r.L.E[:cap(r.L.E)]
+		if r.I >= 0 && r.I < len(full) {
+			return canonPlace(&full[r.I])
+		}
+		return ptrKey(v)
+	}
+	return nil
 }
 
 // maybeZST is a cheap filter for values that may be zero-sized.

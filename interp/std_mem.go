@@ -69,6 +69,11 @@ func ptrAddr(v Value) uint64 {
 		}
 	case *ElemPtr:
 		return r.addr()
+	case *Callable:
+		// Every use of a fn item is the same function address.
+		if r.Kind == CUser {
+			key = r.Fn
+		}
 	}
 	if id, ok := ptrIDs[key]; ok {
 		return id
@@ -190,12 +195,26 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		if v.T == VPtr && v.Ref0Nil() {
 			return v
 		}
+		if p := v.Ref0(); p != nil && elem.known() && elem.Def == sliceDef && (p.T == VArray || p.T == VSlice || p.T == VVec) {
+			// `*const [T] as *const [U]` keeps the length and reinterprets
+			// the bytes as U elements.
+			if r, ok := in.reinterpretSlice(p.List(), elem.arg(0)); ok {
+				cell := new(Value)
+				*cell = Value{T: VSlice, R: r}
+				return Value{T: VPtr, R: cell}
+			}
+		}
 		if p := v.Ref0(); p != nil && elemKnown {
 			switch p.T {
-			case VArray, VVec:
-				return in.elemPtr(p.List(), 0)
-			case VSlice:
-				return in.elemPtr(p.List(), 0)
+			case VArray, VVec, VSlice:
+				l := p.List()
+				if a, ok := ptrIDs[v.R]; ok && len(l.E) > 0 {
+					// An array's address is its first element's.
+					if _, seen := ptrIDs[&l.E[0]]; !seen {
+						ptrIDs[&l.E[0]] = a
+					}
+				}
+				return in.elemPtr(l, 0)
 			}
 		}
 		if v.T == VRef {
@@ -206,17 +225,83 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		if elemKnown {
 			return in.elemPtr(v.List(), 0)
 		}
+		if elem.known() && elem.Def == sliceDef {
+			if r, ok := in.reinterpretSlice(v.List(), elem.arg(0)); ok {
+				return Value{T: VSlice, K: v.K, R: r}
+			}
+		}
 	case VStr:
 		if elemKnown {
-			s := v.Str()
-			e := make([]Value, len(s))
-			for i := range e {
-				e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
-			}
-			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[U8])}, 0)
+			return in.elemPtr(in.strBytes(v.Str()), 0)
 		}
 	}
 	return v
+}
+
+// reinterpretSlice views l's elements as len(l) elements of type u, through
+// their byte encoding, when u differs from l's element type.
+func (in *Interp) reinterpretSlice(l *List, u *Ty) (*List, bool) {
+	if !u.known() || len(l.E) == 0 {
+		return nil, false
+	}
+	src := l.Elem
+	if !src.known() {
+		src = in.valueTy(l.E[0])
+	}
+	if !src.known() {
+		return nil, false
+	}
+	ss, us := in.layoutOf(src).size, in.layoutOf(u).size
+	if ss == us && tyCompatible(src, u) && tyCompatible(u, src) {
+		return nil, false
+	}
+	n := uint64(len(l.E))
+	buf := make([]byte, max(n*ss, n*us))
+	for i, x := range l.E {
+		in.enc(x, src, buf, uint64(i)*ss)
+	}
+	out := make([]Value, n)
+	for i := range out {
+		out[i] = in.dec(u, buf, uint64(i)*us)
+	}
+	// The view is the same memory: same address and identity as the source.
+	ptrIDs[&out[0]] = ptrAddr(Value{T: VPtr, R: &l.E[0]})
+	ptrAlias[&out[0]] = canonPlace(&l.E[0])
+	return &List{E: out, Elem: u}, true
+}
+
+// ptrAlias maps the first element of a reinterpreted view to the place it
+// views, so pointers to either compare equal.
+var ptrAlias = map[*Value]*Value{}
+
+func canonPlace(p *Value) *Value {
+	if a, ok := ptrAlias[p]; ok {
+		return a
+	}
+	return p
+}
+
+// strBytes is the u8 view of a string's data, one per backing allocation so
+// that pointers into the same str compare and print equal.
+func (in *Interp) strBytes(s string) *List {
+	type strKey struct {
+		p *byte
+		n int
+	}
+	k := strKey{unsafe.StringData(s), len(s)}
+	if l, ok := in.g.mem.strs[k]; ok {
+		return l
+	}
+	e := make([]Value, len(s))
+	for i := range e {
+		e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
+	}
+	l := &List{E: e, Elem: defTy(intDefs[U8])}
+	if in.g.mem.strs == nil {
+		in.g.mem.strs = map[any]*List{}
+	}
+	in.g.mem.strs[k] = l
+	return l
 }
 
 // Ref0Nil reports a null raw pointer.
@@ -1071,6 +1156,11 @@ func init() {
 		"new_unchecked": func(in *Interp, args []Value, want *Ty) Value { return nn(toRawPtr(args[0])) },
 		"from":          func(in *Interp, args []Value, want *Ty) Value { return nn(toRawPtr(args[0])) },
 		"dangling": func(in *Interp, args []Value, want *Ty) Value {
+			// Address = the pointee's alignment; its place holds the
+			// zero value, so a dangling [T; N] still has N elements.
+			if elem := want.arg(0); elem.known() {
+				return nn(in.danglingPtr(in.layoutOf(elem).align, elem))
+			}
 			return nn(Value{T: VPtr, R: new(Value)})
 		},
 		"slice_from_raw_parts": func(in *Interp, args []Value, want *Ty) Value {

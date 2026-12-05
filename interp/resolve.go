@@ -1125,6 +1125,10 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			}
 		}
 	case VRef:
+		if d == ptrDef {
+			// `let p: *const T = &x;`
+			return Value{T: VPtr, R: v.R}
+		}
 		if d == refDef {
 			// `&x as &dyn Local` where `impl Tr for dyn Local` exists: the
 			// trait object must dispatch to that impl.
