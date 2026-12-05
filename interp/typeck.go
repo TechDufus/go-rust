@@ -368,7 +368,8 @@ func (ck *checker) movesTy(t *Ty) bool {
 		return true
 	case d.Kind == TDNative:
 		switch d.Name {
-		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
+		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap",
+			"RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock", "OnceCell":
 			return true
 		}
 	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
@@ -1257,6 +1258,17 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 		return defTy(vecDef)
 	case d == boxDef && name == "new" && len(args) == 1:
 		return defTy(boxDef, args[0])
+	case d.Kind == TDNative && d.Mod != nil && d.Mod.Crate == ck.in.g.std:
+		switch d.Name {
+		case "RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock":
+			if name == "new" && len(args) == 1 {
+				return defTy(d, args[0])
+			}
+		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
+			if name == "new" && len(args) == 0 || name == "with_capacity" && len(args) == 1 {
+				return defTy(d)
+			}
+		}
 	}
 	return nil
 }

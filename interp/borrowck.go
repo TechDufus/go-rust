@@ -143,11 +143,21 @@ func (ck *checker) endScope(mark int) {
 // accesses to x made by later statements while r is still used afterwards
 // (non-lexical lifetimes: a borrow lives until its last use).
 
-// borrowRec is an active borrow `let ref = &[mut] target;`.
+// borrowRec is a loan of target held by the local ref: `let ref = &[mut]
+// target;`, or a reference derived from such a holder (`let z = &ref;`,
+// `let w = f(ref);`). Records of one loan share its origin.
 type borrowRec struct {
 	ref, target int // indices in vars
 	mut         bool
 	frame       int // index in flow.frames of the block that declared ref
+	origin      int
+}
+
+// loan is a borrow of the local target that a value holds.
+type loan struct {
+	target int
+	mut    bool
+	origin int
 }
 
 // stmtFrame is a statement list being checked and the current index.
@@ -167,13 +177,10 @@ const (
 	accMove
 )
 
-// noteBorrow records `let r = &[mut] x;` just bound (r is the last local).
+// noteBorrow records the loans held by the reference bound by `let r =
+// init;` (r is the last local).
 func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	if ck.flow.cond > 0 || ck.flow.moved == nil || len(ck.flow.frames) == 0 {
-		return
-	}
-	re, ok := s.Init.(*syntax.RefExpr)
-	if !ok || re.Raw {
 		return
 	}
 	ip, ok := s.Pat.(*syntax.IdentPat)
@@ -187,16 +194,272 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	if ref < 0 || ck.vars[ref].name != ip.Name {
 		return
 	}
-	// The target is resolved in the scope before `let` bound ref (they
-	// may share a name: `let x = &mut x;`).
+	// The initializer is resolved in the scope before `let` bound ref
+	// (they may share a name: `let x = &mut x;`).
 	saved := ck.vars
 	ck.vars = ck.vars[:ref]
-	target := ck.varIdx(re.X)
+	loans := ck.loansOf(s.Init, 0)
 	ck.vars = saved
-	if target < 0 {
-		return
+	frame := len(ck.flow.frames) - 1
+	for _, l := range loans {
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, mut: l.mut, frame: frame, origin: l.origin})
 	}
-	ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: target, mut: re.Mut, frame: len(ck.flow.frames) - 1})
+}
+
+// loansOf returns the loans of locals a reference-valued expression
+// certainly holds: `&[mut] x` borrows x (and, when x is itself a
+// reference, keeps x's loans alive); a reference local holds its loans;
+// a call of a user function returning `&'a T` holds the loans of the
+// arguments whose parameter types mention 'a (with an elided lifetime,
+// the only input reference).
+func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
+	if depth > 8 {
+		return nil
+	}
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return ck.loansOf(x.X, depth+1)
+	case *syntax.RefExpr:
+		if x.Raw {
+			return nil
+		}
+		t := ck.varIdx(x.X)
+		if t < 0 {
+			return nil
+		}
+		ck.flow.origins++
+		return append([]loan{{target: t, mut: x.Mut, origin: ck.flow.origins}}, ck.heldLoans(t)...)
+	case *syntax.PathExpr:
+		if i := ck.varIdx(x); i >= 0 {
+			return ck.heldLoans(i)
+		}
+	case *syntax.CallExpr:
+		return ck.callLoans(x, depth)
+	case *syntax.MethodCallExpr:
+		return ck.methodLoans(x, depth)
+	}
+	return nil
+}
+
+// stdBorrowMethods are std methods that take a receiver by reference and
+// return a value borrowing it (a reference, iterator, guard, ...); true
+// marks a mutable borrow.
+var stdBorrowMethods = map[string]bool{
+	"iter": false, "first": false, "last": false, "get": false, "as_str": false,
+	"as_slice": false, "as_bytes": false, "keys": false, "values": false,
+	"chars": false, "bytes": false, "lines": false, "split_whitespace": false,
+	"trim": false, "trim_start": false, "trim_end": false, "windows": false,
+	"chunks": false, "front": false, "back": false, "peek": false,
+	"iter_mut": true, "first_mut": true, "last_mut": true, "get_mut": true,
+	"as_mut_slice": true, "values_mut": true, "front_mut": true, "back_mut": true,
+	"chunks_mut": true, "peek_mut": true, "drain": true,
+}
+
+// methodLoans returns the loans held by the value a method call on a local
+// returns: a borrowing std method of a std collection or string, RefCell's
+// borrow/borrow_mut (both take &self), or a user method taking &self /
+// &mut self whose returned reference has self's lifetime.
+func (ck *checker) methodLoans(e *syntax.MethodCallExpr, depth int) []loan {
+	recv := e.Recv
+	for {
+		p, ok := recv.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		recv = p.X
+	}
+	i := ck.varIdx(recv)
+	if i < 0 || !ck.vars[i].ty.known() {
+		return nil
+	}
+	t := ck.vars[i].ty
+	viaRef := t.Def == refDef
+	if viaRef {
+		if t = t.arg(0); !t.known() {
+			return nil
+		}
+	}
+	recvLoans := func(mut bool) []loan {
+		if viaRef {
+			return ck.heldLoans(i) // a reborrow through the reference
+		}
+		ck.flow.origins++
+		return []loan{{target: i, mut: mut, origin: ck.flow.origins}}
+	}
+	d := t.Def
+	switch {
+	case d == vecDef || d == stringDef || d == strDef || d == sliceDef || d == arrayDef:
+		if mut, ok := stdBorrowMethods[e.Method]; ok {
+			return recvLoans(mut)
+		}
+		return nil
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
+			if mut, ok := stdBorrowMethods[e.Method]; ok {
+				return recvLoans(mut)
+			}
+		case "RefCell":
+			if e.Method == "borrow" || e.Method == "borrow_mut" {
+				return recvLoans(false)
+			}
+		}
+		return nil
+	case d.Mod == nil || d.Mod.Crate != ck.in.g.main:
+		return nil
+	}
+	var m *methodRef
+	ck.quiet(func() { m = ck.in.staticMethodOf(d, e.Method) })
+	if m == nil || m.fn == nil || len(m.alts) > 0 || m.fn.Item == nil {
+		return nil
+	}
+	sig := &m.fn.Item.Sig
+	sp := sig.SelfParam
+	if sp == nil || !sp.Ref || sp.Type != nil {
+		return nil
+	}
+	rt, ok := sig.Ret.(*syntax.RefType)
+	if !ok {
+		return nil
+	}
+	var out []loan
+	switch rt.Lifetime {
+	case "", "'_":
+		return recvLoans(sp.Mut) // elision takes self's lifetime
+	case "'static":
+		return nil
+	case sp.Lifetime:
+		out = recvLoans(sp.Mut)
+	}
+	for _, pi := range retSources(sig) {
+		if pi < len(e.Args) {
+			out = append(out, ck.loansOf(e.Args[pi], depth+1)...)
+		}
+	}
+	return out
+}
+
+// heldLoans returns the loans the local i holds.
+func (ck *checker) heldLoans(i int) []loan {
+	var out []loan
+	for _, b := range ck.flow.borrows {
+		if b.ref == i {
+			out = append(out, loan{b.target, b.mut, b.origin})
+		}
+	}
+	return out
+}
+
+// callLoans returns the loans held by the reference a call of a user
+// function returns.
+func (ck *checker) callLoans(e *syntax.CallExpr, depth int) []loan {
+	pe, ok := e.Fn.(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil || len(pe.Path.Segments) == 1 && !pe.Path.Global && ck.hasVar(pe.Path.Segments[0].Name) {
+		return nil
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+	fd, ok := ent.(*FnDef)
+	if !ok || fd.Item == nil || fd.Item.Sig.SelfParam != nil {
+		return nil
+	}
+	var out []loan
+	for _, i := range retSources(&fd.Item.Sig) {
+		if i < len(e.Args) {
+			out = append(out, ck.loansOf(e.Args[i], depth+1)...)
+		}
+	}
+	return out
+}
+
+// retSources returns the indices of the parameters whose loans a function
+// returning a reference passes on, following the lifetime of the returned
+// reference: a named lifetime selects the parameters mentioning it; an
+// elided one the parameter holding the only input lifetime.
+func retSources(sig *syntax.FnSig) []int {
+	t := sig.Ret
+	for {
+		p, ok := t.(*syntax.ParenType)
+		if !ok {
+			break
+		}
+		t = p.Elem
+	}
+	rt, ok := t.(*syntax.RefType)
+	if !ok {
+		return nil
+	}
+	switch rt.Lifetime {
+	case "'static":
+		return nil
+	case "", "'_":
+		n, which := 0, -1
+		for i, p := range sig.Params {
+			if c := lifetimeUses(p.Type, ""); c > 0 {
+				n += c
+				which = i
+			}
+		}
+		if n == 1 {
+			return []int{which}
+		}
+		return nil
+	}
+	var out []int
+	for i, p := range sig.Params {
+		if lifetimeUses(p.Type, rt.Lifetime) > 0 {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// lifetimeUses counts the lifetime positions of t (references and
+// lifetime arguments) that are named name, or all of them when name is
+// "". Fn pointer types and Fn(..) sugar bind their own lifetimes and are
+// not counted.
+func lifetimeUses(t syntax.Type, name string) int {
+	match := func(l string) int {
+		if name == "" || l == name {
+			return 1
+		}
+		return 0
+	}
+	switch t := t.(type) {
+	case *syntax.RefType:
+		return match(t.Lifetime) + lifetimeUses(t.Elem, name)
+	case *syntax.ParenType:
+		return lifetimeUses(t.Elem, name)
+	case *syntax.SliceType:
+		return lifetimeUses(t.Elem, name)
+	case *syntax.ArrayType:
+		return lifetimeUses(t.Elem, name)
+	case *syntax.PtrType:
+		return lifetimeUses(t.Elem, name)
+	case *syntax.TupleType:
+		n := 0
+		for _, e := range t.Elems {
+			n += lifetimeUses(e, name)
+		}
+		return n
+	case *syntax.PathType:
+		n := 0
+		for _, s := range t.Path.Segments {
+			if s.Args == nil || s.Args.Paren {
+				continue
+			}
+			for _, a := range s.Args.Args {
+				switch {
+				case a.Lifetime != "":
+					n += match(a.Lifetime)
+				case a.Type != nil:
+					n += lifetimeUses(a.Type, name)
+				}
+			}
+		}
+		return n
+	}
+	return 0
 }
 
 // rootVar returns the local a place expression is rooted at (`x`, `x.f`,
@@ -250,9 +513,15 @@ func (ck *checker) access(idx int, kind accessKind, pos syntax.Pos) {
 		default:
 			ck.errorf(pos, "E0502", "cannot borrow `%s` as immutable because it is also borrowed as mutable", name)
 		}
-		// One report per borrow.
-		ck.flow.borrows = append(ck.flow.borrows[:bi], ck.flow.borrows[bi+1:]...)
-		bi--
+		// One report per access, and per loan (all its holders).
+		kept := ck.flow.borrows[:0]
+		for _, o := range ck.flow.borrows {
+			if o.origin != b.origin {
+				kept = append(kept, o)
+			}
+		}
+		ck.flow.borrows = kept
+		return
 	}
 }
 

@@ -118,6 +118,8 @@ type flowState struct {
 	// borrows are the live `let r = &[mut] x;` borrows; frames the
 	// statement lists being checked (innermost last).
 	borrows []borrowRec
+	// origins numbers the loans created so far (borrowRec.origin).
+	origins int
 	frames  []stmtFrame
 	// closure counts enclosing closure bodies.
 	closure int
