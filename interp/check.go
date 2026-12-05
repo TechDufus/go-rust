@@ -86,6 +86,12 @@ type flowState struct {
 	pending []moveAt
 	// placeOnly is set while evaluating `x` in `let _ = x;`, not a use.
 	placeOnly bool
+	// borrows are the live `let r = &[mut] x;` borrows; frames the
+	// statement lists being checked (innermost last).
+	borrows []borrowRec
+	frames  []stmtFrame
+	// closure counts enclosing closure bodies.
+	closure int
 	// cond counts enclosing conditionally evaluated parts (cut).
 	cond int
 	// unreachable is set after a diverging statement of the current block.
@@ -99,6 +105,13 @@ func (ck *checker) popVars(mark int) {
 			delete(ck.flow.moved, i)
 		}
 	}
+	kept := ck.flow.borrows[:0]
+	for _, b := range ck.flow.borrows {
+		if b.ref < mark && b.target < mark {
+			kept = append(kept, b)
+		}
+	}
+	ck.flow.borrows = kept
 	ck.vars = ck.vars[:mark]
 }
 

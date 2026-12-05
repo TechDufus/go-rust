@@ -184,6 +184,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		return
 	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
+		ck.access(i, accMove, e.ExprPos())
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
 	}
 }
@@ -547,7 +548,10 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	diverges := false
 	var tail *Ty
 	hasTail := false
+	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts})
+	defer func() { ck.flow.frames = ck.flow.frames[:len(ck.flow.frames)-1] }()
 	for i, s := range stmts {
+		ck.flow.frames[len(ck.flow.frames)-1].i = i
 		last := i == len(stmts)-1
 		saved := ck.div
 		ck.div = false
@@ -591,6 +595,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
 				}
+			}
+			if s.Init != nil {
+				ck.noteBorrow(s)
 			}
 		case *syntax.ExprStmt:
 			t := ck.expr(s.Expr)
@@ -764,6 +771,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if len(path.Segments) == 1 && !path.Global {
 		if ck.hasVar(first.Name) {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
+				if !ck.flow.placeOnly {
+					ck.access(i, accRead, path.Pos)
+				}
 				if at, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
 					ck.errorf(path.Pos, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, at.Line, at.Col)
 					delete(ck.flow.moved, i)
@@ -1165,6 +1175,7 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if rt, m := ck.placeMut(e.Recv); m >= 0 {
+		owned := rt.known() && rt.Def != refDef
 		// Autoderef through references: the last one decides.
 		for range 8 {
 			if !rt.known() || rt.Def != refDef {
@@ -1177,8 +1188,13 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 			rt = rt.arg(0)
 		}
-		if m == 0 && ck.needsMutSelf(rt, e.Method) {
-			ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
+		if ck.needsMutSelf(rt, e.Method) {
+			if m == 0 {
+				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
+			}
+			if owned {
+				ck.access(ck.rootVar(e.Recv), accMut, e.Pos)
+			}
 		}
 	}
 	recv := ck.expr(e.Recv)
@@ -1366,9 +1382,14 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.UnaryExpr:
 		return ck.unary(e)
 	case *syntax.RefExpr:
-		if e.Mut && !e.Raw {
-			if _, m := ck.placeMut(e.X); m == 0 {
-				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
+		if !e.Raw {
+			if e.Mut {
+				if _, m := ck.placeMut(e.X); m == 0 {
+					ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
+				}
+				ck.access(ck.rootVar(e.X), accMut, e.Pos)
+			} else {
+				ck.access(ck.rootVar(e.X), accShared, e.Pos)
 			}
 		}
 		x := ck.expr(e.X)
@@ -1385,6 +1406,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.Op == "=" {
 			ck.noteMove(e.R)
 		}
+		ck.access(ck.rootVar(e.L), accWrite, e.L.ExprPos())
 		ck.assignTarget(e.L, e.Op)
 		l, plain := ck.assignee(e.L)
 		if e.Op == "=" {
@@ -1511,7 +1533,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.retTy = nil
 		}
 		var t *Ty
+		ck.flow.closure++
 		ck.cut(func() { t = ck.expr(e.Body) })
+		ck.flow.closure--
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
 		ck.retTy = savedRet
 		ck.popVars(mark)
