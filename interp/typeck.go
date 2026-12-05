@@ -563,6 +563,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				break
 			}
 			ck.ty(s.Type)
+			ck.requireSized(s.Type, s.Pos)
 			want := ck.resolve(s.Type)
 			var got *Ty
 			if s.Init != nil {

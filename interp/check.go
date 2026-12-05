@@ -76,6 +76,9 @@ type checker struct {
 	// div is set when an unconditionally evaluated part of the current
 	// statement diverges (has type `!`).
 	div bool
+	// noWF is set inside type alias definitions, whose types rustc does
+	// not check for well-formedness.
+	noWF bool
 	// flow tracks moves within the current function body.
 	flow flowState
 }
@@ -255,23 +258,25 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.StructItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
-			ck.fields(it.Fields)
+			ck.fields(it.Fields, !it.Union, it.Pos)
 		})
 	case *syntax.EnumItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			for _, v := range it.Variants {
 				if ck.in.cfgAttrs(v.Attrs) {
-					ck.fields(v.Fields)
+					ck.fields(v.Fields, false, it.Pos)
 				}
 			}
 		})
 	case *syntax.TypeAliasItem:
+		ck.noWF = true
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
 		})
+		ck.noWF = false
 	case *syntax.ImplItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
@@ -296,10 +301,12 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.ConstItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.ty(it.Type)
+			ck.requireSized(it.Type, it.Pos)
 			ck.initExpr(it.Value, it.Type)
 		})
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
+		ck.requireSized(it.Type, it.Pos)
 		ck.initExpr(it.Value, it.Type)
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
@@ -338,6 +345,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 		ck.vars = saved
 	case *syntax.ConstItem:
 		ck.ty(it.Type)
+		ck.requireSized(it.Type, it.Pos)
 		ck.initExpr(it.Value, it.Type)
 	case *syntax.TypeAliasItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -379,6 +387,17 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	if body == nil {
 		return
 	}
+	ck.withGenerics(&sig.Generics, func() {
+		for _, p := range sig.Params {
+			ck.requireSized(p.Type, body.Pos)
+		}
+		ck.requireSized(sig.Ret, body.Pos)
+		if sp := sig.SelfParam; sp != nil && !sp.Ref && sp.Type == nil && ck.selfTy != nil {
+			if st := ck.selfTy; st.K == TyDyn || st.known() && (st.Def == strDef || st.Def == sliceDef) {
+				ck.unsizedErr(st, nil, body.Pos)
+			}
+		}
+	})
 	savedFlow := ck.flow
 	ck.flow = flowState{moved: map[int]syntax.Pos{}}
 	defer func() { ck.flow = savedFlow }()
@@ -423,10 +442,21 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	})
 }
 
-func (ck *checker) fields(fs []syntax.Field) {
-	for _, f := range fs {
+// fields checks the field types of a struct, union or enum variant. Every
+// field must be Sized, except the last field of a struct (lastMayUnsize).
+func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos) {
+	last := -1
+	for i, f := range fs {
+		if ck.in.cfgAttrs(f.Attrs) {
+			last = i
+		}
+	}
+	for i, f := range fs {
 		if ck.in.cfgAttrs(f.Attrs) {
 			ck.ty(f.Type)
+			if i != last || !lastMayUnsize {
+				ck.requireSized(f.Type, pos)
+			}
 		}
 	}
 }
@@ -464,6 +494,7 @@ var primitiveTypeNames = map[string]bool{
 
 // ty checks the paths named by a type.
 func (ck *checker) ty(t syntax.Type) {
+	ck.sizedElems(t, syntax.Pos{})
 	switch t := t.(type) {
 	case nil:
 	case *syntax.PathType:
