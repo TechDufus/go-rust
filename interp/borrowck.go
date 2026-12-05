@@ -645,7 +645,12 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		return
 	}
 	if kind == accWrite || kind == accUpdate || kind == accMut || kind == accMove {
-		ck.closureUnique(idx)
+		// A write through a captured raw pointer does not mutate the
+		// pointer itself.
+		viaPtr := len(path) > 0 && path[0] == "*" && ck.vars[idx].ty.known() && ck.vars[idx].ty.Def == ptrDef
+		if !viaPtr {
+			ck.closureUnique(idx, kind != accMove)
+		}
 	}
 	for bi := 0; bi < len(ck.flow.borrows); bi++ {
 		b := ck.flow.borrows[bi]
@@ -887,4 +892,46 @@ func (ck *checker) forcedFields(generics []string, ga *syntax.GenericArgs, field
 			ck.forcedBorrow(forced, fields[i].Type, values[i])
 		}
 	}
+}
+
+// fnMutCall checks a call of the local callee names: calling an FnMut
+// value (a closure that writes or mutably borrows its captures, or a
+// parameter bounded by FnMut) borrows it mutably, so a binding not
+// declared mut is E0596. The call also makes an enclosing closure FnMut.
+func (ck *checker) fnMutCall(callee *syntax.PathExpr) {
+	i := ck.varIdx(callee)
+	if i < 0 {
+		return
+	}
+	v := &ck.vars[i]
+	if !ck.mutClosures[v.ty] && !ck.fnMutParam(v.ty) {
+		return
+	}
+	ck.closureUnique(i, true)
+	if v.immut {
+		ck.errorf(startPos(callee), "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", v.name)
+	}
+}
+
+// fnMutParam reports whether t is a type parameter in scope bounded by
+// FnMut and not by Fn.
+func (ck *checker) fnMutParam(t *Ty) bool {
+	if t == nil || t.K != TyParam {
+		return false
+	}
+	fnMut := false
+	for _, g := range ck.genericDecls {
+		for _, b := range paramBounds(g, t.Name) {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+			case "FnMut":
+				fnMut = true
+			case "Fn":
+				return false
+			}
+		}
+	}
+	return fnMut
 }

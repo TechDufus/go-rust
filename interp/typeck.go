@@ -243,7 +243,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		return // a destructuring let moves only the fields it binds
 	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
-		ck.closureUnique(i)
+		ck.closureUnique(i, false)
 		if ck.flow.cond == 0 {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
@@ -370,11 +370,24 @@ func (ck *checker) bindsByValue(p syntax.Pat) bool {
 
 // closureUnique marks every closure being checked that local idx was
 // declared outside of as not Copy: its body writes, mutably borrows or
-// moves that local.
-func (ck *checker) closureUnique(idx int) {
-	for k := range ck.closureMarks {
-		if idx < ck.closureMarks[k].mark {
-			ck.closureMarks[k].unique = true
+// moves that local. A write or mutable borrow (mutates) also makes the
+// closure FnMut, a move FnOnce. A write inside a `move` closure changes
+// only that closure's own copy, so enclosing closures merely capture it.
+func (ck *checker) closureUnique(idx int, mutates bool) {
+	for k := len(ck.closureMarks) - 1; k >= 0; k-- {
+		s := &ck.closureMarks[k]
+		if idx >= s.mark {
+			continue
+		}
+		s.unique = true
+		if mutates {
+			s.mutates = true
+			if s.move {
+				mutates = false
+				continue
+			}
+		} else {
+			s.moves = true
 		}
 	}
 }
@@ -1057,6 +1070,7 @@ func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) 
 			}
 			return true
 		})
+		ck.closureUnique(i, false)
 		return []moveAt{{i, pos}}
 	}
 	return nil
@@ -1420,6 +1434,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		return nil
 	}
 	ft := ck.valuePath(pe.Path)
+	ck.fnMutCall(pe)
 	args := make([]*Ty, len(e.Args))
 	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)
@@ -2021,6 +2036,7 @@ func opMismatchMsg(op string, l, r *Ty) string {
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if rt, m := ck.placeMut(e.Recv); m >= 0 {
 		owned := rt.known() && rt.Def != refDef
+		viaRef := false
 		// Autoderef through references: the last one decides.
 		for range 8 {
 			if !rt.known() || rt.Def != refDef {
@@ -2031,11 +2047,16 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			} else {
 				m = 0
 			}
+			viaRef = true
 			rt = rt.arg(0)
 		}
 		if ck.needsMutSelf(rt, e.Method) {
 			if m == 0 {
-				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
+				if viaRef {
+					ck.errorf(startPos(e.Recv), "E0596", "cannot borrow `*%s` as mutable, as it is behind a `&` reference", exprText(e.Recv))
+				} else {
+					ck.errorf(startPos(e.Recv), "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
+				}
 			}
 			if owned {
 				i, p := ck.placePath(e.Recv)
@@ -2769,6 +2790,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 			ck.uniqueClosures[ct] = true
 		}
+		if scope.mutates && !scope.moves {
+			if ck.mutClosures == nil {
+				ck.mutClosures = map[*Ty]bool{}
+			}
+			ck.mutClosures[ct] = true
+		}
 		return ct
 	case *syntax.ReturnExpr:
 		t := unitTy
@@ -3095,7 +3122,7 @@ func (ck *checker) needsMutSelf(t *Ty, name string) bool {
 	}
 	d := t.Def
 	switch {
-	case d == vecDef || d == stringDef:
+	case d == vecDef || d == stringDef || d == sliceDef || d == arrayDef:
 		return mutatingNatives[name]
 	case d.Kind == TDNative:
 		switch d.Name {

@@ -112,6 +112,9 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// mutClosures holds the types of closures that write or mutably borrow
+	// a captured local: they implement FnMut, not Fn.
+	mutClosures map[*Ty]bool
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -179,6 +182,12 @@ type closureScope struct {
 	// declared outside it, or a move closure captures a non-Copy one: the
 	// closure is then not Copy.
 	unique bool
+	// mutates is set when the body writes or mutably borrows a local
+	// declared outside it (or calls such a closure): the closure is FnMut.
+	mutates bool
+	// moves is set when the body moves a captured local: the closure is
+	// FnOnce, whose call needs no `mut` binding.
+	moves bool
 }
 
 // flowState is the move-tracking state of one function body.
