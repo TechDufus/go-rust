@@ -909,6 +909,9 @@ func (in *Interp) evalUnary(e *syntax.UnaryExpr, fr *Frame, want *Ty) Value {
 			if !k.Signed() {
 				fail(e.Pos, "cannot apply unary operator `-` to type `%s`", k)
 			}
+			if v.Big().Cmp(intMin(k)) == 0 {
+				return v // the literal's magnitude wrapped to MIN: -128i8
+			}
 			neg := new(big.Int).Neg(v.Big())
 			if !bigFits(k, neg) {
 				in.panicf(e.Pos, "attempt to negate with overflow")

@@ -5,7 +5,6 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -537,7 +536,7 @@ func escapeDebug(s string, inStr bool) string {
 				sb.WriteString(`\'`)
 			}
 		default:
-			if r == utf8.RuneError || (!unicode.IsPrint(r) && r != ' ') || unicode.Is(unicode.Mn, r) && sb.Len() == 0 {
+			if chEscapedDebug(r) {
 				sb.WriteString(`\u{` + strconv.FormatInt(int64(r), 16) + `}`)
 			} else {
 				sb.WriteRune(r)

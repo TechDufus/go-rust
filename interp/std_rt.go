@@ -921,12 +921,16 @@ func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
 		if bigFits(d.IntK, v.Big()) {
 			return okV(castInt(v, d.IntK))
 		}
-		return errV2(nativeV(&TryFromIntError{}))
+		kind := int8(1)
+		if v.Big().Cmp(intMin(d.IntK)) < 0 {
+			kind = 2
+		}
+		return errV2(nativeV(&TryFromIntError{kind: kind}))
 	}
 	if d == charDef && v.T == VInt {
 		r := v.Int64()
 		if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) {
-			return errV2(nativeV(&TryFromIntError{}))
+			return errV2(nativeV(&CharTryFromError{}))
 		}
 		return okV(charV(rune(r)))
 	}
@@ -941,16 +945,30 @@ func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
 }
 
 // TryFromIntError is std::num::TryFromIntError.
-type TryFromIntError struct{}
+type TryFromIntError struct{ kind int8 } // 0: unspecified, 1: PosOverflow, 2: NegOverflow
 
 func (*TryFromIntError) TypeName() string { return "TryFromIntError" }
 
-func (*TryFromIntError) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
-	pad(sb, "out of range integral type conversion attempted", st, '<')
+func (e *TryFromIntError) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	switch e.kind {
+	case 1:
+		pad(sb, "number too large to fit in target type", st, '<')
+	case 2:
+		pad(sb, "number too small to fit in target type", st, '<')
+	default:
+		pad(sb, "out of range integral type conversion attempted", st, '<')
+	}
 }
 
-func (*TryFromIntError) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
-	sb.WriteString("TryFromIntError(())")
+func (e *TryFromIntError) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	switch e.kind {
+	case 1:
+		sb.WriteString("TryFromIntError(PosOverflow)")
+	case 2:
+		sb.WriteString("TryFromIntError(NegOverflow)")
+	default:
+		sb.WriteString("TryFromIntError(())")
+	}
 }
 
 // StringError is the Box<dyn Error> made from a string.

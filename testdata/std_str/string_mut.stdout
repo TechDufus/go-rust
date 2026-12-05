@@ -1,0 +1,74 @@
+0 0 ""
+8
+8 8
+9 16
+37 37
+0 10
+true
+5 5
+3
+Some('o')
+Some('l')
+hél
+>[]héél
+>
+]
+[héél
+[héél
+"[h"
+"" true
+None
+abcd
+"hello " "world"
+adef
+['é']
+hllo
+"hello" " world"
+HOWDY world
+OWDY world
+OWDY!!
+abcdefzyx12!?
+xyz pq mn
+"id-007 [  1.5]\nSome(\"x\")!?"
+[104, 195, 169, 108, 108, 111]
+Ok("héllo")
+Ok("hi")
+Err(FromUtf8Error { bytes: [255, 65], error: Utf8Error { valid_up_to: 0, error_len: Some(1) } })
+Err(FromUtf8Error { bytes: [65, 226, 130], error: Utf8Error { valid_up_to: 1, error_len: None } })
+Err(FromUtf8Error { bytes: [226, 40, 161], error: Utf8Error { valid_up_to: 0, error_len: Some(1) } })
+Err(FromUtf8Error { bytes: [240, 144, 128, 65], error: Utf8Error { valid_up_to: 0, error_len: Some(3) } })
+Err(FromUtf8Error { bytes: [237, 160, 128], error: Utf8Error { valid_up_to: 0, error_len: Some(1) } })
+invalid utf-8 sequence of 1 bytes from index 2
+FromUtf8Error { bytes: [111, 107, 192, 120], error: Utf8Error { valid_up_to: 2, error_len: Some(1) } }
+FromUtf8Error {
+    bytes: [
+        111,
+        107,
+        192,
+        120,
+    ],
+    error: Utf8Error {
+        valid_up_to: 2,
+        error_len: Some(
+            1,
+        ),
+    },
+}
+2 Some(1)
+[111, 107, 192, 120]
+incomplete utf-8 byte sequence from index 2 | Utf8Error { valid_up_to: 2, error_len: None } | None
+Ok("ab")
+Hi�!
+�
+€�
+plain
+MIXED
+mixed
+abc abcdef abcdefabc!
+true
+Less
+abcdefabc! 10
+10
+abcdefabc!
+"c"
+""

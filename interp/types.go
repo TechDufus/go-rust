@@ -183,6 +183,9 @@ var nativeTypeSpecs = []struct {
 	{"num", "ParseIntError", nil},
 	{"num", "ParseFloatError", nil},
 	{"str", "Utf8Error", nil},
+	{"str", "ParseBoolError", nil},
+	{"char", "ParseCharError", nil},
+	{"char", "CharTryFromError", nil},
 	{"string", "FromUtf8Error", nil},
 	{"alloc", "Layout", nil},
 }
@@ -438,7 +441,8 @@ func (in *Interp) loadStd() error {
 
 func (in *Interp) stdModule(path string) *Module {
 	m := in.g.std.Root
-	if path == "" {
+	path = strings.TrimPrefix(path, "std::")
+	if path == "" || path == "std" {
 		return m
 	}
 	for _, seg := range strings.Split(path, "::") {

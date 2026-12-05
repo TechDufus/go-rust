@@ -1,0 +1,54 @@
+21 16 false
+true
+8 ö 2
+15 你 3
+18 好 3
+[97, 195, 177, 98]
+[97, 195, 177, 98]
+[99, 98, 97]
+"cba"
+[(3, 'b'), (1, 'ñ'), (0, 'a')]
+[padded text]
+[padded text]
+"padded text \u{a0}\u{3000}\r\n" " \t\n  padded text"
+"abc"
+"abcxx"
+"xxabc"
+"Xabcabc"
+"abcabcX"
+"abc"
+"abc"
+"abc"
+"abc"
+Some("rest") None
+Some("file") None
+Some("")
+true true false
+true true false
+true true true
+true true
+Some(0) Some(31) None
+Some(12) Some(41)
+Some(4)
+Some(39)
+Some(4)
+Some(0)
+Some(0)
+Some(3)
+HELLO hello
+HELLO hello ÄÖ
+STRASSE
+àéîõü
+true false
+ababab
+[]
+true false
+true
+true
+"a+b+c+d"
+"bbbbbb"
+"bba"
+"-a-b-c-"
+"b"
+"Mary had a LittLe Lamb"
+"x"

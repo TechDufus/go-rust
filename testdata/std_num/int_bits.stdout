@@ -1,0 +1,104 @@
+u8: 0xb1 ones=4 zeros=4 lz=0 tz=0 lo=1 to=1 rotl=0x36 rotr=0x36 swap=0xb1 rev=0x8d
+  be=[177] le=[177] to_be=0xb1 to_le=0xb1
+  roundtrip true true
+  rot0 true rotfull true true
+i8: 0xfd ones=7 zeros=1 lz=0 tz=0 lo=6 to=1 rotl=0xbf rotr=0xbf swap=0xfd rev=0xbf
+  be=[253] le=[253] to_be=0xfd to_le=0xfd
+  roundtrip true true
+  rot0 true rotfull true true
+u8: 0x0 ones=0 zeros=8 lz=8 tz=8 lo=0 to=0 rotl=0x0 rotr=0x0 swap=0x0 rev=0x0
+  be=[0] le=[0] to_be=0x0 to_le=0x0
+  roundtrip true true
+  rot0 true rotfull true true
+u8: 0xff ones=8 zeros=0 lz=0 tz=0 lo=8 to=8 rotl=0xff rotr=0xff swap=0xff rev=0xff
+  be=[255] le=[255] to_be=0xff to_le=0xff
+  roundtrip true true
+  rot0 true rotfull true true
+u16: 0x1234 ones=5 zeros=11 lz=3 tz=2 lo=0 to=0 rotl=0x4682 rotr=0x8246 swap=0x3412 rev=0x2c48
+  be=[18, 52] le=[52, 18] to_be=0x3412 to_le=0x1234
+  roundtrip true true
+  rot0 true rotfull true true
+i16: 0xfffe ones=15 zeros=1 lz=0 tz=1 lo=15 to=0 rotl=0xffdf rotr=0xdfff swap=0xfeff rev=0x7fff
+  be=[255, 254] le=[254, 255] to_be=0xfeff to_le=0xfffe
+  roundtrip true true
+  rot0 true rotfull true true
+u32: 0xdeadbeef ones=24 zeros=8 lz=0 tz=0 lo=2 to=4 rotl=0xd5b7ddfb rotr=0xfbd5b7dd swap=0xefbeadde rev=0xf77db57b
+  be=[222, 173, 190, 239] le=[239, 190, 173, 222] to_be=0xefbeadde to_le=0xdeadbeef
+  roundtrip true true
+  rot0 true rotfull true true
+i32: 0xf8a432eb ones=17 zeros=15 lz=0 tz=0 lo=5 to=2 rotl=0x14865d7f rotr=0x7f14865d swap=0xeb32a4f8 rev=0xd74c251f
+  be=[248, 164, 50, 235] le=[235, 50, 164, 248] to_be=0xeb32a4f8 to_le=0xf8a432eb
+  roundtrip true true
+  rot0 true rotfull true true
+u32: 0x1 ones=1 zeros=31 lz=31 tz=0 lo=0 to=1 rotl=0x20 rotr=0x20000000 swap=0x1000000 rev=0x80000000
+  be=[0, 0, 0, 1] le=[1, 0, 0, 0] to_be=0x1000000 to_le=0x1
+  roundtrip true true
+  rot0 true rotfull true true
+u64: 0x123456789abcdef ones=32 zeros=32 lz=7 tz=0 lo=0 to=4 rotl=0x2468acf13579bde0 rotr=0xe02468acf13579bd swap=0xefcdab8967452301 rev=0xf7b3d591e6a2c480
+  be=[1, 35, 69, 103, 137, 171, 205, 239] le=[239, 205, 171, 137, 103, 69, 35, 1] to_be=0xefcdab8967452301 to_le=0x123456789abcdef
+  roundtrip true true
+  rot0 true rotfull true true
+i64: 0x8000000000000000 ones=1 zeros=63 lz=0 tz=63 lo=1 to=0 rotl=0x10 rotr=0x1000000000000000 swap=0x80 rev=0x1
+  be=[128, 0, 0, 0, 0, 0, 0, 0] le=[0, 0, 0, 0, 0, 0, 0, 128] to_be=0x80 to_le=0x8000000000000000
+  roundtrip true true
+  rot0 true rotfull true true
+u64: 0x0 ones=0 zeros=64 lz=64 tz=64 lo=0 to=0 rotl=0x0 rotr=0x0 swap=0x0 rev=0x0
+  be=[0, 0, 0, 0, 0, 0, 0, 0] le=[0, 0, 0, 0, 0, 0, 0, 0] to_be=0x0 to_le=0x0
+  roundtrip true true
+  rot0 true rotfull true true
+usize: 0x3039 ones=6 zeros=58 lz=50 tz=0 lo=0 to=1 rotl=0x60720 rotr=0x2000000000000607 swap=0x3930000000000000 rev=0x9c0c000000000000
+  be=[0, 0, 0, 0, 0, 0, 48, 57] le=[57, 48, 0, 0, 0, 0, 0, 0] to_be=0x3930000000000000 to_le=0x3039
+  roundtrip true true
+  rot0 true rotfull true true
+isize: 0xffffffffffffffff ones=64 zeros=0 lz=0 tz=0 lo=64 to=64 rotl=0xffffffffffffffff rotr=0xffffffffffffffff swap=0xffffffffffffffff rev=0xffffffffffffffff
+  be=[255, 255, 255, 255, 255, 255, 255, 255] le=[255, 255, 255, 255, 255, 255, 255, 255] to_be=0xffffffffffffffff to_le=0xffffffffffffffff
+  roundtrip true true
+  rot0 true rotfull true true
+u128: 0x123456789abcdeffedcba9876543210 ones=64 zeros=64 lz=7 tz=4 lo=0 to=0 rotl=0x2468acf13579bdffdb97530eca864200 rotr=0x2468acf13579bdffdb97530eca8642 swap=0x1032547698badcfeefcdab8967452301 rev=0x84c2a6e195d3b7ff7b3d591e6a2c480
+  be=[1, 35, 69, 103, 137, 171, 205, 239, 254, 220, 186, 152, 118, 84, 50, 16] le=[16, 50, 84, 118, 152, 186, 220, 254, 239, 205, 171, 137, 103, 69, 35, 1] to_be=0x1032547698badcfeefcdab8967452301 to_le=0x123456789abcdeffedcba9876543210
+  roundtrip true true
+  rot0 true rotfull true true
+i128: 0xfffffffffffffffffffffffffffffffe ones=127 zeros=1 lz=0 tz=1 lo=127 to=0 rotl=0xffffffffffffffffffffffffffffffdf rotr=0xdfffffffffffffffffffffffffffffff swap=0xfeffffffffffffffffffffffffffffff rev=0x7fffffffffffffffffffffffffffffff
+  be=[255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254] le=[254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255] to_be=0xfeffffffffffffffffffffffffffffff to_le=0xfffffffffffffffffffffffffffffffe
+  roundtrip true true
+  rot0 true rotfull true true
+u128: 0x10000000000000000000000000 ones=1 zeros=127 lz=27 tz=100 lo=0 to=0 rotl=0x200000000000000000000000000 rotr=0x2000000000000000000000000 swap=0x10000000 rev=0x8000000
+  be=[0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] le=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 0, 0] to_be=0x10000000 to_le=0x10000000000000000000000000
+  roundtrip true true
+  rot0 true rotfull true true
+u128: 0x0 ones=0 zeros=128 lz=128 tz=128 lo=0 to=0 rotl=0x0 rotr=0x0 swap=0x0 rev=0x0
+  be=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] le=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] to_be=0x0 to_le=0x0
+  roundtrip true true
+  rot0 true rotfull true true
+i128: 0x80000000000000000000000000000000 ones=1 zeros=127 lz=0 tz=127 lo=1 to=0 rotl=0x10 rotr=0x10000000000000000000000000000000 swap=0x80 rev=0x1
+  be=[128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] le=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128] to_be=0x80 to_le=0x80000000000000000000000000000000
+  roundtrip true true
+  rot0 true rotfull true true
+305419896
+2018915346
+-2
+1
+[2, 1]
+-9221395093405892095
+1334440654591915542993625911497130241
+10
+8 16 128
+128 1
+170141183460469231731687303715884105728 true
+63 1
+32
+64
+7
+0b00000101 0o100 ff FF
+11111111 1111111111111110
+ffffffff 80000000000000000000000000000000
+10100000
+15
+131
+255 -1
+2147483648 1073741824
+-4 15
+1 -1
+0b1100
+1ad66d8708e9833d
+718842323

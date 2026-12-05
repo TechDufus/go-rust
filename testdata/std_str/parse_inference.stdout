@@ -1,0 +1,39 @@
+Ok(Point { x: 1, y: 2 })
+Ok(Point { x: 3, y: -4 })
+Num(ParseIntError { kind: InvalidDigit })
+Format
+true
+Ok(6) Ok(255) Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: PosOverflow }) Err(ParseIntError { kind: Empty })
+Ok(42) Err("2x: invalid digit found in string")
+Ok(65535) Err(ParseIntError { kind: PosOverflow })
+Err(ParseIntError { kind: InvalidDigit }) Err(ParseIntError { kind: InvalidDigit })
+Some(255) None
+Some(2.5) Some('x')
+Some(true)
+255 0 -128 7
+None Some(30)
+true
+true
+[1, 2, 3]
+60
+1000 0.1
+3
+[18446744073709551615, 0]
+-170141183460469231731687303715884105728
+(5, 2.5)
+[1, 2, 3]
+["1", "2", "3"]
+[1, 2, 3]
+["A", "B"]
+["x", "y"]
+["p", "q"]
+["a", "b"]
+["a", "b"]
+[1, 2]
+[1, 2, 3]
+[2.0, 3.0]
+9
+6
+HELLO
+['a', 'b', 'c']

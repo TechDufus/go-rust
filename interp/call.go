@@ -888,7 +888,11 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 	}
 	// Methods used as functions: Type::method(recv, args...)
 	if len(argExprs) > 0 {
-		args := in.evalArgs(argExprs, fr, nil)
+		var wants []*Ty
+		if t.Def.IntK != IUnk || t.Def.FloatK != 0 {
+			wants = []*Ty{t} // u64::pow(2, 40): the receiver literal is a u64
+		}
+		args := in.evalArgs(argExprs, fr, wants)
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -1059,9 +1063,16 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 		}
 		if nativeMethodFor(t.Def, a.Name) != nil || universalTable[a.Name] != nil {
 			name := a.Name
+			var turboWant *Ty // str::parse::<u8> as a function value
+			if a.Args != nil && len(a.Args.Args) > 0 && a.Args.Args[0].Type != nil && (name == "parse" || name == "try_into") {
+				turboWant = defTy(resultDef, in.resolveTy(a.Args.Args[0].Type, fr), inferTy)
+			}
 			return nativeClosure(name, func(in *Interp, args []Value, want *Ty) Value {
 				if len(args) == 0 {
 					fail(pos, "no function or associated item named `%s` found for `%s`", name, t)
+				}
+				if turboWant != nil {
+					want = turboWant
 				}
 				m := in.lookupMethod(args[0], name, pos)
 				return in.invokeMethod(m, args[0], args[1:], want, pos)
@@ -1131,7 +1142,15 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 // Method calls
 
 func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
-	recvPlace := in.evalPlace(e.Recv, fr)
+	var recvPlace *Value
+	if w := convResultWant(e, want); w != nil {
+		// `let x: u8 = s.parse().unwrap()`: type the receiver call.
+		v := in.evalMethodCall(e.Recv.(*syntax.MethodCallExpr), fr, w)
+		recvPlace = new(Value)
+		*recvPlace = v
+	} else {
+		recvPlace = in.evalPlace(e.Recv, fr)
+	}
 	if in.ctl != ctlNone {
 		return unitV
 	}

@@ -383,7 +383,7 @@ func (m *mapIter) NextBack(in *Interp, want *Ty) (Value, bool) {
 	return in.callValue(m.f, []Value{x}, want, syntax.Pos{}), true
 }
 
-func (m *mapIter) Len() int { return m.src.(lenIter).Len() }
+func (m *mapIter) Len() int { return iterLen(m.src) }
 
 func (m *mapIter) cloneIt() Iter {
 	if c, ok := m.src.(cloneIter); ok {
@@ -484,7 +484,7 @@ func (m *enumerateIter) NextBack(in *Interp, want *Ty) (Value, bool) {
 	return tupleV(usizeV(m.n+l-1), x), true
 }
 
-func (m *enumerateIter) Len() int { return m.src.(lenIter).Len() }
+func (m *enumerateIter) Len() int { return iterLen(m.src) }
 
 func (m *enumerateIter) cloneIt() Iter {
 	if c, ok := m.src.(cloneIter); ok {

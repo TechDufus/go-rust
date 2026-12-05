@@ -1,0 +1,103 @@
+Ok(42)
+Ok(-42)
+Ok(42)
+Err(ParseIntError { kind: Empty })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Ok(2147483647)
+Err(ParseIntError { kind: PosOverflow })
+Ok(-2147483648)
+Err(ParseIntError { kind: NegOverflow })
+Ok(255)
+Err(ParseIntError { kind: PosOverflow })
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: InvalidDigit })
+Ok(0)
+Err(ParseIntError { kind: PosOverflow })
+Err(ParseIntError { kind: InvalidDigit })
+Ok(-128)
+Err(ParseIntError { kind: NegOverflow })
+Ok(127)
+Err(ParseIntError { kind: PosOverflow })
+Ok(65535)
+Ok(-32768)
+Ok(4294967295)
+Ok(18446744073709551615)
+Err(ParseIntError { kind: PosOverflow })
+Ok(-9223372036854775808)
+Err(ParseIntError { kind: PosOverflow })
+Ok(340282366920938463463374607431768211455)
+Err(ParseIntError { kind: PosOverflow })
+Ok(-170141183460469231731687303715884105728)
+Err(ParseIntError { kind: NegOverflow })
+Err(ParseIntError { kind: PosOverflow })
+Ok(123)
+Ok(-123)
+Ok(1)
+err: invalid digit found in string / ParseIntError { kind: InvalidDigit }
+err: cannot parse integer from empty string / ParseIntError { kind: Empty }
+err: number too large to fit in target type / ParseIntError { kind: PosOverflow } / PosOverflow
+err: number too small to fit in target type / NegOverflow
+true
+ParseIntError {
+    kind: InvalidDigit,
+}
+invalid digit found in string
+Ok(255)
+Ok(-255)
+Ok(5)
+Err(ParseIntError { kind: InvalidDigit })
+Ok(1295)
+Ok(511)
+Ok(340282366920938463463374607431768211455)
+Ok(77)
+Err(ParseIntError { kind: InvalidDigit })
+Ok(3.14)
+Ok(-0.5)
+Ok(0.5)
+Ok(5.0)
+Ok(1000.0)
+Ok(0.001)
+Err(ParseFloatError { kind: Invalid })
+Err(ParseFloatError { kind: Invalid })
+Err(ParseFloatError { kind: Empty })
+Err(ParseFloatError { kind: Invalid })
+Err(ParseFloatError { kind: Invalid })
+Err(ParseFloatError { kind: Invalid })
+Err(ParseFloatError { kind: Invalid })
+Ok(inf)
+Ok(-inf)
+Ok(true)
+Ok(inf)
+Ok(-inf)
+Ok(0.0)
+Ok(0.1)
+Ok(16777216.0)
+Ok(inf)
+Ok(inf)
+Ok(1.2345678901234568e29)
+Ok(42.0)
+invalid float literal | ParseFloatError { kind: Invalid }
+cannot parse float from empty string | ParseFloatError { kind: Empty }
+Ok(true) Ok(false) Err(ParseBoolError)
+provided string was not `true` or `false` | ParseBoolError
+Ok('x') Ok('é') Err(ParseCharError { kind: EmptyString })
+too many characters in string | ParseCharError { kind: TooManyChars }
+cannot parse char from empty string | ParseCharError { kind: EmptyString }
+Ok("hello")
+200 2.5 -9000000000
+[1, 2, 3, 4]
+Err(ParseIntError { kind: PosOverflow })
+Ok([1, 2, 3])
+Ok(12)
+Ok(1.5)
+Err(ParseIntError { kind: InvalidDigit })
+11
+true
+7

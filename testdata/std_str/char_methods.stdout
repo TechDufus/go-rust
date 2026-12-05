@@ -1,0 +1,92 @@
+'a': alpha=true num=false alnum=true ws=false up=false low=true ctrl=false ascii=true adig=false apunct=false agraph=true aws=false actrl=false len=1
+'Z': alpha=true num=false alnum=true ws=false up=true low=false ctrl=false ascii=true adig=false apunct=false agraph=true aws=false actrl=false len=1
+'5': alpha=false num=true alnum=true ws=false up=false low=false ctrl=false ascii=true adig=true apunct=false agraph=true aws=false actrl=false len=1
+' ': alpha=false num=false alnum=false ws=true up=false low=false ctrl=false ascii=true adig=false apunct=false agraph=false aws=true actrl=false len=1
+'\n': alpha=false num=false alnum=false ws=true up=false low=false ctrl=true ascii=true adig=false apunct=false agraph=false aws=true actrl=true len=1
+'é': alpha=true num=false alnum=true ws=false up=false low=true ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+'Σ': alpha=true num=false alnum=true ws=false up=true low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+'ß': alpha=true num=false alnum=true ws=false up=false low=true ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+'中': alpha=true num=false alnum=true ws=false up=false low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=3
+'٣': alpha=false num=true alnum=true ws=false up=false low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+'Ⅷ': alpha=true num=true alnum=true ws=false up=true low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=3
+'½': alpha=false num=true alnum=true ws=false up=false low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+'_': alpha=false num=false alnum=false ws=false up=false low=false ctrl=false ascii=true adig=false apunct=true agraph=true aws=false actrl=false len=1
+'!': alpha=false num=false alnum=false ws=false up=false low=false ctrl=false ascii=true adig=false apunct=true agraph=true aws=false actrl=false len=1
+'\0': alpha=false num=false alnum=false ws=false up=false low=false ctrl=true ascii=true adig=false apunct=false agraph=false aws=false actrl=true len=1
+'\u{7f}': alpha=false num=false alnum=false ws=false up=false low=false ctrl=true ascii=true adig=false apunct=false agraph=false aws=false actrl=true len=1
+'€': alpha=false num=false alnum=false ws=false up=false low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=3
+'ǅ': alpha=true num=false alnum=true ws=false up=false low=false ctrl=false ascii=false adig=false apunct=false agraph=false aws=false actrl=false len=2
+true true false
+true true true
+true false
+true true
+'0': Some(0) Some(0) Some(0) true true
+'7': Some(7) Some(7) Some(7) true false
+'9': Some(9) Some(9) Some(9) false false
+'a': None Some(10) Some(10) false false
+'f': None Some(15) Some(15) false false
+'z': None None Some(35) false false
+'Z': None None Some(35) false false
+'g': None None Some(16) false false
+'-': None None None false false
+'é': None None None false false
+0 10 -> Some('0')
+9 10 -> Some('9')
+10 10 -> None
+10 16 -> Some('a')
+15 16 -> Some('f')
+35 36 -> Some('z')
+36 36 -> None
+0 2 -> Some('0')
+2 2 -> None
+Some('A') None None
+Some('😀') Some('\u{e000}')
+Some('☺')
+A é
+Ok('A') Err(CharTryFromError(()))
+65
+8364
+8364
+97 a
+d
+1114111 4
+'�'
+A z é
+true false
+A
+SS
+i̇
+σ
+Ǆ
+['S', 'S']
+2
+Some('X')
+FI
+A
+"É"
+2 4
+1 2
+€ 3
+[226, 130, 172, 0]
+\n
+\'
+\u{e9}
+\u{1f600}
+\"
+\t
+a
+'\n' '\'' '"' '\\'
+'\0' '\u{7f}' '\u{200b}'
+'é' '😀'
+A
+abc
+uryyb
+true
+'c'
+Less
+ab
+  x|y  | z 
+"12"
+"ab"
+2
+294
