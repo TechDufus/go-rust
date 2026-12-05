@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"math"
 	"strings"
 	"unicode"
 
@@ -46,7 +47,13 @@ func lintNames(a syntax.Attr) []string {
 // extra (statement-level) attribute lists, the last matching one winning
 // (a forbid cannot be relaxed).
 func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
-	denied, forbidden := false, false
+	return ck.lintLevelDeny(lint, false, extra...)
+}
+
+// lintLevelDeny is lintDenied for a lint whose default level is deny when
+// byDefault is set (overflowing_literals, ...).
+func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.Attr) bool {
+	denied, forbidden := byDefault, false
 	apply := func(attrs []syntax.Attr) {
 		for _, a := range attrs {
 			level := a.Path
@@ -56,7 +63,9 @@ func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
 				continue
 			}
 			for _, n := range lintNames(a) {
-				if n != lint && n != "warnings" && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) {
+				// The `warnings` group covers lints at warn level, not the
+				// deny-by-default ones.
+				if n != lint && (n != "warnings" || byDefault) && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) {
 					continue
 				}
 				switch {
@@ -79,6 +88,17 @@ func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
 		apply(attrs)
 	}
 	return denied
+}
+
+// codedErrsSince reports whether an error with a code (a type, borrow or
+// resolution error, not a lint) was reported after the first n errors.
+func (ck *checker) codedErrsSince(n int) bool {
+	for _, e := range ck.errs[n:] {
+		if e.Code != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // withLintAttrs runs f with attrs as the innermost item lint attributes.
@@ -1014,4 +1034,46 @@ func (ck *checker) styleLints(f *syntax.File, toks []syntax.Token) {
 		}
 	}
 	items(f.Items)
+}
+
+// overflowingLits reports integer literals whose value does not fit their
+// inferred type (overflowing_literals, an error by default). Literals whose
+// type stayed an inference variable are not judged.
+func (in *inferer) overflowingLits() {
+	for _, l := range in.lits {
+		t := find(l.t)
+		if t.k != tCon || t.def == nil || t.def.Kind != TDPrim {
+			continue
+		}
+		if l.e.Kind == syntax.LitFloat {
+			// A float literal that parses to infinity in its type.
+			f := l.e.F
+			inf := l.e.FOK && (math.IsInf(f, 0) || t.def == f32Def && math.IsInf(float64(float32(f)), 0))
+			if inf && in.ck.lintLevelDeny("overflowing_literals", true) {
+				in.ck.errorf(l.pos, "", "literal out of range for `%s`", t.def.Name)
+			}
+			continue
+		}
+		k := t.def.IntK
+		if !isIntDef(t.def) || k == I128 || k == U128 {
+			continue
+		}
+		bits := k.Bits()
+		if !l.e.UOK {
+			continue // 128-bit literal text: left to the 128-bit types
+		}
+		v := l.e.U
+		var over bool
+		switch {
+		case !k.Signed():
+			over = !l.neg && bits < 64 && v > 1<<bits-1
+		case l.neg:
+			over = v > 1<<(bits-1)
+		default:
+			over = v > 1<<(bits-1)-1
+		}
+		if over && in.ck.lintLevelDeny("overflowing_literals", true) {
+			in.ck.errorf(l.pos, "", "literal out of range for `%s`", t.def.Name)
+		}
+	}
 }

@@ -86,6 +86,17 @@ type inferer struct {
 	// rangeElems holds the element type of range expressions with a
 	// numeric start (iterators where iterated or called on).
 	rangeElems map[*syntax.RangeExpr]*term
+	// lits are the integer literals of the body, judged against their
+	// final types for overflowing_literals.
+	lits []litUse
+}
+
+// litUse is an integer literal (possibly negated) and its type term.
+type litUse struct {
+	e   *syntax.LitExpr
+	t   *term
+	neg bool
+	pos syntax.Pos // the literal, or the `-` of a negated one
 }
 
 type inferLocal struct {

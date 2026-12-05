@@ -42,6 +42,9 @@ func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore
 			in.coerce(t, in.ret, startPos(es.Expr))
 		}
 	}
+	if !ck.codedErrsSince(errsBefore) {
+		in.overflowingLits() // lints run once the body type-checks
+	}
 	// rustc reports the first ambiguity of a body, and none once the body
 	// has other errors.
 	if len(ck.errs) == errsBefore {
@@ -651,6 +654,9 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 			}
 			return errT
 		case "-":
+			if l, ok := unparenExpr(e.X).(*syntax.LitExpr); ok && len(in.lits) > 0 && in.lits[len(in.lits)-1].e == l {
+				in.lits[len(in.lits)-1].neg, in.lits[len(in.lits)-1].pos = true, e.Pos
+			}
 			if r := find(x); isIntCon(r) || isFloatCon(r) || r.k == tVar && r.lit != litNone {
 				return x
 			}
@@ -906,24 +912,32 @@ func (in *inferer) loopFor(label string) *inferLoop {
 func (in *inferer) lit(e *syntax.LitExpr) *term {
 	switch e.Kind {
 	case syntax.LitInt:
+		var t *term
 		if k, ok := intKindByName(e.Suffix); ok {
-			return con(intDefs[k])
+			t = con(intDefs[k])
+		} else {
+			switch e.Suffix {
+			case "f32":
+				return con(f32Def)
+			case "f64":
+				return con(f64Def)
+			}
+			t = newVar(litInt)
 		}
-		switch e.Suffix {
-		case "f32":
-			return con(f32Def)
-		case "f64":
-			return con(f64Def)
-		}
-		return newVar(litInt)
+		in.lits = append(in.lits, litUse{e: e, t: t, pos: e.Pos})
+		return t
 	case syntax.LitFloat:
+		var t *term
 		switch e.Suffix {
 		case "f32":
-			return con(f32Def)
+			t = con(f32Def)
 		case "f64":
-			return con(f64Def)
+			t = con(f64Def)
+		default:
+			t = newVar(litFloat)
 		}
-		return newVar(litFloat)
+		in.lits = append(in.lits, litUse{e: e, t: t, pos: e.Pos})
+		return t
 	case syntax.LitBool:
 		return con(boolDef)
 	case syntax.LitChar:

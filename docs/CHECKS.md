@@ -164,6 +164,9 @@ input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `
 
 ## Lints
 
+`overflowing_literals`, an error by default: integer and float literals out of range for the type
+inference gives them (`let _: u8 = 256;`, `-129` as `i8`, `1e40_f32`).
+
 Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`): `dead_code` for
 private items named only at their declaration, `unused_variables`, `unreachable_code`,
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
