@@ -7,9 +7,11 @@ import (
 )
 
 // Coherence (E0119): two impls of one trait whose self types and trait
-// arguments unify would both apply to some type. Only impls whose
-// parameters carry no bounds are compared, as bounds can make impls
-// disjoint in ways this check does not model.
+// arguments unify would both apply to some type, unless a bound of one of
+// them cannot hold there. As in rustc's coherence, a bound left on a
+// parameter may hold (another crate may implement it), and a bound on a
+// concrete type keeps the impls apart unless this crate implements it.
+// Pairs whose bounds this check cannot decide are not judged.
 
 // coherenceFeatures are crate features that change overlap rules.
 var coherenceFeatures = map[string]bool{
@@ -31,22 +33,38 @@ func (ck *checker) coherence(crateAttrs []syntax.Attr) {
 	}
 	impls := ck.in.g.userImpls
 	type resolved struct {
-		self  *Ty
-		targs []*Ty
-		ok    bool
+		self   *Ty
+		targs  []*Ty
+		ok     bool
+		env    map[string]*Ty
+		bounds []implBound
 	}
 	res := make([]resolved, len(impls))
 	for i, im := range impls {
-		if unboundedImpl(im) {
-			self, targs, ok := ck.implTys(im, "\x00"+itoa(i)+":")
-			res[i] = resolved{self, targs, ok}
+		if bounds, ok := ck.coherenceBounds(im); ok {
+			self, targs, env, ok := ck.implTys(im, "\x00"+itoa(i)+":")
+			res[i] = resolved{self, targs, ok, env, bounds}
 		}
+	}
+	boundsHold := func(r resolved, s map[string]*Ty) bool {
+		for _, b := range r.bounds {
+			v := substVars(r.env[b.param], s, 0)
+			switch {
+			case isUnifyVar(v):
+				continue // another crate's type may satisfy it
+			case hasUnifyVar(v, s, 0):
+				return false // undecided
+			case !ck.certainlyImplements(v, b.trait):
+				return false // disjoint, or undecided
+			}
+		}
+		return true
 	}
 	for j, b := range impls {
 		if !res[j].ok {
 			continue
 		}
-		if tr := b.Trait; tr.Name == "From" && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && len(res[j].targs) == 1 &&
+		if tr := b.Trait; tr.Name == "From" && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && len(res[j].targs) == 1 && len(res[j].bounds) == 0 &&
 			unifyTys(res[j].self, res[j].targs[0], map[string]*Ty{}, ck.in) {
 			// core's `impl<T> From<T> for T` already covers it.
 			ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `From<%s>` for type `%s`", coherenceName(res[j].targs[0]), coherenceName(res[j].self))
@@ -68,46 +86,132 @@ func (ck *checker) coherence(crateAttrs []syntax.Attr) {
 					break
 				}
 			}
-			if same {
-				ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `%s` for type `%s`", b.Trait.Name, coherenceName(res[j].self))
+			if same && boundsHold(res[i], s) && boundsHold(res[j], s) {
+				if isUnifyVar(res[j].self) {
+					ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `%s`", b.Trait.Name)
+				} else {
+					ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `%s` for type `%s`", b.Trait.Name, coherenceName(res[j].self))
+				}
 				break
 			}
 		}
 	}
 }
 
-// unboundedImpl reports whether im is a positive, non-specializing trait
-// impl whose generic parameters have no trait bounds or where-clauses.
-func unboundedImpl(im *Impl) bool {
+// implBound is a trait bound `param: trait` of an impl's generic parameter.
+type implBound struct {
+	param string
+	trait *TraitDef
+}
+
+// coherenceBounds reports whether im is a positive, non-specializing
+// trait impl the overlap check can judge, and returns the trait bounds of
+// its parameters (inline or in `where T: Trait` clauses). Bounds with
+// arguments, higher-ranked binders or on other types make it unjudged.
+func (ck *checker) coherenceBounds(im *Impl) ([]implBound, bool) {
 	it := im.Item
-	if it == nil || im.Trait == nil || it.Negative || it.Default || len(it.Generics.Where) > 0 {
-		return false
+	if it == nil || im.Trait == nil || it.Negative || it.Default {
+		return nil, false
 	}
 	if im.Trait.Item != nil && hasAttr(im.Trait.Item.Attrs, "marker") {
-		return false
-	}
-	for _, p := range it.Generics.Params {
-		if p.Kind == syntax.LifetimeParam {
-			continue
-		}
-		for _, b := range p.Bounds {
-			if b.Trait != nil && !b.Maybe {
-				return false
-			}
-		}
+		return nil, false
 	}
 	for _, sub := range it.Items {
 		if f, ok := sub.(*syntax.FnItem); ok && f.Default {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	var out []implBound
+	add := func(param string, bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait == nil || b.Maybe {
+				continue // lifetimes, ?Sized
+			}
+			if len(b.ForLifetimes) > 0 || len(b.Trait.Segments) == 0 || b.Trait.Segments[len(b.Trait.Segments)-1].Args != nil {
+				return false
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef) })
+			if tr == nil {
+				return false
+			}
+			out = append(out, implBound{param, tr})
+		}
+		return true
+	}
+	for _, p := range it.Generics.Params {
+		if p.Kind == syntax.TypeParam && !add(p.Name, p.Bounds) {
+			return nil, false
+		}
+	}
+	for _, w := range it.Generics.Where {
+		if w.Lifetime != "" {
+			continue
+		}
+		pt, ok := w.Type.(*syntax.PathType)
+		if !ok || len(w.ForLifetimes) > 0 || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || !isTypeParam(&it.Generics, pt.Path.Segments[0].Name) {
+			return nil, false
+		}
+		if !add(pt.Path.Segments[0].Name, w.Bounds) {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// certainlyImplements reports whether concrete type t certainly
+// implements tr: a user trait through a non-generic impl for t's
+// definition, or a std trait t's user type derives.
+func (ck *checker) certainlyImplements(t *Ty, tr *TraitDef) bool {
+	if !t.known() || t.K != TyDef || len(t.Args) > 0 {
+		return false
+	}
+	if tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
+		for _, im := range tr.Impls {
+			if im.SelfDef == t.Def && len(im.Params) == 0 && im.Item != nil && !im.Item.Negative && len(im.Item.Generics.Where) == 0 {
+				return true
+			}
+		}
+		return false
+	}
+	return tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main && t.Def.Derives[tr.Name]
+}
+
+// substVars replaces the bound unification variables of t (per s).
+func substVars(t *Ty, s map[string]*Ty, depth int) *Ty {
+	t = walkVar(t, s)
+	if t == nil || isUnifyVar(t) || len(t.Args) == 0 || depth > 16 {
+		return t
+	}
+	c := *t
+	c.Args = make([]*Ty, len(t.Args))
+	for i, a := range t.Args {
+		c.Args[i] = substVars(a, s, depth+1)
+	}
+	return &c
+}
+
+// hasUnifyVar reports whether t still contains a unification variable.
+func hasUnifyVar(t *Ty, s map[string]*Ty, depth int) bool {
+	t = walkVar(t, s)
+	if t == nil || depth > 16 {
+		return false
+	}
+	if isUnifyVar(t) {
+		return true
+	}
+	for _, a := range t.Args {
+		if hasUnifyVar(a, s, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // implTys resolves im's self type and trait arguments with each of its
 // parameters as a unification variable named tag+param.
-func (ck *checker) implTys(im *Impl, tag string) (self *Ty, targs []*Ty, ok bool) {
-	env := make(map[string]*Ty, len(im.Params))
+func (ck *checker) implTys(im *Impl, tag string) (self *Ty, targs []*Ty, env map[string]*Ty, ok bool) {
+	env = make(map[string]*Ty, len(im.Params))
 	for _, p := range im.Params {
 		mark := ""
 		if maybeUnsizedParam(im.Item.Generics, p) {
@@ -131,14 +235,14 @@ func (ck *checker) implTys(im *Impl, tag string) (self *Ty, targs []*Ty, ok bool
 		}
 	})
 	if !comparableTy(self, tag, 0) {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	for _, t := range targs {
 		if !comparableTy(t, tag, 0) {
-			return nil, nil, false
+			return nil, nil, nil, false
 		}
 	}
-	return self, targs, true
+	return self, targs, env, true
 }
 
 // comparableTy reports whether t is fully resolved: every part a concrete
