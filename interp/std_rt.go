@@ -53,7 +53,7 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 				msg = "Box<dyn Any>"
 			}
 		}
-		panic(&RustPanic{Msg: msg, Pos: e.Pos, Payload: payload})
+		panic(&RustPanic{Msg: msg, Pos: in.callerPos(e.Pos), Payload: payload})
 	case "assert":
 		c := in.eval(e.Args[0], fr, boolTy)
 		if in.ctl != ctlNone {
@@ -68,7 +68,7 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 				}
 				msg = s
 			}
-			panic(&RustPanic{Msg: msg, Pos: e.Pos})
+			panic(&RustPanic{Msg: msg, Pos: in.callerPos(e.Pos)})
 		}
 		return unitV
 	case "assert_cmp":
@@ -93,7 +93,7 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 			}
 			head += ": " + s
 		}
-		panic(&RustPanic{Msg: fmt.Sprintf("%s\n  left: %s\n right: %s", head, in.debugString(l), in.debugString(r)), Pos: e.Pos})
+		panic(&RustPanic{Msg: fmt.Sprintf("%s\n  left: %s\n right: %s", head, in.debugString(l), in.debugString(r)), Pos: in.callerPos(e.Pos)})
 	case "vec":
 		var et *Ty
 		if want.known() && want.Def == vecDef {

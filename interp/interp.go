@@ -88,6 +88,12 @@ type Interp struct {
 	// (see tempGuard); claiming is set while a binding takes ownership.
 	tempGuards []tempGuard
 	claiming   bool
+	// #[track_caller]: tracked is set while the current function is tracked;
+	// trackLoc is then the location its (untracked) caller called from.
+	tracked  bool
+	trackLoc syntax.Pos
+	// callPos is the call site of the native function being called.
+	callPos syntax.Pos
 }
 
 type binding struct {
@@ -113,7 +119,16 @@ type Frame struct {
 }
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
-	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: pos})
+	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: in.callerPos(pos)})
+}
+
+// callerPos is the location a panic or Location::caller() reports at pos:
+// inside a #[track_caller] function, the tracked call site.
+func (in *Interp) callerPos(pos syntax.Pos) syntax.Pos {
+	if in.tracked {
+		return in.trackLoc
+	}
+	return pos
 }
 
 func fail(pos syntax.Pos, format string, args ...any) {

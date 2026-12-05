@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -297,6 +298,43 @@ func init() {
 	}
 	methods("Path", pathMethods)
 	methods("PathBuf", pathMethods)
+
+	// std::panic::Location
+	assocFns("Location", map[string]NativeFn{
+		"caller": func(in *Interp, args []Value, want *Ty) Value {
+			return refTo(nativeV(&LocationObj{File: in.g.file, Pos: in.callerPos(in.callPos)}))
+		},
+	})
+	methods("Location", map[string]NativeMethod{
+		"file": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strV(recv.R.(*LocationObj).File)
+		},
+		"file_as_c_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return refTo(nativeV(&CStrObj{S: recv.R.(*LocationObj).File}))
+		},
+		"line": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U32, uint64(recv.R.(*LocationObj).Pos.Line))
+		},
+		"column": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U32, uint64(recv.R.(*LocationObj).Pos.Col))
+		},
+	})
+}
+
+// LocationObj is a std::panic::Location.
+type LocationObj struct {
+	File string
+	Pos  syntax.Pos
+}
+
+func (*LocationObj) TypeName() string { return "Location" }
+
+func (l *LocationObj) display(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fmt.Fprintf(sb, "%s:%d:%d", l.File, l.Pos.Line, l.Pos.Col)
+}
+
+func (l *LocationObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	fmt.Fprintf(sb, "Location { file: %q, line: %d, col: %d }", l.File, l.Pos.Line, l.Pos.Col)
 }
 
 func pathArg(v Value) string {

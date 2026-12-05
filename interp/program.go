@@ -117,9 +117,37 @@ type FnDef struct {
 	Mod   *Module
 	Impl  *Impl
 	Trait *TraitDef
+	track int8 // #[track_caller]: 0 unknown, 1 no, 2 yes
 }
 
 func (f *FnDef) HasSelf() bool { return f.Item.Sig.SelfParam != nil }
+
+// trackCaller reports whether f is #[track_caller], directly or through
+// the trait method declaration it implements. std functions count as
+// tracked: like the real std's panicking APIs (unwrap, expect, indexing),
+// they report their caller's location.
+func (f *FnDef) trackCaller() bool {
+	if f.track == 0 {
+		f.track = 1
+		if hasTrackCaller(f.Item.Attrs) || f.Mod != nil && f.Mod.Crate != nil && f.Mod.Crate.Name == "std" {
+			f.track = 2
+		} else if f.Impl != nil && f.Impl.Trait != nil {
+			if tf, ok := f.Impl.Trait.Fns[f.Name]; ok && hasTrackCaller(tf.Item.Attrs) {
+				f.track = 2
+			}
+		}
+	}
+	return f.track == 2
+}
+
+func hasTrackCaller(attrs []syntax.Attr) bool {
+	for _, a := range attrs {
+		if a.Path == "track_caller" {
+			return true
+		}
+	}
+	return false
+}
 
 // ConstDef is a const or static item.
 type ConstDef struct {

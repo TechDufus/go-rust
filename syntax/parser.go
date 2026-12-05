@@ -2374,7 +2374,7 @@ func (p *Parser) parsePostfix(e Expr) Expr {
 			e = &TryExpr{ExprBase: ExprBase{t.Pos}, X: e}
 		case t.Is("("):
 			args := p.parseCallArgs()
-			e = &CallExpr{ExprBase: ExprBase{t.Pos}, Fn: e, Args: args}
+			e = &CallExpr{ExprBase: ExprBase{e.ExprPos()}, Fn: e, Args: args}
 		case t.Is("["):
 			p.next()
 			saved := p.noStruct

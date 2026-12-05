@@ -110,6 +110,18 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		in.g.Stdout.Flush()
 		panic(&ExitError{Code: 134})
 	}
+	if tc := fn.trackCaller(); tc || in.tracked {
+		prevT, prevL := in.tracked, in.trackLoc
+		if tc {
+			if !prevT {
+				in.trackLoc = pos
+			}
+			in.tracked = true
+		} else {
+			in.tracked = false
+		}
+		defer func() { in.tracked, in.trackLoc = prevT, prevL }()
+	}
 	fr := &Frame{mod: fn.Mod, fn: fn, impl: fn.Impl, selfTy: selfTy, args: args, want: want}
 	fr.vars = make([]binding, 0, len(sig.Params)+4)
 	if n := len(sig.Generics.Params); n > 0 || fn.Impl != nil && len(fn.Impl.Params) > 0 || fn.Trait != nil && len(fn.Trait.Params) > 0 {
@@ -560,6 +572,10 @@ func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos
 	if c.native != nil {
 		return c.native(in, args, want)
 	}
+	if in.tracked {
+		in.tracked = false
+		defer func() { in.tracked = true }()
+	}
 	e := c.expr
 	fr := &Frame{mod: c.mod, selfTy: c.selfTy, impl: c.impl, tyEnv: c.tyEnv, fn: c.fn}
 	fr.vars = make([]binding, len(c.captured), len(c.captured)+len(e.Params)+4)
@@ -729,6 +745,7 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 			return unitV
 		}
 		in.tyArgs = in.nativeTyArgs(path.Segments[len(path.Segments)-1].Args, fr)
+		in.callPos = pos
 		v := d.Fn(in, args, want)
 		in.tyArgs = nil
 		return v
@@ -1060,6 +1077,7 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 			return unitV
 		}
 		in.tyArgs = in.nativeTyArgs(a.Args, fr)
+		in.callPos = pos
 		v := native(in, args, in.assocWant(t, a, want, fr))
 		in.tyArgs = nil
 		return v
