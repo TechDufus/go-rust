@@ -62,6 +62,70 @@ pub mod task {
     }
 }
 
+pub mod future {
+    pub trait Future {
+        type Output;
+        fn poll(
+            self: crate::pin::Pin<&mut Self>,
+            cx: &mut crate::task::Context<'_>,
+        ) -> crate::task::Poll<Self::Output>;
+    }
+    pub trait IntoFuture {
+        type Output;
+        type IntoFuture: Future<Output = Self::Output>;
+        fn into_future(self) -> Self::IntoFuture;
+    }
+
+    pub struct Ready<T>(Option<T>);
+    impl<T> Future for Ready<T> {
+        type Output = T;
+        fn poll(
+            self: crate::pin::Pin<&mut Self>,
+            _cx: &mut crate::task::Context<'_>,
+        ) -> crate::task::Poll<T> {
+            crate::task::Poll::Ready(self.0.take().expect("`Ready` polled after completion"))
+        }
+    }
+    pub fn ready<T>(t: T) -> Ready<T> {
+        Ready(Some(t))
+    }
+
+    pub struct Pending<T>(crate::marker::PhantomData<T>);
+    impl<T> Future for Pending<T> {
+        type Output = T;
+        fn poll(
+            self: crate::pin::Pin<&mut Self>,
+            _cx: &mut crate::task::Context<'_>,
+        ) -> crate::task::Poll<T> {
+            crate::task::Poll::Pending
+        }
+    }
+    pub fn pending<T>() -> Pending<T> {
+        Pending(crate::marker::PhantomData)
+    }
+
+    pub struct PollFn<F>(F);
+    impl<T, F: FnMut(&mut crate::task::Context<'_>) -> crate::task::Poll<T>> Future for PollFn<F> {
+        type Output = T;
+        fn poll(
+            self: crate::pin::Pin<&mut Self>,
+            cx: &mut crate::task::Context<'_>,
+        ) -> crate::task::Poll<T> {
+            (self.0)(cx)
+        }
+    }
+    pub fn poll_fn<T, F: FnMut(&mut crate::task::Context<'_>) -> crate::task::Poll<T>>(f: F) -> PollFn<F> {
+        PollFn(f)
+    }
+
+    // Used by `.await` on user-defined futures: polls once with a no-op waker.
+    #[doc(hidden)]
+    pub fn __gorust_poll<F: Future>(f: &mut F) -> crate::task::Poll<F::Output> {
+        let mut cx = crate::task::Context::from_waker(crate::task::Waker::noop());
+        f.poll(&mut cx)
+    }
+}
+
 pub mod marker {
     pub trait Copy: Clone {}
     pub trait Send {}

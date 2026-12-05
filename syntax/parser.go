@@ -15,6 +15,7 @@ type Parser struct {
 	owned    bool // toks may be mutated (compound punctuation splitting)
 	splits   int  // number of compound tokens split so far
 	noStruct bool // struct literals forbidden (if/while/match/for heads)
+	guard    bool // parsing a match guard: `let` scrutinees may be struct literals
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -934,8 +935,10 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 		if p.is("...") {
 			p.next()
 			sig.Variadic = true
-			p.eat(",")
-			break
+			if !p.eat(",") {
+				break
+			}
+			continue
 		}
 		prm := Param{Attrs: attrs}
 		prm.Pat = p.parsePatNoTopAlt()
@@ -944,8 +947,10 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 				p.next()
 				sig.Variadic = true
 				sig.VarArgs = prm.Pat
-				p.eat(",")
-				break
+				if !p.eat(",") {
+					break
+				}
+				continue
 			}
 			prm.Type = p.parseType()
 		} else {
@@ -1361,7 +1366,7 @@ func (p *Parser) parseBounds() []Bound {
 			break
 		}
 		bs = append(bs, p.parseBound())
-		if !p.eat("+") {
+		if !p.eatSplit("+") {
 			break
 		}
 	}
@@ -1576,6 +1581,21 @@ func (p *Parser) assocWithArgsAhead() bool {
 		case t.Is(">="):
 			// `Item<'a>=T`: the list closes and a binding follows.
 			return depth == 1
+		case t.Is("{") && depth > 0:
+			// A const block argument: skip it balanced.
+			for d := 0; ; i++ {
+				switch u := p.peek(i); {
+				case u.Kind == EOF:
+					return false
+				case u.Is("{"):
+					d++
+				case u.Is("}"):
+					d--
+				}
+				if d == 0 {
+					break
+				}
+			}
 		case t.Kind == EOF || t.Is(";") || t.Is("{"):
 			return false
 		}
@@ -1779,10 +1799,30 @@ func (p *Parser) parseFnPtrType() Type {
 		if p.is("...") {
 			p.next()
 			ft.Variadic = true
-			break
+			if !p.eat(",") {
+				break
+			}
+			continue
+		}
+		if p.isKw("mut") && p.isAt(2, ":") {
+			p.next()
 		}
 		if (p.tok().IsPlainIdent() || p.is("_")) && p.isAt(1, ":") && !p.isAt(1, "::") {
 			p.pos += 2
+		}
+		if sp := p.trySelfParam(); sp != nil {
+			// `fn(self)` / `fn(&mut self)`: syntactically allowed.
+			var t Type = &PathType{Path: &Path{Segments: []PathSegment{{Name: "Self"}}}}
+			if sp.Type != nil {
+				t = sp.Type
+			} else if sp.Ref {
+				t = &RefType{Mut: sp.Mut, Elem: t}
+			}
+			ft.Params = append(ft.Params, t)
+			if !p.eat(",") {
+				break
+			}
+			continue
 		}
 		ft.Params = append(ft.Params, p.parseType())
 		if !p.eat(",") {
@@ -2053,10 +2093,10 @@ func (p *Parser) parseBlock() *BlockExpr {
 	b := &BlockExpr{ExprBase: ExprBase{p.tok().Pos}}
 	p.expect("{")
 	b.Attrs = p.parseInnerAttrs()
-	saved := p.noStruct
-	p.noStruct = false
+	saved, savedGuard := p.noStruct, p.guard
+	p.noStruct, p.guard = false, false
 	b.Stmts = p.parseStmtsUntil(Punct, "}")
-	p.noStruct = saved
+	p.noStruct, p.guard = saved, savedGuard
 	p.expect("}")
 	return b
 }
@@ -2476,6 +2516,10 @@ func (p *Parser) parsePostfix(e Expr) Expr {
 				e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: parts[0]}
 				if len(parts) > 1 && parts[1] != "" {
 					e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: parts[1]}
+				} else if len(parts) > 1 && p.tok().Kind == Int && p.tok().Suffix == "" {
+					// `x.0. 1`: the float's trailing dot is the next access.
+					f := p.next()
+					e = &FieldExpr{ExprBase: ExprBase{f.Pos}, X: e, Name: f.Text}
 				}
 			case n.Kind == Ident:
 				p.next()
@@ -2782,7 +2826,7 @@ func (p *Parser) parsePrimary() Expr {
 			l.Pat = p.parsePat()
 			p.expect("=")
 			saved := p.noStruct
-			p.noStruct = true
+			p.noStruct = !p.guard // a match guard ends at `=>`, not `{`
 			l.X = p.parseExprPrec(precCompare)
 			p.noStruct = saved
 			return l
@@ -2948,7 +2992,10 @@ func (p *Parser) parseMatch() Expr {
 		arm.Pat = p.parsePat()
 		if p.isKw("if") {
 			p.next()
+			saved, savedGuard := p.noStruct, p.guard
+			p.noStruct, p.guard = false, true // `=>` ends a guard, so struct literals are fine
 			arm.Guard = p.parseExpr()
+			p.noStruct, p.guard = saved, savedGuard
 		}
 		p.expect("=>")
 		body, blockLike := p.parseStmtExpr()

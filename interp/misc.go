@@ -310,6 +310,9 @@ func (in *Interp) evalAwait(e *syntax.AwaitExpr, fr *Frame, want *Ty) Value {
 
 func (in *Interp) await(v Value) Value {
 	v = deref(v)
+	for v.T == VBox {
+		v = deref(v.R.(*Box).V)
+	}
 	if v.T == VNative {
 		if f, ok := v.R.(*Future); ok {
 			if !f.done {
@@ -317,6 +320,21 @@ func (in *Interp) await(v Value) Value {
 				f.done = true
 			}
 			return f.val
+		}
+	}
+	// A user type implementing Future: poll it until it is ready.
+	if def := typeDefOf(v); def != nil && def.Kind != TDPrim && in.userTraitMethod(def, "Future", "poll") != nil {
+		pollFn, _ := in.stdModule("future").Values["__gorust_poll"].(*FnDef)
+		cell := new(Value)
+		*cell = v
+		for {
+			r := in.callFn(&Callable{Kind: CUser, Fn: pollFn}, []Value{refV(cell, true)}, nil, syntax.Pos{})
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if en := r.Enum(); en.V == 0 {
+				return en.F[0]
+			}
 		}
 	}
 	return v

@@ -1719,6 +1719,12 @@ func (in *Interp) selfArg(fn *FnDef, selfPlace, recvPlace *Value) Value {
 			if name == "Self" {
 				return in.moveSelf(selfPlace)
 			}
+			// Pin is transparent: `self: Pin<&mut Self>` borrows the receiver.
+			if args := st.Path.Segments[len(st.Path.Segments)-1].Args; name == "Pin" && args != nil && len(args.Args) == 1 {
+				if rt, ok := args.Args[0].Type.(*syntax.RefType); ok {
+					return refV(selfPlace, rt.Mut)
+				}
+			}
 			// Find the wrapper (Box/Rc) in the receiver's deref chain.
 			p := recvPlace
 			for range 8 {

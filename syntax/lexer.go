@@ -20,8 +20,7 @@ func Lex(file, src string, ed Edition) ([]Token, error) {
 		lx.advance(3)
 	}
 	if strings.HasPrefix(lx.src[lx.off:], "#!") {
-		rest := strings.TrimLeft(lx.src[lx.off+2:], " \t\r\n")
-		if !strings.HasPrefix(rest, "[") {
+		if !strings.HasPrefix(skipTrivia(lx.src[lx.off+2:]), "[") {
 			for lx.off < len(lx.src) && lx.src[lx.off] != '\n' {
 				lx.advance(1)
 			}
@@ -36,6 +35,41 @@ func Lex(file, src string, ed Edition) ([]Token, error) {
 		}
 	}
 	return lx.toks, nil
+}
+
+// skipTrivia drops leading whitespace and comments (rustc decides whether
+// `#!` starts a shebang by the next real token).
+func skipTrivia(s string) string {
+	for {
+		t := strings.TrimLeft(s, " \t\r\n")
+		switch {
+		case strings.HasPrefix(t, "//"):
+			i := strings.IndexByte(t, '\n')
+			if i < 0 {
+				return ""
+			}
+			s = t[i+1:]
+		case strings.HasPrefix(t, "/*"):
+			depth, i := 0, 0
+			for i < len(t) {
+				if strings.HasPrefix(t[i:], "/*") {
+					depth++
+					i += 2
+				} else if strings.HasPrefix(t[i:], "*/") {
+					depth--
+					i += 2
+					if depth == 0 {
+						break
+					}
+				} else {
+					i++
+				}
+			}
+			s = t[i:]
+		default:
+			return t
+		}
+	}
 }
 
 type lexer struct {
