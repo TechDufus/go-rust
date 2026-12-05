@@ -2,10 +2,35 @@ package interp
 
 import "github.com/TechDufus/go-rust/syntax"
 
+// cloneResult types `x.clone()` for a receiver of type t the way method
+// probing does: at each autoderef step a shared reference `&S` clones S
+// when S is Clone (shared references always are: `&&V` gives `&V`), a
+// `&mut` steps through to its referent, and an owned value clones itself
+// when std certainly implements Clone for it. Otherwise nil.
+func cloneResult(t *term) *term {
+	for range 8 {
+		t = find(t)
+		if t.k != tRef {
+			if certainlyClone(t, 0) {
+				return t
+			}
+			return nil
+		}
+		s := find(t.args[0])
+		if !t.mut {
+			if s.k == tRef && !s.mut || certainlyClone(s, 0) {
+				return s
+			}
+			return nil
+		}
+		t = s
+	}
+	return nil
+}
+
 // certainlyClone reports whether t is a type std certainly implements
 // Clone for (String, scalars, and std containers, tuples and arrays of
-// such types): `x.clone()` then has x's type behind any references,
-// rather than cloning a reference.
+// such types).
 func certainlyClone(t *term, depth int) bool {
 	t = find(t)
 	if depth > 8 {

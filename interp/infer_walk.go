@@ -1313,8 +1313,10 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		}
 	}
 	base := in.autoderef(recv)
-	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && certainlyClone(base, 0) && !in.cloneBounded() {
-		return base
+	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && !in.cloneBounded() {
+		if t := cloneResult(recv); t != nil {
+			return t
+		}
 	}
 	var fd *FnDef
 	if base.k == tCon {

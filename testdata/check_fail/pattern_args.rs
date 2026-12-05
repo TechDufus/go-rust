@@ -39,3 +39,13 @@ where
 {
     (it.clone(), it)
 }
+// clone follows method probing: `&mut S` and `&S` clone S, `&&V` clones
+// the inner reference
+fn receivers(it: &mut String, r: &String, rr: &&Vec<u8>) {
+    let _: () = it.clone();
+    let _: () = r.clone();
+    let _: () = rr.clone();
+    // fine
+    let _: &Vec<u8> = rr.clone();
+    let _: String = it.clone();
+}
