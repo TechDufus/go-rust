@@ -205,7 +205,13 @@ func (in *Interp) boundsCheck(i, n int, pos syntax.Pos) {
 
 func init() {
 	assocFns("Vec", map[string]NativeFn{
-		"new": func(in *Interp, args []Value, want *Ty) Value { return vecV(nil) },
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			v := vecV(nil)
+			if want.known() && want.Def == vecDef && want.arg(0).known() {
+				v.List().Elem = want.arg(0)
+			}
+			return v
+		},
 		"with_capacity": func(in *Interp, args []Value, want *Ty) Value {
 			n := args[0].Int()
 			if n > 1<<20 {

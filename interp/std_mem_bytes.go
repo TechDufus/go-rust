@@ -16,9 +16,11 @@ import (
 // memState is per-run memory-model state hanging off Global.
 type memState struct {
 	dang map[danglingKey]Value
-	lay  map[*TypeDef]*layout
-	reg  map[uint64]Value
-	strs map[any]*List // u8 views of str data (see strBytes)
+	// dangAddr is the address each dangling pointer's place stands for.
+	dangAddr map[*Value]uint64
+	lay      map[*TypeDef]*layout
+	reg      map[uint64]Value
+	strs     map[any]*List // u8 views of str data (see strBytes)
 }
 
 var unionInactive = Value{T: VUnit, K: 2}
@@ -39,17 +41,34 @@ func (in *Interp) remember(v Value) uint64 {
 	return a
 }
 
+// pointeeOrNil is the place pointer v addresses, or nil for a pointer one
+// past the end of its allocation (valid to hold, compare and print).
+func pointeeOrNil(v Value) *Value {
+	if r, ok := v.R.(*ElemPtr); ok {
+		full := r.L.E[:cap(r.L.E)]
+		if r.I < 0 || r.I >= len(full) {
+			return nil
+		}
+		return &full[r.I]
+	}
+	return v.Ref()
+}
+
 // zstAddr returns the address of a pointer to a zero-sized value: dangling
-// at its alignment, as rustc never allocates for ZSTs.
+// at its alignment, as rustc never allocates for ZSTs (or the address a
+// dangling pointer was made for, e.g. by a byte offset).
 func (in *Interp) zstAddr(v Value) (uint64, bool) {
 	if (v.T != VRef && v.T != VPtr) || v.R == nil {
 		return 0, false
 	}
-	p := v.Ref()
+	p := pointeeOrNil(v)
 	if p == nil || !maybeZST(*p) {
 		return 0, false
 	}
 	if l := in.layoutOfValue(*p); l.size == 0 {
+		if a, ok := in.g.mem.dangAddr[p]; ok {
+			return a, true
+		}
 		return l.align, true
 	}
 	return 0, false
@@ -89,7 +108,7 @@ func dataKey(v Value) (any, bool) {
 	if (v.T != VRef && v.T != VPtr) || v.R == nil {
 		return nil, false
 	}
-	p := v.Ref()
+	p := pointeeOrNil(v)
 	if p == nil {
 		return nil, false
 	}

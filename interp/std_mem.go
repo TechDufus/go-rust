@@ -164,6 +164,10 @@ func (in *Interp) danglingPtr(addr uint64, elem *Ty) Value {
 		in.g.mem.dang = map[danglingKey]Value{}
 	}
 	in.g.mem.dang[key] = p
+	if in.g.mem.dangAddr == nil {
+		in.g.mem.dangAddr = map[*Value]uint64{}
+	}
+	in.g.mem.dangAddr[cell] = addr
 	ptrIDs[cell] = addr
 	return p
 }
@@ -536,6 +540,28 @@ func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 	}
 	in.panicf(pos, "pointer arithmetic on a pointer that does not point into an array")
 	return p
+}
+
+// ptrByteAdd offsets pointer p by n bytes. A pointer to a zero-sized value
+// (or a dangling one) moves to the dangling address n bytes on; one into an
+// array moves by whole elements.
+func ptrByteAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
+	if n == 0 {
+		return p
+	}
+	if r, ok := p.R.(*Value); ok && r != nil {
+		_, dangling := in.g.mem.dangAddr[r]
+		if _, zst := in.zstAddr(p); zst || dangling {
+			return in.danglingPtr(in.addrOf(p)+uint64(n), in.valueTy(*r))
+		}
+	}
+	if r, ok := p.R.(*ElemPtr); ok && r.Stride > 1 {
+		if n%int64(r.Stride) != 0 {
+			in.panicf(pos, "byte offset %d is not a multiple of the element size %d", n, r.Stride)
+		}
+		n /= int64(r.Stride)
+	}
+	return ptrAdd(in, p, n, pos)
 }
 
 // ptrSlice returns the n elements starting at pointer p.
@@ -965,14 +991,23 @@ func init() {
 	ptrAlias := func(dst, src string) {
 		methodTables["ptr"][dst] = methodTables["ptr"][src]
 	}
-	for _, n := range []string{"wrapping_add", "byte_add"} {
+	for _, n := range []string{"wrapping_add"} {
 		ptrAlias(n, "add")
 	}
-	for _, n := range []string{"wrapping_sub", "byte_sub"} {
+	for _, n := range []string{"wrapping_sub"} {
 		ptrAlias(n, "sub")
 	}
-	for _, n := range []string{"wrapping_offset", "byte_offset"} {
-		ptrAlias(n, "offset")
+	ptrAlias("wrapping_offset", "offset")
+	byteAdd := func(sign int64) NativeMethod {
+		return func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrByteAdd(in, *recv, sign*args[0].Int64(), c.pos)
+		}
+	}
+	for _, n := range []string{"byte_add", "wrapping_byte_add", "byte_offset", "wrapping_byte_offset"} {
+		methodTables["ptr"][n] = byteAdd(1)
+	}
+	for _, n := range []string{"byte_sub", "wrapping_byte_sub"} {
+		methodTables["ptr"][n] = byteAdd(-1)
 	}
 	ptrAlias("offset_from_unsigned", "offset_from")
 	ptrAlias("sub_ptr", "offset_from")
@@ -989,7 +1024,14 @@ func init() {
 	asPtr := func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 		switch recv.T {
 		case VVec, VArray, VSlice:
-			return in.elemPtr(recv.List(), 0)
+			l := recv.List()
+			if cap(l.E) == 0 && recv.T != VArray && l.Elem.known() {
+				// An unallocated Vec or a promoted empty slice: rustc's
+				// pointer dangles at the alignment (a local array has a
+				// stack address instead).
+				return in.danglingPtr(in.layoutOf(l.Elem).align, l.Elem)
+			}
+			return in.elemPtr(l, 0)
 		case VStr, VString:
 			s := recv.Str()
 			e := make([]Value, len(s))
