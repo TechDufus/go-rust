@@ -1858,7 +1858,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 	case t.Is("("):
 		p.next()
 		if p.eat(")") {
-			return &TupleType{}
+			return &TupleType{Pos: t.Pos}
 		}
 		first := p.parseType()
 		if p.eat(")") {
@@ -1883,7 +1883,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 			elems = append(elems, p.parseType())
 		}
 		p.expect(")")
-		return &TupleType{Elems: elems}
+		return &TupleType{Pos: t.Pos, Elems: elems}
 	case t.Is("!"):
 		p.next()
 		return &NeverType{}

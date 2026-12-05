@@ -1210,6 +1210,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		return nil
 	}
 	first := path.Segments[0]
+	ck.argsNotAllowed(path, true)
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)
 		var ent any

@@ -387,7 +387,10 @@ type ArrayType struct {
 	Elem Type
 	Len  Expr
 }
-type TupleType struct{ Elems []Type }
+type TupleType struct {
+	Pos   Pos // the `(`
+	Elems []Type
+}
 type NeverType struct{}
 type InferType struct{ Pos Pos } // Pos is zero for a 2015 anonymous parameter's implied type
 type ImplTraitType struct{ Bounds []Bound }

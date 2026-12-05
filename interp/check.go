@@ -893,6 +893,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	if path.QSelf == nil && !(len(path.Segments) == 1 && !path.Global && ck.isGeneric(path.Segments[0].Name)) {
 		ck.globAmbiguity(path, nsType)
 	}
+	ck.argsNotAllowed(path, false)
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)
 	}
