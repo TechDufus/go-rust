@@ -1166,6 +1166,16 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	first := path.Segments[0]
 	if len(path.Segments) == 1 && !path.Global {
+		if first.Mark != 0 && first.Name != "self" && ck.hasVar(first.Name) && !ck.hasMarkedVar(first.Name, first.Mark) && ck.moduleMacroMark(first.Mark) {
+			// A local named in a module-level macro_rules! body sees only
+			// the locals of its own expansion (mixed-site hygiene).
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+			if ent == nil {
+				ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first.Name)
+				return nil
+			}
+		}
 		if ck.hasVar(first.Name) {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
 				at := path.Pos

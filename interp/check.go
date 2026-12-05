@@ -108,6 +108,9 @@ type checker struct {
 	// (or impl header) mentions 'static: the bounds it implies are not
 	// modelled, so E0310 is not judged there.
 	sigStatic bool
+	// topMacros holds the macro_rules! items written at module level of the
+	// crate file (see moduleMacroMark).
+	topMacros map[*syntax.MacroRulesItem]bool
 	// closureMarks are the closure bodies being checked (innermost last):
 	// locals below mark are declared outside, and reading one captures it.
 	closureMarks []closureScope
@@ -260,7 +263,7 @@ func (ck *checker) popVars(mark int) {
 
 // checkCrate statically checks the items of the user crate parsed as f.
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
-	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs}
+	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
 	ck.items(f.Items)
 	ck.imports()
 	ck.coherence(f.Attrs)
@@ -1008,6 +1011,44 @@ func (ck *checker) hasVar(name string) bool {
 		}
 	}
 	return false
+}
+
+// hasMarkedVar reports whether a local named name with hygiene mark is in
+// scope.
+func (ck *checker) hasMarkedVar(name string, mark uint32) bool {
+	for i := len(ck.vars) - 1; i >= 0; i-- {
+		if ck.vars[i].name == name && ck.vars[i].mark == mark {
+			return true
+		}
+	}
+	return false
+}
+
+// moduleMacroMark reports whether mark was made by expanding a
+// macro_rules! macro written at module level of the crate file (outside
+// any function body, where no locals are visible at its definition).
+func (ck *checker) moduleMacroMark(mark uint32) bool {
+	md := ck.in.g.markMacro[mark]
+	return md != nil && md.item != nil && ck.topMacros[md.item]
+}
+
+// topMacroItems collects the macro_rules! items at module level of items
+// (the file and its inline modules).
+func topMacroItems(items []syntax.Item, out map[*syntax.MacroRulesItem]bool) map[*syntax.MacroRulesItem]bool {
+	if out == nil {
+		out = map[*syntax.MacroRulesItem]bool{}
+	}
+	for _, it := range items {
+		switch it := it.(type) {
+		case *syntax.MacroRulesItem:
+			out[it] = true
+		case *syntax.ModItem:
+			if it.Inline {
+				topMacroItems(it.Items, out)
+			}
+		}
+	}
+	return out
 }
 
 func (ck *checker) isGeneric(name string) bool {
