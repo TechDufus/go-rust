@@ -543,6 +543,10 @@ type AssignExpr struct {
 	// RPure caches whether R is side-effect free (0 unknown, 1 no, 2 yes);
 	// set by the interpreter.
 	RPure uint8
+	// LhsFirst is set by the static checker for a compound assignment whose
+	// left operand has a known non-primitive type: it is an operator
+	// trait call, so the place is evaluated before the right operand.
+	LhsFirst bool
 }
 
 type CastExpr struct {

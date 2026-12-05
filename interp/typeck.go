@@ -1107,15 +1107,47 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d.Def, d.Fields, args)
-		return defTy(d.Def)
+		return ctorTy(d.Def, d.Fields, args)
 	case *TypeDef:
 		if d.Kind != TDStruct || d.SKind != syntax.TupleFields {
 			return nil
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
-		return defTy(d)
+		return ctorTy(d, d.Fields, args)
 	}
 	return nil
+}
+
+// ctorTy is the type a tuple-struct or tuple-variant constructor call
+// produces. Generic parameters are inferred from arguments in fields
+// declared as exactly that parameter (`struct W<T>(T)`, `Some(x)`); unless
+// every parameter is inferred, the type carries no arguments.
+func ctorTy(d *TypeDef, fields []FieldDef, args []*Ty) *Ty {
+	if len(d.Generics) == 0 {
+		return defTy(d)
+	}
+	bound := map[string]*Ty{}
+	for i, f := range fields {
+		if i >= len(args) {
+			break
+		}
+		pt, ok := f.Type.(*syntax.PathType)
+		if !ok || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+			continue
+		}
+		a := args[i]
+		if !a.known() || a.Def == litIntDef || a.Def == litFloatDef || a.Def == fnItemDef || a.Def == closureDef || a.Def == futureDef {
+			continue
+		}
+		bound[pt.Path.Segments[0].Name] = a
+	}
+	targs := make([]*Ty, len(d.Generics))
+	for i, g := range d.Generics {
+		if targs[i] = bound[g]; targs[i] == nil {
+			return defTy(d)
+		}
+	}
+	return defTy(d, targs...)
 }
 
 // stdCtor types a few constructors of runtime-native std types
@@ -1789,6 +1821,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.access(ck.rootVar(e.L), accWrite, e.L.ExprPos())
 		ck.assignTarget(e.L, e.Op)
 		l, plain := ck.assignee(e.L)
+		e.LhsFirst = e.Op != "=" && l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef
 		if e.Op == "=" {
 			if plain {
 				ck.expect(e.R.ExprPos(), r, l, "E0308")

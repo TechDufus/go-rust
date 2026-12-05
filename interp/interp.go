@@ -1416,9 +1416,9 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			e.RPure = 2
 		}
 	}
-	if e.RPure == 2 {
-		// Side-effect-free RHS: evaluate the place first so a literal RHS
-		// can take the place's numeric type.
+	if e.RPure == 2 || e.LhsFirst {
+		// Side-effect-free RHS, or an operator-trait call: evaluate the
+		// place first (so a literal RHS can take the place's numeric type).
 		p = in.evalPlaceMut(e.L, fr)
 		if in.ctl != ctlNone {
 			return

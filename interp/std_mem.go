@@ -699,6 +699,10 @@ func init() {
 		in.takeTurbo()
 		return usizeV(int(in.layoutOfValue(in.pointee(args[0])).align))
 	}
+	// The raw variants take a raw pointer; with a readable pointee they
+	// agree with size_of_val/align_of_val.
+	freeFns["std::mem::size_of_val_raw"] = freeFns["std::mem::size_of_val"]
+	freeFns["std::mem::align_of_val_raw"] = freeFns["std::mem::align_of_val"]
 	freeFns["std::mem::needs_drop"] = func(in *Interp, args []Value, want *Ty) Value {
 		t := in.turboArg(0, nil, "needs_drop")
 		return boolV(in.tyNeedsDrop(t, 0))
