@@ -358,6 +358,9 @@ func builtinImplements(t *Ty, trait string) bool {
 			(d == refDef && t.arg(0).known() && builtinImplements(t.arg(0), trait)) ||
 			(d == boxDef && t.arg(0).known() && builtinImplements(t.arg(0), trait))
 	case "Iterator":
+		if d == rangeDefs["Range"] || d == rangeDefs["RangeInclusive"] || d == rangeDefs["RangeFrom"] {
+			return true
+		}
 		return d.Kind == TDNative && strings.HasSuffix(d.Name, "Iter")
 	case "IntoIterator":
 		return d == vecDef || d == arrayDef || d == sliceDef || d.Kind == TDNative
