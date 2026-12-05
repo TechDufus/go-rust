@@ -768,6 +768,8 @@ func init() {
 			h := deref(args[0])
 			if hs, ok := h.R.(*Hasher); ok {
 				hs.writeValue(in, *recv)
+			} else if h.T == VStruct || h.T == VEnum {
+				in.hashUser(args[0], *recv, c.pos)
 			}
 			return unitV
 		},
@@ -1049,4 +1051,70 @@ func (in *Interp) callExtern(fn *FnDef, args []Value, pos syntax.Pos) Value {
 	}
 	fail(pos, "cannot call foreign function `%s`", fn.Name)
 	return unitV
+}
+
+// hashUser feeds v into a user-defined Hasher (state is `&mut H`) the way
+// std's Hash impls and #[derive(Hash)] do.
+func (in *Interp) hashUser(state, v Value, pos syntax.Pos) {
+	v = unwrapRefs(v)
+	write := func(method string, arg Value) {
+		m := in.lookupMethod(state, method, pos)
+		in.invokeMethod(m, state, []Value{arg}, nil, pos)
+	}
+	switch v.T {
+	case VUnit:
+	case VInt:
+		k := IntKind(v.K)
+		if k == IUnk {
+			k = I32
+		}
+		write("write_"+k.String(), castInt(v, k))
+	case VBool:
+		write("write_u8", uintV(U8, uint64(v.N)))
+	case VChar:
+		write("write_u32", uintV(U32, uint64(v.N)))
+	case VStr, VString:
+		write("write_str", strV(v.Str()))
+	case VTuple, VArray:
+		for _, x := range v.List().E {
+			in.hashUser(state, x, pos)
+		}
+	case VVec, VSlice:
+		e := v.List().E
+		write("write_length_prefix", usizeV(len(e)))
+		for _, x := range e {
+			in.hashUser(state, x, pos)
+		}
+	case VBox:
+		in.hashUser(state, v.R.(*Box).V, pos)
+	case VStruct, VEnum:
+		def := typeDefOf(v)
+		if m := in.userTraitMethod(def, "Hash", "hash"); m != nil {
+			in.invokeMethod(m, refTo(v), []Value{state}, nil, pos)
+			return
+		}
+		if v.T == VStruct {
+			for _, x := range v.Struct().F {
+				in.hashUser(state, x, pos)
+			}
+			return
+		}
+		en := v.Enum()
+		// #[derive(Hash)] hashes the discriminant (as isize) unless the enum
+		// has a single variant.
+		if len(en.Def.Variants) > 1 {
+			k := en.Def.ReprInt
+			if k == IUnk {
+				k = Isize
+			}
+			write("write_"+k.String(), truncInt(k, uint64(en.Def.Variants[en.V].Disc)))
+		}
+		for _, x := range en.F {
+			in.hashUser(state, x, pos)
+		}
+	case VNative:
+		if d, ok := v.R.(derefer); ok {
+			in.hashUser(state, *d.derefPlace(), pos)
+		}
+	}
 }

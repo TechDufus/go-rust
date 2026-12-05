@@ -15,8 +15,32 @@ func CfgTrue(attrs []Attr) bool {
 
 // EvalCfg evaluates a cfg predicate.
 func EvalCfg(toks []Token) bool {
-	v, _ := evalCfg(toks)
+	v, _ := evalCfg(flattenInterp(toks))
 	return v
+}
+
+// flattenInterp replaces interpolated macro fragments (`#[cfg($e)]`) by
+// their original tokens.
+func flattenInterp(toks []Token) []Token {
+	has := false
+	for _, t := range toks {
+		if t.Kind == Interp {
+			has = true
+			break
+		}
+	}
+	if !has {
+		return toks
+	}
+	var out []Token
+	for _, t := range toks {
+		if t.Kind == Interp {
+			out = append(out, flattenInterp(t.Orig)...)
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 func unwrapParens(toks []Token) []Token {
@@ -125,7 +149,7 @@ func evalCfg(toks []Token) (bool, int) {
 // expandCfgAttr replaces #[cfg_attr(pred, a, b)] with a and b when pred
 // holds (and drops it otherwise).
 func expandCfgAttr(a Attr) []Attr {
-	args := splitTopLevel(unwrapParens(a.Tokens))
+	args := splitTopLevel(flattenInterp(unwrapParens(a.Tokens)))
 	if len(args) == 0 || !EvalCfg(args[0]) {
 		return nil
 	}
