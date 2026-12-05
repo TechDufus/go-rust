@@ -931,9 +931,13 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			if s.Init != nil {
 				ck.noteBorrow(s)
+				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && len(ck.vars) == mark+1 {
+					ck.tempChecks(s.Init, mark, true)
+				}
 			}
 		case *syntax.ExprStmt:
 			t := ck.expr(s.Expr)
+			ck.stmtTemps(s.Expr)
 			if !(last && !s.Semi) {
 				ck.mustUse(s, t)
 			}
