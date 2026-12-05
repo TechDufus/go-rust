@@ -184,7 +184,9 @@ unstable cfg predicates and ABIs, the `!` type outside return types, auto traits
 extern types, inherent associated types, `impl Trait` in type aliases, generic consts, const
 trait impls, `#[repr(simd)]`, `try` blocks, `yield`, box patterns, and, even inside
 `#[cfg(false)]` code as rustc does, `do yeet`, `super let`, postfix `.match`, `final` trait
-functions, `const { }` items and `reuse` delegation, plus unstable std items (`std::intrinsics`,
+functions, `const { }` items, `reuse` delegation, pinned references (`&pin mut T`, `&pin const
+self`, `ref pin mut x`), named `Fn(msg: T)` parameters, guard patterns (`(x if c)`), `unsafe<>`
+binder types, `move(expr)` and `try bikeshed T { }`, plus unstable std items (`std::intrinsics`,
 `mem::DropGuard`, ...), attributes (`#[bench]`, `#[test_case]`), macros (`trace_macros!`) and
 calling closures by `Fn::call` (a crate that enables any feature is not judged).
 

@@ -1166,9 +1166,16 @@ func (p *Parser) trySelfParam() *SelfParam {
 			i++
 		}
 		mut := false
+		pinned := p.peek(i).Is("pin") && (p.peek(i+1).Is("mut") || p.peek(i+1).Is("const")) && p.peek(i+2).Is("self")
+		if pinned {
+			p.gateAt(p.peek(i).Pos, pinGate)
+			i++
+		}
 		if p.peek(i).Is("mut") {
 			mut = true
 			i++
+		} else if pinned {
+			i++ // const
 		}
 		if p.peek(i).Is("self") && !p.peek(i+1).Is("::") {
 			p.pos += i + 1
@@ -1716,6 +1723,10 @@ func (p *Parser) parseParenArgs() *GenericArgs {
 	ga := &GenericArgs{Paren: true}
 	p.expect("(")
 	for !p.is(")") {
+		if t := p.tok(); t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, ":") {
+			p.gate("named parameters in parenthesized generic argument lists are experimental")
+			p.pos += 2
+		}
 		ga.Inputs = append(ga.Inputs, p.parseType())
 		if !p.eat(",") {
 			break
@@ -1903,7 +1914,11 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 			t := p.next()
 			rt.Lifetime, rt.LtPos = t.Text, t.Pos
 		}
+		pinned := p.pinSugar()
 		rt.Mut = p.eat("mut")
+		if pinned && !rt.Mut {
+			p.expect("const")
+		}
 		rt.Elem = p.parseTypeImpl(false)
 		return rt
 	case t.Is("*"):
@@ -1940,6 +1955,12 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		return &DynTraitType{Pos: t.Pos, Bounds: []Bound{p.parseBound()}}
 	case t.Is("?") || t.Kind == Lifetime:
 		return &DynTraitType{Pos: t.Pos, Bounds: p.parseBounds()}
+	case p.isKw("unsafe") && p.isAt(1, "<"):
+		// unsafe<'a> T: an unsafe binder type (unstable)
+		p.gate("unsafe binder types are experimental")
+		p.next()
+		p.parseGenericParams()
+		return p.parseTypeImpl(false)
 	case p.isKw("fn") || p.isKw("unsafe") || p.isKw("extern") || (p.isKw("for") && p.fnPtrAfterFor()):
 		return p.parseFnPtrType()
 	case p.isKw("for"):
@@ -2128,6 +2149,12 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 		trailingComma := false
 		for !p.is(")") {
 			elems = append(elems, p.parsePat())
+			if p.isKw("if") {
+				// (pat if cond): a guard pattern (unstable)
+				p.next()
+				p.gate("guard patterns are experimental")
+				p.parseExpr()
+			}
 			trailingComma = false
 			if !p.eat(",") {
 				break
@@ -2159,6 +2186,9 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 		ip := &IdentPat{Pos: t.Pos}
 		if p.eat("ref") {
 			ip.ByRef = true
+			if p.pinSugar() && !p.isKw("mut") {
+				p.expect("const")
+			}
 		}
 		if p.eat("mut") {
 			ip.Mut = true
@@ -2240,7 +2270,11 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 }
 
 func (p *Parser) parseRefPatTail(pos Pos) Pat {
+	pinned := p.pinSugar()
 	mut := p.eat("mut")
+	if pinned && !mut {
+		p.expect("const")
+	}
 	return &RefPat{Pos: pos, Mut: mut, Elem: p.parsePatNoRange()}
 }
 
@@ -2766,7 +2800,12 @@ func (p *Parser) canStartExprAt(n int) bool {
 
 func (p *Parser) parseRefTail(pos Pos) Expr {
 	r := &RefExpr{ExprBase: ExprBase{pos}}
-	if p.is("raw") && (p.isKwAt(1, "const") || p.isKwAt(1, "mut")) {
+	if p.pinSugar() {
+		r.Mut = p.eat("mut")
+		if !r.Mut {
+			p.expect("const")
+		}
+	} else if p.is("raw") && (p.isKwAt(1, "const") || p.isKwAt(1, "mut")) {
 		p.next()
 		r.Raw = true
 		r.Mut = p.next().Text == "mut"
@@ -3094,6 +3133,17 @@ func (p *Parser) parsePrimary() Expr {
 			mv := p.eat("move")
 			return p.parseClosure(start, mv, true)
 		case "try":
+			if p.isAt(1, "bikeshed") {
+				// try bikeshed T { .. }: a heterogeneous try block (unstable)
+				p.gate("`try bikeshed` expression is experimental")
+				p.pos += 2
+				saved := p.noStruct
+				p.noStruct = true
+				p.parseType()
+				p.noStruct = saved
+				// already gated: not also reported as a plain `try` block
+				return p.flaggedBlock()
+			}
 			if p.blockAt(1) {
 				p.next()
 				b := p.flaggedBlock()
@@ -3102,6 +3152,12 @@ func (p *Parser) parsePrimary() Expr {
 			}
 		case "move":
 			start := p.tok().Pos
+			if p.isAt(1, "(") {
+				// move(expr) (unstable)
+				p.gate("`move(expr)` syntax is experimental")
+				p.next()
+				return p.parsePrimary()
+			}
 			p.next()
 			return p.parseClosure(start, true, false)
 		case "do":
@@ -3352,8 +3408,23 @@ func (p *Parser) parseMatchArms(m *MatchExpr) {
 }
 
 // gate records a pre-expansion feature gate at the current token.
-func (p *Parser) gate(msg string) {
-	p.gates = append(p.gates, Gate{Pos: p.tok().Pos, Msg: msg})
+func (p *Parser) gate(msg string) { p.gateAt(p.tok().Pos, msg) }
+
+func (p *Parser) gateAt(pos Pos, msg string) {
+	p.gates = append(p.gates, Gate{Pos: pos, Msg: msg})
+}
+
+const pinGate = "pinned reference syntax is experimental"
+
+// pinSugar consumes `pin` in `&pin mut`/`&pin const` (and `ref pin ..`),
+// recording the gate; `mut`/`const` is left for the caller.
+func (p *Parser) pinSugar() bool {
+	if p.is("pin") && (p.isKwAt(1, "mut") || p.isKwAt(1, "const")) {
+		p.gate(pinGate)
+		p.next()
+		return true
+	}
+	return false
 }
 
 func (p *Parser) parseLoop(label string) Expr {
