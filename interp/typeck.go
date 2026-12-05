@@ -2864,8 +2864,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.unary(e)
 	case *syntax.RefExpr:
 		if e.Mut {
-			if _, m := ck.placeMut(e.X); m == 0 && !e.Raw {
-				ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
+			if _, m, why := ck.placeMutWhy(e.X); m == 0 && !e.Raw {
+				if why == mutMapIndex {
+					ck.errorf(e.Pos, "E0596", "cannot borrow data in an index of a map as mutable (`HashMap`/`BTreeMap` have no `IndexMut`)")
+				} else {
+					ck.errorf(e.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.X))
+				}
 			}
 			i, p := ck.placePath(e.X)
 			ck.access(i, p, accMut, e.Pos)
@@ -3320,6 +3324,7 @@ const (
 	mutBehindRef                  // reached through a `&` reference
 	mutBehindPtr                  // through a `*const` pointer
 	mutStatic                     // an immutable static item
+	mutMapIndex                   // an index of a HashMap or BTreeMap (no IndexMut)
 )
 
 // placeMutWhy is placeMut with the reason an immutable place (m == 0) is
@@ -3427,6 +3432,9 @@ func (ck *checker) placeMutWhy(e syntax.Expr) (*Ty, int, mutReason) {
 		case arrayDef, sliceDef, vecDef:
 			return t.arg(0), m, why
 		}
+		if d.Kind == TDNative && (d.Name == "HashMap" || d.Name == "BTreeMap") && nativeDefs[d.Name] == d {
+			return t.arg(1), 0, mutMapIndex
+		}
 		return nil, -1, 0
 	}
 	return nil, -1, 0
@@ -3505,6 +3513,8 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, which is behind a `*const` pointer", exprText(e))
 		case mutStatic:
 			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, as it is an immutable static item", exprText(e))
+		case mutMapIndex:
+			ck.errorf(startPos(e), "E0594", "cannot assign to data in an index of a map (`HashMap`/`BTreeMap` have no `IndexMut`)")
 		default:
 			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, as it is not declared as mutable", exprText(e))
 		}
