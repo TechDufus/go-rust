@@ -111,7 +111,12 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 				return false
 			}
 		}
-		return len(e.Elems) > 0
+		return true // `[]` included: nothing fixes its element type
+	case *syntax.MacroExpr:
+		// `vec![]` (std's vec!, not a crate macro of that name)
+		m := e.Mac
+		return len(m.Tokens) == 0 && m.Path != nil && len(m.Path.Segments) == 1 && m.Path.Segments[0].Name == "vec" &&
+			!in.ck.macroDefined(in.ck.mod.Crate.Root, "vec")
 	}
 	return false
 }
@@ -413,12 +418,15 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			}
 			if t == nil {
 				t = newVar(litNone)
+				if s.Init == nil {
+					t.gen = true // `let x;`: only a later use can fix the type
+				}
 			}
 			if s.Else != nil {
 				in.block(s.Else)
 			}
 			in.pat(s.Pat, t, ibVal)
-			if s.Type == nil && s.Else == nil && ambInit {
+			if s.Type == nil && s.Else == nil && (ambInit || s.Init == nil) {
 				switch p := s.Pat.(type) {
 				case *syntax.IdentPat:
 					if p.Sub == nil && !p.ByRef && len(in.locals) > 0 {
@@ -546,6 +554,7 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		}
 		if len(e.Elems) == 0 {
 			elem = newVar(litNone)
+			elem.gen = true // only the context can fix it, as for a generic
 		}
 		return &term{k: tArray, args: []*term{elem}, n: len(e.Elems)}
 	case *syntax.ArrayRepeatExpr:
