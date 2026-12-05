@@ -137,6 +137,10 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 		return in.matchSeq(p.Elems, place.List().E, mode, fr, nil)
 	case *syntax.SlicePat:
 		place, mode = derefForPattern(place, mode)
+		if lr, ok := place.R.(*LazyRepeat); ok && place.T == VNative && !anyRestPat(p.Elems) {
+			// `let [_, _] = a.arr`: the pattern fixes the deferred length.
+			*place = arrayV(in.repeatValue(lr.elem, len(p.Elems), lr.pos))
+		}
 		v := *place
 		if v.T == VSlice && mode == bindMove {
 			// A slice value is a reference: default binding modes borrow.
@@ -411,4 +415,14 @@ func (in *Interp) matchRange(p *syntax.RangePat, v Value, fr *Frame) bool {
 		return c < 0
 	}
 	return true
+}
+
+// anyRestPat reports whether a slice pattern has a `..` element.
+func anyRestPat(ps []syntax.Pat) bool {
+	for _, p := range ps {
+		if isRestPat(p) {
+			return true
+		}
+	}
+	return false
 }

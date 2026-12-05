@@ -467,6 +467,9 @@ func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
 	if _, infer := e.(*syntax.UnderscoreExpr); infer {
 		return -1 // `[T; _]`: inferred from the value
 	}
+	if in.unboundConstParam(e, fr) {
+		return -1 // fixed by a later use of the value (see LazyRepeat)
+	}
 	if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
 		seg := pe.Path.Segments[0]
 		if fr != nil {
@@ -488,6 +491,36 @@ func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
 		return in.eval(e, fr, usizeTy).Int()
 	}
 	return in.evalConstExpr(e, m, usizeTy).Int()
+}
+
+// unboundConstParam reports whether e names a const generic parameter of
+// the frame's function or impl that no argument, turbofish or self type
+// has bound (`Foo::new()` with N fixed only by a later use).
+func (in *Interp) unboundConstParam(e syntax.Expr, fr *Frame) bool {
+	pe, ok := e.(*syntax.PathExpr)
+	if !ok || fr == nil || len(pe.Path.Segments) != 1 || pe.Path.QSelf != nil || pe.Path.Global {
+		return false
+	}
+	seg := pe.Path.Segments[0]
+	if in.lookupVar(fr, seg.Name, seg.Mark) != nil {
+		return false
+	}
+	if t := fr.tyEnv[seg.Name]; t != nil && t.Const != nil {
+		return false
+	}
+	if _, ok := in.implConstParam(seg.Name, fr); ok {
+		return false
+	}
+	isConst := func(g *syntax.Generics) bool {
+		for _, p := range g.Params {
+			if p.Kind == syntax.ConstParam && p.Name == seg.Name {
+				return true
+			}
+		}
+		return false
+	}
+	return fr.fn != nil && fr.fn.Item != nil && isConst(&fr.fn.Item.Sig.Generics) ||
+		fr.impl != nil && fr.impl.Item != nil && isConst(&fr.impl.Item.Generics)
 }
 
 func (in *Interp) resolveTyFr(t syntax.Type, m *Module, fr *Frame) *Ty {
@@ -521,6 +554,18 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 	case *syntax.ArrayType:
 		r := defTy(arrayDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
 		r.Len = in.arrayLen(t.Len, m, fr)
+		if pe, ok := t.Len.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
+			// `[T; N]` with N a const parameter of the environment: bound,
+			// its value; unbound, the length is fixed by a later use.
+			if c, ok := env[pe.Path.Segments[0].Name]; ok {
+				switch {
+				case c != nil && c.Const != nil:
+					r.Len = c.Const.Int()
+				case c == nil || c.K == TyParam || c.K == TyInfer:
+					r.Len = -1
+				}
+			}
+		}
 		return r
 	case *syntax.TupleType:
 		args := make([]*Ty, len(t.Elems))
