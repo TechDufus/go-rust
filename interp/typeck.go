@@ -1603,6 +1603,12 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 // generic parameters bound to the explicit type arguments of turbo
 // (`f::<u32>`) and otherwise, like those of its impl, left unbound.
 func (ck *checker) sigTypes(fd *FnDef, turbo *syntax.GenericArgs) (params []*Ty, ret *Ty, ok bool) {
+	return ck.sigTypesAs(fd, turbo, nil)
+}
+
+// sigTypesAs is sigTypes for a trait function too, with Self as selfAs
+// (trait functions are not resolved when selfAs is nil).
+func (ck *checker) sigTypesAs(fd *FnDef, turbo *syntax.GenericArgs, selfAs *Ty) (params []*Ty, ret *Ty, ok bool) {
 	var bound []*Ty // explicit type arguments, in order (nil: `_` or a lifetime)
 	if turbo != nil && !turbo.Paren {
 		for _, a := range turbo.Args {
@@ -1626,7 +1632,10 @@ func (ck *checker) sigTypes(fd *FnDef, turbo *syntax.GenericArgs) (params []*Ty,
 			}
 			self = ck.in.resolveTyIn(fd.Impl.SelfAST, fd.Impl.Mod, env, nil)
 		} else if fd.Trait != nil {
-			return
+			if selfAs == nil {
+				return
+			}
+			self = selfAs
 		}
 		k := 0
 		for _, p := range sig.Generics.Params {

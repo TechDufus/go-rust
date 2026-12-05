@@ -1095,6 +1095,9 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			return t
 		}
 	}
+	if t := in.paramAssocFn(p); t != nil {
+		return t
+	}
 	if t := in.stdPath(p); t != nil {
 		return t
 	}
@@ -1159,6 +1162,59 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 		return in.fromTy(t, nil)
 	}
 	return errT
+}
+
+// paramAssocFn types `T::f` where T is a generic parameter in scope and f
+// a function of exactly one user trait bounding T (one without generic
+// parameters of its own): its signature with Self as the rigid T.
+func (in *inferer) paramAssocFn(p *syntax.Path) *term {
+	ck := in.ck
+	if len(p.Segments) != 2 || p.Global || p.Segments[0].Args != nil {
+		return nil
+	}
+	name := p.Segments[0].Name
+	if _, ok := in.sub[name]; !ok || !ck.isGeneric(name) {
+		return nil
+	}
+	fname := p.Segments[1].Name
+	var found *FnDef
+	for _, g := range ck.genericDecls {
+		for _, b := range paramBounds(g, name) {
+			if b.Trait == nil || b.Maybe || len(b.ForLifetimes) > 0 {
+				continue
+			}
+			var td *TraitDef
+			ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if td == nil || td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+				return nil // a std or unknown trait: not judged
+			}
+			if fd, ok := td.Fns[fname]; ok {
+				if len(td.Item.Generics.Params) > 0 || found != nil && found != fd {
+					return nil
+				}
+				found = fd
+			}
+		}
+	}
+	if found == nil || found.Item == nil || found.Item.Sig.Async {
+		return nil
+	}
+	ps, r, ok := ck.sigTypesAs(found, p.Segments[1].Args, &Ty{K: TyParam, Name: name})
+	if !ok {
+		return nil
+	}
+	var own []string
+	for _, gp := range found.Item.Sig.Generics.Params {
+		if gp.Kind != syntax.LifetimeParam {
+			own = append(own, gp.Name)
+		}
+	}
+	sub := fresh(own)
+	args := make([]*term, 0, len(ps)+1)
+	for _, t := range ps {
+		args = append(args, in.fromTy(t, sub))
+	}
+	return &term{k: tFn, args: append(args, in.fromTy(r, sub)), id: found}
 }
 
 // typeArgs binds the arguments of instance it to explicit type arguments.
