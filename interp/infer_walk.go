@@ -105,6 +105,15 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 			}
 		}
 		return true
+	case *syntax.RefExpr:
+		return !e.Raw && in.ambigInit(e.X)
+	case *syntax.TupleExpr:
+		for _, x := range e.Elems {
+			if !in.ambigInit(x) {
+				return false
+			}
+		}
+		return len(e.Elems) > 0
 	case *syntax.ArrayExpr:
 		for _, x := range e.Elems {
 			if !in.ambigInit(x) {
@@ -161,6 +170,34 @@ func mentionedInMacros(body *syntax.BlockExpr, name string) bool {
 		return true
 	})
 	return found
+}
+
+// hasInferType reports whether written type t has a `_` placeholder.
+func hasInferType(t syntax.Type) bool {
+	found := false
+	visitSyntax(t, func(n any) bool {
+		if _, ok := n.(*syntax.InferType); ok {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// markGen marks the unbound non-literal variables of t (the `_` of an
+// annotation) as needing to be fixed by the end of the body.
+func markGen(t *term, depth int) {
+	t = find(t)
+	if depth > 16 {
+		return
+	}
+	if t.k == tVar && t.lit == litNone {
+		t.gen = true
+		return
+	}
+	for _, a := range t.args {
+		markGen(a, depth+1)
+	}
 }
 
 func (in *inferer) declare(name string, mark uint32, t *term) {
@@ -425,17 +462,36 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			if s.Else != nil {
 				in.block(s.Else)
 			}
+			mark := len(in.locals)
 			in.pat(s.Pat, t, ibVal)
-			if s.Type == nil && s.Else == nil && (ambInit || s.Init == nil) {
+			// An annotation with `_` placeholders leaves them to be fixed
+			// later; rustc then points at the initializer.
+			placeholder := s.Type != nil && hasInferType(s.Type)
+			if (s.Type == nil || placeholder) && s.Else == nil && (ambInit || s.Init == nil) {
+				var a *ambig
 				switch p := s.Pat.(type) {
 				case *syntax.IdentPat:
-					if p.Sub == nil && !p.ByRef && len(in.locals) > 0 {
-						a := &ambig{pos: p.Pos, t: t, name: p.Name}
-						in.ambigs = append(in.ambigs, a)
-						in.locals[len(in.locals)-1].amb = a
+					if p.Sub == nil && !p.ByRef && len(in.locals) > mark {
+						a = &ambig{pos: p.Pos, t: t, name: p.Name}
+						if placeholder && s.Init != nil {
+							a.pos = startPos(s.Init)
+							markGen(t, 0)
+						}
 					}
 				case *syntax.WildPat:
-					in.ambigs = append(in.ambigs, &ambig{pos: p.Pos, t: t, wild: true})
+					if !placeholder {
+						a = &ambig{pos: p.Pos, t: t, wild: true}
+					}
+				case *syntax.TuplePat:
+					if !placeholder {
+						a = &ambig{pos: patStart(p), t: t}
+					}
+				}
+				if a != nil {
+					in.ambigs = append(in.ambigs, a)
+					for i := mark; i < len(in.locals); i++ {
+						in.locals[i].amb = a // a use of any binding may fix the type
+					}
 				}
 			}
 		case *syntax.ExprStmt:
@@ -689,6 +745,13 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		}
 		mark := len(in.locals)
 		in.pat(e.Pat, in.iterItem(it), ibVal)
+		if in.ambigInit(e.Iter) {
+			a := &ambig{pos: startPos(e.Iter), t: it}
+			in.ambigs = append(in.ambigs, a)
+			for i := mark; i < len(in.locals); i++ {
+				in.locals[i].amb = a
+			}
+		}
 		in.loops = append(in.loops, &inferLoop{label: e.Label})
 		in.block(e.Body)
 		in.loops = in.loops[:len(in.loops)-1]
