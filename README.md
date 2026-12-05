@@ -81,7 +81,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     (E0369), missing methods and associated items, and trait methods whose trait is not in scope
     (E0599), unsized values, unsatisfied trait bounds (E0277) of generic calls (type
     parameters judged by their declared bounds), of user types' parameters where the types
-    are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections
+    are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, associated type bindings (`T: Tr<Out = u32>`) the selected impl
+    contradicts (E0271)
     and of `[x; n]` repeats needing `Copy`, `for` over non-iterables (E0277), argument counts (E0061), missing
     match arms (E0004, by pattern-matrix usefulness) and refutable bindings (E0005), `as` casts rustc rejects (E0605, E0606,
     E0604, E0054), calls of values that are not functions (E0618), and
@@ -138,7 +139,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,903 (40.4%).
+  counting a rejection only when it carries one of rustc's error codes: 2,907 (40.5%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

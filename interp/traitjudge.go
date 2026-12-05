@@ -352,3 +352,66 @@ func (ck *checker) repeatCopy(e *syntax.ArrayRepeatExpr, elem *Ty) {
 		ck.boundErr(startPos(e.Elem), elem, copyTr)
 	}
 }
+
+// assocBindings reports E0271 when the bound b (`Tr<Out = X>`, written in
+// module m) of a parameter bound to concrete type a has an associated type
+// binding the selected impl contradicts: the only impl of tr for a's type,
+// not generic and with no blanket impl around, sets `type Out = Y` and Y
+// certainly differs from X.
+func (ck *checker) assocBindings(b syntax.Bound, tr *TraitDef, a *Ty, pos syntax.Pos, m *Module) {
+	ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+	if ga == nil || ga.Paren || !a.known() || a.Def == litIntDef || a.Def == litFloatDef {
+		return
+	}
+	userTrait := tr.Mod != nil && tr.Mod.Crate == ck.in.g.main
+	userSelf := a.Def.Mod != nil && a.Def.Mod.Crate == ck.in.g.main
+	if !userTrait && !userSelf {
+		return // std impls for std types are not all modelled
+	}
+	for _, bi := range ck.in.g.blanketImpls {
+		if bi.Trait == tr {
+			return
+		}
+	}
+	var cand *Impl
+	for _, im := range tr.Impls {
+		if im.SelfDef == nil {
+			return
+		}
+		if im.SelfDef == a.Def {
+			if cand != nil {
+				return
+			}
+			cand = im
+		}
+	}
+	if cand == nil || len(cand.Params) > 0 || cand.Item == nil {
+		return
+	}
+	for _, g := range ga.Args {
+		if g.AssocName == "" || g.Type == nil || g.AssocArgs != nil {
+			continue
+		}
+		var want *Ty
+		ck.quiet(func() { want = ck.in.resolveTyIn(g.Type, m, nil, nil) })
+		if !want.known() || mentionsParam(want, 0) {
+			continue
+		}
+		for _, sub := range cand.Item.Items {
+			ta, ok := sub.(*syntax.TypeAliasItem)
+			if !ok || ta.Name != g.AssocName || ta.Type == nil {
+				continue
+			}
+			var got *Ty
+			ck.quiet(func() { got = ck.in.resolveTyIn(ta.Type, cand.Mod, nil, nil) })
+			if !got.known() || !ck.mismatch(got, want) {
+				continue
+			}
+			if tr.Name == "Iterator" && g.AssocName == "Item" && tr.Mod.Crate == ck.in.g.std {
+				ck.errorf(pos, "E0271", "expected `%s` to be an iterator that yields `%s`, but it yields `%s`", diagTypeName(a), diagTypeName(want), diagTypeName(got))
+			} else {
+				ck.errorf(pos, "E0271", "type mismatch resolving `<%s as %s>::%s == %s`", diagTypeName(a), tr.Name, g.AssocName, diagTypeName(want))
+			}
+		}
+	}
+}

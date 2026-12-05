@@ -112,6 +112,8 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 			}
 			if lacks {
 				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
+			} else {
+				ck.assocBindings(b, tr, a, at[name], fd.Mod)
 			}
 		}
 	}
