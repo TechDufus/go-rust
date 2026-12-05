@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -584,6 +585,76 @@ func (in *Interp) macroFor(mac *syntax.MacroCall, m *Module) *MacroDef {
 	return md
 }
 
+// offsetOf evaluates offset_of!(Type, field.path): the byte offset of a
+// (possibly nested) field in rustc's layout of Type.
+func (in *Interp) offsetOf(toks []syntax.Token, pos syntax.Pos, m *Module) uint64 {
+	// The field path has no commas; generic arguments in the type may.
+	cut, depth := -1, 0
+	for i, t := range toks {
+		switch {
+		case t.Is("(") || t.Is("[") || t.Is("{"):
+			depth++
+		case t.Is(")") || t.Is("]") || t.Is("}"):
+			depth--
+		case t.Is(",") && depth == 0:
+			cut = i
+		}
+	}
+	if cut < 0 {
+		fail(pos, "offset_of! expects a type and a field")
+	}
+	node, err := syntax.NewParser(in.g.file, toks[:cut]).ParseFragment("ty")
+	if err != nil {
+		fail(pos, "offset_of!: %v", err)
+	}
+	// `0.1.1` lexes as float literals; split everything on dots.
+	var names []string
+	for _, t := range toks[cut+1:] {
+		for _, s := range strings.Split(t.Text, ".") {
+			if s != "" {
+				names = append(names, s)
+			}
+		}
+	}
+	t := in.resolveTyIn(node.(syntax.Type), m, nil, nil)
+	var off uint64
+	for _, name := range names {
+		if !t.known() {
+			fail(pos, "offset_of!: unknown type")
+		}
+		l := in.layoutOf(t)
+		var idx int
+		var ft *Ty
+		switch {
+		case t.Def == tupleDef:
+			i, err := strconv.Atoi(name)
+			if err != nil || i >= len(t.Args) {
+				fail(pos, "no field `%s` on type `%s`", name, t)
+			}
+			idx, ft = i, t.Args[i]
+		case t.Def.Kind == TDStruct || t.Def.Kind == TDUnion:
+			i, ok := t.Def.FieldIdx[name]
+			if !ok {
+				fail(pos, "no field `%s` on type `%s`", name, t)
+			}
+			env := map[string]*Ty{}
+			for j, g := range t.Def.Generics {
+				if a := t.arg(j); a != nil {
+					env[g] = a
+				}
+			}
+			idx, ft = i, in.resolveTyIn(t.Def.Fields[i].Type, t.Def.Mod, env, nil)
+		default:
+			fail(pos, "offset_of! on `%s` is not supported", t)
+		}
+		if idx < len(l.offs) {
+			off += l.offs[idx]
+		}
+		t = ft
+	}
+	return off
+}
+
 func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr {
 	if e, ok := in.g.macroCache[mac]; ok {
 		return e.(syntax.Expr)
@@ -719,7 +790,7 @@ var builtinMacroNames = []string{
 	"option_env", "include_str", "include_bytes", "include", "dbg", "compile_error",
 	"thread_local", "try", "addr_of", "addr_of_mut", "const_format_args", "assert_matches",
 	"debug_assert_matches", "trace_macros", "log_syntax", "concat_idents", "macro_rules",
-	"write_str", "cfg_select",
+	"write_str", "cfg_select", "offset_of",
 }
 
 func splitArgs(toks []syntax.Token) [][]syntax.Token {

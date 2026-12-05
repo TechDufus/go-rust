@@ -194,6 +194,8 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return lit(pos, in.g.file)
 	case "module_path":
 		return lit(pos, strings.ReplaceAll(m.Path, "crate", "main"))
+	case "offset_of":
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.FormatUint(in.offsetOf(toks, pos, m), 10), Suffix: "usize"}
 	case "cfg":
 		v := syntax.EvalCfg(toks)
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: v}

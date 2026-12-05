@@ -102,6 +102,48 @@ type reprInfo struct {
 	packed         uint64 // 0: not packed
 	align          uint64
 	intK           IntKind
+	tailFixed      bool // last field may be unsized: never reordered
+}
+
+// tailMaybeUnsized reports whether a struct's last field is possibly
+// unsized under the struct's own bounds (`T: ?Sized`, `[T]`, `str`, `dyn`).
+func tailMaybeUnsized(def *TypeDef) bool {
+	it, ok := def.Item.(*syntax.StructItem)
+	if !ok || len(it.Fields) == 0 {
+		return false
+	}
+	ft := it.Fields[len(it.Fields)-1].Type
+	switch t := ft.(type) {
+	case *syntax.SliceType, *syntax.DynTraitType:
+		return true
+	case *syntax.PathType:
+		if t.Path.QSelf != nil || len(t.Path.Segments) != 1 {
+			return false
+		}
+		name := t.Path.Segments[0].Name
+		if name == "str" {
+			return true
+		}
+		maybe := func(bs []syntax.Bound) bool {
+			for _, b := range bs {
+				if b.Maybe {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range it.Generics.Params {
+			if p.Name == name && maybe(p.Bounds) {
+				return true
+			}
+		}
+		for _, wp := range it.Generics.Where {
+			if pt, ok := wp.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name && maybe(wp.Bounds) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func attrsOfDef(def *TypeDef) []syntax.Attr {
@@ -187,9 +229,16 @@ func univariant(fs []*layout, prefixed bool, prefix, prefixAlign uint64, rp repr
 		order[i] = i
 	}
 	pack := rp.packed
-	if n > 1 && !rp.c && !(rp.intK != IUnk && prefixed) && !rp.transparent {
+	// A possibly-unsized tail (every tuple; a struct whose last field is
+	// ?Sized) stays last so unsizing keeps the layout: only the fields
+	// before it are reordered.
+	end := n
+	if rp.tailFixed {
+		end = n - 1
+	}
+	if end > 1 && !rp.c && !(rp.intK != IUnk && prefixed) && !rp.transparent {
 		var maxAlign, largestNiche uint64 = 1, 0
-		for _, f := range fs {
+		for _, f := range fs[:end] {
 			if f.align > maxAlign {
 				maxAlign = f.align
 			}
@@ -217,7 +266,7 @@ func univariant(fs []*layout, prefixed bool, prefix, prefixAlign uint64, rp repr
 			return asAlign
 		}
 		if prefixed {
-			sort.SliceStable(order, func(a, b int) bool {
+			sort.SliceStable(order[:end], func(a, b int) bool {
 				fa, fb := fs[order[a]], fs[order[b]]
 				ga, gb := group(fa), group(fb)
 				if ga != gb {
@@ -226,7 +275,7 @@ func univariant(fs []*layout, prefixed bool, prefix, prefixAlign uint64, rp repr
 				return fa.n.avail() < fb.n.avail()
 			})
 		} else {
-			sort.SliceStable(order, func(a, b int) bool {
+			sort.SliceStable(order[:end], func(a, b int) bool {
 				fa, fb := fs[order[a]], fs[order[b]]
 				ga, gb := group(fa), group(fb)
 				if ga != gb {
@@ -380,7 +429,7 @@ func (in *Interp) layoutDepth(t *Ty, depth int) *layout {
 		for i, a := range t.Args {
 			fs[i] = in.layoutDepth(a, depth+1)
 		}
-		return univariant(fs, false, 0, 0, reprInfo{}, false)
+		return univariant(fs, false, 0, 0, reprInfo{tailFixed: true}, false)
 	case d == arrayDef:
 		el := in.layoutDepth(t.arg(0), depth+1)
 		l := &layout{size: el.size * uint64(t.Len), align: el.align}
@@ -442,6 +491,7 @@ func (in *Interp) structLayout(def *TypeDef, t *Ty, depth int) *layout {
 	}
 	fs := in.fieldLayouts(def, def.Fields, t, depth)
 	rp := reprOf(def)
+	rp.tailFixed = tailMaybeUnsized(def)
 	var l *layout
 	if rp.transparent && len(fs) > 0 {
 		// transparent: layout of the single non-zero-sized field
