@@ -191,6 +191,12 @@ func realModule(m *Module) *Module {
 	return m
 }
 
+// crateRelPath spells a module's path from its crate root (`crate::a::b`),
+// as rustc's diagnostics do.
+func crateRelPath(m *Module) string {
+	return "crate" + strings.TrimPrefix(m.Path, m.Crate.Root.Path)
+}
+
 // lookupNameNoImport resolves the first segment of a use path; it avoids
 // resolving the import being defined to itself.
 func (in *Interp) lookupNameNoImport(m *Module, name string, ns int, self *importRef) any {
@@ -306,7 +312,11 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 	case first == "super":
 		cur = realModule(m)
 		for i < len(segs) && segs[i].Name == "super" {
-			cur = realModule(cur.(*Module)).Parent
+			p := realModule(cur.(*Module))
+			if p.Parent == nil {
+				failCode(segs[i].Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate", crateRelPath(realModule(m)))
+			}
+			cur = p.Parent
 			i++
 		}
 	case first == "Self":

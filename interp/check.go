@@ -1101,10 +1101,14 @@ func (ck *checker) pathSegments(path *syntax.Path) {
 		for m != nil && m.isBlock {
 			m = m.Parent
 		}
+		start := m
 		i = 0
 		for i < len(segs)-1 && (segs[i].Name == "super" || i == 0 && segs[i].Name == "self") {
 			if segs[i].Name == "super" {
 				if m == nil || m.Parent == nil {
+					if m != nil && start != nil {
+						ck.errorf(segs[i].Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate", crateRelPath(start))
+					}
 					return
 				}
 				m = m.Parent
