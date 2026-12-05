@@ -748,9 +748,10 @@ func (p *Parser) macroCallAhead() bool {
 }
 
 func (p *Parser) parseMacroCallFromPath(path *Path) *MacroCall {
+	site := p.tok().Site
 	p.expect("!")
 	delim, toks := p.tokenTree()
-	return &MacroCall{Pos: path.Pos, Path: path, Delim: delim, Tokens: toks}
+	return &MacroCall{Pos: path.Pos, Path: path, Delim: delim, Tokens: toks, Site: site}
 }
 
 // parseMacroRules splits the body of macro_rules! into rules.

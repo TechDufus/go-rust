@@ -66,6 +66,9 @@ type Token struct {
 	// Respace marks tokens whose source spacing is meaningless (produced by
 	// macro substitution); they print with rustc's space_between heuristic.
 	Respace bool
+	// Site is the outermost macro invocation that produced this token
+	// (zero for tokens written directly in the source).
+	Site Pos
 }
 
 func (t Token) String() string {

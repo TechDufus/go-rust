@@ -294,6 +294,9 @@ type MacroCall struct {
 	Path   *Path
 	Delim  byte // '(', '[', or '{'
 	Tokens []Token
+	// Site is the outermost user-code invocation this call was expanded
+	// from (zero when written directly); line!/column! report it.
+	Site Pos
 }
 
 // MacroItem is a macro invocation in item position.

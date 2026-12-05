@@ -343,7 +343,11 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 				if md.mod != nil && md.mod.Crate == in.g.std {
 					crateName = "std"
 				}
-				return in.transcribe(r.body, binds, in.g.nextMark, crateName)
+				site := mac.Site
+				if site.Line == 0 {
+					site = mac.Pos
+				}
+				return in.transcribe(r.body, binds, in.g.nextMark, crateName, site)
 			}
 		}
 		// `m!(<Vec<i32>>)` against `(<$t:ty>)`: the type ends inside `>>`.
@@ -380,7 +384,7 @@ func splitAngleTokens(toks []syntax.Token) ([]syntax.Token, bool) {
 	return out, changed
 }
 
-func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string) []syntax.Token {
+func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string, site syntax.Pos) []syntax.Token {
 	var out []syntax.Token
 	for i := 0; i < len(body); i++ {
 		t := body[i]
@@ -449,7 +453,7 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 							sub[name] = m
 						}
 					}
-					out = append(out, in.transcribe(inner, sub, mark, crateName)...)
+					out = append(out, in.transcribe(inner, sub, mark, crateName, site)...)
 				}
 				continue
 			}
@@ -457,6 +461,8 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 		if t.Kind == syntax.Ident || t.Kind == syntax.Lifetime {
 			t.Mark = mark
 		}
+		// line!()/column!() in a macro body report the outermost invocation.
+		t.Site = site
 		if i == len(body)-1 || body[i+1].Is("$") {
 			// Its source neighbour is a macro variable or a repetition
 			// boundary, not what follows in the output.

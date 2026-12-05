@@ -172,10 +172,17 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return lit(pos, sb.String())
 	case "stringify":
 		return lit(pos, syntax.TokensString(toks))
-	case "line":
-		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.Itoa(int(pos.Line)), Suffix: "u32"}
-	case "column":
-		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.Itoa(int(pos.Col)), Suffix: "u32"}
+	case "line", "column":
+		// The first macro invocation leading to this expansion.
+		sp := pos
+		if mac.Site.Line != 0 {
+			sp = mac.Site
+		}
+		n := sp.Line
+		if name == "column" {
+			n = sp.Col
+		}
+		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.Itoa(int(n)), Suffix: "u32"}
 	case "file":
 		return lit(pos, in.g.file)
 	case "module_path":
