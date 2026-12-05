@@ -1219,6 +1219,10 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	d := b.Def
+	if r := stripRefs(recv); r.known() && r.Def == d && ck.missingMethod(d, e.Method) {
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), d.Name)
+		return nil
+	}
 	native := d.Kind == TDPrim || d == stringDef || d == vecDef
 	if !native {
 		return nil
@@ -1250,6 +1254,91 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	return nil
+}
+
+// stripRefs removes references (not Box: Box has methods of its own).
+func stripRefs(t *Ty) *Ty {
+	for range 8 {
+		if !t.known() || t.Def != refDef {
+			return t
+		}
+		t = t.arg(0)
+	}
+	return nil
+}
+
+func kindWord(d *TypeDef) string {
+	switch d.Kind {
+	case TDEnum:
+		return "enum"
+	case TDUnion:
+		return "union"
+	}
+	return "struct"
+}
+
+// deriveMethods lists the methods each std derive provides.
+var deriveMethods = map[string][]string{
+	"Clone":      {"clone", "clone_from", "to_owned"},
+	"Copy":       nil,
+	"Debug":      {"fmt"},
+	"Default":    nil,
+	"PartialEq":  {"eq", "ne"},
+	"Eq":         {"assert_receiver_is_total_eq"},
+	"PartialOrd": {"partial_cmp", "lt", "le", "gt", "ge"},
+	"Ord":        {"cmp", "max", "min", "clamp"},
+	"Hash":       {"hash"},
+}
+
+// missingMethod reports whether a user ADT certainly has no method name:
+// none of its impls, the defaults and supertraits of the traits it
+// implements, blanket impls, derives, or the universal methods provide it.
+// Any std trait impl, unknown derive or impl on a reference makes the
+// answer unknown (false).
+func (ck *checker) missingMethod(d *TypeDef, name string) bool {
+	in := ck.in
+	if d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion || d.Mod == nil || d.Mod.Crate != in.g.main {
+		return false
+	}
+	if universalTable[name] != nil || d.hasRefImpls {
+		return false
+	}
+	for k := range d.Derives {
+		ms, known := deriveMethods[k]
+		if !known {
+			return false
+		}
+		for _, m := range ms {
+			if m == name {
+				return false
+			}
+		}
+	}
+	for _, im := range d.Impls {
+		if _, ok := im.Fns[name]; ok {
+			return false
+		}
+		if im.Trait == nil {
+			continue
+		}
+		if im.Trait.Mod == nil || im.Trait.Mod.Crate != in.g.main || in.traitDefaultFn(im.Trait, name) != nil {
+			return false
+		}
+		for _, s := range in.supertraits(im.Trait) {
+			if s.Mod == nil || s.Mod.Crate != in.g.main {
+				return false
+			}
+		}
+	}
+	for _, bi := range in.g.blanketImpls {
+		if _, ok := bi.Fns[name]; ok {
+			return false
+		}
+		if bi.Trait != nil && (bi.Trait.Mod == nil || bi.Trait.Mod.Crate != in.g.main || in.traitDefaultFn(bi.Trait, name) != nil) {
+			return false
+		}
+	}
+	return true
 }
 
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {
