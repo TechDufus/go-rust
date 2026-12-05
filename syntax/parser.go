@@ -515,7 +515,7 @@ func (p *Parser) isItemStart() bool {
 			return !(t.Text == "static" && (p.peek(i+1).Is("|") || p.peek(i+1).Is("||") || p.peek(i+1).Is("move")))
 		case "const":
 			n := p.peek(i + 1)
-			if n.Is("{") || n.Is("move") || n.Is("|") || n.Is("||") {
+			if p.blockAt(i+1) || n.Is("move") || n.Is("|") || n.Is("||") {
 				return false
 			}
 			if n.Is("async") || n.Is("unsafe") || n.Is("extern") || n.Is("fn") || n.Is("impl") || n.Is("trait") {
@@ -524,14 +524,14 @@ func (p *Parser) isItemStart() bool {
 			}
 			return true
 		case "unsafe":
-			if p.peek(i + 1).Is("{") {
+			if p.blockAt(i + 1) {
 				return false
 			}
 			i++
 			continue
 		case "async":
 			n := p.peek(i + 1)
-			if n.Is("{") || n.Is("move") || n.Is("|") || n.Is("||") {
+			if p.blockAt(i+1) || n.Is("move") || n.Is("|") || n.Is("||") {
 				return false
 			}
 			i++
@@ -679,15 +679,15 @@ func (p *Parser) parseItemKind(base ItemBase) Item {
 		}
 		p.expect(";")
 		return e
-	case (p.isKw("extern") && (p.peek(1).Is("{") || (p.peek(1).Kind == Str && p.peek(2).Is("{")))) ||
-		(p.isKw("unsafe") && p.isKwAt(1, "extern") && (p.peek(2).Is("{") || (p.peek(2).Kind == Str && p.peek(3).Is("{")))):
+	case (p.isKw("extern") && (p.peek(1).Is("{") || (isABI(p.peek(1)) && p.peek(2).Is("{")))) ||
+		(p.isKw("unsafe") && p.isKwAt(1, "extern") && (p.peek(2).Is("{") || (isABI(p.peek(2)) && p.peek(3).Is("{")))):
 		eb := &ExternBlockItem{ItemBase: base}
 		if p.eat("unsafe") {
 			eb.Unsafe = true
 		}
 		p.next()
-		if p.tok().Kind == Str {
-			eb.ABI = p.next().Val
+		if isABI(*p.tok()) {
+			eb.ABI = abiVal(p.next())
 		}
 		p.expect("{")
 		p.parseInnerAttrs()
@@ -757,7 +757,7 @@ func (p *Parser) isFnAhead() bool {
 		case t.Is("const") || t.Is("async") || t.Is("unsafe") || t.Is("default") || t.Is("safe"):
 			continue
 		case t.Is("extern"):
-			if p.peek(i+1).Kind == Str {
+			if isABI(p.peek(i + 1)) {
 				i++
 			}
 			continue
@@ -765,6 +765,26 @@ func (p *Parser) isFnAhead() bool {
 		return false
 	}
 	return false
+}
+
+// isABI reports whether t is an ABI string: a string literal, possibly
+// an interpolated `$abi:literal`.
+func isABI(t Token) bool {
+	if t.Kind == Str {
+		return true
+	}
+	if t.Kind == Interp {
+		l, ok := t.Node.(*LitExpr)
+		return ok && l.Kind == LitStr
+	}
+	return false
+}
+
+func abiVal(t Token) string {
+	if l, ok := t.Node.(*LitExpr); ok && t.Kind == Interp {
+		return l.Val
+	}
+	return t.Val
 }
 
 // macroCallAhead reports whether a path followed by `!` begins here.
@@ -892,9 +912,9 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 		case p.is("safe"):
 		case p.isKw("extern"):
 			f.Sig.Extern = true
-			if p.peek(1).Kind == Str {
+			if isABI(p.peek(1)) {
 				p.next()
-				f.Sig.ABI = p.tok().Val
+				f.Sig.ABI = abiVal(*p.tok())
 			} else {
 				f.Sig.ABI = "C"
 			}
@@ -1160,6 +1180,12 @@ func (p *Parser) parseTrait(base ItemBase, unsafe, auto bool) *TraitItem {
 }
 
 func (p *Parser) parseAssocItem() Item {
+	if t := p.tok(); t.Kind == Interp {
+		if it, ok := t.Node.(Item); ok {
+			p.next()
+			return it
+		}
+	}
 	attrs := p.parseOuterAttrs()
 	pos := p.tok().Pos
 	vis := p.parseVis()
@@ -1342,13 +1368,21 @@ func (p *Parser) parseForLifetimes() []string {
 	var lts []string
 	for !p.isSplit(">") {
 		p.parseOuterAttrs()
+		isConst := p.eat("const")
 		lts = append(lts, p.next().Text)
 		if p.eat(":") {
-			for p.tok().Kind == Lifetime {
-				p.next()
-				if !p.eat("+") {
-					break
-				}
+			if isConst {
+				p.parseType()
+			} else {
+				p.parseBounds()
+			}
+		}
+		if p.eat("=") {
+			// Defaults are syntactically allowed in binders.
+			if isConst {
+				p.parseConstArg()
+			} else {
+				p.parseType()
 			}
 		}
 		if !p.eat(",") {
@@ -1376,8 +1410,17 @@ func (p *Parser) parseBounds() []Bound {
 func (p *Parser) canStartBound() bool {
 	t := p.tok()
 	return t.Kind == Lifetime || t.Is("?") || t.Is("~") || t.Is("(") || t.Is("for") ||
+		t.Kind == Interp && isPathNode(t.Node) ||
 		t.Is("::") || t.Is("<") || t.Is("const") || t.Is("async") || t.Is("use") ||
 		(t.Kind == Ident && (t.IsPlainIdent() || t.Is("self") || t.Is("Self") || t.Is("super") || t.Is("crate") || t.Is("dyn")))
+}
+
+func isPathNode(n any) bool {
+	switch n.(type) {
+	case *Path, *PathType, *PathExpr:
+		return true
+	}
+	return false
 }
 
 func (p *Parser) parseBound() Bound {
@@ -1788,8 +1831,8 @@ func (p *Parser) parseFnPtrType() Type {
 	}
 	if p.eat("extern") {
 		ft.ABI = "C"
-		if p.tok().Kind == Str {
-			ft.ABI = p.next().Val
+		if isABI(*p.tok()) {
+			ft.ABI = abiVal(p.next())
 		}
 	}
 	p.expect("fn")
@@ -1860,15 +1903,31 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 		case Pat:
 			p.next()
 			return n
-		case *LitExpr, *UnaryExpr:
+		case *LitExpr, *UnaryExpr, *PathExpr, *Path:
 			p.next()
-			return &LitPat{Lit: n.(Expr)}
-		case *PathExpr:
-			p.next()
-			return &PathPat{Path: n.Path}
-		case *Path:
-			p.next()
-			return &PathPat{Path: n}
+			var lo Expr
+			switch n := n.(type) {
+			case *Path:
+				lo = &PathExpr{ExprBase: ExprBase{t.Pos}, Path: n}
+			default:
+				lo = n.(Expr)
+			}
+			switch {
+			case p.is("..=") || p.is("..."):
+				p.next()
+				return &RangePat{Lo: lo, Hi: p.parseRangeEnd(), Inclusive: true}
+			case p.is(".."):
+				p.next()
+				r := &RangePat{Lo: lo}
+				if p.canStartRangeEnd() {
+					r.Hi = p.parseRangeEnd()
+				}
+				return r
+			}
+			if pe, ok := lo.(*PathExpr); ok {
+				return &PathPat{Path: pe.Path}
+			}
+			return &LitPat{Lit: lo}
 		}
 	}
 	switch {
@@ -1952,7 +2011,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			return rp
 		}
 		return &LitPat{Lit: lit}
-	case p.isKw("const") && p.isAt(1, "{"):
+	case p.isKw("const") && p.blockAt(1):
 		p.next()
 		return &LitPat{Lit: p.parseBlock()}
 	case t.Kind == Ident || t.Is("::") || t.Is("<") || t.Is("<<"):
@@ -2014,15 +2073,29 @@ func (p *Parser) parsePatNoRange() Pat { return p.parsePatNoTopAlt() }
 
 func (p *Parser) canStartRangeEnd() bool {
 	t := p.tok()
+	if t.Kind == Interp {
+		switch t.Node.(type) {
+		case *LitExpr, *UnaryExpr, *PathExpr, *Path, *PathType, *BlockExpr:
+			return true
+		}
+		return false
+	}
 	return t.IsLiteral() || t.Is("-") || (t.Kind == Ident && !t.Is("if")) || t.Is("::") || t.Is("<")
 }
 
 func (p *Parser) parseRangeEnd() Expr {
 	t := p.tok()
+	if t.Kind == Interp {
+		switch n := t.Node.(type) {
+		case *LitExpr, *UnaryExpr, *PathExpr, *BlockExpr:
+			p.next()
+			return n.(Expr)
+		}
+	}
 	if t.IsLiteral() || t.Is("-") {
 		return p.parseLitPatExpr()
 	}
-	if p.isKw("const") && p.isAt(1, "{") {
+	if p.isKw("const") && p.blockAt(1) {
 		p.next()
 		return p.parseBlock()
 	}
@@ -2224,6 +2297,12 @@ func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 }
 
 func (p *Parser) parseStmtFragment() Stmt {
+	if t := p.tok(); t.Kind == Interp {
+		if s, ok := t.Node.(Stmt); ok {
+			p.next()
+			return s
+		}
+	}
 	attrs := p.parseOuterAttrs()
 	if p.isKw("let") {
 		pos := p.next().Pos
@@ -2281,13 +2360,13 @@ func (p *Parser) startsBlockLike() bool {
 	switch {
 	case t.Is("{"), t.Is("if"), t.Is("match"), t.Is("loop"), t.Is("while"), t.Is("for"):
 		return true
-	case t.Is("unsafe") && p.isAt(1, "{"):
+	case t.Is("unsafe") && p.blockAt(1):
 		return true
-	case t.Is("const") && p.isAt(1, "{"):
+	case t.Is("const") && p.blockAt(1):
 		return true
-	case t.Is("async") && (p.isAt(1, "{") || (p.isAt(1, "move") && p.isAt(2, "{"))):
+	case t.Is("async") && (p.blockAt(1) || (p.isAt(1, "move") && p.blockAt(2))):
 		return true
-	case t.Is("try") && p.isAt(1, "{"):
+	case t.Is("try") && p.blockAt(1):
 		return true
 	case t.Kind == Lifetime && p.isAt(1, ":"):
 		return true
@@ -2299,6 +2378,27 @@ func (p *Parser) startsBlockLike() bool {
 		}
 	}
 	return false
+}
+
+// blockAt reports whether the token n ahead starts a block: `{` or an
+// interpolated `$b:block`.
+func (p *Parser) blockAt(n int) bool {
+	t := p.peek(n)
+	if t.Is("{") {
+		return true
+	}
+	if t.Kind == Interp {
+		_, ok := t.Node.(*BlockExpr)
+		return ok
+	}
+	return false
+}
+
+// flaggedBlock parses a block that the caller marks (async, const, ...);
+// an interpolated block is copied so the fragment itself stays unmarked.
+func (p *Parser) flaggedBlock() *BlockExpr {
+	b := *p.parseBlock()
+	return &b
 }
 
 // ---------------------------------------------------------------------------
@@ -2749,13 +2849,13 @@ func (p *Parser) parsePrimary() Expr {
 			return p.parseFor("")
 		case "unsafe":
 			p.next()
-			b := p.parseBlock()
+			b := p.flaggedBlock()
 			b.Unsafe = true
 			return b
 		case "const":
-			if p.isAt(1, "{") {
+			if p.blockAt(1) {
 				p.next()
-				b := p.parseBlock()
+				b := p.flaggedBlock()
 				b.Const = true
 				return b
 			}
@@ -2765,10 +2865,10 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			return p.parsePrimary()
 		case "async":
-			if p.isAt(1, "{") || (p.isAt(1, "move") && p.isAt(2, "{")) {
+			if p.blockAt(1) || (p.isAt(1, "move") && p.blockAt(2)) {
 				p.next()
 				mv := p.eat("move")
-				b := p.parseBlock()
+				b := p.flaggedBlock()
 				b.Async = true
 				b.Move = mv
 				return b
@@ -2777,9 +2877,9 @@ func (p *Parser) parsePrimary() Expr {
 			mv := p.eat("move")
 			return p.parseClosure(mv, true)
 		case "try":
-			if p.isAt(1, "{") {
+			if p.blockAt(1) {
 				p.next()
-				b := p.parseBlock()
+				b := p.flaggedBlock()
 				b.Try = true
 				return b
 			}
