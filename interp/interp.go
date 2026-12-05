@@ -344,10 +344,34 @@ func isDiverging(e syntax.Expr) bool {
 	return false
 }
 
+// patTyHint derives an expected type from a struct pattern
+// (`let Foo::<i32>(a, b) = Default::default();`), else nil.
+func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
+	var path *syntax.Path
+	switch p := p.(type) {
+	case *syntax.TupleStructPat:
+		path = p.Path
+	case *syntax.StructPat:
+		path = p.Path
+	default:
+		return nil
+	}
+	def, variant, selfTy := in.resolveStructPath(path, fr)
+	if variant != nil || def.Kind != TDStruct {
+		return nil
+	}
+	if selfTy != nil {
+		return selfTy
+	}
+	return def.plain()
+}
+
 func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	var ty *Ty
 	if s.Type != nil {
 		ty = in.resolveTy(s.Type, fr)
+	} else if !isPlaceExpr(s.Init) {
+		ty = in.patTyHint(s.Pat, fr)
 	}
 	if s.Init == nil {
 		// Declared but uninitialized: bind names to placeholder cells.
