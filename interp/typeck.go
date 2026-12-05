@@ -1399,7 +1399,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	d := b.Def
-	if r := stripRefs(recv); r.known() && r.Def == d && ck.missingMethod(d, e.Method) {
+	if r := stripRefs(recv); r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || ck.stdMissingMethod(d, e.Method)) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), d.Name)
 		return nil
 	}
@@ -1453,6 +1453,10 @@ func kindWord(d *TypeDef) string {
 		return "enum"
 	case TDUnion:
 		return "union"
+	case TDPrim:
+		if d != vecDef && d != stringDef {
+			return "type"
+		}
 	}
 	return "struct"
 }

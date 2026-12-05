@@ -86,6 +86,16 @@ var stdNonMutNatives = sync.OnceValue(func() map[string]bool {
 
 func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
 
+// noteUserMethod records a method name some impl (or implemented trait)
+// of the user crate provides; checks of std receivers leave such names
+// alone, since a user trait may implement them for std types.
+func (g *Global) noteUserMethod(name string) {
+	if g.userMethods == nil {
+		g.userMethods = map[string]bool{}
+	}
+	g.userMethods[name] = true
+}
+
 // Global holds state shared by all threads of a running program.
 type Global struct {
 	// uses lists the user crate's imports (checked statically).
@@ -115,8 +125,10 @@ type Global struct {
 	markDepth map[uint32]int
 	// recvMut records, per user method name, whether its impls take
 	// `&mut self` (1), another receiver (2), or both (3).
-	recvMut   map[string]uint8
-	markPairs map[[2]uint32]uint32
+	recvMut map[string]uint8
+	// userMethods are the method names the user crate's impls provide.
+	userMethods map[string]bool
+	markPairs   map[[2]uint32]uint32
 	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
 	exports map[string]*FnDef
 	// implBodies are function bodies declaring impls, registered at load.

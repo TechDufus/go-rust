@@ -659,6 +659,18 @@ func (in *Interp) registerImpl(im *Impl) {
 		}
 		im.Trait = td
 		td.Impls = append(td.Impls, im)
+		if im.Mod.Crate != in.g.std {
+			for _, tr := range append([]*TraitDef{td}, in.supertraits(td)...) {
+				for name := range tr.Fns {
+					in.g.noteUserMethod(name)
+				}
+			}
+		}
+	}
+	if im.Mod.Crate != in.g.std {
+		for name := range im.Fns {
+			in.g.noteUserMethod(name)
+		}
 	}
 	env := map[string]*Ty{}
 	for _, p := range im.Params {

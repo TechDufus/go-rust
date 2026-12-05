@@ -6,6 +6,41 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
+// stdMissingMethod reports whether a std receiver type (Vec, String, str,
+// slice, array, Option, Result, a primitive) certainly has no method name:
+// neither the runtime nor the Rust-source std provides it (also through
+// Vec -> [T], String -> str, [T; N] -> [T]), no blanket impl does, it is
+// not universal, and no impl or implemented trait of the user crate has a
+// method of that name.
+func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
+	in := ck.in
+	if in.g.userMethods[name] || universalTable[name] != nil || universalExtra[name] != nil {
+		return false
+	}
+	var chain []*TypeDef
+	switch {
+	case d == vecDef || d == arrayDef:
+		chain = []*TypeDef{d, sliceDef}
+	case d == stringDef:
+		chain = []*TypeDef{d, strDef}
+	case d == sliceDef || d == strDef || d == optionDef || d == resultDef || d == boolDef || d == charDef ||
+		isIntDef(d) && d != litIntDef || isFloatDef(d) && d != litFloatDef:
+		chain = []*TypeDef{d}
+	default:
+		return false
+	}
+	for _, c := range chain {
+		found := true
+		ck.quiet(func() {
+			found = in.staticMethodOf(c, name) != nil || in.dynamicMethod(c, name, Value{}) != nil
+		})
+		if found {
+			return false
+		}
+	}
+	return true
+}
+
 // Sizedness (E0277, "the size for values of type `T` cannot be known at
 // compilation time"): a dynamically sized type (`str`, `[T]`, `dyn Trait`)
 // written where a value of known size is required. Only written types the

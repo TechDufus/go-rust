@@ -450,7 +450,10 @@ func init() {
 		"reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"shrink_to_fit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"shrink_to":     func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		// Allocation never fails in the interpreter.
+		"try_reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
+		"try_reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
+		"shrink_to":         func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"into_boxed_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return boxV(Value{T: VSlice, R: recv.R})
 		},
@@ -681,6 +684,30 @@ func init() {
 			}
 			return boolV(true)
 		},
+		// is_sorted_by takes `|a, b| -> bool` (a and b in order).
+		"is_sorted_by": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			for i := 1; i < len(e); i++ {
+				if in.callValue(args[0], []Value{refV(&e[i-1], false), refV(&e[i], false)}, boolTy, c.pos).N == 0 {
+					return boolV(false)
+				}
+			}
+			return boolV(true)
+		},
+		"is_sorted_by_key": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			var prev Value
+			for i := range e {
+				k := in.callValue(args[0], []Value{refV(&e[i], false)}, nil, c.pos)
+				if i > 0 {
+					if r, ok := in.valCmp(prev, k, c.pos); !ok || r > 0 {
+						return boolV(false)
+					}
+				}
+				prev = k
+			}
+			return boolV(true)
+		},
 		"binary_search": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
 			return in.binarySearch(len(e), func(i int) int { return in.totalCmp(e[i], args[0], c.pos) })
@@ -819,6 +846,19 @@ func init() {
 			}
 			out = append(out, sliceV(e[start:], false))
 			return iterV(newSliceIter(out, iterValue))
+		},
+		"rsplit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			var parts []Value
+			end := len(e)
+			for i := len(e) - 1; i >= 0; i-- {
+				if in.callValue(args[0], []Value{refV(&e[i], false)}, boolTy, c.pos).N != 0 {
+					parts = append(parts, sliceV(e[i+1:end:end], false))
+					end = i
+				}
+			}
+			parts = append(parts, sliceV(e[:end:end], false))
+			return iterV(newSliceIter(parts, iterValue))
 		},
 		"concat": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
