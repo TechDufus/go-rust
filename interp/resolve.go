@@ -12,6 +12,9 @@ type assocItem struct {
 	Name  string
 	Trait *TraitDef
 	Args  *syntax.GenericArgs
+	// TraitArgs are the trait's generic arguments in `<T as Trait<..>>::f`;
+	// they select and bind the impl's parameters (`impl<const N> Tr<N>`).
+	TraitArgs *syntax.GenericArgs
 }
 
 // traitItemRef is Trait::name used as a value (UFCS through the trait).
@@ -272,6 +275,9 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 			return nil, false
 		}
 		item := &assocItem{Ty: qty, Name: segs[0].Name, Trait: tr, Args: segs[0].Args}
+		if path.QTrait != nil && len(path.QTrait.Segments) > 0 {
+			item.TraitArgs = path.QTrait.Segments[len(path.QTrait.Segments)-1].Args
+		}
 		if len(segs) == 1 {
 			return item, false
 		}

@@ -1245,6 +1245,19 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		fail(pos, "type annotations needed for `%s::%s`", t, a.Name)
 	}
 	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
+	var traitArgs []*Ty
+	if a.TraitArgs != nil && !a.TraitArgs.Paren {
+		traitArgs = in.genericArgTys(a.TraitArgs, fr)
+		if fn != nil && im != nil && im.Trait != nil {
+			// `<W as T<2>>::f`: the impl of T<2>, not the first impl of T.
+			for _, i := range t.Def.Impls {
+				if f, ok := i.Fns[a.Name]; ok && i.Trait == im.Trait && in.implMatchesTraitArgs(i, traitArgs) {
+					fn, im = f, i
+					break
+				}
+			}
+		}
+	}
 	switch {
 	case fn != nil:
 		var tyArgs map[string]*Ty
@@ -1260,6 +1273,7 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 			return unitV
 		}
 		tyArgs = in.implTyArgs(im, t, tyArgs)
+		tyArgs = in.traitArgBindings(im, traitArgs, fr, tyArgs)
 		if fn.HasSelf() && len(args) > 0 {
 			args[0] = adaptSelf(fn, args[0])
 		}
@@ -1298,6 +1312,113 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 	}
 	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
 	return unitV
+}
+
+// genericArgTys resolves the type and const arguments of a generic argument
+// list (`<u8, 3>`) in the caller's frame.
+func (in *Interp) genericArgTys(args *syntax.GenericArgs, fr *Frame) []*Ty {
+	var out []*Ty
+	for _, ga := range args.Args {
+		switch {
+		case ga.AssocName != "":
+		case ga.Type != nil:
+			out = append(out, in.resolveTyFr(ga.Type, fr.mod, fr))
+		case ga.Const != nil:
+			out = append(out, constTy(in.eval(ga.Const, fr, nil)))
+		}
+	}
+	return out
+}
+
+// implTraitArgs returns the generic arguments written on im's trait path
+// (`impl T<1> for W` → [1]), excluding associated item bindings.
+func implTraitArgs(im *Impl) []syntax.GenericArg {
+	if im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return nil
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return nil
+	}
+	var out []syntax.GenericArg
+	for _, a := range ga.Args {
+		if a.AssocName == "" && (a.Type != nil || a.Const != nil) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// implMatchesTraitArgs reports whether impl im can be the impl of its trait
+// with arguments targs: every argument it writes concretely (not one of its
+// own parameters) agrees with the corresponding one in targs.
+func (in *Interp) implMatchesTraitArgs(im *Impl, targs []*Ty) bool {
+	isParam := func(name string) bool {
+		for _, p := range im.Params {
+			if p == name {
+				return true
+			}
+		}
+		return false
+	}
+	env := make(map[string]*Ty, len(im.Params))
+	for _, p := range im.Params {
+		env[p] = &Ty{K: TyParam, Name: p}
+	}
+	for i, ga := range implTraitArgs(im) {
+		if i >= len(targs) {
+			break
+		}
+		want := targs[i]
+		var got *Ty
+		if ga.Type != nil {
+			if pt, ok := ga.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.QSelf == nil && isParam(pt.Path.Segments[0].Name) {
+				continue
+			}
+			got = in.resolveTyIn(ga.Type, im.Mod, env, nil)
+		} else {
+			if name := constArgParam(ga.Const); name != "" && isParam(name) {
+				continue
+			}
+			got = constTy(in.evalConstExpr(ga.Const, im.Mod, nil))
+		}
+		if got.Const != nil || want.Const != nil {
+			if got.Const == nil || want.Const == nil || !in.valEq(*got.Const, *want.Const, syntax.Pos{}) {
+				return false
+			}
+			continue
+		}
+		if got.known() && want.known() && !tyCompatible(got, want) {
+			return false
+		}
+	}
+	return true
+}
+
+// traitArgBindings binds the parameters of impl im from the trait arguments
+// written in a qualified path (`<S as T<123>>::f` against
+// `impl<const N: usize> T<N> for S` binds N = 123), adding them to tyArgs.
+func (in *Interp) traitArgBindings(im *Impl, targs []*Ty, fr *Frame, tyArgs map[string]*Ty) map[string]*Ty {
+	if im == nil || im.TraitPath == nil || targs == nil || len(im.Params) == 0 {
+		return tyArgs
+	}
+	env := make(map[string]*Ty, len(im.Params))
+	for _, p := range im.Params {
+		env[p] = nil
+	}
+	in.unifyAST(&syntax.PathType{Path: im.TraitPath}, defTy(tupleDef, targs...), im.Mod, env)
+	for p, t := range env {
+		if t == nil {
+			continue
+		}
+		if tyArgs == nil {
+			tyArgs = map[string]*Ty{}
+		}
+		if cur := tyArgs[p]; cur == nil || !cur.known() && cur.Const == nil {
+			tyArgs[p] = t
+		}
+	}
+	return tyArgs
 }
 
 // callAssocValues is callAssoc with pre-evaluated arguments.
