@@ -58,6 +58,9 @@ type regionCk struct {
 	outlives map[[2]string]bool
 	vars     map[string]*rty // unshadowed parameters
 	bad      bool            // the signature mentions something not modelled
+	// noE0621 is set while checking struct literal fields, which rustc
+	// reports as region errors rather than E0621.
+	noE0621 bool
 }
 
 // noLifetimeStd are std types known to have no lifetime parameters.
@@ -534,27 +537,273 @@ type valueAt struct {
 
 // flow checks that e's certain values may be stored in a place of type to.
 // at, when set, is where rustc reports the error (the call or assignment).
+// A tuple expression flows element by element and is reported at its start.
 func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
-	if to == nil || !to.ref {
+	if to == nil {
+		return
+	}
+	if t, ok := unparenExpr(e).(*syntax.TupleExpr); ok {
+		if to.def == nil && !to.ref && strings.HasPrefix(to.shape, "(") && len(to.args) == len(t.Elems) {
+			if at.Line == 0 {
+				at = startPos(e)
+			}
+			for i, x := range t.Elems {
+				rc.flow(x, to.args[i], what, at)
+			}
+		}
+		return
+	}
+	if s, ok := unparenExpr(e).(*syntax.StructExpr); ok {
+		if at.Line == 0 {
+			at = startPos(e)
+		}
+		rc.structFlow(s, to, what, at)
 		return
 	}
 	for _, v := range rc.value(e, nil) {
-		if !v.t.ref || v.t.elem.shape != to.elem.shape || to.mut && !v.t.mut {
-			continue
-		}
-		if rc.outlive(v.t.region, to.region) {
+		if v.t.shape != to.shape || to.ref && to.mut && !v.t.mut {
 			continue
 		}
 		pos := v.pos
 		if at.Line > 0 {
 			pos = at
 		}
-		if p, ok := rc.paramOf[v.t.region]; ok && !rc.anon[to.region] {
-			rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, to.region)
+		if to.ref && rc.noE0621 && !rc.outlive(v.t.region, to.region) {
+			rc.regionErr(pos, what, v.t.region, to.region)
 			continue
 		}
-		rc.ck.errorf(pos, "", "lifetime may not live long enough: %s requires that `%s` must outlive `%s`", what, v.t.region, to.region)
+		if to.ref && !rc.outlive(v.t.region, to.region) {
+			if p, ok := rc.paramOf[v.t.region]; ok && !rc.anon[to.region] {
+				rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, to.region)
+				continue
+			}
+		}
+		if sub, sup, ok := rc.within(v.t, to, true); !ok {
+			rc.regionErr(pos, what, sub, sup)
+		}
 	}
+}
+
+// structFlow checks a struct literal of a user struct with one lifetime
+// parameter (and no type parameters) flowing into to, a type of that
+// struct: each field value must fit its field type with the lifetime
+// parameter replaced by to's region. rustc reports such errors at the
+// literal, without E0621's parameter wording.
+func (rc *regionCk) structFlow(s *syntax.StructExpr, to *rty, what string, at syntax.Pos) {
+	if to.ref || to.def == nil || len(to.lts) != 1 || len(to.args) != 0 || s.Path == nil {
+		return
+	}
+	var d *TypeDef
+	if p := s.Path; len(p.Segments) == 1 && p.Segments[0].Name == "Self" && rc.ck.selfTy.known() {
+		d = rc.ck.selfTy.Def
+	} else {
+		rc.ck.quiet(func() { d, _ = rc.ck.in.resolvePathIn(s.Path, nsType, rc.ck.mod, nil).(*TypeDef) })
+	}
+	st, ok := to.def.Item.(*syntax.StructItem)
+	if d != to.def || !ok {
+		return
+	}
+	lt := ""
+	for _, gp := range st.Generics.Params {
+		if gp.Kind != syntax.LifetimeParam {
+			return
+		}
+		lt = gp.Name
+	}
+	saved := rc.noE0621
+	rc.noE0621 = true
+	defer func() { rc.noE0621 = saved }()
+	for _, fi := range s.Fields {
+		for _, f := range st.Fields {
+			if f.Name != fi.Name || !mentionsLifetime(f.Type, lt) {
+				continue
+			}
+			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+			ft := sub.typ(f.Type, nil, 0)
+			if sub.bad {
+				continue
+			}
+			rc.rename(ft, lt, to.lts[0])
+			rc.flow(fi.Value, ft, what, at)
+		}
+	}
+}
+
+// regionErr reports that region sub must outlive sup, worded as rustc does.
+func (rc *regionCk) regionErr(pos syntax.Pos, what, sub, sup string) {
+	if what == "return" && !rc.anon[sub] && !rc.anon[sup] && sup != "'static" {
+		rc.ck.errorf(pos, "", "lifetime may not live long enough: function was supposed to return data with lifetime `%s` but it is returning data with lifetime `%s`", sup, sub)
+		return
+	}
+	rc.ck.errorf(pos, "", "lifetime may not live long enough: %s requires that `%s` must outlive `%s`", what, sub, sup)
+}
+
+// within reports whether a value of type v (same shape as to) may be used
+// as a to, returning the first pair of regions that breaks it. co is set
+// while the position is known to be covariant, where v's region must
+// outlive to's; elsewhere (invariant, or a variance the checker does not
+// know) a pair is reported only when neither region outlives the other,
+// which no variance allows.
+func (rc *regionCk) within(v, to *rty, co bool) (string, string, bool) {
+	related := func(a, b string, co bool) bool {
+		return rc.outlive(a, b) || !co && rc.outlive(b, a)
+	}
+	if v.ref != to.ref || v.def != to.def || len(v.lts) != len(to.lts) || len(v.args) != len(to.args) {
+		return "", "", true
+	}
+	if v.ref {
+		if !related(v.region, to.region, co) {
+			return v.region, to.region, false
+		}
+		return rc.within(v.elem, to.elem, co && !to.mut)
+	}
+	if len(v.lts) > 0 {
+		ltCo := co && v.def != nil && adtLifetimeCovariant(v.def)
+		for i := range v.lts {
+			if !related(v.lts[i], to.lts[i], ltCo) {
+				return v.lts[i], to.lts[i], false
+			}
+		}
+	}
+	argCo := co && v.def == nil && covariantStd(to.shape)
+	for i := range v.args {
+		if sub, sup, ok := rc.within(v.args[i], to.args[i], argCo); !ok {
+			return sub, sup, false
+		}
+	}
+	return "", "", true
+}
+
+// covariantStd reports whether the type arguments of a tuple, slice, array
+// or std type of the given shape are covariant.
+func covariantStd(shape string) bool {
+	if strings.HasPrefix(shape, "(") || strings.HasPrefix(shape, "[") {
+		return true
+	}
+	name, _, _ := strings.Cut(shape, "<")
+	switch name {
+	case "Option", "Result", "Box", "Vec", "VecDeque", "Rc", "Arc", "BinaryHeap", "BTreeSet", "BTreeMap", "HashSet", "HashMap", "String":
+		return true
+	}
+	return false
+}
+
+// adtLifetimeCovariant reports whether a user ADT's lifetime parameter
+// occurs only in covariant positions of its field types: in the region of
+// a reference, inside shared references, tuples, slices, arrays and the
+// covariant std types. Any other occurrence (behind `&mut`, in a fn
+// pointer, trait object or another ADT) leaves the variance unknown.
+func adtLifetimeCovariant(d *TypeDef) bool {
+	g := adtGenerics(d)
+	if g == nil {
+		return false
+	}
+	lt := ""
+	for _, p := range g.Params {
+		if p.Kind == syntax.LifetimeParam {
+			lt = p.Name
+		}
+	}
+	var lists [][]syntax.Field
+	switch it := d.Item.(type) {
+	case *syntax.StructItem:
+		lists = append(lists, it.Fields)
+	case *syntax.EnumItem:
+		for _, v := range it.Variants {
+			lists = append(lists, v.Fields)
+		}
+	default:
+		return false
+	}
+	for _, fs := range lists {
+		for _, f := range fs {
+			if !ltCovariantIn(f.Type, lt) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func ltCovariantIn(t syntax.Type, lt string) bool {
+	switch t := t.(type) {
+	case nil:
+		return true
+	case *syntax.ParenType:
+		return ltCovariantIn(t.Elem, lt)
+	case *syntax.RefType:
+		if t.Mut {
+			return !mentionsLifetime(t.Elem, lt)
+		}
+		return ltCovariantIn(t.Elem, lt)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			if !ltCovariantIn(e, lt) {
+				return false
+			}
+		}
+		return true
+	case *syntax.SliceType:
+		return ltCovariantIn(t.Elem, lt)
+	case *syntax.ArrayType:
+		return ltCovariantIn(t.Elem, lt)
+	case *syntax.PathType:
+		p := t.Path
+		last := p.Segments[len(p.Segments)-1]
+		if p.QSelf != nil || len(p.Segments) != 1 || last.Args == nil || last.Args.Paren || !covariantStd(last.Name+"<") {
+			return !mentionsLifetime(t, lt)
+		}
+		for _, a := range last.Args.Args {
+			if a.Lifetime == lt || a.Type != nil && !ltCovariantIn(a.Type, lt) || a.Type == nil && mentionsLifetime(t, lt) {
+				return false
+			}
+		}
+		return true
+	}
+	return !mentionsLifetime(t, lt)
+}
+
+// mentionsLifetime reports whether lifetime lt is written anywhere in node.
+func mentionsLifetime(node any, lt string) bool {
+	found := false
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		if found {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Interface, reflect.Pointer:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Struct:
+			if v.Type().PkgPath() != syntaxPkg {
+				return
+			}
+			for i := 0; i < v.NumField(); i++ {
+				f := v.Type().Field(i)
+				switch {
+				case !f.IsExported():
+				case f.Type.Kind() == reflect.String && strings.Contains(f.Name, "Lifetime"):
+					found = found || v.Field(i).String() == lt
+				default:
+					walk(v.Field(i))
+				}
+			}
+		case reflect.Slice, reflect.Array:
+			if v.Type().Elem().Kind() == reflect.String {
+				for i := 0; i < v.Len(); i++ {
+					found = found || v.Index(i).String() == lt // ForLifetimes, lifetime bounds
+				}
+				return
+			}
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		}
+	}
+	walk(reflect.ValueOf(node))
+	return found
 }
 
 // param returns the signature type of an unshadowed parameter path.

@@ -109,7 +109,9 @@ fields and containers) (E0277).
 
 A reference returned, pushed into `&mut Vec<&'r T>` or assigned through `&mut` from a parameter
 whose lifetime does not outlive the target's (E0621 and rustc's "lifetime may not live long
-enough").
+enough"). Returned values are compared structurally: through tuples (also tuple expressions),
+covariant std containers (`Option<&'a T>`), user types with one lifetime parameter (its variance
+computed from the fields) and struct literals of such types, including `Self { .. }`.
 
 ## Closure kinds
 
