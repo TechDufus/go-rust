@@ -114,6 +114,7 @@ type FnSig struct {
 	Const     bool
 	Async     bool
 	Unsafe    bool
+	Safe      bool // `safe fn` in an `unsafe extern` block
 	Extern    bool
 	ABI       string
 	Generics  Generics

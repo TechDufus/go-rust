@@ -910,6 +910,7 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 		case p.is("default"):
 			f.Default = true
 		case p.is("safe"):
+			f.Sig.Safe = true
 		case p.isKw("extern"):
 			f.Sig.Extern = true
 			if isABI(p.peek(1)) {

@@ -675,7 +675,13 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 	}
 	mark := len(ck.vars)
 	savedUnreachable := ck.flow.unreachable
+	if b.Unsafe {
+		ck.unsafeCtx++
+	}
 	t := ck.stmts(b.Stmts)
+	if b.Unsafe {
+		ck.unsafeCtx--
+	}
 	ck.flow.unreachable = savedUnreachable
 	ck.popVars(mark)
 	ck.mod = saved
@@ -987,6 +993,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if fd, ok := ent.(*FnDef); ok && fd.Impl == nil && fd.Trait == nil {
 		ck.checkFnTurbofish(path, fd)
 	}
+	if cd, ok := ent.(*ConstDef); ok && cd.Static && cd.Mut && ck.unsafeCtx == 0 && !ck.rawBorrow {
+		ck.errorf(path.Pos, "E0133", "use of mutable static is unsafe and requires unsafe function or block")
+	}
 	return t
 }
 
@@ -1095,6 +1104,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
 	switch d := ent.(type) {
 	case *FnDef:
+		if (d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe) && ck.unsafeCtx == 0 {
+			ck.errorf(e.Pos, "E0133", "call to unsafe function `%s` is unsafe and requires unsafe function or block", d.Name)
+		}
 		params, ret, ok := ck.sigTypes(d)
 		if !ok {
 			return nil
@@ -1308,6 +1320,9 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 			return x
 		}
 	case "*":
+		if d == ptrDef && ck.unsafeCtx == 0 && !ck.rawBorrow {
+			ck.errorf(e.Pos, "E0133", "dereference of raw pointer is unsafe and requires unsafe function or block")
+		}
 		if d == refDef || d == boxDef || d == ptrDef {
 			return x.arg(0)
 		}
@@ -1840,7 +1855,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.access(ck.rootVar(e.X), accShared, e.Pos)
 			}
 		}
+		savedRaw := ck.rawBorrow
+		ck.rawBorrow = e.Raw
 		x := ck.expr(e.X)
+		ck.rawBorrow = savedRaw
 		if e.Raw {
 			return nil
 		}

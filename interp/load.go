@@ -183,7 +183,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 		m.Values[it.Name] = &ConstDef{Name: it.Name, Type: it.Type, Expr: it.Value, Mod: m}
 	case *syntax.StaticItem:
-		m.Values[it.Name] = &ConstDef{Name: it.Name, Type: it.Type, Expr: it.Value, Mod: m, Static: true}
+		m.Values[it.Name] = &ConstDef{Name: it.Name, Type: it.Type, Expr: it.Value, Mod: m, Static: true, Mut: it.Mut}
 	case *syntax.ModItem:
 		child := newModule(it.Name, m, m.Crate)
 		m.Types[it.Name] = child
@@ -226,7 +226,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		for _, sub := range it.Items {
 			switch f := sub.(type) {
 			case *syntax.FnItem:
-				m.Values[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m}
+				m.Values[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m, Foreign: true}
 			case *syntax.StaticItem:
 				// Foreign statics have no initializer; reading one fails.
 				m.Values[f.Name] = &ConstDef{Name: f.Name, Type: f.Type, Mod: m, Static: true}

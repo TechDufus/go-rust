@@ -79,6 +79,10 @@ type checker struct {
 	// div is set when an unconditionally evaluated part of the current
 	// statement diverges (has type `!`).
 	div bool
+	// unsafeCtx counts enclosing unsafe blocks and unsafe fn bodies;
+	// rawBorrow is set while checking the operand of `&raw const/mut`.
+	unsafeCtx int
+	rawBorrow bool
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
@@ -262,8 +266,9 @@ func (ck *checker) item(it syntax.Item) {
 		return // test functions are not compiled outside `--test`
 	}
 	// Items do not see the locals of an enclosing function.
-	savedVars, savedGen, savedSelf, savedRet := ck.vars, ck.generics, ck.selfTy, ck.retTy
-	ck.vars, ck.selfTy, ck.retTy = nil, nil, nil
+	savedVars, savedGen, savedSelf, savedRet, savedUnsafe := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx
+	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx = nil, nil, nil, 0
+	defer func() { ck.unsafeCtx = savedUnsafe }()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	switch it := it.(type) {
 	case *syntax.FnItem:
@@ -461,7 +466,13 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if sig.Ret != nil {
 			ck.retTy = ck.resolve(sig.Ret)
 		}
+		if sig.Unsafe {
+			ck.unsafeCtx++
+		}
 		got := ck.block(body)
+		if sig.Unsafe {
+			ck.unsafeCtx--
+		}
 		if n := len(body.Stmts); n > 0 && ck.retTy.known() && ck.retTy.Def != tupleDef {
 			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
 				if ie, ok := es.Expr.(*syntax.IfExpr); ok && ie.Else == nil {

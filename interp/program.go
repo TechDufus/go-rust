@@ -136,6 +136,9 @@ type FnDef struct {
 	Impl  *Impl
 	Trait *TraitDef
 	track int8 // #[track_caller]: 0 unknown, 1 no, 2 yes
+	// Foreign marks a declaration in an `extern` block (unsafe to call
+	// unless declared `safe fn`).
+	Foreign bool
 }
 
 func (f *FnDef) HasSelf() bool { return f.Item.Sig.SelfParam != nil }
@@ -184,6 +187,7 @@ type ConstDef struct {
 	Expr       syntax.Expr
 	Mod        *Module
 	Static     bool
+	Mut        bool // `static mut`
 	val        *Value
 	evaluating bool
 }
