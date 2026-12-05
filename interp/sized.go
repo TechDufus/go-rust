@@ -155,6 +155,8 @@ func typePos(t syntax.Type) syntax.Pos {
 		return typePos(t.Elem)
 	case *syntax.RefType:
 		return typePos(t.Elem)
+	case *syntax.PtrType:
+		return t.Pos
 	case *syntax.DynTraitType:
 		if len(t.Bounds) > 0 && t.Bounds[0].Trait != nil {
 			return t.Bounds[0].Trait.Pos

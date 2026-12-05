@@ -863,11 +863,18 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if !ok {
 				break
 			}
+			tl := isThreadLocal(s.Mac)
+			if tl {
+				ck.threadLocal++
+			}
 			var t *Ty
 			if ex.expr != nil {
 				t = ck.expr(ex.expr)
 			} else if t = ck.stmts(ex.stmts); isNever(t) {
 				ck.div = true
+			}
+			if tl {
+				ck.threadLocal--
 			}
 			if last && !s.Semi {
 				tail, hasTail = t, true

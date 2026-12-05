@@ -117,8 +117,10 @@ type checker struct {
 	// operation directly in an unsafe fn body is linted by
 	// unsafe_op_in_unsafe_fn.
 	unsafeBlocks int
-	rawBorrow    bool
-	rawDeref     *syntax.UnaryExpr
+	// threadLocal is set while checking the items of a `thread_local!`.
+	threadLocal int
+	rawBorrow   bool
+	rawDeref    *syntax.UnaryExpr
 	// noWF is set inside type alias definitions, whose types rustc does
 	// not check for well-formedness.
 	noWF bool
@@ -393,6 +395,7 @@ func (ck *checker) item(it syntax.Item) {
 				ck.typePath(it.Trait, true)
 				ck.checkTypeArgCount(it.Trait)
 				ck.missingTraitItems(it)
+				ck.implAutoSupertraits(it)
 			}
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
@@ -417,6 +420,12 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
 		ck.requireSized(it.Type, it.Pos)
+		if !it.Mut && ck.threadLocal == 0 {
+			// A shared static is reachable from every thread.
+			if c := ck.autoCulprit(ck.resolve(it.Type), "Sync"); c != nil {
+				ck.autoErr(typePos(it.Type), c)
+			}
+		}
 		ck.initExpr(it.Value, it.Type)
 		ck.constEval(it.Value, it.Type, true, it.Pos)
 	case *syntax.ExternBlockItem:
@@ -440,6 +449,10 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
+		if isThreadLocal(it.Mac) {
+			ck.threadLocal++
+			defer func() { ck.threadLocal-- }()
+		}
 		ck.items(items)
 	}
 }

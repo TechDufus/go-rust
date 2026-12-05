@@ -17,7 +17,8 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		return
 	}
 	bound := map[string]*Ty{}
-	at := map[string]syntax.Pos{} // the argument that binds each parameter
+	at := map[string]syntax.Pos{}     // the argument that binds each parameter
+	refArg := map[string]syntax.Pos{} // a `&x` argument binding it: where x starts
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -40,7 +41,34 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		}
 		if _, seen := bound[name]; !seen {
 			bound[name] = a
-			at[name] = e.Args[i].ExprPos()
+			at[name] = startPos(e.Args[i])
+			if r, ok := e.Args[i].(*syntax.RefExpr); ok {
+				refArg[name] = startPos(r.X) // rustc points past the `&`
+			}
+		}
+	}
+	// Explicit type arguments bind the function's own type parameters.
+	if pe, ok := e.Fn.(*syntax.PathExpr); ok && len(pe.Path.Segments) > 0 {
+		if ga := pe.Path.Segments[len(pe.Path.Segments)-1].Args; ga != nil && !ga.Paren {
+			k := 0
+			var own []string
+			for _, p := range sig.Generics.Params {
+				if p.Kind == syntax.TypeParam {
+					own = append(own, p.Name)
+				}
+			}
+			for _, g := range ga.Args {
+				if g.Lifetime != "" || g.AssocName != "" || g.Type == nil {
+					continue
+				}
+				if k < len(own) {
+					if _, seen := bound[own[k]]; !seen {
+						bound[own[k]] = ck.resolve(g.Type)
+						at[own[k]] = typePos(g.Type)
+					}
+				}
+				k++
+			}
 		}
 	}
 	for name, a := range bound {
@@ -55,6 +83,15 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 			}
 			lacks := false
 			switch {
+			case ck.isMarker(tr):
+				if c := ck.autoCulprit(a, tr.Name); c != nil {
+					pos := at[name]
+					if p, ok := refArg[name]; ok && c.t == a {
+						pos = p
+					}
+					ck.autoErr(pos, c)
+				}
+				continue
 			case tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && deriveTraitMods[tr.Name] != "":
 				// A derivable std trait: a user type without impl or derive,
 				// a float for Eq/Ord/Hash, an owning type for Copy.

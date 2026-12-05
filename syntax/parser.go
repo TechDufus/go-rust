@@ -1772,7 +1772,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 		return rt
 	case t.Is("*"):
 		p.next()
-		pt := &PtrType{}
+		pt := &PtrType{Pos: t.Pos}
 		if p.eat("mut") {
 			pt.Mut = true
 		} else {

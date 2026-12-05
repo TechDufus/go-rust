@@ -352,6 +352,7 @@ type RefType struct {
 	Elem     Type
 }
 type PtrType struct {
+	Pos  Pos // the `*`
 	Mut  bool
 	Elem Type
 }
