@@ -705,7 +705,11 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 // each argument holds (`&x`, `&mut *a`, a reference local, ...) live while
 // the later arguments are evaluated: `f(&*a, g(&mut a))` and `f(&*a, a)`
 // conflict, as in rustc (plain arguments are not two-phase borrows).
-func (ck *checker) callArgs(args []syntax.Expr, eval func(int, syntax.Expr)) {
+func (ck *checker) callArgs(args []syntax.Expr, evalArg func(int, syntax.Expr)) {
+	eval := func(i int, a syntax.Expr) {
+		evalArg(i, a)
+		ck.unsizedArg(a)
+	}
 	if ck.flow.moved == nil || len(args) < 2 {
 		for i, a := range args {
 			eval(i, a)
@@ -730,6 +734,40 @@ func (ck *checker) callArgs(args []syntax.Expr, eval func(int, syntax.Expr)) {
 		}
 	}
 	ck.flow.borrows = kept
+}
+
+// unsizedArg reports E0277 for a call argument `*x` whose value is
+// dynamically sized: arguments are passed by value and must be Sized.
+func (ck *checker) unsizedArg(a syntax.Expr) {
+	if ck.unsizedValue(a) {
+		ck.errorf(startPos(a), "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(ck.exprTys[a]))
+	}
+}
+
+// unsizedValue reports whether e is `*x` with a dynamically sized value.
+func (ck *checker) unsizedValue(e syntax.Expr) bool {
+	u, ok := unparenExpr(e).(*syntax.UnaryExpr)
+	return ok && u.Op == "*" && ck.dynSized(ck.exprTys[e], 0)
+}
+
+// dynSized reports whether t is certainly dynamically sized: `str`, `[T]`,
+// `dyn Trait`, or a user struct whose last field is.
+func (ck *checker) dynSized(t *Ty, depth int) bool {
+	switch {
+	case t == nil || depth > 8:
+		return false
+	case t.K == TyDyn:
+		return true
+	case !t.known():
+		return false
+	case t.Def == strDef || t.Def == sliceDef:
+		return true
+	}
+	d := t.Def
+	if d.Kind != TDStruct || d.Mod == nil || d.Mod.Crate != ck.in.g.main || len(d.Fields) == 0 {
+		return false
+	}
+	return ck.dynSized(ck.fieldTy(d, &d.Fields[len(d.Fields)-1], t.Args), depth+1)
 }
 
 // borrowLive reports whether the reference of b is certainly used by a

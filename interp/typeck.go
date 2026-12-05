@@ -255,7 +255,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 // that is certainly not Copy out of a place behind a reference: `*r`,
 // `r.field` (also through `self`), `v[i]` of a Vec or slice.
 func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
-	if ck.flow.moved == nil || ck.flow.partial || !ck.movesTy(ck.exprTys[e]) {
+	if ck.flow.moved == nil || ck.flow.partial || !ck.movesTy(ck.exprTys[e]) || ck.unsizedValue(e) {
 		return
 	}
 	for {
@@ -2012,6 +2012,10 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 			continue
 		}
 		seen[f.Name] = true
+		if ck.unsizedValue(f.Value) && e.Path != nil {
+			// rustc reports a dynamically sized field value at the literal.
+			ck.errorf(e.Path.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(ck.exprTys[f.Value]))
+		}
 		ck.expect(startPos(f.Value), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
 		if forced != nil {
 			ck.forcedBorrow(forced, fields[j].Type, f.Value)

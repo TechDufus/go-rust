@@ -526,6 +526,7 @@ func (ck *checker) item(it syntax.Item) {
 				}
 			}
 			ck.implConformance(it)
+			ck.implSized(it)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
@@ -570,6 +571,11 @@ func (ck *checker) item(it syntax.Item) {
 		for _, sub := range it.Items {
 			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
 				ck.fn(&f.Sig, nil)
+			}
+			if s, ok := sub.(*syntax.StaticItem); ok && ck.in.cfgAttrs(s.Attrs) {
+				if u := ck.unsizedTy(s.Type); u != nil {
+					ck.errorf(s.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+				}
 			}
 		}
 	case *syntax.ModItem:

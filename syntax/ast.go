@@ -383,7 +383,10 @@ type PtrType struct {
 	Mut  bool
 	Elem Type
 }
-type SliceType struct{ Elem Type }
+type SliceType struct {
+	Pos  Pos // the `[`
+	Elem Type
+}
 type ArrayType struct {
 	Elem Type
 	Len  Expr

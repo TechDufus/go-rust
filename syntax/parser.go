@@ -1925,7 +1925,7 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 			return &ArrayType{Elem: elem, Len: n}
 		}
 		p.expect("]")
-		return &SliceType{Elem: elem}
+		return &SliceType{Pos: t.Pos, Elem: elem}
 	case p.isKw("impl"):
 		p.next()
 		if allowPlus {

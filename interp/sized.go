@@ -296,11 +296,93 @@ func (ck *checker) sizedElems(t syntax.Type, pos syntax.Pos) {
 				continue
 			}
 			if ck.paramNeedsSized(r.Def, i) {
-				ck.requireSized(a.Type, p.Pos)
+				if u := ck.maybeUnsizedArg(a.Type); u != nil {
+					ck.errorf(p.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", u.Name)
+				} else {
+					ck.requireSized(a.Type, p.Pos)
+				}
 			}
 			i++
 		}
 	}
+}
+
+// implSized checks an impl of a user trait for dynamically sized types
+// where the trait requires Sized: a type argument for a trait parameter
+// not declared ?Sized (reported at the trait path), and a self type when
+// the trait has Sized as a supertrait (reported at the self type).
+func (ck *checker) implSized(it *syntax.ImplItem) {
+	if it.Trait == nil || it.Negative {
+		return
+	}
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(it.Trait, nsType, ck.mod, nil).(*TraitDef) })
+	if tr == nil || tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil {
+		return
+	}
+	if args := it.Trait.Segments[len(it.Trait.Segments)-1].Args; args != nil && !args.Paren {
+		var params []string
+		for _, p := range tr.Item.Generics.Params {
+			if p.Kind == syntax.TypeParam {
+				params = append(params, p.Name)
+			}
+		}
+		i := 0
+		for _, a := range args.Args {
+			if a.Type == nil || a.AssocName != "" {
+				continue
+			}
+			if i < len(params) && !declaredMaybeSized(&tr.Item.Generics, params[i]) {
+				if u := ck.unsizedTy(a.Type); u != nil {
+					ck.errorf(it.Trait.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+				}
+			}
+			i++
+		}
+	}
+	if sized := ck.stdTrait("marker", "Sized"); sized != nil && ck.inherits(tr, sized) {
+		if u := ck.unsizedTy(it.SelfTy); u != nil {
+			pos := typePos(it.SelfTy)
+			if st, ok := it.SelfTy.(*syntax.SliceType); ok {
+				pos = st.Pos // rustc points at the `[`
+			}
+			ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
+		}
+	}
+}
+
+// declaredMaybeSized reports whether type parameter name of g is declared
+// ?Sized (inline or in a where clause).
+func declaredMaybeSized(g *syntax.Generics, name string) bool {
+	for _, b := range paramBounds(g, name) {
+		if b.Maybe && b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeUnsizedArg returns the type parameter t names when it may be
+// unsized: one declared ?Sized, or `Self` inside a trait definition that
+// does not imply Sized (through a supertrait or `where Self: Sized`).
+func (ck *checker) maybeUnsizedArg(t syntax.Type) *Ty {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path.QSelf != nil || pt.Path.Global || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+		return nil
+	}
+	switch name := pt.Path.Segments[0].Name; {
+	case name == "Self":
+		if ck.scopeTrait == nil || ck.selfTy == nil || ck.selfTy.K != TyParam || ck.implSelf != nil {
+			return nil
+		}
+		if sized := ck.stdTrait("marker", "Sized"); sized == nil || ck.paramMayHave("Self", sized) {
+			return nil
+		}
+		return &Ty{K: TyParam, Name: name}
+	case ck.maybeUnsizedParam(name):
+		return &Ty{K: TyParam, Name: name}
+	}
+	return nil
 }
 
 // sizedContainers are std types whose type parameters are all Sized.
