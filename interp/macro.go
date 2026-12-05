@@ -207,6 +207,9 @@ func isDocComment(toks []syntax.Token) bool {
 type macroMatcher struct {
 	in   *Interp
 	file string
+	// patParam: `pat` fragments do not take top-level or-patterns, as in a
+	// macro defined by a crate of edition 2015 or 2018.
+	patParam bool
 }
 
 // matchNodes matches nodes against toks[pos:end] and returns the new
@@ -373,7 +376,11 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 		}
 	}
 	p := syntax.NewParser(mm.file, toks[pos:end])
-	node, err := p.ParseFragment(kind)
+	fk := kind
+	if kind == "pat" && mm.patParam {
+		fk = "pat_param"
+	}
+	node, err := p.ParseFragment(fk)
 	if err != nil {
 		return -1, nil
 	}
@@ -389,6 +396,7 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 // expandUser expands a macro_rules! invocation into tokens.
 func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token {
 	mm := &macroMatcher{in: in, file: in.g.file}
+	mm.patParam = md.mod != nil && md.mod.Crate == in.g.main && in.g.edition < syntax.Edition2021
 	toks := mac.Tokens
 	for attempt := 0; attempt < 2; attempt++ {
 		for _, r := range md.rules {

@@ -21,6 +21,7 @@ func (ck *checker) argOrder(path *syntax.Path) {
 	if g == nil {
 		return
 	}
+	ck.constArgTypes(ga, g)
 	var params []syntax.GenericParamKind
 	for _, p := range g.Params {
 		if p.Kind == syntax.LifetimeParam {
@@ -95,4 +96,92 @@ func paramKindWord(k syntax.GenericParamKind) string {
 		return "constant"
 	}
 	return "type"
+}
+
+// constArgTypes reports E0308 for a literal const generic argument whose
+// type differs from the const parameter's (`generic::<{ true }>()` for
+// `const N: u32`, `0xFF` for a `char`). Arguments match the declaration's
+// non-lifetime parameters in order; only primitive parameter types and
+// literal (or `()`) arguments, possibly in a block, are judged.
+func (ck *checker) constArgTypes(ga *syntax.GenericArgs, g *syntax.Generics) {
+	if ga == nil || ga.Paren || g == nil {
+		return
+	}
+	var params []*syntax.GenericParam
+	for i := range g.Params {
+		if g.Params[i].Kind != syntax.LifetimeParam {
+			params = append(params, &g.Params[i])
+		}
+	}
+	j := 0
+	for _, a := range ga.Args {
+		if a.AssocName != "" || a.Lifetime != "" {
+			continue
+		}
+		if j >= len(params) {
+			return
+		}
+		p := params[j]
+		j++
+		if p.Kind != syntax.ConstParam || a.Const == nil {
+			continue
+		}
+		pt, ok := p.Type.(*syntax.PathType)
+		if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || !primitiveTypeNames[pt.Path.Segments[0].Name] || ck.userNamed(pt.Path.Segments[0].Name) {
+			continue
+		}
+		want := ck.resolve(p.Type)
+		x := a.Const
+		for {
+			b, ok := unparenExpr(x).(*syntax.BlockExpr)
+			if !ok || len(b.Stmts) != 1 {
+				break
+			}
+			es, ok := b.Stmts[0].(*syntax.ExprStmt)
+			if !ok || es.Semi {
+				break
+			}
+			x = es.Expr
+		}
+		var got *Ty
+		switch v := unparenExpr(x).(type) {
+		case *syntax.LitExpr:
+			got = ck.litTy(v)
+		case *syntax.TupleExpr:
+			if len(v.Elems) == 0 {
+				got = unitTy
+			}
+		}
+		if !got.known() || !want.known() {
+			continue
+		}
+		if got.Def == tupleDef || ck.strictMismatch(got, want) {
+			ck.errorf(startPos(x), "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(want), diagTypeName(got))
+		}
+	}
+}
+
+// fnTurbofish checks the const generic arguments of a value path naming a
+// function of the user crate (`generic::<{ true }>()`).
+func (ck *checker) fnTurbofish(path *syntax.Path) {
+	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
+		return
+	}
+	ga := path.Segments[len(path.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+	if fd, ok := ent.(*FnDef); ok && fd.Mod != nil && fd.Mod.Crate == ck.in.g.main && fd.Item != nil {
+		ck.constArgTypes(ga, &fd.Item.Sig.Generics)
+	}
+}
+
+// plural1 returns word, pluralized unless n is 1.
+func plural1(n int, word string) string {
+	if n == 1 {
+		return word
+	}
+	return word + "s"
 }

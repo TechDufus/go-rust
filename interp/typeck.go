@@ -2,6 +2,7 @@ package interp
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -847,8 +848,20 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			}
 		}
 		typed := !rest && t.known() && t.Def == tupleDef && len(t.Args) == len(p.Elems)
-		if !rest && t.known() && (t.Def == tupleDef && len(t.Args) != len(p.Elems) || scalarTy(t)) {
-			ck.errorf(syntax.Pos{}, "E0308", "mismatched types: expected `%s`, found a tuple with %d elements", t, len(p.Elems))
+		switch {
+		case !t.known() || p.Pos.Line == 0:
+		case t.Def == tupleDef && !rest && len(t.Args) != len(p.Elems):
+			ck.errorf(p.Pos, "E0308", "mismatched types: expected a tuple with %d %s, found one with %d %s", len(t.Args), plural1(len(t.Args), "element"), len(p.Elems), plural1(len(p.Elems), "element"))
+		case scalarTy(t) && (!rest || len(p.Elems) == 1):
+			// `(..)` alone is matched as `()`.
+			found := "()"
+			if !rest {
+				found = "(" + strings.TrimSuffix(strings.Repeat("_, ", len(p.Elems)), ", ") + ")"
+				if len(p.Elems) == 1 {
+					found = "(_,)"
+				}
+			}
+			ck.errorf(p.Pos, "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(t), found)
 		}
 		for i, e := range p.Elems {
 			if typed {
@@ -916,15 +929,33 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 	case *syntax.LitPat:
 		ck.litPat(p, t)
 	case *syntax.OrPat:
-		// Every alternative binds the same names.
+		// Every alternative binds the same names, at the same types.
+		mark0 := len(ck.vars)
+		first := map[string]*Ty{}
 		for i, a := range p.Alts {
 			if i == 0 {
 				ck.patT(a, t)
-			} else {
-				mark := len(ck.vars)
-				ck.patT(a, t)
-				ck.popVars(mark)
+				for _, v := range ck.vars[mark0:] {
+					first[v.name] = v.ty
+				}
+				continue
 			}
+			mark := len(ck.vars)
+			ck.patT(a, t)
+			for _, v := range ck.vars[mark:] {
+				want := first[v.name]
+				if !want.known() || !v.ty.known() || !ck.mismatch(v.ty, want) {
+					continue
+				}
+				visitSyntax(a, func(n any) bool {
+					if ip, ok := n.(*syntax.IdentPat); ok && ip.Name == v.name && ip.Pos.Line > 0 {
+						ck.errorf(ip.Pos, "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(want), diagTypeName(v.ty))
+						return false
+					}
+					return true
+				})
+			}
+			ck.popVars(mark)
 		}
 	case *syntax.MacroPat:
 		var q syntax.Pat
@@ -1384,6 +1415,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	ck.argsNotAllowed(path, true)
 	ck.ambiguousAssoc(path, true)
 	ck.noImplTraitArgs(path)
+	ck.fnTurbofish(path)
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)
 		var ent any
@@ -2074,6 +2106,7 @@ func hasInherentFn(d *TypeDef, name string) bool {
 
 func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	ck.globAmbiguity(e.Path, nsType)
+	ck.argOrder(e.Path)
 	if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
 		ck.genericArgs(p.Segments[0].Args)
 		if !ck.typeNameKnown(p.Segments[0].Name) {
