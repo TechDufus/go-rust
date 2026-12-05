@@ -433,6 +433,7 @@ type RangePat struct {
 	Inclusive bool
 }
 type RefPat struct {
+	Pos  Pos // the `&`
 	Mut  bool
 	Elem Pat
 }
@@ -496,9 +497,12 @@ type LetStmt struct {
 	Inferred any
 }
 type ExprStmt struct {
-	Expr  Expr
-	Semi  bool
-	Attrs []Attr // outer attributes of the statement (lint levels)
+	Expr Expr
+	Semi bool
+	// Implicit marks a block-like statement (`if c {}`, `match`, ...) not
+	// in tail position that has no written `;` (Semi is set for it).
+	Implicit bool
+	Attrs    []Attr // outer attributes of the statement (lint levels)
 }
 type ItemStmt struct{ Item Item }
 type EmptyStmt struct{}

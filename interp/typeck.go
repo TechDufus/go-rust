@@ -673,8 +673,17 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		var inner *Ty
 		if t.known() && t.Def == refDef {
 			inner = t.arg(0)
+		} else if t.known() && t.K != TyNever && t.Def != ptrDef && p.Pos.Line > 0 {
+			// `&` patterns match only references (after match ergonomics).
+			ck.errorf(p.Pos, "E0308", "mismatched types: expected `%s`, found `&_`", diagTypeName(t))
 		}
 		ck.patT(p.Elem, inner)
+	case *syntax.RangePat:
+		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
+			if x != nil {
+				ck.litPat(&syntax.LitPat{Lit: x}, t)
+			}
+		}
 	case *syntax.BoxPat:
 		ck.patT(p.Elem, nil)
 	case *syntax.ParenPat:
@@ -898,6 +907,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				// `let _ = x;` neither moves nor uses x.
 				_, bare := s.Init.(*syntax.PathExpr)
 				ck.flow.placeOnly = wild && bare
+				ck.noteIfCtx(s.Init, false)
 				got = ck.expr(s.Init)
 				ck.checkStaticBorrow(s.Type, s.Init)
 				ck.flow.placeOnly = false
@@ -955,6 +965,14 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				}
 			}
 		case *syntax.ExprStmt:
+			switch {
+			case s.Semi && !s.Implicit:
+				ck.noteIfCtx(s.Expr, false)
+			case !last:
+				ck.noteIfCtx(s.Expr, true) // a block-like statement is `()`
+			case len(ck.flow.frames) == 1 && ck.retTy.known() && isUnitTy(ck.retTy):
+				ck.noteIfCtx(s.Expr, true) // a unit function's tail
+			}
 			t := ck.expr(s.Expr)
 			ck.stmtTemps(s.Expr)
 			if !(last && !s.Semi) {
@@ -2457,8 +2475,14 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	})
 	ck.popVars(mark)
 	if e.Else == nil {
-		if th.known() && !isUnitTy(th) {
-			ck.errorf(e.Pos, "E0317", "`if` may be missing an `else` clause: expected `()`, found `%s`", th)
+		unit, judged := ck.ifCtx[e]
+		if judged && th.known() && th.K != TyNever && !isUnitTy(th) {
+			if unit {
+				ck.errorf(tailPos(e.Then), "E0308", "mismatched types: expected `()`, found `%s`", diagTypeName(th))
+			} else {
+				ck.errorf(e.Pos, "E0317", "`if` may be missing an `else` clause: expected `%s`, found `()`", diagTypeName(th))
+				return nil
+			}
 		}
 		return unitTy
 	}
@@ -2468,6 +2492,17 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 		return nil
 	}
 	return join(th, el)
+}
+
+// noteIfCtx records the expectation of e when it is an `if` without
+// `else` (see checker.ifCtx).
+func (ck *checker) noteIfCtx(e syntax.Expr, unit bool) {
+	if ie, ok := unparenExpr(e).(*syntax.IfExpr); ok && ie.Else == nil {
+		if ck.ifCtx == nil {
+			ck.ifCtx = map[*syntax.IfExpr]bool{}
+		}
+		ck.ifCtx[ie] = unit
+	}
 }
 
 func (ck *checker) match(e *syntax.MatchExpr) *Ty {

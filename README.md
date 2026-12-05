@@ -81,7 +81,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     conditions and patterns, array lengths that are not `usize`, enum discriminants of another type than the
     repr, arguments fixed by a turbofish or by the only impl of a bound trait (`T: Convert<U>`), or by an earlier
     argument of the same type parameter, distinct closure types, and closures that capture
-    locals where a fn pointer is expected
+    locals where a fn pointer is expected, `&` patterns on values that are not references,
+    range pattern endpoints of another type, and an `if` without `else` whose block has a
+    value (E0317 or E0308 by position, as rustc decides)
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
     (E0369), missing methods and associated items, trait methods whose trait is not in scope,
     and methods none of a type parameter's crate-trait bounds provide
@@ -158,7 +160,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,048 (42.5%).
+  counting a rejection only when it carries one of rustc's error codes: 3,060 (42.6%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

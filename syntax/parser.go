@@ -2109,7 +2109,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			p.splitPunct("&")
 		}
 		p.next()
-		return p.parseRefPatTail()
+		return p.parseRefPatTail(t.Pos)
 	case t.Is("("):
 		p.next()
 		var elems []Pat
@@ -2227,9 +2227,9 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 	return nil
 }
 
-func (p *Parser) parseRefPatTail() Pat {
+func (p *Parser) parseRefPatTail(pos Pos) Pat {
 	mut := p.eat("mut")
-	return &RefPat{Mut: mut, Elem: p.parsePatNoRange()}
+	return &RefPat{Pos: pos, Mut: mut, Elem: p.parsePatNoRange()}
 }
 
 // parsePatNoRange parses the operand of & in patterns.
@@ -2471,7 +2471,7 @@ func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 		return &ExprStmt{Expr: e, Semi: false, Attrs: attrs}
 	}
 	if blockLike {
-		return &ExprStmt{Expr: e, Semi: true, Attrs: attrs}
+		return &ExprStmt{Expr: e, Semi: true, Implicit: true, Attrs: attrs}
 	}
 	p.fail("expected `;`, found `%s`", p.tok().String())
 	return nil

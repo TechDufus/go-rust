@@ -120,6 +120,10 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// ifCtx records, for an `if` without `else` in a position whose
+	// expectation is certain, whether it is `()` (true: rustc checks the
+	// block against `()`, E0308) or none (false: E0317).
+	ifCtx map[*syntax.IfExpr]bool
 	// mutClosures holds the types of closures that write or mutably borrow
 	// a captured local: they implement FnMut, not Fn.
 	mutClosures map[*Ty]bool
