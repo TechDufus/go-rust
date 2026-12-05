@@ -267,6 +267,9 @@ func (ck *checker) item(it syntax.Item) {
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.fields(it.Fields, !it.Union, it.Pos)
+			for _, f := range it.Fields {
+				ck.checkFieldLifetimes(f.Type, it.Pos)
+			}
 		})
 	case *syntax.EnumItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -274,6 +277,9 @@ func (ck *checker) item(it syntax.Item) {
 			for _, v := range it.Variants {
 				if ck.in.cfgAttrs(v.Attrs) {
 					ck.fields(v.Fields, false, it.Pos)
+					for _, f := range v.Fields {
+						ck.checkFieldLifetimes(f.Type, it.Pos)
+					}
 				}
 			}
 		})
@@ -283,6 +289,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
+			ck.checkFieldLifetimes(it.Type, it.Pos)
 		})
 		ck.noWF = false
 	case *syntax.ImplItem:
@@ -292,6 +299,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.selfTy = ck.resolve(it.SelfTy)
 			if it.Trait != nil {
 				ck.typePath(it.Trait, true)
+				ck.checkTypeArgCount(it.Trait)
 			}
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
@@ -360,6 +368,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
+			ck.checkFieldLifetimes(it.Type, it.Pos)
 		})
 	case *syntax.MacroItem:
 		var items []syntax.Item
@@ -391,6 +400,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.ty(p.Type)
 		}
 		ck.ty(sig.Ret)
+		ck.checkFnLifetimes(sig, syntax.Pos{})
 	})
 	if body == nil {
 		return
@@ -495,6 +505,7 @@ func (ck *checker) bounds(bs []syntax.Bound) {
 	for _, b := range bs {
 		if b.Trait != nil {
 			ck.typePath(b.Trait, true)
+			ck.checkTypeArgCount(b.Trait)
 		}
 	}
 }
@@ -515,6 +526,7 @@ func (ck *checker) ty(t syntax.Type) {
 	case nil:
 	case *syntax.PathType:
 		ck.typePath(t.Path, false)
+		ck.checkTypeArgCount(t.Path)
 	case *syntax.RefType:
 		ck.ty(t.Elem)
 	case *syntax.PtrType:

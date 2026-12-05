@@ -982,6 +982,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			}
 		}
 	})
+	if fd, ok := ent.(*FnDef); ok && fd.Impl == nil && fd.Trait == nil {
+		ck.checkFnTurbofish(path, fd)
+	}
 	return t
 }
 

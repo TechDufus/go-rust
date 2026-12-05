@@ -1,0 +1,319 @@
+package interp
+
+import (
+	"fmt"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Static checks on generic argument counts (E0107) and elided lifetimes
+// (E0106). Both only judge items of the user crate, whose declarations are
+// fully known; anything the checker cannot see through is accepted.
+
+// adtGenerics returns the generic parameters declared by a user ADT, trait
+// or function item, or nil with ok false for other definitions.
+func declGenerics(it syntax.Item) (*syntax.Generics, bool) {
+	switch it := it.(type) {
+	case *syntax.StructItem:
+		return &it.Generics, true
+	case *syntax.EnumItem:
+		return &it.Generics, true
+	case *syntax.TraitItem:
+		return &it.Generics, true
+	case *syntax.FnItem:
+		return &it.Sig.Generics, true
+	}
+	return nil, false
+}
+
+// genericCounts counts a declaration's type and const parameters, those
+// without a default, and its lifetime parameters.
+func genericCounts(g *syntax.Generics) (params, required, lifetimes int) {
+	for _, p := range g.Params {
+		switch p.Kind {
+		case syntax.LifetimeParam:
+			lifetimes++
+		case syntax.TypeParam:
+			params++
+			if p.Default == nil {
+				required++
+			}
+		case syntax.ConstParam:
+			params++
+			if p.ConstDefault == nil {
+				required++
+			}
+		}
+	}
+	return
+}
+
+// suppliedArgs counts the type and const arguments of a generic argument
+// list (associated item bindings and lifetimes excluded).
+func suppliedArgs(a *syntax.GenericArgs) int {
+	if a == nil || a.Paren {
+		return 0
+	}
+	n := 0
+	for _, g := range a.Args {
+		if g.AssocName == "" && (g.Type != nil || g.Const != nil) {
+			n++
+		}
+	}
+	return n
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, word)
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// userDecl resolves a type or trait path to a user-crate declaration: its
+// kind word for messages, its name and generics.
+func (ck *checker) userDecl(path *syntax.Path) (kind, name string, g *syntax.Generics) {
+	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
+		return
+	}
+	if len(path.Segments) == 1 && !path.Global && (ck.isGeneric(path.Segments[0].Name) || path.Segments[0].Name == "Self") {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsType, ck.mod, nil) })
+	switch d := ent.(type) {
+	case *TypeDef:
+		if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Item == nil {
+			return
+		}
+		if gg, ok := declGenerics(d.Item); ok {
+			return kindWord(d), d.Name, gg
+		}
+	case *TraitDef:
+		if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Item == nil {
+			return
+		}
+		return "trait", d.Name, &d.Item.Generics
+	case *TypeAlias:
+		if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Item == nil {
+			return
+		}
+		return "type alias", d.Name, &d.Item.Generics
+	}
+	return
+}
+
+// checkTypeArgCount reports E0107 for a type or trait path naming a user
+// declaration with the wrong number of generic arguments.
+func (ck *checker) checkTypeArgCount(path *syntax.Path) {
+	kind, name, g := ck.userDecl(path)
+	if g == nil {
+		return
+	}
+	args := path.Segments[len(path.Segments)-1].Args
+	if args != nil && args.Paren {
+		return
+	}
+	params, required, _ := genericCounts(g)
+	got := suppliedArgs(args)
+	switch {
+	case got == 0 && required > 0:
+		ck.errorf(path.Pos, "E0107", "missing generics for %s `%s`", kind, name)
+	case got > params:
+		ck.errorf(path.Pos, "E0107", "%s takes %s but %s supplied", kind, plural(params, "generic argument"), suppliedWord(got))
+	case got < required:
+		atLeast := ""
+		if params > required {
+			atLeast = "at least "
+		}
+		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atLeast, plural(required, "generic argument"), suppliedWord(got))
+	}
+}
+
+func suppliedWord(n int) string {
+	if n == 1 {
+		return "1 generic argument was"
+	}
+	return fmt.Sprintf("%d generic arguments were", n)
+}
+
+// checkFnTurbofish reports E0107 for a turbofish on a user function with
+// the wrong number of generic arguments (`foo::<i32>()` on a non-generic
+// fn). Functions with `impl Trait` parameters are left alone.
+func (ck *checker) checkFnTurbofish(path *syntax.Path, fd *FnDef) {
+	if fd == nil || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main || fd.Item == nil {
+		return
+	}
+	args := path.Segments[len(path.Segments)-1].Args
+	got := suppliedArgs(args)
+	if got == 0 {
+		return
+	}
+	for _, p := range fd.Item.Sig.Params {
+		if hasImplTrait(p.Type) {
+			return
+		}
+	}
+	params, _, _ := genericCounts(&fd.Item.Sig.Generics)
+	if got != params {
+		ck.errorf(path.Pos, "E0107", "function takes %s but %s supplied", plural(params, "generic argument"), suppliedWord(got))
+	}
+}
+
+func hasImplTrait(t syntax.Type) bool {
+	switch t := t.(type) {
+	case *syntax.ImplTraitType:
+		return true
+	case *syntax.RefType:
+		return hasImplTrait(t.Elem)
+	case *syntax.PtrType:
+		return hasImplTrait(t.Elem)
+	case *syntax.SliceType:
+		return hasImplTrait(t.Elem)
+	case *syntax.ArrayType:
+		return hasImplTrait(t.Elem)
+	case *syntax.ParenType:
+		return hasImplTrait(t.Elem)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			if hasImplTrait(e) {
+				return true
+			}
+		}
+	case *syntax.PathType:
+		for _, s := range t.Path.Segments {
+			if s.Args != nil && !s.Args.Paren {
+				for _, a := range s.Args.Args {
+					if hasImplTrait(a.Type) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// lifetimeUse counts the lifetime positions of a written type: elided ones
+// (`&T`, `'_`, a user type with lifetime parameters written without them)
+// and named ones. opaque is set when the type contains something whose
+// lifetimes the count cannot see (dyn/impl Trait, fn pointers, Self).
+type lifetimeUse struct {
+	elided, named int
+	opaque        bool
+}
+
+func (ck *checker) lifetimes(t syntax.Type, u *lifetimeUse) {
+	switch t := t.(type) {
+	case nil:
+	case *syntax.RefType:
+		if t.Lifetime == "" || t.Lifetime == "'_" {
+			u.elided++
+		} else {
+			u.named++
+		}
+		ck.lifetimes(t.Elem, u)
+	case *syntax.PtrType:
+		ck.lifetimes(t.Elem, u)
+	case *syntax.SliceType:
+		ck.lifetimes(t.Elem, u)
+	case *syntax.ArrayType:
+		ck.lifetimes(t.Elem, u)
+	case *syntax.ParenType:
+		ck.lifetimes(t.Elem, u)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			ck.lifetimes(e, u)
+		}
+	case *syntax.NeverType, *syntax.InferType:
+	case *syntax.PathType:
+		p := t.Path
+		if p.QSelf != nil || len(p.Segments) == 0 {
+			u.opaque = true
+			return
+		}
+		if len(p.Segments) == 1 && p.Segments[0].Name == "Self" {
+			u.opaque = true
+			return
+		}
+		givenLts := 0
+		for _, s := range p.Segments {
+			if s.Args == nil {
+				continue
+			}
+			if s.Args.Paren {
+				u.opaque = true // Fn(&T) -> &U has its own elision scope
+				return
+			}
+			for _, a := range s.Args.Args {
+				switch {
+				case a.Lifetime == "'_":
+					u.elided++
+					givenLts++
+				case a.Lifetime != "":
+					u.named++
+					givenLts++
+				case a.AssocName != "":
+					u.opaque = true
+					return
+				default:
+					ck.lifetimes(a.Type, u)
+				}
+			}
+		}
+		if givenLts == 0 {
+			if _, _, g := ck.userDecl(p); g != nil {
+				_, _, lts := genericCounts(g)
+				u.elided += lts
+			}
+		}
+	default:
+		// dyn / impl Trait, fn pointers, macro types.
+		u.opaque = true
+	}
+}
+
+// checkFieldLifetimes reports E0106 for an elided lifetime in a struct,
+// enum or union field, or a type alias, where elision is not allowed.
+func (ck *checker) checkFieldLifetimes(t syntax.Type, pos syntax.Pos) {
+	var u lifetimeUse
+	ck.lifetimes(t, &u)
+	if u.elided == 0 {
+		return
+	}
+	if p := typePos(t); p.Line != 0 {
+		pos = p
+	}
+	ck.errorf(pos, "E0106", "missing lifetime specifier")
+}
+
+// checkFnLifetimes reports E0106 for an elided lifetime in a function's
+// return type that the elision rules cannot fill: no `&self`, and the
+// parameters hold no lifetime or more than one.
+func (ck *checker) checkFnLifetimes(sig *syntax.FnSig, pos syntax.Pos) {
+	if sig.Ret == nil {
+		return
+	}
+	var out lifetimeUse
+	ck.lifetimes(sig.Ret, &out)
+	if out.elided == 0 {
+		return
+	}
+	if sp := sig.SelfParam; sp != nil {
+		if sp.Ref || sp.Type != nil {
+			return // `&self` (or a typed self) supplies the lifetime
+		}
+		return // by-value self: Self's own lifetimes are not visible here
+	}
+	var in lifetimeUse
+	for _, p := range sig.Params {
+		ck.lifetimes(p.Type, &in)
+	}
+	if in.opaque || in.elided+in.named == 1 {
+		return
+	}
+	if p := typePos(sig.Ret); p.Line != 0 {
+		pos = p
+	}
+	ck.errorf(pos, "E0106", "missing lifetime specifier")
+}
