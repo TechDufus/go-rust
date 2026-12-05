@@ -903,27 +903,56 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 }
 
 // cond checks an if/while condition, binding the variables of its `let`s
-// (they scope over the body that follows).
-func (ck *checker) cond(e syntax.Expr) {
+// (they scope over the body that follows). It returns the moves its `let`
+// patterns make when they match (see patternMove).
+func (ck *checker) cond(e syntax.Expr) []moveAt {
 	switch c := e.(type) {
 	case *syntax.LetExpr:
 		_, bare := c.X.(*syntax.PathExpr)
 		ck.flow.placeOnly = bare && wildOnly(c.Pat) // `if let _ = x` does not read x
-		ck.expr(c.X)
+		x := ck.expr(c.X)
 		ck.flow.placeOnly = false
-		ck.patT(c.Pat, nil)
+		mark := len(ck.vars)
+		ck.patT(c.Pat, x)
+		return ck.patternMove(c.X, x, c.Pat, mark)
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" {
-			ck.cond(c.L)
-			ck.cond(c.R)
-			return
+			return append(ck.cond(c.L), ck.cond(c.R)...)
 		}
 		ck.boolCond(e)
 	case *syntax.ParenExpr:
-		ck.cond(c.X)
+		return ck.cond(c.X)
 	default:
 		ck.boolCond(e)
 	}
+	return nil
+}
+
+// patternMove returns the move a pattern makes of the local scrutinee x
+// (of type xt) when it matches: a binding declared at or after mark that
+// takes a non-Copy part of an enum by value (rustc: "partially moved").
+// Enum payloads are only reachable by matching, so any later use of the
+// local conflicts. The move is placed at the binding, as rustc reports it.
+func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) []moveAt {
+	i := ck.varIdx(x)
+	if i < 0 || ck.flow.moved == nil || !xt.known() || xt.Def.Kind != TDEnum {
+		return nil
+	}
+	for j := mark; j < len(ck.vars); j++ {
+		v := ck.vars[j]
+		if !ck.movesTy(v.ty) {
+			continue
+		}
+		pos := x.ExprPos()
+		visitSyntax(pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok && ip.Name == v.name && !ip.ByRef {
+				pos = ip.Pos
+			}
+			return true
+		})
+		return []moveAt{{i, pos}}
+	}
+	return nil
 }
 
 // wildOnly reports whether p matches anything without binding or
@@ -1619,6 +1648,11 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		ck.errorf(e.Pos, "E0369", "binary operation `%s` cannot be applied to type `%s`", e.Op, t)
 		return nil
 	}
+	if _, cmp := cmpTraits[e.Op]; !cmp && e.Op != "&&" && e.Op != "||" {
+		// Operator traits take both operands by value.
+		ck.noteMove(e.L)
+		ck.noteMove(e.R)
+	}
 	switch e.Op {
 	case "&&", "||":
 		for _, s := range []struct {
@@ -1979,9 +2013,12 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 
 func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	mark := len(ck.vars)
-	ck.cond(e.Cond)
+	moves := ck.cond(e.Cond)
 	var th, el *Ty
-	ck.cut(func() { th = ck.block(e.Then) })
+	ck.cut(func() {
+		ck.flow.pending = append(ck.flow.pending, moves...)
+		th = ck.block(e.Then)
+	})
 	ck.popVars(mark)
 	if e.Else == nil {
 		if th.known() && !isUnitTy(th) {
@@ -2017,8 +2054,10 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		}
 		mark := len(ck.vars)
 		ck.patT(arm.Pat, x)
+		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
 		ck.cut(func() {
+			ck.flow.pending = append(ck.flow.pending, moves...)
 			if arm.Guard != nil {
 				ck.cond(arm.Guard)
 			}
@@ -2339,7 +2378,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.WhileExpr:
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
-			ck.cond(e.Cond)
+			ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
 			ck.block(e.Body)
 			ck.popVars(mark)
 		}))
