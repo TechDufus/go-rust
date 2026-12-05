@@ -37,6 +37,17 @@ pub mod task {
         pub fn wake(self) {}
         pub fn wake_by_ref(&self) {}
     }
+    pub trait Wake {
+        fn wake(self: crate::sync::Arc<Self>);
+        fn wake_by_ref(self: &crate::sync::Arc<Self>) {
+            self.clone().wake();
+        }
+    }
+    impl<W: Wake + Send + Sync + 'static> From<crate::sync::Arc<W>> for Waker {
+        fn from(_w: crate::sync::Arc<W>) -> Waker {
+            Waker
+        }
+    }
     #[derive(Debug)]
     pub struct Context<'a> {
         waker: &'a Waker,
