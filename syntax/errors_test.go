@@ -39,7 +39,7 @@ func TestParseErrors(t *testing.T) {
 }
 
 // TestCodedParseErrors pins rustc's code and position for doc comments that
-// document nothing and for unterminated raw strings.
+// document nothing and for unterminated literals and comments.
 func TestCodedParseErrors(t *testing.T) {
 	cases := []struct {
 		src, code string
@@ -50,6 +50,12 @@ func TestCodedParseErrors(t *testing.T) {
 		{"trait T {\n    fn f();\n    /// nothing\n}\n", "E0584", Pos{3, 5}},
 		{"fn f() {}\n//! inner\n", "E0753", Pos{2, 1}},
 		{"fn main() {\n    let s = r#\"open;\n}\n", "E0748", Pos{2, 13}},
+		{"fn main() {\n    let _ = \"abc;\n}\n", "E0765", Pos{2, 13}},
+		{"fn main() {\n    let _ = b\"abc;\n}\n", "E0766", Pos{2, 14}},
+		{"fn main() {\n    let _ = '\U0001F980abc;\n}\n", "E0762", Pos{2, 13}},
+		{"fn main() {\n    let _ = b'ab;\n}\n", "E0763", Pos{2, 14}},
+		{"fn main() {}\n/* open\n", "E0758", Pos{2, 1}},
+		{"fn main() {}\n/** open\n", "E0758", Pos{2, 1}},
 	}
 	for _, c := range cases {
 		_, err := ParseFile("t.rs", c.src, Edition2021)

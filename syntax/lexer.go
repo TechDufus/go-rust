@@ -295,7 +295,13 @@ func (lx *lexer) blockComment() error {
 	depth := 1
 	for depth > 0 {
 		if lx.off >= len(lx.src) {
-			return lx.errf(start, "unterminated block comment")
+			msg := "unterminated block comment"
+			if t := lx.src[begin:]; (strings.HasPrefix(t, "/**") && !strings.HasPrefix(t, "/***")) || strings.HasPrefix(t, "/*!") {
+				msg = "unterminated block doc-comment"
+			}
+			err := lx.errf(start, "%s", msg)
+			err.(*Error).Code = "E0758"
+			return err
 		}
 		if lx.src[lx.off] == '/' && lx.peekByte(1) == '*' {
 			depth++
@@ -444,7 +450,7 @@ func (lx *lexer) charLit(start Pos, kind Kind, prefix string) error {
 	r, size := lx.peekRune()
 	switch {
 	case size == 0 || r == '\n':
-		return lx.errf(start, "unterminated character literal")
+		return lx.unterminatedChar(start, kind)
 	case r == '\\':
 		v, err := lx.escape(start, kind == Byte, false)
 		if err != nil {
@@ -462,6 +468,11 @@ func (lx *lexer) charLit(start Pos, kind Kind, prefix string) error {
 		lx.advance(size)
 	}
 	if lx.peekByte(0) != '\'' {
+		// With no closing quote left on the line, rustc reports the
+		// literal as unterminated.
+		if rest := lx.src[lx.off:]; !strings.Contains(strings.SplitN(rest, "\n", 2)[0], "'") {
+			return lx.unterminatedChar(start, kind)
+		}
 		return lx.errf(start, "character literal may only contain one codepoint")
 	}
 	lx.advance(1)
@@ -470,13 +481,33 @@ func (lx *lexer) charLit(start Pos, kind Kind, prefix string) error {
 	return nil
 }
 
+// unterminatedChar is rustc's error for a character (E0762) or byte (E0763)
+// literal without its closing quote.
+func (lx *lexer) unterminatedChar(start Pos, kind Kind) error {
+	if kind == Byte {
+		err := lx.errf(Pos{start.Line, start.Col + 1}, "unterminated byte constant") // rustc points past the `b`
+		err.(*Error).Code = "E0763"
+		return err
+	}
+	err := lx.errf(start, "unterminated character literal")
+	err.(*Error).Code = "E0762"
+	return err
+}
+
 func (lx *lexer) quoted(start Pos, kind Kind, prefix string) error {
 	begin := lx.off
 	lx.advance(1)
 	var sb strings.Builder
 	for {
 		if lx.off >= len(lx.src) {
-			return lx.errf(start, "unterminated double quote string")
+			if kind == ByteStr {
+				err := lx.errf(Pos{start.Line, start.Col + 1}, "unterminated double quote byte string")
+				err.(*Error).Code = "E0766"
+				return err
+			}
+			err := lx.errf(start, "unterminated double quote string")
+			err.(*Error).Code = "E0765"
+			return err
 		}
 		c := lx.src[lx.off]
 		if c == '"' {
