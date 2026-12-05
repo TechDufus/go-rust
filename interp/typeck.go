@@ -996,19 +996,33 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if len(path.Segments) == 1 && !path.Global {
 		if ck.hasVar(first.Name) {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
+				at := path.Pos
 				if !ck.flow.placeOnly {
 					var proj []string
 					if ck.flow.readSet && ck.flow.readRoot == i {
 						proj, ck.flow.readSet = ck.flow.readPath, false
+						if len(proj) > 0 && proj[len(proj)-1] == fruRead {
+							at = ck.flow.fruPos // rustc reports at the struct literal
+						}
 					}
-					ck.access(i, proj, accRead, path.Pos)
+					kind := accRead
+					switch ck.flow.borrowRead {
+					case borrowAlways:
+						kind = accShared
+					case borrowUnlessScalar:
+						if !scalarTy(ck.vars[i].ty) {
+							kind = accShared
+						}
+					}
+					ck.flow.borrowRead = borrowNone
+					ck.access(i, proj, kind, at)
 				}
 				if v := &ck.vars[i]; v.uninit && !ck.flow.unreachable && !ck.flow.placeOnly {
-					ck.errorf(path.Pos, "E0381", "used binding `%s` isn't initialized", first.Name)
+					ck.errorf(at, "E0381", "used binding `%s` isn't initialized", first.Name)
 					v.uninit = false
 				}
-				if at, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
-					ck.errorf(path.Pos, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, at.Line, at.Col)
+				if mv, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
+					ck.errorf(at, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, mv.Line, mv.Col)
 					delete(ck.flow.moved, i)
 				}
 			}
@@ -1376,12 +1390,18 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		vals[i] = ck.expr(f.Value)
 		ck.noteMove(f.Value)
 	}
-	// `S { a, ..x }` reads only the fields of x not written out: its
-	// borrow conflicts are not judged.
-	savedPlace := ck.flow.placeOnly
-	ck.flow.placeOnly = true
-	ck.expr(e.Base)
-	ck.flow.placeOnly = savedPlace
+	// `S { a, ..x }` reads only the fields of a place base not written
+	// out: its whole-value borrow conflicts are not judged. Other bases
+	// are ordinary expressions.
+	if i, p := ck.placePath(e.Base); i >= 0 {
+		savedRead := ck.flow.readSet
+		ck.flow.readSet, ck.flow.readRoot, ck.flow.readPath = true, i, append(p, fruRead)
+		ck.flow.fruPos = e.Pos
+		ck.expr(e.Base)
+		ck.flow.readSet = savedRead
+	} else {
+		ck.expr(e.Base)
+	}
 	var def *TypeDef
 	var variant *VariantDef
 	ck.quiet(func() { def, variant, _ = ck.in.resolveStructPath(e.Path, ck.frame()) })
@@ -1614,7 +1634,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 		}
 	}
+	ck.flow.borrowRead = borrowUnlessScalar // autoref; Copy scalars are used by value
 	recv := ck.expr(e.Recv)
+	ck.flow.borrowRead = borrowNone
 	ck.genericArgs(e.Turbo)
 	for _, a := range e.Args {
 		ck.expr(a)
@@ -2269,7 +2291,9 @@ func (ck *checker) assignee(e syntax.Expr) (t *Ty, plain bool) {
 func (ck *checker) fmtArgs(fa *syntax.FormatArgsExpr) {
 	tys := make([]*Ty, len(fa.Args))
 	for i, a := range fa.Args {
+		ck.flow.borrowRead = borrowAlways // format macros take references
 		tys[i] = ck.expr(a)
+		ck.flow.borrowRead = borrowNone
 	}
 	for _, p := range fa.Pieces {
 		if !p.IsArg || p.Arg < 0 || p.Arg >= len(tys) {

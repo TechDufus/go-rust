@@ -125,7 +125,12 @@ type flowState struct {
 	readSet  bool
 	readRoot int
 	readPath []string
-	frames   []stmtFrame
+	// borrowRead marks that the next read of a local borrows it (a format
+	// macro argument, an autoref method receiver) rather than using it.
+	borrowRead readKind
+	// fruPos is the struct literal whose `..base` is being read.
+	fruPos syntax.Pos
+	frames []stmtFrame
 	// closure counts enclosing closure bodies.
 	closure int
 	// escapes are `r = &x;` assignments to outer references (E0597).

@@ -162,6 +162,19 @@ type loan struct {
 	origin int
 }
 
+// fruRead is the path segment of a struct update base `..x`: it reads
+// the fields not written out, overlapping only loans of the whole value.
+const fruRead = "\x00fru"
+
+// readKind classifies the next read of a local (flowState.borrowRead).
+type readKind uint8
+
+const (
+	borrowNone         readKind = iota // a use by value (E0503)
+	borrowAlways                       // a shared borrow (E0502)
+	borrowUnlessScalar                 // a borrow, but Copy scalars are used by value
+)
+
 // placePath returns the local a place expression is rooted at and its
 // field path (`s.a.b` → s, [a b]), or -1. Indexing borrows the whole
 // indexed value (`s.v[i].x` → s, [v]).
@@ -561,7 +574,10 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		}
 		name := ck.vars[idx].name
 		for _, s := range path {
-			if s != "[_]" {
+			switch {
+			case s == fruRead:
+				continue // the unwritten fields of a struct update base
+			case s != "[_]":
 				name += "."
 			}
 			name += s
@@ -575,6 +591,8 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 			ck.errorf(pos, "E0505", "cannot move out of `%s` because it is borrowed", name)
 		case kind == accMut:
 			ck.errorf(pos, "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
+		case kind == accRead:
+			ck.errorf(pos, "E0503", "cannot use `%s` because it was mutably borrowed", name)
 		default:
 			ck.errorf(pos, "E0502", "cannot borrow `%s` as immutable because it is also borrowed as mutable", name)
 		}
