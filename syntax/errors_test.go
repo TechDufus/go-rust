@@ -69,3 +69,26 @@ func TestCodedParseErrors(t *testing.T) {
 		t.Errorf("documented items: %v", err)
 	}
 }
+
+// TestParseRecovery checks that recovery skips only the erroneous
+// statement or item and keeps parsing after it, as rustc does.
+func TestParseRecovery(t *testing.T) {
+	src := "fn broken() {\n    let x = (1, 2).;\n    let y = 1;\n}\nimpl S { Y }\nfn main() {\n    let _: usize = \"\";\n}\n"
+	f, errs, err := ParseFileRecover("t.rs", src, Edition2021)
+	if err != nil {
+		t.Fatalf("unrecoverable: %v", err)
+	}
+	if len(errs) != 2 || errs[0].Pos != (Pos{2, 20}) || errs[1].Pos != (Pos{5, 10}) {
+		t.Fatalf("errors: %v", errs)
+	}
+	if len(f.Items) != 2 {
+		t.Fatalf("%d items kept, want broken and main", len(f.Items))
+	}
+	if body := f.Items[0].(*FnItem).Body; len(body.Stmts) != 1 {
+		t.Errorf("broken keeps %d statements, want the one after the error", len(body.Stmts))
+	}
+	// A stray `#` in expression position is an error, not a hang.
+	if _, errs, err := ParseFileRecover("t.rs", "fn f() { ### }\nfn main() {}\n", Edition2021); err != nil || len(errs) != 1 {
+		t.Errorf("`###`: errs %v, err %v", errs, err)
+	}
+}

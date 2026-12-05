@@ -35,6 +35,7 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 	runMu.Lock()
 	defer runMu.Unlock()
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
+	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()
 	return in.protect(func() int {
@@ -46,7 +47,7 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 		for _, e := range errs {
 			fmt.Fprintln(stderr, e)
 		}
-		if len(errs) > 0 {
+		if len(errs) > 0 || in.g.syntaxErrs > 0 {
 			return 1
 		}
 		return 0

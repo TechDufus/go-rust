@@ -60,8 +60,10 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   can see it is certain. Missing methods on std receivers count as certain only for names
   that Rust's std does not have (`interp/std_method_names.go`, generated from the toolchain's
   rustdoc by `scripts/gen-std-methods.sh`); a real std method gorust lacks fails only if it
-  runs. None of the checks rejects a program of the accept corpora below, but they catch
-  only part of what rustc rejects:
+  runs. `gorust check` recovers from syntax errors in items and block statements, as rustc
+  does: it reports them (with rustc's code for unterminated literals and comments) and checks
+  the rest of the file. None of the checks rejects a program of the accept corpora below, but
+  they catch only part of what rustc rejects:
   - names: unresolved values (including a local named in a module-level `macro_rules!` body,
     which sees only its own expansion's locals), types, traits, modules and imports (E0425, E0405,
     E0433, E0432, E0422), including a missing middle segment of a path into a crate module
@@ -151,7 +153,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,976 (41.4%).
+  counting a rejection only when it carries one of rustc's error codes: 3,017 (42.0%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

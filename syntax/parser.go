@@ -23,6 +23,11 @@ type Parser struct {
 	// error there is a doc comment documenting nothing (E0584/E0585).
 	docEnd int
 	docPos Pos
+	// recovering is set by ParseFileRecover: a syntax error in a block
+	// statement or an item is recorded in errs and parsing resumes after
+	// it, as rustc does.
+	recovering bool
+	errs       []*Error
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -89,6 +94,97 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 	}
 	f.ExprAttrs = p.exprAttrs
 	return f, nil
+}
+
+// ParseFileRecover parses like ParseFile, but recovers from syntax errors
+// in items and block statements: it returns the file parsed so far
+// (erroneous items and statements left out) with the syntax errors. err is
+// set only for lexer errors and errors it cannot recover from.
+func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err error) {
+	toks, err := Lex(name, src, ed)
+	if err != nil {
+		return nil, nil, err
+	}
+	p := NewParser(name, toks)
+	p.recovering = true
+	defer p.recover(&err)
+	f = &File{Name: name}
+	f.Attrs = p.parseInnerAttrs()
+	for !p.atEOF() {
+		start := p.pos
+		var it Item
+		if e := p.Try(func() { it = p.parseItem() }); e != nil {
+			p.noteErr(e.(*Error))
+			p.syncItem(start)
+			continue
+		}
+		f.Items = append(f.Items, it)
+	}
+	f.ExprAttrs = p.exprAttrs
+	return f, p.errs, nil
+}
+
+// noteErr records a recovered syntax error; past 64 of them parsing stops.
+func (p *Parser) noteErr(e *Error) {
+	p.errs = append(p.errs, e)
+	if len(p.errs) > 64 {
+		panic(e)
+	}
+}
+
+// syncItem moves past the item that began at token start: through its
+// first `;` or brace-delimited body at bracket depth 0.
+func (p *Parser) syncItem(start int) {
+	depth := 0
+	for i := start; i < len(p.toks); i++ {
+		t := p.toks[i]
+		switch {
+		case t.Kind == EOF:
+			p.pos = i
+			return
+		case t.Is("(") || t.Is("[") || t.Is("{"):
+			depth++
+		case t.Is(")") || t.Is("]") || t.Is("}"):
+			depth--
+			if depth <= 0 && (t.Is("}") || depth < 0) {
+				p.pos = i + 1
+				return
+			}
+		case t.Is(";") && depth == 0:
+			p.pos = i + 1
+			return
+		}
+	}
+	p.pos = len(p.toks)
+}
+
+// syncStmt moves past the block statement that began at token start: after
+// its `;` at bracket depth 0, or onto the closing brace of the block.
+func (p *Parser) syncStmt(start int) {
+	depth := 0
+	for i := start; i < len(p.toks); i++ {
+		t := p.toks[i]
+		switch {
+		case t.Kind == EOF:
+			p.pos = i
+			return
+		case t.Is("(") || t.Is("[") || t.Is("{"):
+			depth++
+		case t.Is(")") || t.Is("]") || t.Is("}"):
+			if depth == 0 {
+				p.pos = i
+				if i == start {
+					p.pos = i + 1 // a stray closer: skip it
+				}
+				return
+			}
+			depth--
+		case t.Is(";") && depth == 0:
+			p.pos = i + 1
+			return
+		}
+	}
+	p.pos = len(p.toks)
 }
 
 func (p *Parser) recover(err *error) {
@@ -2226,7 +2322,19 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 		if t.Kind == EOF {
 			p.fail("unexpected end of input, expected `%s`", closer)
 		}
-		s := p.parseStmt(kind, closer)
+		var s Stmt
+		if p.recovering && kind == Punct {
+			start := p.pos
+			saved, savedGuard := p.noStruct, p.guard
+			if e := p.Try(func() { s = p.parseStmt(kind, closer) }); e != nil {
+				p.noteErr(e.(*Error))
+				p.noStruct, p.guard = saved, savedGuard
+				p.syncStmt(start)
+				continue
+			}
+		} else {
+			s = p.parseStmt(kind, closer)
+		}
 		if s != nil {
 			stmts = append(stmts, s)
 		}
@@ -2866,6 +2974,9 @@ func (p *Parser) parsePrimary() Expr {
 		case "#":
 			if p.isAt(1, "!") {
 				p.fail("an inner attribute is not permitted in this context")
+			}
+			if !p.isAt(1, "[") {
+				p.fail("expected `[`, found `%s`", p.peek(1).String())
 			}
 			attrs := p.parseOuterAttrs()
 			e := p.parsePrimary()

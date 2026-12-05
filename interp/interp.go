@@ -156,10 +156,14 @@ type Global struct {
 	macroCache map[*syntax.MacroCall]any
 	tyCache    map[syntax.Type]*Ty
 	statics    map[*ConstDef]*Value
-	anyDrop    bool
-	extended   map[syntax.Expr]*syntax.LetStmt // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement, by the let they extend into
-	extScanned map[*syntax.LetStmt]bool
-	mem        memState
+	// recoverParse (set by Check) parses the user file with syntax error
+	// recovery; syntaxErrs counts the errors recovered from.
+	recoverParse bool
+	syntaxErrs   int
+	anyDrop      bool
+	extended     map[syntax.Expr]*syntax.LetStmt // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement, by the let they extend into
+	extScanned   map[*syntax.LetStmt]bool
+	mem          memState
 
 	prelude       *Module
 	iteratorTrait *TraitDef
@@ -359,13 +363,20 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 		return nil, nil, 3
 	}
 	crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
-	f, err := syntax.ParseFile(file, src, in.g.edition)
-	if err != nil {
-		if se, ok := err.(*syntax.Error); ok && se.Code != "" {
-			fmt.Fprintf(stderr, "error[%s]: %v\n", se.Code, err)
-		} else {
-			fmt.Fprintf(stderr, "error: %v\n", err)
+	var f *syntax.File
+	var err error
+	if in.g.recoverParse {
+		var errs []*syntax.Error
+		f, errs, err = syntax.ParseFileRecover(file, src, in.g.edition)
+		for _, se := range errs {
+			printSyntaxError(stderr, se)
 		}
+		in.g.syntaxErrs = len(errs)
+	} else {
+		f, err = syntax.ParseFile(file, src, in.g.edition)
+	}
+	if err != nil {
+		printSyntaxError(stderr, err)
 		return nil, nil, 1
 	}
 	crate, err := in.loadCrate("main", f, file)
@@ -380,6 +391,16 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 	in.g.main = crate
 	in.g.src = src
 	return crate, f, 0
+}
+
+// printSyntaxError prints a lexer or parser error, with rustc's code when
+// it has one.
+func printSyntaxError(w io.Writer, err error) {
+	if se, ok := err.(*syntax.Error); ok && se.Code != "" {
+		fmt.Fprintf(w, "error[%s]: %v\n", se.Code, err)
+	} else {
+		fmt.Fprintf(w, "error: %v\n", err)
+	}
 }
 
 // protect runs fn, translating Rust panics and exits into exit codes.
