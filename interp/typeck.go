@@ -3245,6 +3245,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				item = ck.forItemTy(it, e.Iter)
 			}
 		}
+		id := ck.holdLoans(ck.iterLoans(e.Iter))
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
@@ -3255,6 +3256,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.inLoop(func() { ck.loopBody(e.Body) })
 			ck.popVars(mark)
 		}))
+		ck.releaseLoans(id)
 		return unitTy
 	case *syntax.MatchExpr:
 		return ck.match(e)

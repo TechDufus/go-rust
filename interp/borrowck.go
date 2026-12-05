@@ -412,6 +412,56 @@ var stdBorrowMethods = map[string]bool{
 	"chunks_mut": true, "peek_mut": true, "drain": true,
 }
 
+// iterAdapters are lazy iterator adapters: the iterator they return still
+// holds the loans of the one they wrap.
+var iterAdapters = map[string]bool{
+	"enumerate": true, "rev": true, "skip": true, "take": true, "step_by": true,
+	"cloned": true, "copied": true, "map": true, "filter": true, "peekable": true,
+	"zip": true, "chain": true, "skip_while": true, "take_while": true,
+	"filter_map": true, "flat_map": true, "inspect": true,
+}
+
+// iterLoans returns the loans the iterator of a `for` loop holds:
+// `&mut v`, `v.iter()`, `s.chars()`, also through lazy adapters
+// (`v.iter().enumerate()`). They live for the whole loop.
+func (ck *checker) iterLoans(e syntax.Expr) []loan {
+	for {
+		m, ok := unparenExpr(e).(*syntax.MethodCallExpr)
+		if !ok || !iterAdapters[m.Method] {
+			break
+		}
+		e = m.Recv
+	}
+	return ck.loansOf(e, 0)
+}
+
+// holdLoans keeps loans live (as call-held loans) until releaseLoans is
+// called with the returned id; 0 when nothing is held.
+func (ck *checker) holdLoans(loans []loan) int {
+	if ck.flow.moved == nil || len(loans) == 0 {
+		return 0
+	}
+	ck.flow.calls++
+	id := ck.flow.calls
+	for _, l := range loans {
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id})
+	}
+	return id
+}
+
+func (ck *checker) releaseLoans(id int) {
+	if id == 0 {
+		return
+	}
+	kept := ck.flow.borrows[:0]
+	for _, b := range ck.flow.borrows {
+		if b.call != id {
+			kept = append(kept, b)
+		}
+	}
+	ck.flow.borrows = kept
+}
+
 // methodLoans returns the loans held by the value a method call on a local
 // returns: a borrowing std method of a std collection or string, RefCell's
 // borrow/borrow_mut (both take &self), or a user method taking &self /
