@@ -1,0 +1,17 @@
+East
+-5
+Add(Num(3), Mul(Num(4), Neg(Num(2))))
+-5 is negative
+0 is zero
+2 is small
+8 is even
+9 is odd
+opposites
+1 5
+10 then [20, 30]
+bound hi
+84
+inner none
+15
+consonant
+true

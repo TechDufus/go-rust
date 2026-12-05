@@ -1,0 +1,11 @@
+V2 { x: 1.5, y: 1.0 }
+V2 { x: 0.5, y: 3.0 }
+V2 { x: 3.0, y: 6.0 }
+V2 { x: -1.0, y: -2.0 }
+V2 { x: 2.0, y: 4.0 } true
+6
+[Version(0, 9, 9), Version(1, 0, 9), Version(1, 2, 3)]
+true
+Config { name: "x", retries: 0, verbose: false }
+x 3 false
+(12, 2)

@@ -1,0 +1,8 @@
+25
+9
+Person { name: "Al", age: 30 }
+{"a": 1, "b": 2}
+4
+x + 1 = 6
+square!(x) = 25
+true a1b

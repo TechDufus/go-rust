@@ -1,0 +1,15 @@
+Ok(42)
+error: negative: -7
+error: parse error: invalid digit found in string
+6
+true
+Some('R') None
+Ok(0.25)
+Err("division by zero")
+Err(ParseIntError { kind: PosOverflow })
+Ok([1, 2, 3])
+true
+Some([1, 2])
+10
+handled division by zero
+-1

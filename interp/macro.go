@@ -1,0 +1,693 @@
+package interp
+
+import (
+	"strings"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// MacroDef is a macro_rules! definition, a builtin macro, or an import of one.
+type MacroDef struct {
+	Name    string
+	rules   []*macroRule
+	mod     *Module
+	builtin string
+
+	importPath []string
+	importFrom *Module
+	resolving  bool
+}
+
+type mnodeKind uint8
+
+const (
+	mTok mnodeKind = iota
+	mFrag
+	mRep
+	mGroup
+)
+
+type mnode struct {
+	kind  mnodeKind
+	tok   syntax.Token
+	name  string
+	frag  string
+	sub   []*mnode
+	sep   *syntax.Token
+	op    byte
+	open  string
+	close string
+}
+
+type macroRule struct {
+	matcher []*mnode
+	body    []syntax.Token
+}
+
+// mmatch is a macro variable binding: a leaf token sequence or a sequence
+// of repetitions.
+type mmatch struct {
+	toks  []syntax.Token
+	seq   []*mmatch
+	isSeq bool
+}
+
+func (in *Interp) newMacroDef(name string, rules []syntax.MacroRule, m *Module) *MacroDef {
+	md := &MacroDef{Name: name, mod: m}
+	for _, r := range rules {
+		md.rules = append(md.rules, &macroRule{matcher: parseMatcher(r.Matcher), body: r.Body})
+	}
+	return md
+}
+
+func closeOf(open string) string {
+	switch open {
+	case "(":
+		return ")"
+	case "[":
+		return "]"
+	case "{":
+		return "}"
+	}
+	return ""
+}
+
+// groupEnd returns the index of the delimiter closing toks[i].
+func groupEnd(toks []syntax.Token, i int) int {
+	depth := 0
+	for j := i; j < len(toks); j++ {
+		t := toks[j]
+		if t.Kind != syntax.Punct {
+			continue
+		}
+		switch t.Text {
+		case "(", "[", "{":
+			depth++
+		case ")", "]", "}":
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return len(toks) - 1
+}
+
+func isOpenDelim(t syntax.Token) bool {
+	return t.Kind == syntax.Punct && (t.Text == "(" || t.Text == "[" || t.Text == "{")
+}
+
+func parseMatcher(toks []syntax.Token) []*mnode {
+	var nodes []*mnode
+	for i := 0; i < len(toks); i++ {
+		t := toks[i]
+		if t.Is("$") && i+1 < len(toks) {
+			n := toks[i+1]
+			if n.Kind == syntax.Ident && i+3 < len(toks) && toks[i+2].Is(":") {
+				nodes = append(nodes, &mnode{kind: mFrag, name: n.Text, frag: toks[i+3].Text})
+				i += 3
+				continue
+			}
+			if n.Is("(") {
+				end := groupEnd(toks, i+1)
+				rep := &mnode{kind: mRep, sub: parseMatcher(toks[i+2 : end])}
+				j := end + 1
+				if j < len(toks) && (toks[j].Is("*") || toks[j].Is("+") || toks[j].Is("?")) {
+					rep.op = toks[j].Text[0]
+					i = j
+				} else if j+1 < len(toks) {
+					sep := toks[j]
+					rep.sep = &sep
+					rep.op = toks[j+1].Text[0]
+					i = j + 1
+				}
+				nodes = append(nodes, rep)
+				continue
+			}
+		}
+		if isOpenDelim(t) {
+			end := groupEnd(toks, i)
+			nodes = append(nodes, &mnode{kind: mGroup, open: t.Text, close: closeOf(t.Text), sub: parseMatcher(toks[i+1 : end])})
+			i = end
+			continue
+		}
+		nodes = append(nodes, &mnode{kind: mTok, tok: t})
+	}
+	return nodes
+}
+
+type macroMatcher struct {
+	in   *Interp
+	file string
+}
+
+// matchNodes matches nodes against toks[pos:end] and returns the new
+// position, or -1 when the match fails.
+func (mm *macroMatcher) matchNodes(nodes []*mnode, toks []syntax.Token, pos, end int, binds map[string]*mmatch) int {
+	for _, n := range nodes {
+		switch n.kind {
+		case mTok:
+			if pos >= end || !tokEq(toks[pos], n.tok) {
+				return -1
+			}
+			pos++
+		case mGroup:
+			if pos >= end || !toks[pos].Is(n.open) {
+				return -1
+			}
+			ge := groupEnd(toks, pos)
+			if mm.matchNodes(n.sub, toks, pos+1, ge, binds) != ge {
+				return -1
+			}
+			pos = ge + 1
+		case mFrag:
+			np, m := mm.matchFrag(n.frag, toks, pos, end)
+			if np < 0 {
+				return -1
+			}
+			binds[n.name] = m
+			pos = np
+		case mRep:
+			var iters []map[string]*mmatch
+			for {
+				if n.op == '?' && len(iters) == 1 {
+					break
+				}
+				start := pos
+				if len(iters) > 0 && n.sep != nil {
+					if pos >= end || !tokEq(toks[pos], *n.sep) {
+						break
+					}
+					start = pos + 1
+				}
+				ib := map[string]*mmatch{}
+				np := mm.matchNodes(n.sub, toks, start, end, ib)
+				if np < 0 || (np == start && len(n.sub) > 0) {
+					break
+				}
+				iters = append(iters, ib)
+				pos = np
+			}
+			if n.op == '+' && len(iters) == 0 {
+				return -1
+			}
+			for _, name := range fragNames(n.sub) {
+				seq := &mmatch{isSeq: true}
+				for _, ib := range iters {
+					seq.seq = append(seq.seq, ib[name])
+				}
+				binds[name] = seq
+			}
+		}
+	}
+	return pos
+}
+
+func fragNames(nodes []*mnode) []string {
+	var names []string
+	for _, n := range nodes {
+		switch n.kind {
+		case mFrag:
+			names = append(names, n.name)
+		case mRep, mGroup:
+			names = append(names, fragNames(n.sub)...)
+		}
+	}
+	return names
+}
+
+func tokEq(a, b syntax.Token) bool {
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case syntax.Ident:
+		return a.Text == b.Text && a.Raw == b.Raw
+	case syntax.Punct, syntax.Lifetime:
+		return a.Text == b.Text
+	}
+	return a.Text == b.Text && a.Suffix == b.Suffix
+}
+
+func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int) (int, *mmatch) {
+	if pos >= end && kind != "vis" {
+		return -1, nil
+	}
+	switch kind {
+	case "ident":
+		t := toks[pos]
+		if t.Kind == syntax.Ident && !t.Is("_") {
+			return pos + 1, &mmatch{toks: toks[pos : pos+1]}
+		}
+		if t.Kind == syntax.Interp {
+			if pe, ok := t.Node.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 {
+				return pos + 1, &mmatch{toks: t.Orig}
+			}
+		}
+		return -1, nil
+	case "lifetime":
+		if toks[pos].Kind == syntax.Lifetime {
+			return pos + 1, &mmatch{toks: toks[pos : pos+1]}
+		}
+		return -1, nil
+	case "tt":
+		if isOpenDelim(toks[pos]) {
+			ge := groupEnd(toks, pos)
+			return ge + 1, &mmatch{toks: toks[pos : ge+1]}
+		}
+		if t := toks[pos]; t.Kind == syntax.Punct && (t.Text == ")" || t.Text == "]" || t.Text == "}") {
+			return -1, nil
+		}
+		return pos + 1, &mmatch{toks: toks[pos : pos+1]}
+	case "literal":
+		t := toks[pos]
+		if t.IsLiteral() || t.Is("true") || t.Is("false") {
+			return pos + 1, &mmatch{toks: toks[pos : pos+1]}
+		}
+		if t.Is("-") && pos+1 < end && toks[pos+1].IsLiteral() {
+			return pos + 2, &mmatch{toks: toks[pos : pos+2]}
+		}
+		if t.Kind == syntax.Interp {
+			if _, ok := t.Node.(*syntax.LitExpr); ok {
+				return pos + 1, &mmatch{toks: toks[pos : pos+1]}
+			}
+		}
+		return -1, nil
+	case "vis":
+		if pos < end && (toks[pos].Is("pub") || (toks[pos].Is("crate") && !(pos+1 < end && toks[pos+1].Is("::")))) {
+			p := syntax.NewParser(mm.file, toks[pos:end])
+			if _, err := p.ParseFragment("vis"); err != nil {
+				return -1, nil
+			}
+			n := p.Consumed()
+			return pos + n, &mmatch{toks: toks[pos : pos+n]}
+		}
+		return pos, &mmatch{}
+	case "meta":
+		p := syntax.NewParser(mm.file, toks[pos:end])
+		if _, err := p.ParseFragment("meta"); err != nil {
+			return -1, nil
+		}
+		n := p.Consumed()
+		return pos + n, &mmatch{toks: toks[pos : pos+n]}
+	case "block":
+		if !toks[pos].Is("{") && toks[pos].Kind != syntax.Interp {
+			return -1, nil
+		}
+	case "item", "expr", "expr_2021", "ty", "pat", "pat_param", "path", "stmt":
+	default:
+		return -1, nil
+	}
+	if kind == "expr" || kind == "expr_2021" {
+		// An expression cannot start with these.
+		if t := toks[pos]; t.Is("=>") || t.Is(",") || t.Is(";") {
+			return -1, nil
+		}
+	}
+	p := syntax.NewParser(mm.file, toks[pos:end])
+	node, err := p.ParseFragment(kind)
+	if err != nil {
+		return -1, nil
+	}
+	n := p.Consumed()
+	if n == 0 {
+		return -1, nil
+	}
+	orig := toks[pos : pos+n]
+	it := syntax.Token{Kind: syntax.Interp, Node: node, Orig: orig, FragKind: kind, Pos: orig[0].Pos}
+	return pos + n, &mmatch{toks: []syntax.Token{it}}
+}
+
+// expandUser expands a macro_rules! invocation into tokens.
+func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token {
+	mm := &macroMatcher{in: in, file: in.g.file}
+	for _, r := range md.rules {
+		binds := map[string]*mmatch{}
+		if mm.matchNodes(r.matcher, mac.Tokens, 0, len(mac.Tokens), binds) == len(mac.Tokens) {
+			in.g.nextMark++
+			crateName := "main"
+			if md.mod != nil && md.mod.Crate == in.g.std {
+				crateName = "std"
+			}
+			out := in.transcribe(r.body, binds, in.g.nextMark, crateName)
+			return out
+		}
+	}
+	fail(mac.Pos, "no rules expected this token in macro call `%s!`", md.Name)
+	return nil
+}
+
+func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string) []syntax.Token {
+	var out []syntax.Token
+	for i := 0; i < len(body); i++ {
+		t := body[i]
+		if t.Is("$") && i+1 < len(body) {
+			n := body[i+1]
+			if n.Kind == syntax.Ident {
+				if n.Text == "crate" {
+					out = append(out, syntax.Token{Kind: syntax.Ident, Text: "$crate:" + crateName, Pos: n.Pos, Joint: n.Joint})
+					i++
+					continue
+				}
+				if m, ok := binds[n.Text]; ok {
+					if m.isSeq {
+						fail(n.Pos, "variable `%s` is still repeating at this depth", n.Text)
+					}
+					toks := m.toks
+					if len(toks) > 0 {
+						cp := append([]syntax.Token(nil), toks...)
+						cp[len(cp)-1].Joint = n.Joint
+						out = append(out, cp...)
+					}
+					i++
+					continue
+				}
+			}
+			if n.Is("(") {
+				end := groupEnd(body, i+1)
+				inner := body[i+2 : end]
+				j := end + 1
+				var sep *syntax.Token
+				if j < len(body) && !(body[j].Is("*") || body[j].Is("+") || body[j].Is("?")) {
+					s := body[j]
+					sep = &s
+					j++
+				}
+				i = j
+				count := -1
+				for _, name := range transcribeVars(inner) {
+					if m, ok := binds[name]; ok && m.isSeq {
+						if count < 0 || len(m.seq) < count {
+							count = len(m.seq)
+						}
+					}
+				}
+				if count < 0 {
+					fail(t.Pos, "attempted to repeat an expression containing no syntax variables matched as repeating at this depth")
+				}
+				for k := 0; k < count; k++ {
+					if k > 0 && sep != nil {
+						out = append(out, *sep)
+					}
+					sub := make(map[string]*mmatch, len(binds))
+					for name, m := range binds {
+						if m.isSeq && k < len(m.seq) {
+							if m.seq[k] == nil {
+								sub[name] = &mmatch{}
+							} else {
+								sub[name] = m.seq[k]
+							}
+						} else {
+							sub[name] = m
+						}
+					}
+					out = append(out, in.transcribe(inner, sub, mark, crateName)...)
+				}
+				continue
+			}
+		}
+		if t.Kind == syntax.Ident {
+			t.Mark = mark
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func transcribeVars(toks []syntax.Token) []string {
+	var names []string
+	for i := 0; i+1 < len(toks); i++ {
+		if toks[i].Is("$") && toks[i+1].Kind == syntax.Ident {
+			names = append(names, toks[i+1].Text)
+		}
+	}
+	return names
+}
+
+// ---------------------------------------------------------------------------
+// Macro lookup and expansion entry points
+
+func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
+	segs := path.Segments
+	name := segs[len(segs)-1].Name
+	if len(segs) == 1 && !path.Global {
+		for scope := m; scope != nil; scope = scope.Parent {
+			if md, ok := scope.Macros[name]; ok {
+				if r := in.resolveMacroDef(md); r != nil {
+					return r
+				}
+			}
+		}
+		if md, ok := m.Crate.Root.Macros[name]; ok {
+			if r := in.resolveMacroDef(md); r != nil {
+				return r
+			}
+		}
+		if md, ok := in.g.std.Root.Macros[name]; ok {
+			return md
+		}
+		return nil
+	}
+	// Qualified: std::println!, $crate::foo!, crate::foo!, module::foo!
+	first := segs[0].Name
+	switch {
+	case first == "std" || first == "core" || first == "alloc" || first == "$crate:std":
+		return in.g.std.Root.Macros[name]
+	case strings.HasPrefix(first, "$crate") || first == "crate":
+		if md, ok := m.Crate.Root.Macros[name]; ok {
+			return in.resolveMacroDef(md)
+		}
+		return in.g.std.Root.Macros[name]
+	}
+	// module path
+	mpath := &syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:len(segs)-1]}
+	if mod, ok := in.resolvePathIn(mpath, nsType, m, nil).(*Module); ok {
+		if md, ok := mod.Macros[name]; ok {
+			return in.resolveMacroDef(md)
+		}
+		if md, ok := mod.Crate.Root.Macros[name]; ok {
+			return in.resolveMacroDef(md)
+		}
+	}
+	return in.g.std.Root.Macros[name]
+}
+
+// resolveMacroDef follows `use` re-exports of macros.
+func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
+	if md.importPath == nil {
+		return md
+	}
+	if md.resolving {
+		return nil
+	}
+	md.resolving = true
+	defer func() { md.resolving = false }()
+	path := md.importPath
+	name := path[len(path)-1]
+	var target *Module
+	if len(path) == 1 {
+		return nil
+	}
+	switch path[0] {
+	case "std", "core", "alloc":
+		return in.g.std.Root.Macros[name]
+	case "crate":
+		target = md.importFrom.Crate.Root
+	}
+	if target == nil {
+		mp := &importRef{Path: path[:len(path)-1], From: md.importFrom}
+		if m, ok := in.resolveImport(mp, nsType).(*Module); ok {
+			target = m
+		}
+	}
+	if target == nil {
+		return nil
+	}
+	if r, ok := target.Macros[name]; ok {
+		return in.resolveMacroDef(r)
+	}
+	if r, ok := target.Crate.Root.Macros[name]; ok {
+		return in.resolveMacroDef(r)
+	}
+	return nil
+}
+
+type stmtExpansion struct {
+	expr  syntax.Expr
+	stmts []syntax.Stmt
+}
+
+func (in *Interp) macroFor(mac *syntax.MacroCall, m *Module) *MacroDef {
+	md := in.findMacro(mac.Path, m)
+	if md == nil {
+		fail(mac.Pos, "cannot find macro `%s` in this scope", pathText(mac.Path))
+	}
+	return md
+}
+
+func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr {
+	if e, ok := in.g.macroCache[mac]; ok {
+		return e.(syntax.Expr)
+	}
+	md := in.macroFor(mac, fr.mod)
+	var e syntax.Expr
+	if md.builtin != "" {
+		e = in.expandBuiltin(md.builtin, mac, fr.mod)
+	} else {
+		toks := in.expandUser(md, mac)
+		p := syntax.NewParser(in.g.file, toks)
+		var err error
+		e, err = p.ParseExprAll()
+		if err != nil {
+			// A statement-like expansion used in expression position.
+			p2 := syntax.NewParser(in.g.file, toks)
+			stmts, err2 := p2.ParseStmtsAll()
+			if err2 != nil {
+				fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+			}
+			e = &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: stmts}
+		}
+	}
+	in.g.macroCache[mac] = e
+	return e
+}
+
+func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansion {
+	if e, ok := in.g.macroCache[mac]; ok {
+		return e.(stmtExpansion)
+	}
+	md := in.macroFor(mac, fr.mod)
+	var ex stmtExpansion
+	if md.builtin != "" {
+		if md.builtin == "macro_rules" {
+			ex = stmtExpansion{}
+		} else {
+			ex.expr = in.expandBuiltin(md.builtin, mac, fr.mod)
+		}
+	} else {
+		toks := in.expandUser(md, mac)
+		p := syntax.NewParser(in.g.file, toks)
+		stmts, err := p.ParseStmtsAll()
+		if err != nil {
+			fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+		}
+		// Items produced by the expansion are registered in a scope module.
+		var items []syntax.Item
+		for _, s := range stmts {
+			if is, ok := s.(*syntax.ItemStmt); ok {
+				items = append(items, is.Item)
+			}
+		}
+		if len(items) > 0 {
+			for _, it := range items {
+				in.collectItem(fr.mod, it)
+			}
+			for _, im := range fr.mod.pendingImpls {
+				in.registerImpl(im)
+			}
+			fr.mod.pendingImpls = nil
+		}
+		ex.stmts = stmts
+	}
+	in.g.macroCache[mac] = ex
+	return ex
+}
+
+func (in *Interp) expandItemMacro(mac *syntax.MacroCall, m *Module) []syntax.Item {
+	md := in.macroFor(mac, m)
+	if md.builtin != "" {
+		return in.expandBuiltinItems(md.builtin, mac, m)
+	}
+	toks := in.expandUser(md, mac)
+	p := syntax.NewParser(in.g.file, toks)
+	items, err := p.ParseItemsAll()
+	if err != nil {
+		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+	}
+	return items
+}
+
+func (in *Interp) expandPatMacro(mac *syntax.MacroCall, fr *Frame) syntax.Pat {
+	if e, ok := in.g.macroCache[mac]; ok {
+		return e.(syntax.Pat)
+	}
+	md := in.macroFor(mac, fr.mod)
+	if md.builtin != "" {
+		fail(mac.Pos, "macro `%s!` cannot be used in pattern position", md.Name)
+	}
+	toks := in.expandUser(md, mac)
+	p := syntax.NewParser(in.g.file, toks)
+	pat, err := p.ParsePatAll()
+	if err != nil {
+		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+	}
+	in.g.macroCache[mac] = pat
+	return pat
+}
+
+func (in *Interp) expandTypeMacro(mac *syntax.MacroCall, m *Module) syntax.Type {
+	if e, ok := in.g.macroCache[mac]; ok {
+		return e.(syntax.Type)
+	}
+	md := in.macroFor(mac, m)
+	toks := in.expandUser(md, mac)
+	p := syntax.NewParser(in.g.file, toks)
+	t, err := p.ParseTypeAll()
+	if err != nil {
+		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+	}
+	in.g.macroCache[mac] = t
+	return t
+}
+
+// ---------------------------------------------------------------------------
+// Builtin macros
+
+var builtinMacroNames = []string{
+	"println", "print", "eprintln", "eprint", "format", "format_args", "write", "writeln",
+	"panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq",
+	"debug_assert_ne", "unreachable", "todo", "unimplemented", "vec", "matches",
+	"concat", "stringify", "line", "column", "file", "module_path", "cfg", "env",
+	"option_env", "include_str", "include_bytes", "include", "dbg", "compile_error",
+	"thread_local", "try", "addr_of", "addr_of_mut", "const_format_args", "assert_matches",
+	"debug_assert_matches", "trace_macros", "log_syntax", "concat_idents", "macro_rules",
+	"write_str",
+}
+
+func splitArgs(toks []syntax.Token) [][]syntax.Token {
+	var args [][]syntax.Token
+	depth := 0
+	start := 0
+	for i, t := range toks {
+		if t.Kind == syntax.Punct {
+			switch t.Text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				depth--
+			case ",":
+				if depth == 0 {
+					args = append(args, toks[start:i])
+					start = i + 1
+				}
+			}
+		}
+	}
+	if start < len(toks) {
+		args = append(args, toks[start:])
+	}
+	return args
+}
+
+func (in *Interp) parseExprToks(toks []syntax.Token, pos syntax.Pos) syntax.Expr {
+	p := syntax.NewParser(in.g.file, toks)
+	e, err := p.ParseExprAll()
+	if err != nil {
+		fail(pos, "%v", err)
+	}
+	return e
+}
+
+func lit(pos syntax.Pos, s string) *syntax.LitExpr {
+	return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitStr, Val: s}
+}
