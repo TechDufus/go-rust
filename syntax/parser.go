@@ -2675,6 +2675,9 @@ func (p *Parser) parsePrimary() Expr {
 			}
 			return r
 		case "#":
+			if p.isAt(1, "!") {
+				p.fail("an inner attribute is not permitted in this context")
+			}
 			p.parseOuterAttrs()
 			return p.parsePrimary()
 		}

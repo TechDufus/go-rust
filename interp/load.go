@@ -198,8 +198,12 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
-			if f, ok := sub.(*syntax.FnItem); ok {
+			switch f := sub.(type) {
+			case *syntax.FnItem:
 				m.Values[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m}
+			case *syntax.StaticItem:
+				// Foreign statics have no initializer; reading one fails.
+				m.Values[f.Name] = &ConstDef{Name: f.Name, Type: f.Type, Mod: m, Static: true}
 			}
 		}
 	case *syntax.MacroRulesItem:
@@ -274,6 +278,12 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 	importPath := path
 	if name == "self" {
 		importPath = path[:len(path)-1]
+		if len(importPath) == 0 {
+			if t.Rename == "" {
+				fail(syntax.Pos{}, "E0431: `self` import can only appear in an import list with a non-empty prefix")
+			}
+			importPath = []string{"self"} // `use self as m;`: the current module
+		}
 		name = importPath[len(importPath)-1]
 	}
 	if t.Rename != "" {

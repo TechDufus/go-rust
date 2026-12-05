@@ -130,10 +130,40 @@ func (ck *checker) imports() {
 			found = in.resolveImport(ir, nsType) != nil || in.resolveImport(ir, nsValue) != nil ||
 				in.resolveMacroDef(&MacroDef{Name: u.path[len(u.path)-1], importPath: u.path, importFrom: u.mod}) != nil
 		})
+		last := u.path[len(u.path)-1]
+		if !found && (len(u.path) > 1 && u.path[0] == last || ck.macroDefined(u.mod.Crate.Root, last)) {
+			// `use Same::Same` (an import naming its own prefix) and macros
+			// defined by expansions are resolved by rustc in ways the
+			// loader does not model.
+			found = true
+		}
 		if !found {
 			ck.errorf(u.pos, "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
 		}
 	}
+}
+
+// macroDefined reports whether a macro_rules! macro named name is defined
+// in any module of the crate rooted at root.
+func (ck *checker) macroDefined(root *Module, name string) bool {
+	seen := map[*Module]bool{}
+	var walk func(m *Module) bool
+	walk = func(m *Module) bool {
+		if seen[m] {
+			return false
+		}
+		seen[m] = true
+		if md, ok := m.Macros[name]; ok && md.importPath == nil {
+			return true
+		}
+		for _, t := range m.Types {
+			if c, ok := t.(*Module); ok && c.Parent == m && walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root)
 }
 
 // guard runs f, turning a compile error raised by the interpreter's
@@ -163,8 +193,8 @@ func (ck *checker) items(items []syntax.Item) {
 }
 
 func (ck *checker) item(it syntax.Item) {
-	if !ck.in.cfgAttrs(itemAttrs(it)) {
-		return
+	if attrs := itemAttrs(it); !ck.in.cfgAttrs(attrs) || hasAttr(attrs, "test") || hasAttr(attrs, "bench") {
+		return // test functions are not compiled outside `--test`
 	}
 	// Items do not see the locals of an enclosing function.
 	savedVars, savedGen, savedSelf, savedRet := ck.vars, ck.generics, ck.selfTy, ck.retTy
@@ -461,7 +491,7 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 // brought in by a `use` (or a glob import from std) are accepted even when
 // gorust's std lacks them; unresolved user imports are reported as E0432.
 func (ck *checker) typeNameKnown(name string) bool {
-	if primitiveTypeNames[name] || ck.isGeneric(name) || len(name) > 0 && name[0] == '$' {
+	if primitiveTypeNames[name] || ck.isGeneric(name) || len(name) > 0 && name[0] == '$' || preludeExtras[name] {
 		return true
 	}
 	in := ck.in
@@ -470,6 +500,9 @@ func (ck *checker) typeNameKnown(name string) bool {
 	}
 	for scope := ck.mod; scope != nil; scope = scope.Parent {
 		if _, ok := scope.Types[name].(*importRef); ok {
+			return true
+		}
+		if _, ok := scope.Values[name].(*importRef); ok {
 			return true
 		}
 		for _, g := range scope.Globs {
@@ -486,6 +519,9 @@ func (ck *checker) typeNameKnown(name string) bool {
 	}
 	return false
 }
+
+// preludeExtras are std prelude names gorust's runtime does not define.
+var preludeExtras = map[string]bool{"AsyncFn": true, "AsyncFnMut": true, "AsyncFnOnce": true}
 
 // ---------------------------------------------------------------------------
 // Scopes

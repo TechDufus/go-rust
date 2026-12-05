@@ -202,6 +202,9 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: v}
 	case "env":
 		args := splitArgs(toks)
+		if len(args) == 0 {
+			fail(pos, "`env!()` takes 1 or 2 arguments")
+		}
 		key := in.literalText(args[0], pos, m)
 		v, ok := os.LookupEnv(key)
 		if !ok {
@@ -210,6 +213,9 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return lit(pos, v)
 	case "option_env":
 		args := splitArgs(toks)
+		if len(args) == 0 {
+			fail(pos, "`option_env!()` takes 1 argument")
+		}
 		key := in.literalText(args[0], pos, m)
 		if v, ok := os.LookupEnv(key); ok {
 			return builtinExpr(pos, "some", lit(pos, v))

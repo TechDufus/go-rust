@@ -16,6 +16,10 @@ var (
 	litIntDef   = &TypeDef{Name: "{integer}", Path: "{integer}", Kind: TDPrim}
 	litFloatDef = &TypeDef{Name: "{float}", Path: "{float}", Kind: TDPrim}
 	neverTy     = &Ty{K: TyNever}
+	// Opaque types the checker only tells apart from everything else.
+	closureDef = &TypeDef{Name: "closure", Path: "closure", Kind: TDPrim}
+	fnItemDef  = &TypeDef{Name: "fn item", Path: "fn item", Kind: TDPrim}
+	futureDef  = &TypeDef{Name: "future", Path: "future", Kind: TDPrim}
 )
 
 func isNever(t *Ty) bool { return t != nil && t.K == TyNever }
@@ -179,6 +183,13 @@ func (ck *checker) mismatch(got, want *Ty) bool {
 		return !isFloatDef(g)
 	}
 	switch {
+	case g == closureDef || g == fnItemDef:
+		// Non-capturing closures and fn items coerce to fn pointers.
+		return w != fnPtrDef && w != closureDef && w != fnItemDef
+	case w == closureDef || w == fnItemDef:
+		return g != fnPtrDef
+	case g == futureDef || w == futureDef:
+		return g != w
 	case w == refDef:
 		if g != refDef {
 			return true
@@ -196,6 +207,9 @@ func (ck *checker) mismatch(got, want *Ty) bool {
 	case g != w:
 		return true
 	case g == arrayDef || g == sliceDef || g == vecDef || g == boxDef:
+		if g == arrayDef && got.Len > 0 && want.Len > 0 && got.Len != want.Len {
+			return true
+		}
 		return ck.argMismatch(got.arg(0), want.arg(0))
 	case g == tupleDef:
 		if len(got.Args) != len(want.Args) {
@@ -225,6 +239,9 @@ func (ck *checker) derefMismatch(g, w *Ty) bool {
 	for range 8 {
 		if !g.known() || !w.known() {
 			return false
+		}
+		if g.Def == w.Def && (g.Def.Kind == TDStruct || g.Def.Kind == TDEnum || g.Def.Kind == TDUnion) {
+			return false // unsizing coercion of a struct's last field
 		}
 		if !ck.mismatch(g, w) {
 			return false
@@ -396,7 +413,10 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 	ck.vars = ck.vars[:mark]
 	ck.mod = saved
 	ck.retTy = savedRet
-	if b.Label != "" || b.Async || b.Try {
+	if b.Async {
+		return defTy(futureDef)
+	}
+	if b.Label != "" || b.Try {
 		return nil
 	}
 	return t
@@ -588,7 +608,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		case "self", "Self", "super", "crate":
 			return nil
 		}
-		if ck.in.lookupName(ck.mod, first.Name, nsValue) == nil && ck.in.lookupName(ck.mod, first.Name, nsType) == nil {
+		if !ck.typeNameKnown(first.Name) {
 			ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first.Name)
 			return nil
 		}
@@ -602,13 +622,20 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		switch d := ent.(type) {
 		case *ConstDef:
 			t = ck.in.resolveTyIn(d.Type, d.Mod, nil, nil)
+		case *FnDef:
+			t = defTy(fnItemDef)
 		case *VariantDef:
-			if d.Kind == syntax.UnitStruct {
+			switch d.Kind {
+			case syntax.UnitStruct:
 				t = defTy(d.Def)
+			case syntax.TupleFields:
+				t = defTy(fnItemDef)
 			}
 		case *TypeDef:
 			if d.Kind == TDStruct && d.SKind == syntax.UnitStruct && len(d.Generics) == 0 {
 				t = defTy(d)
+			} else if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
+				t = defTy(fnItemDef)
 			}
 		}
 	})
@@ -724,6 +751,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		}
 		for i := range min(len(params), len(args)) {
 			ck.expect(e.Args[i].ExprPos(), args[i], params[i], "E0308")
+		}
+		if sig.Async {
+			return defTy(futureDef)
 		}
 		return ret
 	case *VariantDef:
@@ -1049,7 +1079,7 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 		args[i] = ck.expr(a)
 	}
 	if e.Fmt != nil {
-		ck.exprs(e.Fmt.Args)
+		ck.fmtArgs(e.Fmt)
 	}
 	switch e.Name {
 	case "format":
@@ -1059,13 +1089,19 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	case "panic":
 		return neverTy
 	case "assert":
-		if len(args) > 0 && args[0].known() && args[0].Def != boolDef {
+		// assert!(x) needs `!x` to be bool, so only primitives are certain.
+		if len(args) > 0 && (scalarTy(args[0]) || args[0].known() && (args[0].Def == stringDef || args[0].Def == refDef || args[0].Def == tupleDef)) && args[0].Def != boolDef {
 			ck.errorf(e.Args[0].ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", args[0])
 		}
 		return unitTy
 	case "assert_cmp":
 		if len(args) == 2 && scalarTy(args[0]) && scalarTy(args[1]) && ck.strictMismatch(args[0], args[1]) {
 			ck.errorf(e.Args[1].ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", args[0], args[1])
+		}
+		for i, a := range args {
+			if !ck.implsFmt(a, "Debug", 0) {
+				ck.errorf(e.Args[i].ExprPos(), "E0277", "`%s` doesn't implement `Debug`", a)
+			}
 		}
 		return unitTy
 	case "vec":
@@ -1140,7 +1176,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.TryExpr:
 		x := ck.expr(e.X)
 		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
+			if r := ck.retTy; r.known() && (scalarTy(r) || r.Def == tupleDef || r.Def == stringDef) {
+				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used in a function that returns `Result` or `Option`")
+			}
 			return x.arg(0)
+		}
+		if b := derefBase(x); scalarTy(b) || b.known() && (b.Def == stringDef || b.Def == strDef || b.Def == tupleDef || b.Def == arrayDef || b.Def == closureDef || b.Def == fnItemDef) {
+			ck.errorf(e.Pos, "E0277", "the `?` operator can only be applied to values that implement `Try`: `%s`", x)
 		}
 		return nil
 	case *syntax.AwaitExpr:
@@ -1179,7 +1221,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ArrayRepeatExpr:
 		elem := ck.expr(e.Elem)
 		ck.expr(e.Len)
-		return defTy(arrayDef, elem)
+		a := defTy(arrayDef, elem)
+		if l, ok := e.Len.(*syntax.LitExpr); ok && l.Kind == syntax.LitInt && l.UOK {
+			a.Len = int(l.U)
+		}
+		return a
 	case *syntax.StructExpr:
 		return ck.structLit(e)
 	case *syntax.BlockExpr:
@@ -1229,7 +1275,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
 		ck.retTy = savedRet
 		ck.vars = ck.vars[:mark]
-		return nil
+		if e.Async {
+			return nil
+		}
+		return defTy(closureDef)
 	case *syntax.ReturnExpr:
 		t := unitTy
 		if e.X != nil {
@@ -1252,7 +1301,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BuiltinExpr:
 		return ck.builtin(e)
 	case *syntax.FormatArgsExpr:
-		ck.exprs(e.Args)
+		ck.fmtArgs(e)
 		return nil
 	}
 	return nil
@@ -1298,4 +1347,76 @@ func (ck *checker) assignee(e syntax.Expr) (t *Ty, plain bool) {
 		return nil, false
 	}
 	return ck.expr(e), true
+}
+
+// fmtArgs checks format arguments against the traits their placeholders
+// require (`{}` Display, `{:?}` Debug).
+func (ck *checker) fmtArgs(fa *syntax.FormatArgsExpr) {
+	tys := make([]*Ty, len(fa.Args))
+	for i, a := range fa.Args {
+		tys[i] = ck.expr(a)
+	}
+	for _, p := range fa.Pieces {
+		if !p.IsArg || p.Arg < 0 || p.Arg >= len(tys) {
+			continue
+		}
+		trait := ""
+		switch p.Spec.Trait {
+		case "":
+			trait = "Display"
+		case "?", "x?", "X?":
+			trait = "Debug"
+		default:
+			continue
+		}
+		if t := tys[p.Arg]; !ck.implsFmt(t, trait, 0) {
+			ck.errorf(fa.Args[p.Arg].ExprPos(), "E0277", "`%s` doesn't implement `%s`", t, trait)
+		}
+	}
+}
+
+// implsFmt reports whether t may implement fmt::Display or fmt::Debug;
+// it answers false only when it is certain.
+func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
+	if !t.known() || depth > 8 {
+		return true
+	}
+	d := t.Def
+	debug := trait == "Debug"
+	switch {
+	case d == refDef || d == boxDef:
+		return ck.implsFmt(t.arg(0), trait, depth+1)
+	case scalarTy(t) || d == strDef || d == stringDef:
+		return true
+	case d == closureDef || d == fnItemDef || d == futureDef:
+		return false
+	case d == tupleDef || d == arrayDef || d == sliceDef || d == vecDef || d == optionDef || d == resultDef:
+		if !debug {
+			return false
+		}
+		for _, a := range t.Args {
+			if !ck.implsFmt(a, trait, depth+1) {
+				return false
+			}
+		}
+		return true
+	case d.Mod != nil && d.Mod.Crate == ck.in.g.std:
+		return true // prelude types get Debug natively
+	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
+		if debug && d.Derives["Debug"] {
+			return true
+		}
+		for _, im := range d.Impls {
+			if im.Trait != nil && im.Trait.Name == trait {
+				return true
+			}
+		}
+		for _, bi := range ck.in.g.blanketImpls {
+			if bi.Trait != nil && bi.Trait.Name == trait {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }

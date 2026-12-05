@@ -117,6 +117,9 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 	ir.busy = true
 	defer func() { ir.busy = false }()
 	path := ir.Path
+	if len(path) == 0 {
+		return nil
+	}
 	var cur any
 	start := 0
 	switch {
@@ -141,7 +144,11 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 	case path[0] == "super":
 		cur = realModule(ir.From)
 		for start < len(path) && path[start] == "super" {
-			cur = cur.(*Module).Parent
+			m, _ := cur.(*Module)
+			if m == nil || m.Parent == nil {
+				return nil // `super` past the crate root
+			}
+			cur = m.Parent
 			start++
 		}
 	default:
@@ -1375,6 +1382,9 @@ func (in *Interp) staticPlace(e *syntax.PathExpr, fr *Frame) *Value {
 func (in *Interp) staticCell(c *ConstDef) *Value {
 	if cell, ok := in.g.statics[c]; ok {
 		return cell
+	}
+	if c.Expr == nil {
+		fail(syntax.Pos{}, "cannot read foreign static `%s`: gorust does not link foreign code", c.Name)
 	}
 	cell := new(Value)
 	in.g.statics[c] = cell
