@@ -39,6 +39,13 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		limit int
 	}
 	clArg := map[string]closureRef{}
+	// kindArg holds, per parameter, a closure passed through a local (`c`
+	// or `&c`), whose kind its body fixed before the call (E0525).
+	type kindRef struct {
+		cl     *syntax.ClosureExpr
+		viaRef bool
+	}
+	kindArg := map[string]kindRef{}
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -68,6 +75,15 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if t == p.Type {
 				if cl, limit := ck.closureOf(argExprs[i]); cl != nil {
 					clArg[name] = closureRef{cl, limit}
+				}
+			}
+			x, viaRef := argExprs[i], false
+			if r, ok := x.(*syntax.RefExpr); ok && !r.Mut && !r.Raw {
+				x, viaRef = r.X, true
+			}
+			if _, local := x.(*syntax.PathExpr); local {
+				if cl, _ := ck.closureOf(x); cl != nil {
+					kindArg[name] = kindRef{cl, viaRef}
 				}
 			}
 		}
@@ -108,6 +124,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if tr == nil {
 				continue
 			}
+			if k, ok := kindArg[name]; ok && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std {
+				ck.closureKindErr(k.cl, tr.Name, k.viaRef)
+			}
 			lacks := false
 			switch {
 			case ck.isMarker(tr) && clArg[name].cl != nil:
@@ -134,6 +153,23 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 		}
 	}
+}
+
+// closureKindErr reports E0525 when closure cl, passed (by value, or by
+// reference when viaRef) where trait want (Fn or FnMut) is required, has a
+// body that makes it only FnMut or FnOnce. `&F` is FnMut only when F is
+// Fn, a case not judged.
+func (ck *checker) closureKindErr(cl *syntax.ClosureExpr, want string, viaRef bool) {
+	kind := ck.closureKinds[cl]
+	switch {
+	case kind == "":
+		return
+	case want == "Fn":
+	case want == "FnMut" && kind == "FnOnce" && !viaRef:
+	default:
+		return
+	}
+	ck.errorf(cl.Pos, "E0525", "expected a closure that implements the `%s` trait, but this closure only implements `%s`", want, kind)
 }
 
 func isTypeParam(g *syntax.Generics, name string) bool {

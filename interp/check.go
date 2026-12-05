@@ -150,6 +150,9 @@ type checker struct {
 	// mutClosures holds the types of closures that write or mutably borrow
 	// a captured local: they implement FnMut, not Fn.
 	mutClosures map[*Ty]bool
+	// closureKinds holds the closures whose body makes them only FnMut or
+	// FnOnce (E0525).
+	closureKinds map[*syntax.ClosureExpr]string
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).

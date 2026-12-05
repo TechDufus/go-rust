@@ -447,6 +447,15 @@ func (ck *checker) closureUnique(idx int, mutates bool) {
 	}
 }
 
+// setClosureKind records that closure e only implements kind (FnMut or
+// FnOnce), as its body fixed.
+func (ck *checker) setClosureKind(e *syntax.ClosureExpr, kind string) {
+	if ck.closureKinds == nil {
+		ck.closureKinds = map[*syntax.ClosureExpr]string{}
+	}
+	ck.closureKinds[e] = kind
+}
+
 func (ck *checker) movesTy(t *Ty) bool {
 	if t != nil && t.K == TyParam {
 		return !ck.paramMayBeCopy(t.Name)
@@ -3099,6 +3108,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.uniqueClosures = map[*Ty]bool{}
 			}
 			ck.uniqueClosures[ct] = true
+		}
+		switch {
+		case scope.moves:
+			ck.setClosureKind(e, "FnOnce")
+		case scope.mutates:
+			ck.setClosureKind(e, "FnMut")
 		}
 		if scope.mutates && !scope.moves {
 			if ck.mutClosures == nil {
