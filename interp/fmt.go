@@ -415,6 +415,10 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 	case VRef:
 		in.debug(sb, *v.Ref(), st, pos)
 	case VBox:
+		if v.R.(*Box).dynAny {
+			pad(sb, "Any { .. }", st, '<')
+			return
+		}
 		in.debug(sb, v.R.(*Box).V, st, pos)
 	case VUnit:
 		pad(sb, "()", st, '<')

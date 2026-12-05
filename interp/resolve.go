@@ -1151,6 +1151,9 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		if d == boxDef {
 			b := v.R.(*Box)
 			b.V = in.coerce(b.V, t.arg(0))
+			if a := t.arg(0); a != nil && a.K == TyDyn && len(a.Traits) > 0 && a.Traits[0].Name == "Any" && a.Traits[0].Mod.Crate == in.g.std {
+				b.dynAny = true
+			}
 		}
 	case VNative:
 		if c, ok := v.R.(interface{ coerceElems(*Interp, *Ty) }); ok {

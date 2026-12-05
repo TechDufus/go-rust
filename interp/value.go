@@ -129,6 +129,8 @@ type Enum struct {
 // Box is a Box<T>.
 type Box struct {
 	V Value
+	// dynAny marks a Box<dyn Any>, whose Debug is `Any { .. }`.
+	dynAny bool
 }
 
 // Native is implemented by runtime-provided heap objects (collections,
