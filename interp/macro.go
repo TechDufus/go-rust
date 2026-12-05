@@ -16,6 +16,12 @@ type MacroDef struct {
 	importPath []string
 	importFrom *Module
 	resolving  bool
+
+	// Block-local definitions: the macro's identifiers see the bindings of
+	// defFr that existed when the definition was reached (defN of them).
+	item  *syntax.MacroRulesItem
+	defFr *Frame
+	defN  int
 }
 
 type mnodeKind uint8
@@ -325,6 +331,12 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 		binds := map[string]*mmatch{}
 		if mm.matchNodes(r.matcher, mac.Tokens, 0, len(mac.Tokens), binds) == len(mac.Tokens) {
 			in.g.nextMark++
+			if md.item != nil {
+				if in.g.markMacro == nil {
+					in.g.markMacro = map[uint32]*MacroDef{}
+				}
+				in.g.markMacro[in.g.nextMark] = md
+			}
 			crateName := "main"
 			if md.mod != nil && md.mod.Crate == in.g.std {
 				crateName = "std"

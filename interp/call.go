@@ -660,7 +660,7 @@ func (in *Interp) evalCall(e *syntax.CallExpr, fr *Frame, want *Ty) Value {
 		local := false
 		if len(path.Segments) == 1 && path.QSelf == nil && !path.Global {
 			seg := &path.Segments[0]
-			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+			if c := in.lookupVar(fr, seg.Name, seg.Mark); c != nil {
 				local = true
 				f := *c
 				args := in.evalArgs(e.Args, fr, in.closureParamWants(f))

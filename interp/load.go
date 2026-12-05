@@ -169,6 +169,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 	case *syntax.MacroRulesItem:
 		md := in.newMacroDef(it.Name, it.Rules, m)
+		md.item = it
 		m.Macros[it.Name] = md
 		if hasAttr(it.Attrs, "macro_export") {
 			m.Crate.Root.Macros[it.Name] = md

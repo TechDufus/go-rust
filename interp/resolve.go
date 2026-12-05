@@ -445,7 +445,7 @@ func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
 	if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
 		seg := pe.Path.Segments[0]
 		if fr != nil {
-			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+			if c := in.lookupVar(fr, seg.Name, seg.Mark); c != nil {
 				return c.Int()
 			}
 		}
@@ -1101,7 +1101,7 @@ func (in *Interp) evalPathExpr(e *syntax.PathExpr, fr *Frame, want *Ty) Value {
 	if len(path.Segments) == 1 && path.QSelf == nil && !path.Global {
 		seg := &path.Segments[0]
 		if seg.Args == nil {
-			if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+			if c := in.lookupVar(fr, seg.Name, seg.Mark); c != nil {
 				v := copyVal(*c)
 				if in.g.anyDrop {
 					in.markMoved(c)

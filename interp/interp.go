@@ -57,6 +57,9 @@ type Global struct {
 	Args     []string
 	gil      sync.Mutex
 	nextMark uint32
+	// markMacro maps an expansion mark to the macro_rules definition that
+	// produced it (for definition-site name resolution).
+	markMacro map[uint32]*MacroDef
 
 	pathCache   map[*syntax.Path]any
 	identCache  map[*syntax.IdentPat]any
@@ -231,7 +234,8 @@ func (in *Interp) protect(fn func() int) (code int) {
 // ---------------------------------------------------------------------------
 // Variables
 
-func (fr *Frame) lookup(name string, mark uint32) *Value {
+// lookupVar finds the local `name` as written with hygiene mark `mark`.
+func (in *Interp) lookupVar(fr *Frame, name string, mark uint32) *Value {
 	for i := len(fr.vars) - 1; i >= 0; i-- {
 		b := &fr.vars[i]
 		if b.name == name && b.mark == mark {
@@ -239,9 +243,14 @@ func (fr *Frame) lookup(name string, mark uint32) *Value {
 		}
 	}
 	if mark != 0 {
-		// Identifiers from a macro body may refer to locals visible at the
-		// macro definition site; valid programs never make this ambiguous.
-		for i := len(fr.vars) - 1; i >= 0; i-- {
+		// Identifiers from a macro body refer to locals visible at the
+		// macro definition site: a block-local macro_rules! does not see
+		// bindings introduced after it.
+		lim := len(fr.vars)
+		if md := in.g.markMacro[mark]; md != nil && md.defFr == fr && md.defN < lim {
+			lim = md.defN
+		}
+		for i := lim - 1; i >= 0; i-- {
 			if fr.vars[i].name == name {
 				return fr.vars[i].cell
 			}
@@ -330,7 +339,13 @@ func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
 					return v
 				}
 			}
-		case *syntax.ItemStmt, *syntax.EmptyStmt:
+		case *syntax.ItemStmt:
+			if mr, ok := s.Item.(*syntax.MacroRulesItem); ok {
+				if md := fr.mod.Macros[mr.Name]; md != nil && md.item == mr {
+					md.defFr, md.defN = fr, len(fr.vars)
+				}
+			}
+		case *syntax.EmptyStmt:
 		}
 		if len(fr.temps) > tm {
 			in.dropTemps(fr, tm)
@@ -1375,7 +1390,7 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 		if len(e.Path.Segments) == 1 && e.Path.QSelf == nil && !e.Path.Global {
 			seg := &e.Path.Segments[0]
 			if seg.Args == nil {
-				if c := fr.lookup(seg.Name, seg.Mark); c != nil {
+				if c := in.lookupVar(fr, seg.Name, seg.Mark); c != nil {
 					return c
 				}
 			}
