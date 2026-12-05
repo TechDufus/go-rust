@@ -303,6 +303,15 @@ func (in *Interp) implConstParam(name string, fr *Frame) (Value, bool) {
 		env[name] = nil
 		in.unifyAST(fn.Impl.SelfAST, in.valueTy(deref(fr.args[0])), fn.Mod, env)
 	}
+	if t := env[name]; (t == nil || t.Const == nil) && fr.want.known() && fn.Item.Sig.Ret != nil {
+		// `let [(), (), ()] = Foo::<_>::make_arr();` with `-> [(); N]`.
+		env[name] = nil
+		ret := fn.Item.Sig.Ret
+		if pt, ok := ret.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && pt.Path.QSelf == nil {
+			ret = fn.Impl.SelfAST
+		}
+		in.unifyAST(ret, fr.want, fn.Mod, env)
+	}
 	if t := env[name]; t != nil && t.Const != nil {
 		return in.coerce(*t.Const, ty), true
 	}

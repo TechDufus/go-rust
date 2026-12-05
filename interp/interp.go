@@ -538,7 +538,8 @@ func isDiverging(e syntax.Expr) bool {
 }
 
 // patTyHint derives an expected type from a struct pattern
-// (`let Foo::<i32>(a, b) = Default::default();`), else nil.
+// (`let Foo::<i32>(a, b) = Default::default();`) or a rest-free slice
+// pattern (`let [a, b, c] = make();` expects an array of 3), else nil.
 func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
 	var path *syntax.Path
 	switch p := p.(type) {
@@ -546,6 +547,19 @@ func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
 		path = p.Path
 	case *syntax.StructPat:
 		path = p.Path
+	case *syntax.SlicePat:
+		elem := inferTy
+		for _, e := range p.Elems {
+			if isRestPat(e) {
+				return nil
+			}
+			if h := in.patTyHint(e, fr); h != nil && elem == inferTy {
+				elem = h
+			}
+		}
+		t := defTy(arrayDef, elem)
+		t.Len = len(p.Elems)
+		return t
 	default:
 		return nil
 	}
