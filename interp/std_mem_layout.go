@@ -872,8 +872,17 @@ func (in *Interp) layoutOfValue(v Value) *layout {
 			return unitLay
 		}
 		cl := c.Closure
+		// Only the variables the body mentions are captured; a later
+		// binding shadows an earlier one of the same name.
+		words := closureWords(cl.expr)
+		seen := map[string]bool{}
 		fs := make([]*layout, 0, len(cl.captured))
-		for _, b := range cl.captured {
+		for i := len(cl.captured) - 1; i >= 0; i-- {
+			b := cl.captured[i]
+			if !words[b.name] || seen[b.name] {
+				continue
+			}
+			seen[b.name] = true
 			if cl.expr.Move {
 				fs = append(fs, in.layoutOfValue(*b.cell))
 			} else {
@@ -894,6 +903,16 @@ func (in *Interp) layoutOfValue(v Value) *layout {
 			}
 		}
 		return ptrLayout(false, v.T == VRef)
+	case VEnum:
+		// Option<closure>: the payload's layout comes from the value (a
+		// closure's type is its captures).
+		if en := v.Enum(); en.Def == optionDef && len(en.F) == 1 && en.F[0].T == VFn {
+			l := in.layoutOfValue(en.F[0])
+			if l.n.avail() > 0 {
+				return l
+			}
+			return &layout{size: alignUp(l.size+1, l.align), align: l.align}
+		}
 	}
 	return in.layoutOf(in.valueTy(v))
 }
