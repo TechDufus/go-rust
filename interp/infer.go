@@ -293,6 +293,17 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 			}
 		}
 		return
+	case e.k == tPtr && (f.k == tRef || f.k == tPtr):
+		// `&T` / `&mut T` / `*mut T` coerce to `*const T`; only the
+		// pointee and mutability may not change (arrays may unsize).
+		if e.mut && !f.mut {
+			in.mismatch(pos, e, f)
+			return
+		}
+		if !in.try(f.args[0], e.args[0]) && !in.unsizes(f.args[0], e.args[0]) && rigid(find(e.args[0])) && rigid(find(f.args[0])) {
+			in.mismatch(pos, e, f)
+		}
+		return
 	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
 		in.try(f, e)
 		return
@@ -565,7 +576,72 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 	for _, p := range ps {
 		params = append(params, in.fromTy(p, sub))
 	}
+	// A generic parameter bounded by Fn(A) -> R, and an `impl Fn(A) -> R`
+	// parameter, have the shape of that fn: closures passed for them are
+	// typed from it, as rustc deduces closure signatures from bounds.
+	sig := &fd.Item.Sig
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind == syntax.TypeParam {
+			if ft := in.fnBound(gp.Bounds, fd, sub); ft != nil {
+				in.try(sub[gp.Name], ft)
+			}
+		}
+	}
+	for _, w := range sig.Generics.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 {
+			if v, ok := sub[pt.Path.Segments[0].Name]; ok {
+				if ft := in.fnBound(w.Bounds, fd, sub); ft != nil {
+					in.try(v, ft)
+				}
+			}
+		}
+	}
+	off := len(params) - len(sig.Params)
+	for i, p := range sig.Params {
+		if it, ok := p.Type.(*syntax.ImplTraitType); ok && off+i >= 0 {
+			if ft := in.fnBound(it.Bounds, fd, sub); ft != nil {
+				params[off+i] = ft
+			}
+		}
+	}
 	return params, in.fromTy(r, sub), sub, true
+}
+
+// fnBound returns the fn type of the first Fn, FnMut or FnOnce bound in
+// bs (types resolved in fd's scope under sub), or nil.
+func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *term {
+	for _, b := range bs {
+		if b.Trait == nil || b.Async || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		last := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if last.Args == nil || !last.Args.Paren {
+			continue
+		}
+		switch last.Name {
+		case "Fn", "FnMut", "FnOnce":
+		default:
+			continue
+		}
+		env := map[string]*Ty{}
+		for n := range sub {
+			env[n] = nil
+		}
+		res := func(t syntax.Type) *term {
+			if t == nil {
+				return unitT
+			}
+			var r *Ty
+			in.ck.quiet(func() { r = in.ck.in.resolveTyIn(t, fd.Mod, env, nil) })
+			return in.fromTy(r, sub)
+		}
+		args := make([]*term, 0, len(last.Args.Inputs)+1)
+		for _, t := range last.Args.Inputs {
+			args = append(args, res(t))
+		}
+		return &term{k: tFn, args: append(args, res(last.Args.Output))}
+	}
+	return nil
 }
 
 // implSelf returns the self type of fd's impl under sub.

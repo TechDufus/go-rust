@@ -1014,6 +1014,8 @@ func (in *inferer) closure(e *syntax.ClosureExpr, exp *term) *term {
 	ret := newVar(litNone)
 	if e.Ret != nil {
 		ret = in.resolve(e.Ret)
+	} else if want != nil {
+		ret = want.args[len(want.args)-1]
 	}
 	savedRet, savedLoops := in.ret, in.loops
 	in.ret, in.loops = ret, nil
