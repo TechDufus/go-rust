@@ -80,8 +80,9 @@ type inferer struct {
 	locals []inferLocal
 	ret    *term
 	loops  []*inferLoop
-	sub    map[string]*term // rigid generic parameters in scope
-	ambigs []*ambig         // values whose type may stay ambiguous (E0282)
+	sub    map[string]*term        // rigid generic parameters in scope
+	ambigs []*ambig                // values whose type may stay ambiguous (E0282)
+	fnObls map[*term][]*obligation // trait-bound obligations of fn instances
 }
 
 type inferLocal struct {

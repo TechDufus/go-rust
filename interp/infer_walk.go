@@ -937,11 +937,18 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 		if d.Item == nil || d.Item.Sig.Async || d.Trait != nil {
 			return errT
 		}
-		params, ret, _, ok := in.fnInstance(d, last.Args)
+		params, ret, sub, ok := in.fnInstance(d, last.Args)
 		if !ok {
 			return errT
 		}
-		return &term{k: tFn, args: append(params, ret), id: d}
+		t := &term{k: tFn, args: append(params, ret), id: d}
+		if obls := in.boundObligations(d, sub); len(obls) > 0 {
+			if in.fnObls == nil {
+				in.fnObls = map[*term][]*obligation{}
+			}
+			in.fnObls[t] = obls
+		}
+		return t
 	case *VariantDef:
 		it, sub := instance(d.Def)
 		if len(p.Segments) >= 2 {
@@ -1012,8 +1019,10 @@ func (in *inferer) call(e *syntax.CallExpr, exp *term) *term {
 	if exp != nil {
 		in.try(ret, exp) // the expected type flows into the arguments
 	}
+	obls := in.fnObls[f]
 	for i, a := range e.Args {
 		in.coerce(in.exprExp(a, f.args[i]), f.args[i], startPos(a))
+		in.selectImpls(obls)
 	}
 	return ret
 }
