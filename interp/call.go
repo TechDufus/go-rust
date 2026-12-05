@@ -1397,7 +1397,7 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
 	}
-	if r.Name == "from" || r.Name == "into" {
+	if (r.Name == "from" || r.Name == "into") && r.Trait.Mod.Crate == in.g.std {
 		return args[0]
 	}
 	if r.Name == "default" && len(args) == 0 {
@@ -1425,7 +1425,7 @@ func (in *Interp) boundParamTy(fr *Frame, tr *TraitDef) *Ty {
 			if b.Trait == nil {
 				continue
 			}
-			if t, ok := in.resolvePathIn(b.Trait, nsType, fr.fn.Mod, nil).(*TraitDef); ok && t == tr {
+			if t, ok := in.resolvePathIn(b.Trait, nsType, fr.fn.Mod, nil).(*TraitDef); ok && in.traitImplies(t, tr) {
 				if found != "" && found != name {
 					return false // ambiguous
 				}
@@ -1476,7 +1476,7 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 		if w.known() {
 			return in.callAssocValues(&assocItem{Ty: w, Name: name, Trait: tr}, args, fr, w, pos)
 		}
-		if len(args) == 1 && (name == "from" || name == "into") {
+		if len(args) == 1 && (name == "from" || name == "into") && tr.Mod.Crate == in.g.std {
 			return args[0]
 		}
 		if name == "default" && len(args) == 0 {
@@ -2043,6 +2043,20 @@ func (in *Interp) supertraits(tr *TraitDef) []*TraitDef {
 		}
 	}
 	return tr.Supers
+}
+
+// traitImplies reports whether a bound on t also bounds by tr (t is tr or
+// has it as a transitive supertrait).
+func (in *Interp) traitImplies(t, tr *TraitDef) bool {
+	if t == tr {
+		return true
+	}
+	for _, s := range in.supertraits(t) {
+		if s != t && in.traitImplies(s, tr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (in *Interp) implementsUserIterator(def *TypeDef) bool {

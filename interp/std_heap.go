@@ -410,11 +410,15 @@ func init() {
 		return nativeV(in.heapFrom(in.intoIter(args[0], syntax.Pos{}), want, syntax.Pos{}, false))
 	}
 	assocFns("BinaryHeap", map[string]NativeFn{
-		"new":           newFn,
-		"default":       newFn,
-		"with_capacity": newFn,
-		"from":          from,
-		"from_iter":     from,
+		"new":     newFn,
+		"default": newFn,
+		"with_capacity": func(in *Interp, args []Value, want *Ty) Value {
+			h := newHeap(want)
+			h.d = make([]Value, 0, args[0].Int())
+			return nativeV(h)
+		},
+		"from":      from,
+		"from_iter": from,
 	})
 	collectors["BinaryHeap"] = func(in *Interp, it Iter, t *Ty, pos syntax.Pos) Value {
 		return nativeV(in.heapFrom(it, t, pos, false))

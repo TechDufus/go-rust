@@ -1003,7 +1003,16 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 				continue
 			}
 			if arm.Guard != nil {
+				gtm, ggm := len(fr.temps), len(in.tempGuards)
 				ok := in.evalCond(arm.Guard, fr)
+				// The guard's temporaries (a MutexGuard, say) die before
+				// the arm body runs.
+				if len(fr.temps) > gtm && !hasLet(arm.Guard) {
+					in.dropTemps(fr, gtm)
+				}
+				if len(in.tempGuards) > ggm && in.ctl == ctlNone && !hasLet(arm.Guard) {
+					in.sweepGuards(ggm)
+				}
 				if in.ctl != ctlNone {
 					in.discardMoves(mm)
 					fr.vars = fr.vars[:mark]
