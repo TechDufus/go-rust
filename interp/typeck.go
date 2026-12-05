@@ -428,6 +428,11 @@ func (ck *checker) mismatch(got, want *Ty) bool {
 		return !isFloatDef(g)
 	}
 	switch {
+	case ck.capturing[got] && got != want && (w == fnPtrDef || w == fnItemDef || w == closureDef),
+		ck.capturing[want] && got != want && (g == fnPtrDef || g == fnItemDef || g == closureDef):
+		// A closure that captures locals has its own type: it does not
+		// coerce to a fn pointer or unify with another closure or fn item.
+		return true
 	case g == closureDef || g == fnItemDef:
 		// Non-capturing closures and fn items coerce to fn pointers.
 		return w != fnPtrDef && w != closureDef && w != fnItemDef
@@ -1000,6 +1005,13 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		if ck.hasVar(first.Name) {
 			if i := ck.varIdx(&syntax.PathExpr{Path: path}); i >= 0 {
 				at := path.Pos
+				// rustc's fn-pointer coercion looks at every local a closure
+				// mentions (even `let _ = x`), not only its precise captures.
+				for k := range ck.closureMarks {
+					if i < ck.closureMarks[k].mark {
+						ck.closureMarks[k].captures = true // declared outside that closure
+					}
+				}
 				if !ck.flow.placeOnly {
 					var proj []string
 					if ck.flow.readSet && ck.flow.readRoot == i {
@@ -2216,7 +2228,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		var t *Ty
 		ck.flow.closure++
+		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark})
 		ck.cut(func() { t = ck.expr(e.Body) })
+		captures := ck.closureMarks[len(ck.closureMarks)-1].captures
+		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
 		ck.flow.closure--
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
 		ck.retTy = savedRet
@@ -2224,7 +2239,14 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.Async {
 			return nil
 		}
-		return defTy(closureDef)
+		ct := defTy(closureDef)
+		if captures {
+			if ck.capturing == nil {
+				ck.capturing = map[*Ty]bool{}
+			}
+			ck.capturing[ct] = true
+		}
+		return ct
 	case *syntax.ReturnExpr:
 		t := unitTy
 		if e.X != nil {

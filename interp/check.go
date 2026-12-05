@@ -77,6 +77,11 @@ type checker struct {
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
+	// closureMarks are the closure bodies being checked (innermost last):
+	// locals below mark are declared outside, and reading one captures it.
+	closureMarks []closureScope
+	// capturing holds the types of closures that capture locals.
+	capturing map[*Ty]bool
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -98,6 +103,12 @@ type checker struct {
 	exprTys map[syntax.Expr]*Ty
 	// flow tracks moves within the current function body.
 	flow flowState
+}
+
+// closureScope is a closure body being checked.
+type closureScope struct {
+	mark     int  // len(vars) when the closure began
+	captures bool // the body reads a local declared outside it
 }
 
 // flowState is the move-tracking state of one function body.
@@ -557,7 +568,13 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				}
 			}
 		}
-		ck.expect(body.Pos, got, ck.retTy, "E0308")
+		at := body.Pos
+		if n := len(body.Stmts); n > 0 {
+			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				at = es.Expr.ExprPos() // rustc points at the tail expression
+			}
+		}
+		ck.expect(at, got, ck.retTy, "E0308")
 		ck.retTy = savedRet
 		ck.popVars(mark)
 	})
