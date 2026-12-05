@@ -617,14 +617,19 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 	}
 	md := in.macroFor(mac, fr.mod)
 	var ex stmtExpansion
-	if md.builtin != "" {
+	if md.builtin != "" && md.builtin != "cfg_select" {
 		if md.builtin == "macro_rules" {
 			ex = stmtExpansion{}
 		} else {
 			ex.expr = in.expandBuiltin(md.builtin, mac, fr.mod)
 		}
 	} else {
-		toks := in.expandUser(md, mac)
+		var toks []syntax.Token
+		if md.builtin == "cfg_select" {
+			toks = cfgSelect(mac)
+		} else {
+			toks = in.expandUser(md, mac)
+		}
 		p := syntax.NewParser(in.g.file, toks)
 		stmts, err := p.ParseStmtsAll()
 		if err != nil {
@@ -717,7 +722,7 @@ var builtinMacroNames = []string{
 	"option_env", "include_str", "include_bytes", "include", "dbg", "compile_error",
 	"thread_local", "try", "addr_of", "addr_of_mut", "const_format_args", "assert_matches",
 	"debug_assert_matches", "trace_macros", "log_syntax", "concat_idents", "macro_rules",
-	"write_str",
+	"write_str", "cfg_select",
 }
 
 func splitArgs(toks []syntax.Token) [][]syntax.Token {
@@ -781,4 +786,33 @@ func (in *Interp) parseExprToks(toks []syntax.Token, pos syntax.Pos) syntax.Expr
 
 func lit(pos syntax.Pos, s string) *syntax.LitExpr {
 	return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitStr, Val: s}
+}
+
+// cfgSelect picks the body of the first `cfg_select! { pred => { .. } }`
+// arm whose predicate holds (`_` always does).
+func cfgSelect(mac *syntax.MacroCall) []syntax.Token {
+	toks := mac.Tokens
+	for i := 0; i < len(toks); {
+		start := i
+		for i < len(toks) && !toks[i].Is("=>") {
+			if isOpenDelim(toks[i]) {
+				i = groupEnd(toks, i)
+			}
+			i++
+		}
+		if i+1 >= len(toks) || !toks[i+1].Is("{") {
+			fail(mac.Pos, "cfg_select!: expected `=> { ... }`")
+		}
+		pred := toks[start:i]
+		end := groupEnd(toks, i+1)
+		body := toks[i+2 : end]
+		if len(pred) == 1 && pred[0].Is("_") || syntax.EvalCfg(pred) {
+			return body
+		}
+		i = end + 1
+		if i < len(toks) && toks[i].Is(",") {
+			i++
+		}
+	}
+	return nil
 }

@@ -164,6 +164,13 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			{Pat: pat, Guard: guard, Body: t},
 			{Pat: &syntax.WildPat{}, Body: f},
 		}}
+	case "cfg_select":
+		p := syntax.NewParser(in.g.file, cfgSelect(mac))
+		stmts, err := p.ParseStmtsAll()
+		if err != nil {
+			fail(pos, "cfg_select!: %v", err)
+		}
+		return &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: pos}, Stmts: stmts}
 	case "concat":
 		var sb strings.Builder
 		for _, a := range splitArgs(toks) {
@@ -351,6 +358,13 @@ func (in *Interp) literalText(toks []syntax.Token, pos syntax.Pos, m *Module) st
 func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Module) []syntax.Item {
 	pos := mac.Pos
 	switch name {
+	case "cfg_select":
+		p := syntax.NewParser(in.g.file, cfgSelect(mac))
+		items, err := p.ParseItemsAll()
+		if err != nil {
+			fail(pos, "cfg_select!: %v", err)
+		}
+		return items
 	case "thread_local":
 		// static NAME: T = init; ...
 		var items []syntax.Item
