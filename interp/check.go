@@ -60,6 +60,9 @@ type checkVar struct {
 	// uninit marks a `let x;` not yet assigned anywhere; param a function
 	// parameter (its data outlives the body).
 	uninit, param bool
+	// pending is the unannotated `let` that bound this local to a Vec whose
+	// element type a later push may fix.
+	pending *syntax.LetStmt
 }
 
 type checker struct {

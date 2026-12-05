@@ -452,6 +452,10 @@ type LetStmt struct {
 	Type  Type
 	Init  Expr
 	Else  *BlockExpr
+	// Inferred is a type the static checker inferred for an unannotated
+	// binding from later uses (an *interp.Ty), used by the interpreter as
+	// if written: `let mut x = Vec::new(); ...; x.push(0u32);`.
+	Inferred any
 }
 type ExprStmt struct {
 	Expr Expr

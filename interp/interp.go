@@ -596,7 +596,9 @@ func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
 
 func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	var ty *Ty
-	if s.Type != nil {
+	if t, ok := s.Inferred.(*Ty); ok {
+		ty = t // inferred by the checker from later uses (covers `Vec<_>`)
+	} else if s.Type != nil {
 		ty = in.resolveTy(s.Type, fr)
 	} else if !isPlaceExpr(s.Init) {
 		ty = in.patTyHint(s.Pat, fr)

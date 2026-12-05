@@ -742,6 +742,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			mark := len(ck.vars)
 			ck.patT(s.Pat, bt)
+			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && bt.known() && bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
+				ck.vars[mark].pending = s
+			}
 			if s.Init == nil {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
@@ -1427,6 +1430,19 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.expr(a)
 		ck.noteMove(a)
 	}
+	if e.Method == "push" && len(e.Args) == 1 {
+		if i := ck.varIdx(e.Recv); i >= 0 && ck.vars[i].pending != nil {
+			// `let mut x = Vec::new(); ...; x.push(v)`: v's type is x's
+			// element type from the start (rustc infers it statically).
+			if at := ck.exprTys[e.Args[0]]; at.known() && at.Def != litIntDef && at.Def != litFloatDef && at.Def != fnItemDef && at.Def != closureDef && !mentionsParam(at, 0) {
+				t := defTy(vecDef, at)
+				ck.vars[i].pending.Inferred = t
+				ck.vars[i].ty = t
+				recv = t
+			}
+			ck.vars[i].pending = nil
+		}
+	}
 	b := derefBase(recv)
 	e.DynRecv = b != nil && b.K == TyDyn
 	if !b.known() {
@@ -1468,6 +1484,20 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	return nil
+}
+
+// mentionsParam reports whether t contains a type parameter or an unknown
+// part, so it cannot be recorded as a concrete type.
+func mentionsParam(t *Ty, depth int) bool {
+	if t == nil || t.K != TyDef || depth > 16 {
+		return true
+	}
+	for _, a := range t.Args {
+		if mentionsParam(a, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // stripRefs removes references (not Box: Box has methods of its own).
