@@ -76,7 +76,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     tuple struct constructors with private fields used outside their module (E0603, E0423, E0532),
     names that two glob imports provide with different items of the crate, used in a path,
     pattern, struct literal or import (E0659);
-  - items: generic arguments where none are allowed (on a module, builtin type, type parameter,
+  - items: generic arguments in the wrong order (`G<u8, 'a>`: E0747), `'_` and `&` without a
+    lifetime in bounds and where clauses (E0637), methods two traits in scope provide for a
+    primitive (E0034), generic arguments where none are allowed (on a module, builtin type, type parameter,
     `Self` or a local variable: E0109), associated item constraints on a type that is not a
     trait (`Vec<u8, Item = u8>`: E0229), `impl Trait` outside function signatures (in fields,
     consts, statics, `fn` pointers, `Fn` bounds, closure parameters, casts, paths and `let`
@@ -135,7 +137,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   - closures that outlive the function but borrow its locals (E0373): a non-`move` closure,
     returned (directly or boxed) or passed to `thread::spawn` or a `'static`-bounded parameter,
     that certainly captures a local by reference (reported only in bodies that type-check);
-  - ownership: use after move (E0382), including receivers of methods taking `self`
+  - ownership: use after move (E0382), moves of fields out of a type implementing `Drop`
+    (E0509), including receivers of methods taking `self`
     (user, bound-trait and listed std methods), closures that write their captures (not `Copy`),
     values moved in a branch or in a previous
     loop iteration, moving out of a borrow (E0507), mutability (E0384, E0596, E0594 including assignments through `&` references and `*const`
@@ -192,7 +195,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,322 (46.3%).
+  counting a rejection only when it carries one of rustc's error codes: 3,341 (46.5%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

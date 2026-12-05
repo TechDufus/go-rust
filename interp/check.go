@@ -124,6 +124,9 @@ type checker struct {
 	// implTraitSeen holds the `impl Trait` positions already reported
 	// (E0562).
 	implTraitSeen map[syntax.Pos]bool
+	// inBounds counts the generic bounds and where clauses being checked,
+	// where `'_` and `&` without a lifetime are not allowed (E0637).
+	inBounds int
 	// loop is the loop context of the current body (break/continue).
 	loop loopState
 	// outerGenerics are the generic parameters of the items enclosing the
@@ -636,6 +639,10 @@ func (ck *checker) withGenerics(g *syntax.Generics, f func()) {
 // lifetime reports E0261 when the lifetime name used at pos is not
 // declared by an enclosing item, impl or `for<..>` binder.
 func (ck *checker) lifetime(name string, pos syntax.Pos) {
+	if name == "'_" && ck.inBounds > 0 && pos.Line > 0 {
+		ck.errorf(pos, "E0637", "`'_` cannot be used here")
+		return
+	}
 	if name == "" || name == "'static" || name == "'_" || name == "use" || pos.Line == 0 {
 		return
 	}
@@ -809,7 +816,9 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		} else if nonLifetime && p.Pos.Line > 0 {
 			ck.errorf(p.Pos, "", "lifetime parameters must be declared prior to type and const parameters")
 		}
+		ck.inBounds++
 		ck.bounds(p.Bounds)
+		ck.inBounds--
 		// rustc does not check defaults and where-clause types for
 		// well-formedness here.
 		savedWF := ck.noWF
@@ -823,9 +832,11 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 			ck.lifetime(w.Lifetime, w.LtPos)
 			savedWF := ck.noWF
 			ck.noWF = true
+			ck.inBounds++
 			ck.ty(w.Type)
 			ck.noWF = savedWF
 			ck.bounds(w.Bounds)
+			ck.inBounds--
 		})
 	}
 }
@@ -874,8 +885,12 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.typePath(t.Path, false)
 		ck.bareTrait(t.Path, t.Path.Pos)
 		ck.checkTypeArgCount(t.Path)
+		ck.argOrder(t.Path)
 		ck.wfPath(t)
 	case *syntax.RefType:
+		if t.Lifetime == "" && ck.inBounds > 0 && t.Pos.Line > 0 {
+			ck.errorf(t.Pos, "E0637", "`&` without an explicit lifetime name cannot be used here")
+		}
 		ck.lifetime(t.Lifetime, t.LtPos)
 		ck.ty(t.Elem)
 	case *syntax.PtrType:
@@ -893,6 +908,9 @@ func (ck *checker) ty(t syntax.Type) {
 			ck.ty(e)
 		}
 	case *syntax.FnPtrType:
+		// A fn pointer elides lifetimes in its own binder, also in bounds.
+		savedBounds := ck.inBounds
+		ck.inBounds = 0
 		ck.withBinder(t.ForLifetimes, func() {
 			for _, p := range t.Params {
 				ck.noImplTrait(p, "`fn` pointer parameters")
@@ -901,6 +919,7 @@ func (ck *checker) ty(t syntax.Type) {
 			ck.noImplTrait(t.Ret, "`fn` pointer return types")
 			ck.ty(t.Ret)
 		})
+		ck.inBounds = savedBounds
 	case *syntax.ImplTraitType:
 		ck.bounds(t.Bounds)
 	case *syntax.DynTraitType:
@@ -991,12 +1010,17 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 			ck.constOperand(g.Const, true)
 		}
 	}
+	// `Fn(&T) -> &U` sugar elides its lifetimes (late bound): allowed even
+	// inside bounds.
+	savedBounds := ck.inBounds
+	ck.inBounds = 0
 	for _, t := range a.Inputs {
 		ck.noImplTrait(t, "the parameters of `Fn` trait bounds")
 		ck.ty(t)
 	}
 	ck.noImplTrait(a.Output, "the return type of `Fn` trait bounds")
 	ck.ty(a.Output)
+	ck.inBounds = savedBounds
 }
 
 // typeNameKnown reports whether a single-segment type name resolves. Names

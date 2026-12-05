@@ -284,6 +284,61 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 	}
 	if ck.behindRef(e) {
 		ck.errorf(e.ExprPos(), "E0507", "cannot move out of `%s` which is behind a reference", exprText(e))
+		return
+	}
+	// A field of a value whose type implements Drop cannot be moved out.
+	for x, ok := e.(*syntax.FieldExpr); ok; x, ok = unparenExpr(x.X).(*syntax.FieldExpr) {
+		if xt := ck.exprTys[x.X]; xt.known() && ck.implementsDrop(xt.Def) {
+			ck.errorf(startPos(e), "E0509", "cannot move out of type `%s`, which implements the `Drop` trait", diagTypeName(xt))
+			return
+		}
+	}
+}
+
+// implementsDrop reports whether user type d has an `impl Drop`.
+func (ck *checker) implementsDrop(d *TypeDef) bool {
+	if d.Mod == nil || d.Mod.Crate != ck.in.g.main {
+		return false
+	}
+	for _, im := range d.Impls {
+		if im.Trait != nil && im.Trait.Name == "Drop" && im.Trait.Mod != nil && im.Trait.Mod.Crate == ck.in.g.std {
+			return true
+		}
+	}
+	return false
+}
+
+// dropDestructure reports E0509 when a `let` pattern binds, by value, a
+// non-Copy field of a struct value whose type implements Drop.
+func (ck *checker) dropDestructure(p syntax.Pat, t *Ty, init syntax.Expr) {
+	if !t.known() || t.K != TyDef || t.Def.Kind != TDStruct || !ck.implementsDrop(t.Def) {
+		return
+	}
+	d := t.Def
+	moves := func(i int, sub syntax.Pat) bool {
+		return i >= 0 && i < len(d.Fields) && ck.bindsByValue(sub) && ck.movesTy(ck.fieldTy(d, &d.Fields[i], t.Args))
+	}
+	report := func() {
+		ck.errorf(startPos(init), "E0509", "cannot move out of type `%s`, which implements the `Drop` trait", diagTypeName(t))
+	}
+	switch p := p.(type) {
+	case *syntax.StructPat:
+		for _, f := range p.Fields {
+			if i, ok := d.FieldIdx[f.Name]; ok && moves(i, f.Pat) {
+				report()
+				return
+			}
+		}
+	case *syntax.TupleStructPat:
+		for i, e := range p.Elems {
+			if _, rest := e.(*syntax.RestPat); rest {
+				return
+			}
+			if moves(i, e) {
+				report()
+				return
+			}
+		}
 	}
 }
 
@@ -940,6 +995,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				if isIdent && isDeref && u.Op == "*" && s.Type == nil && !ip.ByRef && ip.Sub == nil && got != nil && (got.K == TyDyn || got.known() && (got.Def == strDef || got.Def == sliceDef)) {
 					ck.unsizedErr(got, nil, ip.Pos) // a local holds a value of unknown size
 				}
+				ck.dropDestructure(s.Pat, got, s.Init)
 			}
 			if s.Else != nil {
 				ck.cut(func() {
@@ -2283,6 +2339,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kind, name)
 		return nil
 	}
+	ck.ambiguousMethod(e, recv)
 	if ck.constCtx != "" && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
 		for _, im := range d.Impls {
 			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil && !f.Item.Sig.Const {
