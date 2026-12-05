@@ -117,6 +117,9 @@ type Interp struct {
 	mutPlace bool
 	// callerMod is the module of the method call being resolved (privacy).
 	callerMod *Module
+	// callerFr is the frame of the method call being resolved (generic
+	// bounds select among multidispatch impls).
+	callerFr *Frame
 }
 
 // matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.

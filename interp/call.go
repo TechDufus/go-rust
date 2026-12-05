@@ -434,6 +434,91 @@ func (in *Interp) implSelfTy(im *Impl, fr *Frame) *Ty {
 // bindLazy infers an unbound generic parameter from the call's arguments,
 // self value, and expected return type.
 func (in *Interp) bindLazy(fr *Frame, name string) *Ty {
+	if t := in.bindLazyDirect(fr, name); t != nil {
+		return t
+	}
+	return in.bindLazyBound(fr, name)
+}
+
+// bindLazyBound infers name from a bound `X: Trait<.., name, ..>` when X's
+// type has exactly one impl of Trait (`fn test<T, U>(t: T, u: U) where
+// T: Convert<U>` called with an i16 binds U to u32).
+func (in *Interp) bindLazyBound(fr *Frame, name string) *Ty {
+	fn := fr.fn
+	if fn == nil {
+		return nil
+	}
+	gens := &fn.Item.Sig.Generics
+	try := func(x string, bounds []syntax.Bound) *Ty {
+		if x == name {
+			return nil
+		}
+		xt := fr.tyEnv[x]
+		if !xt.known() {
+			xt = in.bindLazyDirect(fr, x)
+		}
+		if !xt.known() {
+			return nil
+		}
+		for _, b := range bounds {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+			if ga == nil {
+				continue
+			}
+			tr, ok := in.resolvePathIn(b.Trait, nsType, fn.Mod, nil).(*TraitDef)
+			if !ok {
+				continue
+			}
+			var only *Impl
+			for _, im := range xt.Def.Impls {
+				if im.Trait == tr && in.implMatchesTy(im, xt) {
+					if only != nil {
+						return nil // ambiguous
+					}
+					only = im
+				}
+			}
+			if only == nil || only.TraitPath == nil {
+				continue
+			}
+			iga := only.TraitPath.Segments[len(only.TraitPath.Segments)-1].Args
+			if iga == nil || len(iga.Args) != len(ga.Args) {
+				continue
+			}
+			env := map[string]*Ty{name: nil}
+			for i, a := range ga.Args {
+				if a.Type == nil || iga.Args[i].Type == nil || !typeMentions(a.Type, name) {
+					continue
+				}
+				in.unifyAST(a.Type, in.resolveTyIn(iga.Args[i].Type, only.Mod, nil, nil), fn.Mod, env)
+				if env[name].known() {
+					return env[name]
+				}
+			}
+		}
+		return nil
+	}
+	for _, p := range gens.Params {
+		if t := try(p.Name, p.Bounds); t != nil {
+			return t
+		}
+	}
+	for _, wp := range gens.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
+			if t := try(pt.Path.Segments[0].Name, wp.Bounds); t != nil {
+				return t
+			}
+		}
+	}
+	return nil
+}
+
+// bindLazyDirect infers name from the arguments, self value and expected
+// return type.
+func (in *Interp) bindLazyDirect(fr *Frame, name string) *Ty {
 	fn := fr.fn
 	if fn == nil {
 		return nil
@@ -1528,8 +1613,10 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	}
 	savedMod := in.callerMod
 	in.callerMod = fr.mod
+	savedFr := in.callerFr
+	in.callerFr = fr
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
-	in.callerMod = savedMod
+	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
 		args := in.evalArgs(e.Args, fr, nil)
 		if in.ctl != ctlNone {
@@ -1825,13 +1912,25 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 		// bounds must hold: pick by the value's type.
 		t := in.valueTy(v)
 		boundsFailed := false
+		var match []*methodRef
 		for _, alt := range m.alts {
 			if in.implMatchesTy(alt.impl, t) {
 				if in.implBoundsHold(alt.impl, t) {
-					return alt
+					match = append(match, alt)
+					continue
 				}
 				boundsFailed = true
 			}
+		}
+		if len(match) > 1 {
+			// `impl Tr<u8> for X` and `impl Tr<usize> for X`: the caller's
+			// bound `M: Tr<T>` names the instantiation.
+			if alt := in.pickByCallerBound(match, t); alt != nil {
+				return alt
+			}
+		}
+		if len(match) > 0 {
+			return match[0]
 		}
 		if dm := in.dynamicMethod(def, name, v); dm != nil {
 			return dm
@@ -1843,6 +1942,80 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 		return m.alts[0]
 	}
 	return m
+}
+
+// pickByCallerBound selects, among impls of one trait with different trait
+// arguments, the one a bound of the calling generic function names for the
+// receiver's type parameter.
+func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
+	fr := in.callerFr
+	if fr == nil || fr.fn == nil || !t.known() {
+		return nil
+	}
+	gens := &fr.fn.Item.Sig.Generics
+	try := func(name string, bounds []syntax.Bound) *methodRef {
+		// A parameter still unbound (`f::<u8, _>(x)`) is the receiver's type.
+		pt, ok := fr.tyEnv[name]
+		if !ok || pt.known() && pt.Def != t.Def {
+			return nil
+		}
+		for _, b := range bounds {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+			if ga == nil {
+				continue
+			}
+			tr, ok := in.resolvePathIn(b.Trait, nsType, fr.fn.Mod, nil).(*TraitDef)
+			if !ok {
+				continue
+			}
+			var want []*Ty
+			for _, a := range ga.Args {
+				if a.Type != nil && a.AssocName == "" {
+					want = append(want, in.resolveTy(a.Type, fr))
+				}
+			}
+			for _, alt := range alts {
+				if alt.impl.Trait != tr || alt.impl.TraitPath == nil {
+					continue
+				}
+				iga := alt.impl.TraitPath.Segments[len(alt.impl.TraitPath.Segments)-1].Args
+				if iga == nil {
+					continue
+				}
+				i, ok := 0, true
+				for _, a := range iga.Args {
+					if a.Type == nil || a.AssocName != "" {
+						continue
+					}
+					if i >= len(want) || !want[i].known() || !tyCompatible(in.resolveTyIn(a.Type, alt.impl.Mod, nil, nil), want[i]) {
+						ok = false
+						break
+					}
+					i++
+				}
+				if ok && i == len(want) {
+					return alt
+				}
+			}
+		}
+		return nil
+	}
+	for _, p := range gens.Params {
+		if m := try(p.Name, p.Bounds); m != nil {
+			return m
+		}
+	}
+	for _, wp := range gens.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
+			if m := try(pt.Path.Segments[0].Name, wp.Bounds); m != nil {
+				return m
+			}
+		}
+	}
+	return nil
 }
 
 // staticMethodOf finds methods that depend only on the type definition.
