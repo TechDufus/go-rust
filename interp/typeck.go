@@ -3079,6 +3079,14 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	savedVec := ck.inVec
 	ck.inVec = e.Name == "vec" // vec![x; n] clones x: no Copy needed
 	for i, a := range e.Args {
+		if e.Name == "dbg" {
+			// rustc reports a use of a moved local at the dbg! call.
+			saved := ck.refAt
+			ck.refAt = e.Pos
+			args[i] = ck.expr(a)
+			ck.refAt = saved
+			continue
+		}
 		args[i] = ck.expr(a)
 	}
 	ck.inVec = savedVec
@@ -3090,6 +3098,15 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 		return stringTy
 	case "print", "eprint":
 		return unitTy
+	case "dbg":
+		// dbg!(x) takes its arguments by value and returns them.
+		for _, a := range e.Args {
+			ck.noteMove(a)
+		}
+		if len(args) == 1 {
+			return args[0]
+		}
+		return nil
 	case "panic":
 		return neverTy
 	case "assert":
@@ -3385,6 +3402,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.errorf(startPos(e.Iter), "E0277", "range without a start is not an iterator")
 		}
 		ck.noteMove(e.Iter)
+		ck.commitMoves() // the iterator is moved before the body runs
 		var item *Ty
 		if _, ok := e.Pat.(*syntax.IdentPat); ok {
 			item = ck.forItemTy(it, e.Iter)
@@ -3410,6 +3428,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.match(e)
 	case *syntax.ClosureExpr:
 		ck.captureAccess(e)
+		ck.captureMoves(e)
 		mark := len(ck.vars)
 		savedLoop := ck.loop
 		ck.loop = loopState{ctx: "closure"}

@@ -143,7 +143,10 @@ listed std methods), closures that write their captures (not `Copy`), values mov
 in a previous loop iteration, by an earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
 reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
-(`{x} + &x`; a borrow of a moved value is reported at the `&`), uses of a field moved out of a
+(`{x} + &x`; a borrow of a moved value is reported at the `&`), by a closure written earlier (a
+`move` closure moves the non-`Copy` locals it mentions, unless captured through a field; a plain
+closure those it uses by value, `|| x`, `|| drop(s)`), by `dbg!(x)`, by a `for` loop over the
+value seen by its body, uses of a field moved out of a
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
 `take(s.name); &s`), moving out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
 a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`) or a match guard's bindings

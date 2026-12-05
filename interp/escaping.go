@@ -222,6 +222,99 @@ func (ck *checker) lookupVarBelow(name string, mark uint32, limit int) *checkVar
 	return nil
 }
 
+// captureMoves records the moves a closure makes where it is written: a
+// `move` closure moves every non-Copy local it mentions; a plain closure
+// one it uses by value (its whole body, a call or method argument, a let
+// initializer, a returned value). Later uses are E0382, as in rustc.
+func (ck *checker) captureMoves(cl *syntax.ClosureExpr) {
+	if cl.Async || cl.Pos.Line == 0 || ck.flow.moved == nil || ck.flow.closure > 0 {
+		return
+	}
+	limit := len(ck.vars)
+	inner := map[string]bool{}
+	for _, p := range cl.Params {
+		visitSyntax(p.Pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok {
+				inner[ip.Name] = true
+			}
+			return true
+		})
+	}
+	visitSyntax(cl.Body, func(n any) bool {
+		if ip, ok := n.(*syntax.IdentPat); ok {
+			inner[ip.Name] = true
+		}
+		return true
+	})
+	byValue := map[*syntax.PathExpr]bool{}
+	// Edition 2021 closures capture field paths precisely (`c.x` may be a
+	// Copy field): locals used through a field are not judged.
+	projected := map[string]bool{}
+	visitSyntax(cl.Body, func(n any) bool {
+		if f, ok := n.(*syntax.FieldExpr); ok {
+			if pe, ok := unparenExpr(f.X).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 {
+				projected[pe.Path.Segments[0].Name] = true
+			}
+		}
+		return true
+	})
+	mark := func(e syntax.Expr) {
+		if pe, ok := unparenExpr(e).(*syntax.PathExpr); ok {
+			byValue[pe] = true
+		}
+	}
+	if !cl.Move {
+		mark(cl.Body)
+		visitSyntax(cl.Body, func(n any) bool {
+			switch x := n.(type) {
+			case *syntax.ClosureExpr:
+				return x == cl
+			case *syntax.CallExpr:
+				for _, a := range x.Args {
+					mark(a)
+				}
+			case *syntax.MethodCallExpr:
+				for _, a := range x.Args {
+					mark(a)
+				}
+			case *syntax.LetStmt:
+				if ip, ok := x.Pat.(*syntax.IdentPat); ok && !ip.ByRef && x.Init != nil {
+					mark(x.Init)
+				}
+			case *syntax.ReturnExpr:
+				if x.X != nil {
+					mark(x.X)
+				}
+			}
+			return true
+		})
+	}
+	seen := map[string]bool{}
+	visitSyntax(cl.Body, func(n any) bool {
+		if c, ok := n.(*syntax.ClosureExpr); ok && c != cl && !cl.Move {
+			return false
+		}
+		pe, ok := n.(*syntax.PathExpr)
+		if !ok || pe.Path == nil || pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 {
+			return true
+		}
+		seg := pe.Path.Segments[0]
+		if inner[seg.Name] || seen[seg.Name] || projected[seg.Name] || !cl.Move && !byValue[pe] {
+			return true
+		}
+		for i := limit - 1; i >= 0; i-- {
+			if v := ck.vars[i]; v.name == seg.Name && v.mark == seg.Mark {
+				if ck.movesTy(v.ty) {
+					seen[seg.Name] = true
+					ck.noteMove(&syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: cl.Pos}, Path: &syntax.Path{Pos: cl.Pos, Segments: []syntax.PathSegment{{Pos: cl.Pos, Name: seg.Name, Mark: seg.Mark}}}})
+				}
+				break
+			}
+		}
+		return true
+	})
+}
+
 // certainlyCopy reports whether values of t are certainly Copy: scalars,
 // shared references, and user types deriving Copy without arguments.
 func certainlyCopy(t *Ty) bool {
