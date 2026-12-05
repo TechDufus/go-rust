@@ -9,6 +9,7 @@ struct C;
 impl C {
     fn rc(self: Rc<Self>) {}
     fn len(self: &&C) {}
+    fn plain(self: &Self) {}
 }
 fn main() {
     A.foo();
@@ -20,4 +21,10 @@ fn main() {
     (&&C).len();
     let r = &C;
     (&r).len();
+    let b: Box<A> = Box::new(A);
+    b.foo();
+    let rc: Rc<C> = Rc::new(C);
+    rc.rc();
+    C.plain();
+    (&C).plain();
 }
