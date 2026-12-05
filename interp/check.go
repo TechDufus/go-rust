@@ -153,6 +153,17 @@ type checker struct {
 	// refAt is the position of a `&x`/`&mut x` whose operand, a local, is
 	// being read: rustc reports a borrow of a moved value there.
 	refAt syntax.Pos
+	// refPatOn is set while checking the pattern of a let, a for loop or a
+	// fn parameter, where `&x` binding a non-Copy referent by value is
+	// E0507, reported at refPatSite (the matched expression; zero for a
+	// parameter, reported at the pattern).
+	refPatOn   bool
+	refPatSite syntax.Pos
+	// guardVars is the range of vars a match arm's pattern binds while its
+	// guard is checked, and guardScrut the scrutinee local plus one (0:
+	// none): the guard may not move either (E0507).
+	guardVars  [2]int
+	guardScrut int
 	// onceClosures holds the types of closures whose body moves a captured
 	// local: they are only FnOnce, so a call moves them.
 	onceClosures map[*Ty]bool
@@ -760,7 +771,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		pats := make([]syntax.Pat, 0, len(sig.Params))
 		for _, p := range sig.Params {
 			ck.patSource = "function parameters"
+			ck.refPatOn = true
 			ck.patT(p.Pat, ck.resolve(p.Type))
+			ck.refPatOn = false
 			ck.patSource = ""
 			ck.refutable(p.Pat, ck.resolve(p.Type), "function argument")
 			pats = append(pats, p.Pat)

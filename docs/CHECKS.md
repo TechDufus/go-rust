@@ -135,8 +135,10 @@ in a previous loop iteration, by an earlier operand of the same expression (`(x,
 reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
 (`{x} + &x`; a borrow of a moved value is reported at the `&`), uses of a field moved out of a
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
-`take(s.name); &s`), moving out of a borrow (E0507),
-moving a field out of a type implementing `Drop` (E0509), mutability (E0384, E0596, E0594
+`take(s.name); &s`), moving out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
+a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`) or a match guard's bindings
+(`A(v) if { drop(v); false }`) (E0507), moving a field out of a type implementing `Drop` (E0509),
+mutability (E0384, E0596, E0594
 including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
 self` methods through a `&` reference and calls of `FnMut` closures or parameters through a

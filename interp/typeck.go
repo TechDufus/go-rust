@@ -259,11 +259,26 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		}
 		e = es.Expr
 	}
-	ck.moveOutOfBorrow(e)
-	if ck.flow.moved == nil || ck.flow.partial {
+	if ck.flow.partial {
 		return // a destructuring let moves only the fields it binds
 	}
+	if pe, ok := e.(*syntax.PathExpr); ok && ck.varIdx(pe) < 0 && ck.movesTy(ck.exprTys[e]) {
+		if cd := ck.staticItem(pe.Path); cd != nil {
+			ck.errorf(e.ExprPos(), "E0507", "cannot move out of static item `%s`", cd.Name)
+			return
+		}
+	}
+	ck.moveOutOfBorrow(e)
+	if ck.flow.moved == nil {
+		return
+	}
 	if i := ck.varIdx(e); i >= 0 && ck.movesTy(ck.vars[i].ty) {
+		if g := ck.guardVars; i >= g[0] && i < g[1] || i == ck.guardScrut-1 && ck.flow.closure > 0 {
+			// A match guard sees the arm's bindings and the scrutinee by
+			// reference only.
+			ck.errorf(e.ExprPos(), "E0507", "cannot move out of `%s` in pattern guard", ck.vars[i].name)
+			return
+		}
 		ck.closureUnique(i, false)
 		if ck.flow.cond == 0 {
 			ck.access(i, nil, accMove, e.ExprPos())
@@ -801,6 +816,18 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			// `&` patterns match only references (after match ergonomics).
 			ck.errorf(p.Pos, "E0308", "mismatched types: expected `%s`, found `&_`", diagTypeName(t))
 		}
+		if ck.refPatOn && inner != nil && !t.Mut {
+			if ip, ok := p.Elem.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && ck.in.identIsBinding(ip, ck.frame()) && ck.movesTy(inner) {
+				// `&x` binds the referent by value: a move out of a shared
+				// reference. rustc reports it at the matched expression (the
+				// pattern itself for a parameter).
+				at := ck.refPatSite
+				if at.Line == 0 {
+					at = p.Pos
+				}
+				ck.errorf(at, "E0507", "cannot move out of a shared reference")
+			}
+		}
 		ck.patT(p.Elem, inner)
 	case *syntax.RangePat:
 		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
@@ -1093,7 +1120,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			mark := len(ck.vars)
 			ck.patSource = "let bindings"
+			if s.Init != nil {
+				ck.refPatOn, ck.refPatSite = true, startPos(s.Init)
+			}
 			ck.patT(s.Pat, bt)
+			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patSource = ""
 			ck.patNames(s.Pat)
 			if s.Else == nil {
@@ -2866,7 +2897,12 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.cut(func() {
 			ck.flow.pending = append(ck.flow.pending, moves...)
 			if arm.Guard != nil {
+				// A guard may not move the arm's bindings or the scrutinee.
+				saved := ck.guardVars
+				ck.guardVars = [2]int{mark, len(ck.vars)}
+				ck.guardScrut = ck.varIdx(unparenExpr(e.X)) + 1
 				ck.cond(arm.Guard)
+				ck.guardVars, ck.guardScrut = saved, 0
 			}
 			t = ck.expr(arm.Body)
 		})
@@ -3204,10 +3240,16 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		var item *Ty
 		if _, ok := e.Pat.(*syntax.IdentPat); ok {
 			item = ck.forItemTy(it, e.Iter)
+		} else if rp, ok := e.Pat.(*syntax.RefPat); ok {
+			if ip, ok := rp.Elem.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
+				item = ck.forItemTy(it, e.Iter)
+			}
 		}
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
+			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
 			ck.patT(e.Pat, item)
+			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
 			ck.inLoop(func() { ck.loopBody(e.Body) })
