@@ -532,6 +532,10 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		if m := in.userTraitMethod(s.Def, "Clone", "clone"); m != nil {
 			return in.invokeMethod(m, refTo(v), nil, nil, pos)
 		}
+		if s.Def.Derives["Copy"] {
+			// #[derive(Clone)] on a Copy type is a bitwise copy.
+			return copyVal(v)
+		}
 		f := make([]Value, len(s.F))
 		for i, x := range s.F {
 			f[i] = in.cloneValue(x, pos)
@@ -542,8 +546,8 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		if m := in.userTraitMethod(en.Def, "Clone", "clone"); m != nil {
 			return in.invokeMethod(m, refTo(v), nil, nil, pos)
 		}
-		if len(en.F) == 0 {
-			return v
+		if len(en.F) == 0 || en.Def.Derives["Copy"] {
+			return copyVal(v)
 		}
 		f := make([]Value, len(en.F))
 		for i, x := range en.F {
@@ -614,6 +618,12 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 		return stringV("")
 	case d == vecDef:
 		return vecV(nil)
+	case d == sliceDef:
+		return sliceV(nil, false)
+	case d == strDef:
+		return strV("")
+	case d == boxDef:
+		return boxV(in.defaultFor(t.arg(0), pos))
 	}
 	if f, im, _, _ := in.findAssoc(t, "default", nil); f != nil {
 		return in.callUser(f, nil, in.implTyArgs(im, t, nil), t, t, pos)

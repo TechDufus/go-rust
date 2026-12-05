@@ -775,9 +775,6 @@ func (in *Interp) intLiteral(e *syntax.LitExpr, want *Ty) Value {
 				return floatV(want.Def.FloatK, e.F)
 			}
 		}
-		if e.U > 1<<63-1 {
-			return uintV(U64, e.U)
-		}
 		return Value{T: VInt, K: uint8(IUnk), N: e.U}
 	}
 	text := e.Text
