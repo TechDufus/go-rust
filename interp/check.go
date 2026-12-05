@@ -441,6 +441,14 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.retTy = ck.resolve(sig.Ret)
 		}
 		got := ck.block(body)
+		if n := len(body.Stmts); n > 0 && ck.retTy.known() && ck.retTy.Def != tupleDef {
+			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				if ie, ok := es.Expr.(*syntax.IfExpr); ok && ie.Else == nil {
+					ck.errorf(ie.Pos, "E0317", "`if` may be missing an `else` clause: expected `%s`, found `()`", diagTypeName(ck.retTy))
+					got = nil
+				}
+			}
+		}
 		ck.expect(body.Pos, got, ck.retTy, "E0308")
 		ck.retTy = savedRet
 		ck.popVars(mark)
