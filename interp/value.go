@@ -101,6 +101,19 @@ type List struct {
 	// Elem is the declared element type of a Vec/array when known, so that
 	// empty or literal-only containers keep their type.
 	Elem *Ty
+	// Base and Off locate a slice view (`&v[lo..hi]`) in the list it was
+	// taken from (nil Base: the list is its own allocation), so its address
+	// is Base's plus Off elements.
+	Base *List
+	Off  int
+}
+
+// root returns the allocation l views and l's element offset in it.
+func (l *List) root() (*List, int) {
+	if l.Base != nil {
+		return l.Base, l.Off
+	}
+	return l, 0
 }
 
 // StrBuf is the heap buffer of a String.

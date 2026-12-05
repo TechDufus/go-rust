@@ -132,7 +132,16 @@ func (in *Interp) elemStride(l *List) uint64 {
 }
 
 func (in *Interp) elemPtr(l *List, i int) Value {
-	return Value{T: VPtr, R: &ElemPtr{L: l, I: i, Stride: in.elemStride(l)}}
+	// A pointer into a slice view points into the viewed allocation.
+	root, off := l.root()
+	return Value{T: VPtr, R: &ElemPtr{L: root, I: i + off, Stride: in.elemStride(l)}}
+}
+
+// listAddr is the address of the first element of l (of where it would
+// be, for an empty view).
+func (in *Interp) listAddr(l *List) uint64 {
+	root, off := l.root()
+	return (&ElemPtr{L: root, I: off, Stride: in.elemStride(l)}).addr()
 }
 
 // danglingPtr makes the pointer standing for integer address addr; its place
@@ -226,9 +235,15 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			return in.elemPtr(v.List(), 0)
 		}
 		if elem.known() && elem.Def == sliceDef {
-			if r, ok := in.reinterpretSlice(v.List(), elem.arg(0)); ok {
-				return Value{T: VSlice, K: v.K, R: r}
+			// `&x[..] as *const [T]`: a (fat) raw pointer to the slice, so
+			// impls on `*const [T]` and pointer comparison apply.
+			l := v.List()
+			if r, ok := in.reinterpretSlice(l, elem.arg(0)); ok {
+				l = r
 			}
+			cell := new(Value)
+			*cell = Value{T: VSlice, K: v.K, R: l}
+			return Value{T: VPtr, R: cell}
 		}
 	case VStr:
 		if elemKnown {

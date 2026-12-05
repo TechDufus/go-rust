@@ -140,7 +140,10 @@ type Global struct {
 	identCache map[*syntax.IdentPat]any
 	// byteLits interns byte string literals: equal literals are one
 	// static allocation, as rustc promotes them.
-	byteLits   map[string]*Value
+	byteLits map[string]*Value
+	// promoted interns `&<suffixed scalar literal>`: rustc promotes these
+	// to constants, and equal constants share one address.
+	promoted   map[[3]uint64]*Value
 	blockMods  map[*syntax.BlockExpr]*Module
 	macroCache map[*syntax.MacroCall]any
 	tyCache    map[syntax.Type]*Ty
@@ -1626,6 +1629,19 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		*cell = v
 		return refV(cell, false)
 	}
+	if lit, ok := e.X.(*syntax.LitExpr); ok && !e.Mut && v.R == nil && definiteScalar(v) && lit.Suffix != "" {
+		key := [3]uint64{uint64(v.T), uint64(v.K), v.N}
+		if cell, ok := in.g.promoted[key]; ok {
+			return refV(cell, false)
+		}
+		if in.g.promoted == nil {
+			in.g.promoted = map[[3]uint64]*Value{}
+		}
+		cell := new(Value)
+		*cell = v
+		in.g.promoted[key] = cell
+		return refV(cell, false)
+	}
 	cell := new(Value)
 	*cell = v
 	if in.g.anyDrop && v.T != VRef && in.needsDrop(v, 0) {
@@ -1637,6 +1653,20 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		}
 	}
 	return refV(cell, e.Mut)
+}
+
+// definiteScalar reports whether v is a bool, char, or a number whose type
+// is already fixed (not an untyped literal still awaiting inference).
+func definiteScalar(v Value) bool {
+	switch v.T {
+	case VBool, VChar:
+		return true
+	case VInt:
+		return v.K != uint8(IUnk)
+	case VFloat:
+		return v.K != uint8(FUnk)
+	}
+	return false
 }
 
 func isPlaceExpr(e syntax.Expr) bool {

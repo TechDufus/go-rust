@@ -1949,6 +1949,13 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 		}
 		switch v.T {
 		case VRef, VPtr:
+			if v.T == VPtr {
+				// Raw pointers do not auto-deref for method calls: impls on
+				// `*const T` / `*const [T]` (and the pointer natives) apply.
+				if m := in.methodOf(ptrDef, name, v); m != nil {
+					return m, p
+				}
+			}
 			if v.Ref() == nil {
 				return nil, nil
 			}

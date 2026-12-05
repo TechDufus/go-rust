@@ -953,6 +953,22 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		t := defTy(refDef, in.valueTyDepth(*v.Ref(), depth+1))
 		t.Mut = v.K == 1
 		return t
+	case VPtr:
+		// The pointee type decides between impls on `*const T` / `*const [T]`.
+		pt := inferTy
+		switch r := v.R.(type) {
+		case *Value:
+			if r != nil {
+				pt = in.valueTyDepth(*r, depth+1)
+			}
+		case *ElemPtr:
+			if full := r.L.E[:cap(r.L.E)]; r.L.Elem != nil {
+				pt = r.L.Elem
+			} else if r.I >= 0 && r.I < len(full) {
+				pt = in.valueTyDepth(full[r.I], depth+1)
+			}
+		}
+		return defTy(ptrDef, pt)
 	case VBox:
 		return defTy(boxDef, in.valueTyDepth(v.R.(*Box).V, depth+1))
 	case VStruct:
@@ -1130,6 +1146,13 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			} else {
 				en.Ty = t
 			}
+		}
+	case VSlice:
+		if d == ptrDef {
+			// `let p: *const [T] = &v[..];`: a raw pointer to the slice.
+			cell := new(Value)
+			*cell = v
+			return Value{T: VPtr, R: cell}
 		}
 	case VRef:
 		if d == ptrDef {

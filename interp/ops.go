@@ -800,7 +800,13 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 		}
 		return cmpU64(a.N, b.N), true
 	case VPtr:
-		return cmpU64(in.addrOf(a), in.addrOf(b)), true
+		if c := cmpU64(in.addrOf(a), in.addrOf(b)); c != 0 {
+			return c, true
+		}
+		if la, lb := slicePointee(a), slicePointee(b); la != nil && lb != nil {
+			return cmpU64(uint64(len(la.E)), uint64(len(lb.E))), true
+		}
+		return 0, true
 	case VFloat:
 		x, y := a.Float(), b.Float()
 		switch {

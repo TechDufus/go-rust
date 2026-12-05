@@ -52,6 +52,9 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 				in.checkSliceRange(lo, hi, len(l.E), pos)
 				cell := new(Value)
 				*cell = sliceV(l.E[lo:hi:hi], true)
+				sub := cell.List()
+				sub.Base, sub.Off = l.root()
+				sub.Off += lo
 				return cell
 			}
 			i := deref(idx)

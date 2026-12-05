@@ -60,10 +60,26 @@ func (in *Interp) addrOf(v Value) uint64 {
 	if a, ok := in.zstAddr(v); ok {
 		return a
 	}
+	if l := slicePointee(v); l != nil {
+		return in.listAddr(l)
+	}
 	if k, ok := dataKey(v); ok {
 		return ptrAddr(Value{T: VPtr, R: k})
 	}
 	return ptrAddr(v)
+}
+
+// slicePointee returns the elements a pointer to a slice or array points
+// to (its data address and length make up a fat pointer), else nil.
+func slicePointee(v Value) *List {
+	if (v.T != VRef && v.T != VPtr) || v.R == nil {
+		return nil
+	}
+	p, ok := v.R.(*Value)
+	if !ok || p == nil || (p.T != VSlice && p.T != VArray) {
+		return nil
+	}
+	return p.List()
 }
 
 // dataKey identifies a pointer to a str or slice by its backing data, so
@@ -91,11 +107,15 @@ func dataKey(v Value) (any, bool) {
 	return nil, false
 }
 
-// samePlace reports whether two pointers are equal.
+// samePlace reports whether two pointers are equal. Pointers to slices are
+// fat: data address and length must both match.
 func (in *Interp) samePlace(a, b Value) bool {
 	if x, ok := in.zstAddr(a); ok {
 		y, ok := in.zstAddr(b)
 		return ok && x == y
+	}
+	if la, lb := slicePointee(a), slicePointee(b); la != nil && lb != nil {
+		return len(la.E) == len(lb.E) && in.listAddr(la) == in.listAddr(lb)
 	}
 	return placeKey(a) == placeKey(b)
 }
