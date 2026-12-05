@@ -1655,16 +1655,22 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		recvPlace = new(Value)
 		*recvPlace = v
 	} else {
+		saved := in.mutPlace
+		in.mutPlace = in.methodWantsMut(e.Method)
 		recvPlace = in.evalPlace(e.Recv, fr)
+		in.mutPlace = saved
 	}
 	if in.ctl != ctlNone {
 		return unitV
 	}
+	savedMut := in.mutPlace
+	in.mutPlace = in.methodWantsMut(e.Method)
 	savedMod := in.callerMod
 	in.callerMod = fr.mod
 	savedFr := in.callerFr
 	in.callerFr = fr
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
 		args := in.evalArgs(e.Args, fr, nil)

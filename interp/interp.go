@@ -47,6 +47,21 @@ type CompileError struct {
 	Fatal bool
 }
 
+// methodWantsMut reports whether a call of method name certainly takes
+// `&mut self`, decided before the receiver is evaluated: every user method
+// of that name takes `&mut self`, or no user method has the name and the
+// std method does. The receiver then resolves user Deref/Index through
+// deref_mut/index_mut, as rustc does.
+func (in *Interp) methodWantsMut(name string) bool {
+	switch in.g.recvMut[name] {
+	case 1:
+		return true
+	case 0:
+		return mutatingNatives[name]
+	}
+	return false
+}
+
 func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
 
 // Global holds state shared by all threads of a running program.
@@ -76,6 +91,9 @@ type Global struct {
 	// markDepth is the macro-expansion nesting depth of each mark
 	// (rustc's recursion limit is 128).
 	markDepth map[uint32]int
+	// recvMut records, per user method name, whether its impls take
+	// `&mut self` (1), another receiver (2), or both (3).
+	recvMut   map[string]uint8
 	markPairs map[[2]uint32]uint32
 	// exports maps #[no_mangle]/#[export_name] symbols to their functions.
 	exports map[string]*FnDef
@@ -293,7 +311,11 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 	}
 	crate, err := in.loadCrate("main", f, file)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
+		if _, ok := err.(*CompileError); ok {
+			fmt.Fprintln(stderr, err) // already prefixed with "error: "
+		} else {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+		}
 		return nil, nil, 1
 	}
 	in.g.main = crate
