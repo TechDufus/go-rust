@@ -676,3 +676,40 @@ func patStart(p syntax.Pat) syntax.Pos {
 	}
 	return syntax.Pos{}
 }
+
+// mustUse reports a call statement discarding a value rustc's
+// unused_must_use requires to be used: a Result, a user type marked
+// #[must_use], or the result of a user fn marked #[must_use].
+func (ck *checker) mustUse(s *syntax.ExprStmt, t *Ty) {
+	var fnPath *syntax.Path
+	switch e := s.Expr.(type) {
+	case *syntax.CallExpr:
+		if pe, ok := e.Fn.(*syntax.PathExpr); ok {
+			fnPath = pe.Path
+		}
+	case *syntax.MethodCallExpr:
+	default:
+		return
+	}
+	if !ck.lintDenied("unused_must_use", s.Attrs) {
+		return
+	}
+	pos := startPos(s.Expr)
+	if fnPath != nil {
+		var fd *FnDef
+		ck.quiet(func() { fd, _ = ck.in.resolvePathIn(fnPath, nsValue, ck.mod, nil).(*FnDef) })
+		if fd != nil && fd.Item != nil && fd.Mod != nil && fd.Mod.Crate == ck.in.g.main && hasAttr(fd.Item.Attrs, "must_use") {
+			ck.errorf(pos, "", "unused return value of `%s` that must be used", fd.Name)
+			return
+		}
+	}
+	if !t.known() {
+		return
+	}
+	switch {
+	case t.Def == resultDef:
+		ck.errorf(pos, "", "unused `Result` that must be used")
+	case t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main && t.Def.Item != nil && hasAttr(itemAttrs(t.Def.Item), "must_use"):
+		ck.errorf(pos, "", "unused `%s` that must be used", t.Def.Name)
+	}
+}

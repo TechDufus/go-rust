@@ -835,6 +835,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 		case *syntax.ExprStmt:
 			t := ck.expr(s.Expr)
+			if !(last && !s.Semi) {
+				ck.mustUse(s, t)
+			}
 			if last && !s.Semi {
 				tail, hasTail = t, true
 				ck.div = false // the tail's own type stands for the block
