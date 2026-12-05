@@ -280,6 +280,7 @@ func (ck *checker) item(it syntax.Item) {
 			for _, f := range it.Fields {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
 			}
+			ck.checkDerives(it.Name, &it.Generics, [][]syntax.Field{it.Fields}, false, it.Pos)
 		})
 	case *syntax.EnumItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -292,6 +293,13 @@ func (ck *checker) item(it syntax.Item) {
 					}
 				}
 			}
+			var lists [][]syntax.Field
+			for _, v := range it.Variants {
+				if ck.in.cfgAttrs(v.Attrs) {
+					lists = append(lists, v.Fields)
+				}
+			}
+			ck.checkDerives(it.Name, &it.Generics, lists, true, it.Pos)
 		})
 	case *syntax.TypeAliasItem:
 		ck.noWF = true

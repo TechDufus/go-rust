@@ -2,6 +2,7 @@ package interp
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -430,6 +431,111 @@ func genuinePanic(p *RustPanic) bool {
 		if strings.HasPrefix(p.Msg, prefix) {
 			return true
 		}
+	}
+	return false
+}
+
+// deriveTraitMods maps derivable std traits to the prelude module that
+// defines them.
+var deriveTraitMods = map[string]string{
+	"Clone": "clone", "Copy": "marker", "PartialEq": "cmp", "Eq": "cmp",
+	"PartialOrd": "cmp", "Ord": "cmp", "Hash": "hash", "Debug": "fmt", "Default": "default",
+}
+
+// checkDerives reports derives whose generated impl cannot compile: a
+// field type that certainly lacks the derived trait (a user type with no
+// impl, a float for Eq/Ord/Hash, an owning std type or &mut for Copy), or
+// Copy derived without Clone. Generic parameters are bounded by the
+// derive itself and are not judged.
+func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]syntax.Field, enum bool, pos syntax.Pos) {
+	def, ok := ck.mod.Types[name].(*TypeDef)
+	if !ok || len(def.Derives) == 0 {
+		return
+	}
+	env := map[string]*Ty{}
+	for _, p := range g.Params {
+		if p.Kind != syntax.LifetimeParam {
+			env[p.Name] = &Ty{K: TyParam, Name: p.Name}
+		}
+	}
+	if def.Derives["Copy"] && !def.Derives["Clone"] && !ck.userImplements(def, "Clone") {
+		ck.errorf(pos, "E0277", "the trait bound `%s: Clone` is not satisfied", name)
+	}
+	traits := make([]string, 0, len(def.Derives))
+	for tr := range def.Derives {
+		traits = append(traits, tr)
+	}
+	sort.Strings(traits)
+	for _, tr := range traits {
+		if deriveTraitMods[tr] == "" || tr == "Default" && enum {
+			continue
+		}
+	fields:
+		for _, fs := range fieldLists {
+			for _, f := range fs {
+				var t *Ty
+				ck.quiet(func() { t = ck.in.resolveTyIn(f.Type, def.Mod, env, nil) })
+				if !ck.fieldLacks(t, tr) {
+					continue
+				}
+				ft := diagTypeName(t)
+				at := pos
+				if p := typePos(f.Type); p.Line != 0 {
+					at = p
+				}
+				switch tr {
+				case "Copy":
+					ck.errorf(pos, "E0204", "the trait `Copy` cannot be implemented for this type")
+				case "PartialEq", "PartialOrd":
+					op := "=="
+					if tr == "PartialOrd" {
+						op = "<"
+					}
+					ck.errorf(at, "E0369", "binary operation `%s` cannot be applied to type `%s`", op, ft)
+				case "Debug":
+					ck.errorf(at, "E0277", "`%s` doesn't implement `Debug`", ft)
+				default:
+					ck.errorf(at, "E0277", "the trait bound `%s: %s` is not satisfied", ft, tr)
+				}
+				break fields
+			}
+		}
+	}
+}
+
+// userImplements reports whether user type def has an impl, derive or
+// applicable blanket impl of the std trait named tr.
+func (ck *checker) userImplements(def *TypeDef, tr string) bool {
+	if def.Derives[tr] {
+		return true
+	}
+	var td *TraitDef
+	ck.quiet(func() { td, _ = ck.in.stdModule(deriveTraitMods[tr]).Types[tr].(*TraitDef) })
+	if td == nil || ck.in.typeImplementsDirect(def, td) {
+		return true
+	}
+	for _, i := range ck.in.g.blanketImpls {
+		if i.Trait == td && i.SelfDef == nil && ck.in.blanketApplies(i, defTy(def)) {
+			return true
+		}
+	}
+	return false
+}
+
+// fieldLacks reports whether field type t certainly does not implement the
+// derivable trait tr.
+func (ck *checker) fieldLacks(t *Ty, tr string) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	switch {
+	case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion):
+		return !ck.userImplements(d, tr)
+	case d == f32Def || d == f64Def:
+		return tr == "Eq" || tr == "Ord" || tr == "Hash"
+	case tr == "Copy":
+		return d == stringDef || d == vecDef || d == boxDef || d == refDef && t.Mut
 	}
 	return false
 }
