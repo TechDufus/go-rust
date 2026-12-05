@@ -1282,6 +1282,10 @@ func (in *Interp) resolveStructPath(path *syntax.Path, fr *Frame) (*TypeDef, *Va
 				return d.Ty.Def, d.Ty.Def.Variants[i], d.Ty
 			}
 		}
+		// `T::A { .. }` where the associated type A is a struct.
+		if t := in.assocType(d.Ty, d.Name, d.Trait); t.known() && t.Def.Kind == TDStruct {
+			return t.Def, nil, t
+		}
 	}
 	if v, ok := in.resolvePath(path, nsValue, fr).(*VariantDef); ok {
 		return v.Def, v, nil

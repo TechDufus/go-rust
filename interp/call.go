@@ -1376,6 +1376,10 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
 	}
+	if t := in.boundParamTy(fr, r.Trait); t != nil {
+		// `fn compare<F: Float>() { Float::two_pi() }`: Self is F.
+		return in.callAssocValues(&assocItem{Ty: t, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
+	}
 	if r.Name == "from" || r.Name == "into" {
 		return args[0]
 	}
@@ -1384,6 +1388,51 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 	}
 	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
 	return unitV
+}
+
+// boundParamTy returns the binding of the enclosing function's only type
+// parameter bounded by trait tr, if known.
+func (in *Interp) boundParamTy(fr *Frame, tr *TraitDef) *Ty {
+	if fr == nil || fr.fn == nil {
+		return nil
+	}
+	gens := &fr.fn.Item.Sig.Generics
+	var found string
+	note := func(name string, bounds []syntax.Bound) bool {
+		for _, b := range bounds {
+			if b.Trait == nil {
+				continue
+			}
+			if t, ok := in.resolvePathIn(b.Trait, nsType, fr.fn.Mod, nil).(*TraitDef); ok && t == tr {
+				if found != "" && found != name {
+					return false // ambiguous
+				}
+				found = name
+			}
+		}
+		return true
+	}
+	for _, gp := range gens.Params {
+		if gp.Kind == syntax.TypeParam && !note(gp.Name, gp.Bounds) {
+			return nil
+		}
+	}
+	for _, wp := range gens.Where {
+		if p, ok := wp.Type.(*syntax.PathType); ok && len(p.Path.Segments) == 1 && !note(p.Path.Segments[0].Name, wp.Bounds) {
+			return nil
+		}
+	}
+	if found == "" {
+		return nil
+	}
+	t := fr.tyEnv[found]
+	if !t.known() {
+		t = in.bindLazy(fr, found)
+	}
+	if t.known() {
+		return t
+	}
+	return nil
 }
 
 func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos syntax.Pos) Value {
