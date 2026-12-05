@@ -53,6 +53,7 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 type checkVar struct {
 	name string
 	mark uint32
+	ty   *Ty // nil when unknown
 }
 
 type checker struct {
@@ -61,7 +62,14 @@ type checker struct {
 	vars []checkVar
 	// generic parameter names in scope (type and const parameters).
 	generics []string
-	errs     []CheckError
+	// selfTy is the type `Self` names (nil outside impls and traits);
+	// retTy is the declared return type of the innermost function or
+	// closure body (nil when unknown).
+	selfTy, retTy *Ty
+	errs          []CheckError
+	// div is set when an unconditionally evaluated part of the current
+	// statement diverges (has type `!`).
+	div bool
 }
 
 // checkCrate statically checks the items of the user crate parsed as f.
@@ -159,9 +167,9 @@ func (ck *checker) item(it syntax.Item) {
 		return
 	}
 	// Items do not see the locals of an enclosing function.
-	savedVars, savedGen := ck.vars, ck.generics
-	ck.vars = nil
-	defer func() { ck.vars, ck.generics = savedVars, savedGen }()
+	savedVars, savedGen, savedSelf, savedRet := ck.vars, ck.generics, ck.selfTy, ck.retTy
+	ck.vars, ck.selfTy, ck.retTy = nil, nil, nil
+	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		ck.fn(&it.Sig, it.Body)
@@ -189,6 +197,7 @@ func (ck *checker) item(it syntax.Item) {
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.ty(it.SelfTy)
+			ck.selfTy = ck.resolve(it.SelfTy)
 			if it.Trait != nil {
 				ck.typePath(it.Trait, true)
 			}
@@ -198,6 +207,7 @@ func (ck *checker) item(it syntax.Item) {
 		})
 	case *syntax.TraitItem:
 		ck.withGenerics(&it.Generics, func() {
+			ck.selfTy = &Ty{K: TyParam, Name: "Self"}
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Supertraits)
 			for _, sub := range it.Items {
@@ -207,15 +217,11 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.ConstItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.ty(it.Type)
-			if it.Value != nil {
-				ck.expr(it.Value)
-			}
+			ck.initExpr(it.Value, it.Type)
 		})
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
-		if it.Value != nil {
-			ck.expr(it.Value)
-		}
+		ck.initExpr(it.Value, it.Type)
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
 			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
@@ -253,9 +259,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 		ck.vars = saved
 	case *syntax.ConstItem:
 		ck.ty(it.Type)
-		if it.Value != nil {
-			ck.expr(it.Value)
-		}
+		ck.initExpr(it.Value, it.Type)
 	case *syntax.TypeAliasItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
@@ -300,19 +304,36 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {
 			if p.Kind == syntax.ConstParam {
-				ck.bind(p.Name, 0)
+				ck.bindT(p.Name, 0, ck.resolve(p.Type))
 			}
 		}
-		if sig.SelfParam != nil {
-			ck.bind("self", 0)
+		if sp := sig.SelfParam; sp != nil {
+			var st *Ty
+			switch {
+			case sp.Type != nil:
+				st = ck.resolve(sp.Type)
+			case sp.Ref && ck.selfTy != nil:
+				st = defTy(refDef, ck.selfTy)
+				st.Mut = sp.Mut
+			default:
+				st = ck.selfTy
+			}
+			ck.bindT("self", 0, st)
 		}
 		for _, p := range sig.Params {
-			ck.pat(p.Pat)
+			ck.patT(p.Pat, ck.resolve(p.Type))
 		}
 		if sig.VarArgs != nil {
-			ck.pat(sig.VarArgs)
+			ck.patT(sig.VarArgs, nil)
 		}
-		ck.expr(body)
+		savedRet := ck.retTy
+		ck.retTy = unitTy
+		if sig.Ret != nil {
+			ck.retTy = ck.resolve(sig.Ret)
+		}
+		got := ck.block(body)
+		ck.expect(body.Pos, got, ck.retTy, "E0308")
+		ck.retTy = savedRet
 		ck.vars = ck.vars[:mark]
 	})
 }
@@ -469,8 +490,22 @@ func (ck *checker) typeNameKnown(name string) bool {
 // ---------------------------------------------------------------------------
 // Scopes
 
-func (ck *checker) bind(name string, mark uint32) {
-	ck.vars = append(ck.vars, checkVar{name, mark})
+func (ck *checker) bindT(name string, mark uint32, t *Ty) {
+	ck.vars = append(ck.vars, checkVar{name, mark, t})
+}
+
+// varTy returns the type of the innermost local named name with the given
+// hygiene mark (nil when unknown or when only another mark's binding exists).
+func (ck *checker) varTy(name string, mark uint32) *Ty {
+	for i := len(ck.vars) - 1; i >= 0; i-- {
+		if v := ck.vars[i]; v.name == name {
+			if v.mark != mark {
+				return nil
+			}
+			return v.ty
+		}
+	}
+	return nil
 }
 
 func (ck *checker) hasVar(name string) bool {
@@ -494,39 +529,6 @@ func (ck *checker) isGeneric(name string) bool {
 // ---------------------------------------------------------------------------
 // Paths
 
-// valuePath checks a path used as a value (`x`, `foo::bar`, `Some`).
-func (ck *checker) valuePath(path *syntax.Path) {
-	if path == nil || len(path.Segments) == 0 {
-		return
-	}
-	for i := range path.Segments {
-		ck.genericArgs(path.Segments[i].Args)
-	}
-	if path.QSelf != nil {
-		ck.ty(path.QSelf)
-		if path.QTrait != nil {
-			ck.typePath(path.QTrait, true)
-		}
-		return
-	}
-	first := path.Segments[0].Name
-	if len(path.Segments) == 1 && !path.Global {
-		if ck.hasVar(first) || ck.isGeneric(first) {
-			return
-		}
-		switch first {
-		case "self", "Self", "super", "crate":
-			return
-		}
-		if ck.in.lookupName(ck.mod, first, nsValue) != nil || ck.in.lookupName(ck.mod, first, nsType) != nil {
-			return
-		}
-		ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first)
-		return
-	}
-	ck.pathPrefix(path)
-}
-
 // pathPrefix checks that the first segment of a multi-segment path names
 // something (a module, type, trait, enum, crate or generic parameter).
 func (ck *checker) pathPrefix(path *syntax.Path) {
@@ -542,282 +544,4 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 		return
 	}
 	ck.errorf(path.Pos, "E0433", "failed to resolve: use of undeclared type or module `%s`", first)
-}
-
-// ---------------------------------------------------------------------------
-// Patterns
-
-// pat binds the variables a pattern introduces and checks its paths.
-func (ck *checker) pat(p syntax.Pat) {
-	switch p := p.(type) {
-	case *syntax.IdentPat:
-		if ck.in.identIsBinding(p, ck.frame()) {
-			ck.bind(p.Name, p.Mark)
-		}
-		if p.Sub != nil {
-			ck.pat(p.Sub)
-		}
-	case *syntax.RefPat:
-		ck.pat(p.Elem)
-	case *syntax.BoxPat:
-		ck.pat(p.Elem)
-	case *syntax.ParenPat:
-		ck.pat(p.Elem)
-	case *syntax.TuplePat:
-		for _, e := range p.Elems {
-			ck.pat(e)
-		}
-	case *syntax.SlicePat:
-		for _, e := range p.Elems {
-			ck.pat(e)
-		}
-	case *syntax.TupleStructPat:
-		ck.pathPrefixIfQualified(p.Path)
-		for _, e := range p.Elems {
-			ck.pat(e)
-		}
-	case *syntax.StructPat:
-		ck.pathPrefixIfQualified(p.Path)
-		for _, f := range p.Fields {
-			ck.pat(f.Pat)
-		}
-	case *syntax.PathPat:
-		ck.pathPrefixIfQualified(p.Path)
-	case *syntax.OrPat:
-		// Every alternative binds the same names.
-		for i, a := range p.Alts {
-			if i == 0 {
-				ck.pat(a)
-			} else {
-				mark := len(ck.vars)
-				ck.pat(a)
-				ck.vars = ck.vars[:mark]
-			}
-		}
-	case *syntax.MacroPat:
-		var q syntax.Pat
-		ck.guard(func() { q = ck.in.expandPatMacro(p.Mac, ck.frame()) })
-		if q != nil {
-			ck.pat(q)
-		}
-	}
-}
-
-func (ck *checker) pathPrefixIfQualified(path *syntax.Path) {
-	if path != nil && len(path.Segments) > 1 {
-		ck.pathPrefix(path)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Statements and expressions
-
-func (ck *checker) block(b *syntax.BlockExpr) {
-	saved := ck.mod
-	ck.guard(func() {
-		if m := ck.in.blockModule(b, ck.frame()); m != nil {
-			ck.mod = m
-		}
-	})
-	mark := len(ck.vars)
-	ck.stmts(b.Stmts)
-	ck.vars = ck.vars[:mark]
-	ck.mod = saved
-}
-
-func (ck *checker) stmts(stmts []syntax.Stmt) {
-	for _, s := range stmts {
-		switch s := s.(type) {
-		case *syntax.LetStmt:
-			if !ck.in.cfgAttrs(s.Attrs) {
-				continue
-			}
-			if s.Init != nil {
-				ck.expr(s.Init)
-			}
-			if s.Else != nil {
-				ck.block(s.Else)
-			}
-			ck.ty(s.Type)
-			ck.pat(s.Pat)
-		case *syntax.ExprStmt:
-			ck.expr(s.Expr)
-		case *syntax.ItemStmt:
-			ck.item(s.Item)
-		case *syntax.MacroStmt:
-			if !ck.in.cfgAttrs(s.Attrs) {
-				continue
-			}
-			var ex stmtExpansion
-			ok := false
-			ck.guard(func() {
-				ex = ck.in.expandStmtMacro(s.Mac, ck.frame())
-				ok = true
-			})
-			if !ok {
-				continue
-			}
-			if ex.expr != nil {
-				ck.expr(ex.expr)
-			} else {
-				ck.stmts(ex.stmts)
-			}
-		}
-	}
-}
-
-// cond checks an if/while condition, binding the variables of its `let`s
-// (they scope over the body that follows).
-func (ck *checker) cond(e syntax.Expr) {
-	switch c := e.(type) {
-	case *syntax.LetExpr:
-		ck.expr(c.X)
-		ck.pat(c.Pat)
-	case *syntax.BinaryExpr:
-		if c.Op == "&&" {
-			ck.cond(c.L)
-			ck.cond(c.R)
-			return
-		}
-		ck.expr(e)
-	case *syntax.ParenExpr:
-		ck.cond(c.X)
-	default:
-		ck.expr(e)
-	}
-}
-
-func (ck *checker) exprs(es []syntax.Expr) {
-	for _, e := range es {
-		ck.expr(e)
-	}
-}
-
-func (ck *checker) expr(e syntax.Expr) {
-	switch e := e.(type) {
-	case nil:
-	case *syntax.PathExpr:
-		ck.valuePath(e.Path)
-	case *syntax.LitExpr, *syntax.UnderscoreExpr, *syntax.ContinueExpr:
-	case *syntax.UnaryExpr:
-		ck.expr(e.X)
-	case *syntax.RefExpr:
-		ck.expr(e.X)
-	case *syntax.BinaryExpr:
-		ck.expr(e.L)
-		ck.expr(e.R)
-	case *syntax.AssignExpr:
-		ck.expr(e.L)
-		ck.expr(e.R)
-	case *syntax.CastExpr:
-		ck.expr(e.X)
-		ck.ty(e.Type)
-	case *syntax.TypeAscribeExpr:
-		ck.expr(e.X)
-	case *syntax.CallExpr:
-		ck.expr(e.Fn)
-		ck.exprs(e.Args)
-	case *syntax.MethodCallExpr:
-		ck.expr(e.Recv)
-		ck.genericArgs(e.Turbo)
-		ck.exprs(e.Args)
-	case *syntax.FieldExpr:
-		ck.expr(e.X)
-	case *syntax.IndexExpr:
-		ck.expr(e.X)
-		ck.expr(e.Index)
-	case *syntax.TryExpr:
-		ck.expr(e.X)
-	case *syntax.AwaitExpr:
-		ck.expr(e.X)
-	case *syntax.RangeExpr:
-		ck.expr(e.Lo)
-		ck.expr(e.Hi)
-	case *syntax.TupleExpr:
-		ck.exprs(e.Elems)
-	case *syntax.ParenExpr:
-		ck.expr(e.X)
-	case *syntax.ArrayExpr:
-		ck.exprs(e.Elems)
-	case *syntax.ArrayRepeatExpr:
-		ck.expr(e.Elem)
-		ck.expr(e.Len)
-	case *syntax.StructExpr:
-		if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
-			ck.genericArgs(p.Segments[0].Args)
-			if !ck.typeNameKnown(p.Segments[0].Name) {
-				ck.errorf(p.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
-			}
-		} else {
-			ck.typePath(p, false)
-		}
-		for _, f := range e.Fields {
-			ck.expr(f.Value)
-		}
-		ck.expr(e.Base)
-	case *syntax.BlockExpr:
-		ck.block(e)
-	case *syntax.IfExpr:
-		mark := len(ck.vars)
-		ck.cond(e.Cond)
-		ck.block(e.Then)
-		ck.vars = ck.vars[:mark]
-		ck.expr(e.Else)
-	case *syntax.LetExpr:
-		ck.expr(e.X)
-		ck.pat(e.Pat)
-	case *syntax.WhileExpr:
-		mark := len(ck.vars)
-		ck.cond(e.Cond)
-		ck.block(e.Body)
-		ck.vars = ck.vars[:mark]
-	case *syntax.LoopExpr:
-		ck.block(e.Body)
-	case *syntax.ForExpr:
-		ck.expr(e.Iter)
-		mark := len(ck.vars)
-		ck.pat(e.Pat)
-		ck.block(e.Body)
-		ck.vars = ck.vars[:mark]
-	case *syntax.MatchExpr:
-		ck.expr(e.X)
-		for _, arm := range e.Arms {
-			if !ck.in.cfgAttrs(arm.Attrs) {
-				continue
-			}
-			mark := len(ck.vars)
-			ck.pat(arm.Pat)
-			ck.expr(arm.Guard)
-			ck.expr(arm.Body)
-			ck.vars = ck.vars[:mark]
-		}
-	case *syntax.ClosureExpr:
-		mark := len(ck.vars)
-		for _, p := range e.Params {
-			ck.ty(p.Type)
-			ck.pat(p.Pat)
-		}
-		ck.ty(e.Ret)
-		ck.expr(e.Body)
-		ck.vars = ck.vars[:mark]
-	case *syntax.ReturnExpr:
-		ck.expr(e.X)
-	case *syntax.BreakExpr:
-		ck.expr(e.X)
-	case *syntax.YieldExpr:
-		ck.expr(e.X)
-	case *syntax.BoxExpr:
-		ck.expr(e.X)
-	case *syntax.MacroExpr:
-		var x syntax.Expr
-		ck.guard(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
-		ck.expr(x)
-	case *syntax.BuiltinExpr:
-		ck.exprs(e.Args)
-		if e.Fmt != nil {
-			ck.exprs(e.Fmt.Args)
-		}
-	case *syntax.FormatArgsExpr:
-		ck.exprs(e.Args)
-	}
 }

@@ -2352,7 +2352,7 @@ func (p *Parser) canStartExpr() bool {
 		return p.isAt(1, ":")
 	case Punct:
 		switch t.Text {
-		case "(", "[", "-", "!", "*", "&", "&&", "|", "||", "::", "<", "..", "#":
+		case "(", "[", "-", "!", "*", "&", "&&", "|", "||", "::", "<", "..", "..=", "#":
 			return true
 		case "{":
 			return !p.noStruct

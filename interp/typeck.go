@@ -1,0 +1,1301 @@
+package interp
+
+import (
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// Static typing for the checker. Expressions get a type when it can be
+// determined locally (literals, annotations, signatures, fields, ...);
+// everything else is nil (unknown). A mismatch is reported only when both
+// sides are known and no coercion rustc performs could reconcile them, so
+// valid programs are never rejected for lack of inference.
+
+// Untyped numeric literal types: `{integer}` fits any integer type and
+// `{float}` any float type.
+var (
+	litIntDef   = &TypeDef{Name: "{integer}", Path: "{integer}", Kind: TDPrim}
+	litFloatDef = &TypeDef{Name: "{float}", Path: "{float}", Kind: TDPrim}
+	neverTy     = &Ty{K: TyNever}
+)
+
+func isNever(t *Ty) bool { return t != nil && t.K == TyNever }
+
+func isUnitTy(t *Ty) bool { return t.known() && t.Def == tupleDef && len(t.Args) == 0 }
+
+func isIntDef(d *TypeDef) bool {
+	return d == litIntDef || d.Kind == TDPrim && d.IntK != IUnk
+}
+
+func isFloatDef(d *TypeDef) bool {
+	return d == litFloatDef || d.Kind == TDPrim && d.FloatK != 0
+}
+
+// scalarTy reports whether t is a known integer, float, bool or char type.
+func scalarTy(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	return isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef
+}
+
+// quiet runs f, ignoring any failure: typing is best effort.
+func (ck *checker) quiet(f func()) {
+	defer func() { recover() }()
+	f()
+}
+
+// env maps the generic parameters in scope to unbound parameters.
+func (ck *checker) env() map[string]*Ty {
+	env := make(map[string]*Ty, len(ck.generics))
+	for _, g := range ck.generics {
+		env[g] = nil
+	}
+	return env
+}
+
+// resolve resolves a written type in the current scope (nil if unknown).
+func (ck *checker) resolve(t syntax.Type) (r *Ty) {
+	if t == nil || hasProjection(t, func(n string) bool { return n == "Self" || ck.isGeneric(n) }) {
+		return nil
+	}
+	if _, ok := t.(*syntax.InferType); ok {
+		return nil
+	}
+	ck.quiet(func() { r = ck.in.resolveTyIn(t, ck.mod, ck.env(), ck.selfTy) })
+	return r
+}
+
+// hasProjection reports whether t names an associated type (`T::Item`,
+// `Self::Output`, `<X as Tr>::Out`); the runtime resolves those per value,
+// so the checker leaves them unknown.
+func hasProjection(t syntax.Type, isParam func(string) bool) bool {
+	var walk func(t syntax.Type) bool
+	walkArgs := func(a *syntax.GenericArgs) bool {
+		if a == nil {
+			return false
+		}
+		for _, g := range a.Args {
+			if walk(g.Type) {
+				return true
+			}
+		}
+		for _, x := range a.Inputs {
+			if walk(x) {
+				return true
+			}
+		}
+		return walk(a.Output)
+	}
+	walkPath := func(p *syntax.Path) bool {
+		if p == nil {
+			return false
+		}
+		if p.QSelf != nil || len(p.Segments) > 1 && isParam(p.Segments[0].Name) {
+			return true
+		}
+		for i := range p.Segments {
+			if walkArgs(p.Segments[i].Args) {
+				return true
+			}
+		}
+		return false
+	}
+	walk = func(t syntax.Type) bool {
+		switch t := t.(type) {
+		case *syntax.PathType:
+			return walkPath(t.Path)
+		case *syntax.RefType:
+			return walk(t.Elem)
+		case *syntax.PtrType:
+			return walk(t.Elem)
+		case *syntax.SliceType:
+			return walk(t.Elem)
+		case *syntax.ArrayType:
+			return walk(t.Elem)
+		case *syntax.ParenType:
+			return walk(t.Elem)
+		case *syntax.TupleType:
+			for _, e := range t.Elems {
+				if walk(e) {
+					return true
+				}
+			}
+		case *syntax.FnPtrType:
+			for _, e := range t.Params {
+				if walk(e) {
+					return true
+				}
+			}
+			return walk(t.Ret)
+		case *syntax.MacroType:
+			return true
+		}
+		return false
+	}
+	return walk(t)
+}
+
+// cut runs f, a part of an expression that may not be evaluated (a
+// branch, loop body, closure, ...): divergence inside it does not make the
+// enclosing statement diverge.
+func (ck *checker) cut(f func()) {
+	saved := ck.div
+	f()
+	ck.div = saved
+}
+
+// expect reports code when got certainly cannot coerce to want.
+func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
+	if ck.mismatch(got, want) {
+		ck.errorf(pos, code, "mismatched types: expected `%s`, found `%s`", want, got)
+	}
+}
+
+// initExpr checks a const/static initializer against its declared type.
+func (ck *checker) initExpr(e syntax.Expr, t syntax.Type) {
+	if e == nil {
+		return
+	}
+	got := ck.expr(e)
+	ck.expect(e.ExprPos(), got, ck.resolve(t), "E0308")
+}
+
+// mismatch reports whether a value of type got certainly cannot be used
+// where want is expected (after rustc's coercions).
+func (ck *checker) mismatch(got, want *Ty) bool {
+	if !got.known() || !want.known() {
+		return false
+	}
+	g, w := got.Def, want.Def
+	switch {
+	case g == litIntDef:
+		return !isIntDef(w)
+	case g == litFloatDef:
+		return !isFloatDef(w)
+	case w == litIntDef:
+		return !isIntDef(g)
+	case w == litFloatDef:
+		return !isFloatDef(g)
+	}
+	switch {
+	case w == refDef:
+		if g != refDef {
+			return true
+		}
+		if want.Mut && !got.Mut {
+			return true
+		}
+		return ck.derefMismatch(got.arg(0), want.arg(0))
+	case g == refDef:
+		return w != ptrDef
+	case w == ptrDef || g == ptrDef:
+		return g != w
+	case w == fnPtrDef || g == fnPtrDef:
+		return g != w
+	case g != w:
+		return true
+	case g == arrayDef || g == sliceDef || g == vecDef || g == boxDef:
+		return ck.argMismatch(got.arg(0), want.arg(0))
+	case g == tupleDef:
+		if len(got.Args) != len(want.Args) {
+			return true
+		}
+	}
+	n := min(len(got.Args), len(want.Args))
+	for i := 0; i < n; i++ {
+		if ck.argMismatch(got.Args[i], want.Args[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// argMismatch compares generic arguments; an array may unsize to a slice.
+func (ck *checker) argMismatch(got, want *Ty) bool {
+	if got.known() && want.known() && got.Def == arrayDef && want.Def == sliceDef {
+		return ck.argMismatch(got.arg(0), want.arg(0))
+	}
+	return ck.mismatch(got, want)
+}
+
+// derefMismatch reports whether &g certainly cannot coerce to &w, following
+// the deref chain rustc's deref coercion uses.
+func (ck *checker) derefMismatch(g, w *Ty) bool {
+	for range 8 {
+		if !g.known() || !w.known() {
+			return false
+		}
+		if !ck.mismatch(g, w) {
+			return false
+		}
+		d := g.Def
+		switch {
+		case d == arrayDef && w.Def == sliceDef:
+			return ck.mismatch(g.arg(0), w.arg(0))
+		case d == refDef || d == boxDef:
+			g = g.arg(0)
+		case d == stringDef:
+			g = defTy(strDef)
+		case d == vecDef:
+			g = defTy(sliceDef, g.arg(0))
+		case d.Kind == TDNative:
+			return false // smart pointers, guards, Cow, PathBuf, ...
+		case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
+			// A user Deref impl continues the chain to a type we do not
+			// follow; without one the chain ends here.
+			if ck.hasDeref(d) {
+				return false
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+func (ck *checker) hasDeref(d *TypeDef) (ok bool) {
+	ok = true
+	ck.quiet(func() { ok = ck.in.userTraitMethod(d, "Deref", "deref") != nil })
+	if !ok {
+		for _, bi := range ck.in.g.blanketImpls {
+			if bi.Trait != nil && bi.Trait.Name == "Deref" {
+				return true
+			}
+		}
+	}
+	return ok
+}
+
+// strictMismatch reports types neither of which coerces to the other
+// (branches of an if or match).
+func (ck *checker) strictMismatch(a, b *Ty) bool {
+	return ck.mismatch(a, b) && ck.mismatch(b, a)
+}
+
+// join is the type of an if/match whose branches have types a and b.
+func join(a, b *Ty) *Ty {
+	if isNever(a) {
+		return b
+	}
+	if isNever(b) || a == nil {
+		return a
+	}
+	if a.known() && (a.Def == litIntDef || a.Def == litFloatDef) && b.known() {
+		return b
+	}
+	return a
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+
+// patT binds the variables pattern p introduces for a value of type t
+// (nil when unknown) and checks its paths.
+func (ck *checker) patT(p syntax.Pat, t *Ty) {
+	switch p := p.(type) {
+	case *syntax.IdentPat:
+		if ck.in.identIsBinding(p, ck.frame()) {
+			bt := t
+			if p.ByRef || p.Sub != nil {
+				bt = nil
+			}
+			ck.bindT(p.Name, p.Mark, bt)
+		}
+		if p.Sub != nil {
+			ck.patT(p.Sub, nil)
+		}
+	case *syntax.RefPat:
+		var inner *Ty
+		if t.known() && t.Def == refDef {
+			inner = t.arg(0)
+		}
+		ck.patT(p.Elem, inner)
+	case *syntax.BoxPat:
+		ck.patT(p.Elem, nil)
+	case *syntax.ParenPat:
+		ck.patT(p.Elem, t)
+	case *syntax.TuplePat:
+		rest := false
+		for _, e := range p.Elems {
+			if _, ok := e.(*syntax.RestPat); ok {
+				rest = true
+			}
+		}
+		typed := !rest && t.known() && t.Def == tupleDef && len(t.Args) == len(p.Elems)
+		if !rest && t.known() && (t.Def == tupleDef && len(t.Args) != len(p.Elems) || scalarTy(t)) {
+			ck.errorf(syntax.Pos{}, "E0308", "mismatched types: expected `%s`, found a tuple with %d elements", t, len(p.Elems))
+		}
+		for i, e := range p.Elems {
+			if typed {
+				ck.patT(e, t.Args[i])
+			} else {
+				ck.patT(e, nil)
+			}
+		}
+	case *syntax.SlicePat:
+		for _, e := range p.Elems {
+			ck.patT(e, nil)
+		}
+	case *syntax.TupleStructPat:
+		ck.pathPrefixIfQualified(p.Path)
+		for _, e := range p.Elems {
+			ck.patT(e, nil)
+		}
+	case *syntax.StructPat:
+		ck.pathPrefixIfQualified(p.Path)
+		for _, f := range p.Fields {
+			ck.patT(f.Pat, nil)
+		}
+	case *syntax.PathPat:
+		ck.pathPrefixIfQualified(p.Path)
+	case *syntax.OrPat:
+		// Every alternative binds the same names.
+		for i, a := range p.Alts {
+			if i == 0 {
+				ck.patT(a, t)
+			} else {
+				mark := len(ck.vars)
+				ck.patT(a, t)
+				ck.vars = ck.vars[:mark]
+			}
+		}
+	case *syntax.MacroPat:
+		var q syntax.Pat
+		ck.guard(func() { q = ck.in.expandPatMacro(p.Mac, ck.frame()) })
+		if q != nil {
+			ck.patT(q, t)
+		}
+	}
+}
+
+func (ck *checker) pathPrefixIfQualified(path *syntax.Path) {
+	if path != nil && len(path.Segments) > 1 {
+		ck.pathPrefix(path)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Statements and blocks
+
+// block checks a block and returns its type.
+func (ck *checker) block(b *syntax.BlockExpr) *Ty {
+	saved := ck.mod
+	ck.guard(func() {
+		if m := ck.in.blockModule(b, ck.frame()); m != nil {
+			ck.mod = m
+		}
+	})
+	savedRet := ck.retTy
+	if b.Async || b.Try {
+		ck.retTy = nil // `return`/`?` leave the block, not the function
+	}
+	mark := len(ck.vars)
+	t := ck.stmts(b.Stmts)
+	ck.vars = ck.vars[:mark]
+	ck.mod = saved
+	ck.retTy = savedRet
+	if b.Label != "" || b.Async || b.Try {
+		return nil
+	}
+	return t
+}
+
+// stmts checks a statement list and returns the type of the block it
+// forms: its tail expression, else `!` when a statement diverges, else ().
+func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
+	diverges := false
+	var tail *Ty
+	hasTail := false
+	for i, s := range stmts {
+		last := i == len(stmts)-1
+		saved := ck.div
+		ck.div = false
+		switch s := s.(type) {
+		case *syntax.LetStmt:
+			if !ck.in.cfgAttrs(s.Attrs) {
+				break
+			}
+			ck.ty(s.Type)
+			want := ck.resolve(s.Type)
+			var got *Ty
+			if s.Init != nil {
+				got = ck.expr(s.Init)
+				ck.expect(s.Init.ExprPos(), got, want, "E0308")
+			}
+			if s.Else != nil {
+				ck.cut(func() {
+					if et := ck.block(s.Else); et.known() {
+						ck.errorf(s.Pos, "E0308", "`else` clause of `let...else` does not diverge")
+					}
+				})
+			}
+			bt := want
+			if bt == nil && !isNever(got) {
+				bt = got
+			}
+			if s.Else != nil {
+				bt = nil
+			}
+			ck.patT(s.Pat, bt)
+		case *syntax.ExprStmt:
+			t := ck.expr(s.Expr)
+			if last && !s.Semi {
+				tail, hasTail = t, true
+				ck.div = false // the tail's own type stands for the block
+			}
+		case *syntax.ItemStmt:
+			ck.item(s.Item)
+		case *syntax.MacroStmt:
+			if !ck.in.cfgAttrs(s.Attrs) {
+				break
+			}
+			var ex stmtExpansion
+			ok := false
+			ck.guard(func() {
+				ex = ck.in.expandStmtMacro(s.Mac, ck.frame())
+				ok = true
+			})
+			if !ok {
+				break
+			}
+			var t *Ty
+			if ex.expr != nil {
+				t = ck.expr(ex.expr)
+			} else if t = ck.stmts(ex.stmts); isNever(t) {
+				ck.div = true
+			}
+			if last && !s.Semi {
+				tail, hasTail = t, true
+				ck.div = false
+			}
+		}
+		if ck.div {
+			diverges = true
+		}
+		ck.div = saved || ck.div
+	}
+	switch {
+	case hasTail:
+		if diverges && !tail.known() {
+			return neverTy
+		}
+		return tail
+	case diverges:
+		return neverTy
+	}
+	return unitTy
+}
+
+// cond checks an if/while condition, binding the variables of its `let`s
+// (they scope over the body that follows).
+func (ck *checker) cond(e syntax.Expr) {
+	switch c := e.(type) {
+	case *syntax.LetExpr:
+		ck.patT(c.Pat, nil)
+		ck.expr(c.X)
+	case *syntax.BinaryExpr:
+		if c.Op == "&&" {
+			ck.cond(c.L)
+			ck.cond(c.R)
+			return
+		}
+		ck.boolCond(e)
+	case *syntax.ParenExpr:
+		ck.cond(c.X)
+	default:
+		ck.boolCond(e)
+	}
+}
+
+func (ck *checker) boolCond(e syntax.Expr) {
+	t := ck.expr(e)
+	if t.known() && t.Def != boolDef {
+		ck.errorf(e.ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", t)
+	}
+}
+
+func (ck *checker) exprs(es []syntax.Expr) {
+	for _, e := range es {
+		ck.expr(e)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+func (ck *checker) primTy(name string) *Ty {
+	if mk, ok := primNames[name]; ok {
+		return defTy(mk())
+	}
+	return nil
+}
+
+func (ck *checker) litTy(e *syntax.LitExpr) *Ty {
+	switch e.Kind {
+	case syntax.LitInt:
+		if e.Suffix != "" {
+			return ck.primTy(e.Suffix)
+		}
+		return defTy(litIntDef)
+	case syntax.LitFloat:
+		if e.Suffix != "" {
+			return ck.primTy(e.Suffix)
+		}
+		return defTy(litFloatDef)
+	case syntax.LitBool:
+		return boolTy
+	case syntax.LitChar:
+		return defTy(charDef)
+	case syntax.LitByte:
+		return defTy(intDefs[U8])
+	case syntax.LitStr:
+		return defTy(refDef, defTy(strDef))
+	case syntax.LitByteStr:
+		a := defTy(arrayDef, defTy(intDefs[U8]))
+		a.Len = len(e.Val)
+		return defTy(refDef, a)
+	}
+	return nil
+}
+
+// valuePath checks a path used as a value (`x`, `foo::bar`, `Some`) and
+// returns its type when known.
+func (ck *checker) valuePath(path *syntax.Path) *Ty {
+	if path == nil || len(path.Segments) == 0 {
+		return nil
+	}
+	for i := range path.Segments {
+		ck.genericArgs(path.Segments[i].Args)
+	}
+	if path.QSelf != nil {
+		ck.ty(path.QSelf)
+		if path.QTrait != nil {
+			ck.typePath(path.QTrait, true)
+		}
+		return nil
+	}
+	first := path.Segments[0]
+	if len(path.Segments) == 1 && !path.Global {
+		if ck.hasVar(first.Name) {
+			return ck.varTy(first.Name, first.Mark)
+		}
+		if ck.isGeneric(first.Name) {
+			return nil
+		}
+		switch first.Name {
+		case "self", "Self", "super", "crate":
+			return nil
+		}
+		if ck.in.lookupName(ck.mod, first.Name, nsValue) == nil && ck.in.lookupName(ck.mod, first.Name, nsType) == nil {
+			ck.errorf(path.Pos, "E0425", "cannot find value `%s` in this scope", first.Name)
+			return nil
+		}
+	} else {
+		ck.pathPrefix(path)
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+	var t *Ty
+	ck.quiet(func() {
+		switch d := ent.(type) {
+		case *ConstDef:
+			t = ck.in.resolveTyIn(d.Type, d.Mod, nil, nil)
+		case *VariantDef:
+			if d.Kind == syntax.UnitStruct {
+				t = defTy(d.Def)
+			}
+		case *TypeDef:
+			if d.Kind == TDStruct && d.SKind == syntax.UnitStruct && len(d.Generics) == 0 {
+				t = defTy(d)
+			}
+		}
+	})
+	return t
+}
+
+// sigTypes resolves a function's parameter and return types (with its
+// generic parameters, and those of its impl, left unbound).
+func (ck *checker) sigTypes(fd *FnDef) (params []*Ty, ret *Ty, ok bool) {
+	ck.quiet(func() {
+		sig := &fd.Item.Sig
+		env := map[string]*Ty{}
+		var self *Ty
+		if fd.Impl != nil {
+			for _, p := range fd.Impl.Params {
+				env[p] = nil
+			}
+			self = ck.in.resolveTyIn(fd.Impl.SelfAST, fd.Impl.Mod, env, nil)
+		} else if fd.Trait != nil {
+			return
+		}
+		for _, p := range sig.Generics.Params {
+			if p.Kind != syntax.LifetimeParam {
+				env[p.Name] = nil
+			}
+		}
+		isParam := func(n string) bool {
+			_, ok := env[n]
+			return ok || n == "Self"
+		}
+		res := func(t syntax.Type) *Ty {
+			if hasProjection(t, isParam) {
+				return nil
+			}
+			return ck.in.resolveTyIn(t, fd.Mod, env, self)
+		}
+		if sp := sig.SelfParam; sp != nil {
+			var st *Ty
+			switch {
+			case sp.Type != nil:
+				st = res(sp.Type)
+			case sp.Ref:
+				st = defTy(refDef, self)
+				st.Mut = sp.Mut
+			default:
+				st = self
+			}
+			params = append(params, st)
+		}
+		for _, p := range sig.Params {
+			params = append(params, res(p.Type))
+		}
+		ret = unitTy
+		if sig.Ret != nil {
+			ret = res(sig.Ret)
+		}
+		ok = true
+	})
+	return
+}
+
+// fieldTys resolves the field types of a struct or variant of def, with
+// def's generic parameters bound to args (nil entries stay unknown).
+func (ck *checker) fieldTy(def *TypeDef, f *FieldDef, args []*Ty) (t *Ty) {
+	ck.quiet(func() {
+		env := map[string]*Ty{}
+		for i, g := range def.Generics {
+			if i < len(args) {
+				env[g] = args[i]
+			} else {
+				env[g] = nil
+			}
+		}
+		isParam := func(n string) bool {
+			_, ok := env[n]
+			return ok || n == "Self"
+		}
+		if !hasProjection(f.Type, isParam) {
+			t = ck.in.resolveTyIn(f.Type, def.Mod, env, nil)
+		}
+	})
+	return t
+}
+
+func (ck *checker) call(e *syntax.CallExpr) *Ty {
+	pe, isPath := e.Fn.(*syntax.PathExpr)
+	if !isPath {
+		ck.expr(e.Fn)
+		ck.exprs(e.Args)
+		return nil
+	}
+	ck.valuePath(pe.Path)
+	args := make([]*Ty, len(e.Args))
+	for i, a := range e.Args {
+		args[i] = ck.expr(a)
+	}
+	p := pe.Path
+	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
+		return nil
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	switch d := ent.(type) {
+	case *FnDef:
+		params, ret, ok := ck.sigTypes(d)
+		if !ok {
+			return nil
+		}
+		sig := &d.Item.Sig
+		if len(params) != len(args) && !sig.Variadic && sig.VarArgs == nil {
+			ck.errorf(e.Pos, "E0061", "this function takes %d arguments but %d were supplied", len(params), len(args))
+			return ret
+		}
+		for i := range min(len(params), len(args)) {
+			ck.expect(e.Args[i].ExprPos(), args[i], params[i], "E0308")
+		}
+		return ret
+	case *VariantDef:
+		if d.Kind != syntax.TupleFields {
+			return nil
+		}
+		ck.ctorArgs(e, d.Def, d.Fields, args)
+		return defTy(d.Def)
+	case *TypeDef:
+		if d.Kind != TDStruct || d.SKind != syntax.TupleFields {
+			return nil
+		}
+		ck.ctorArgs(e, d, d.Fields, args)
+		return defTy(d)
+	}
+	return nil
+}
+
+// ctorArgs checks the arguments of a tuple struct or variant constructor.
+func (ck *checker) ctorArgs(e *syntax.CallExpr, def *TypeDef, fields []FieldDef, args []*Ty) {
+	if len(fields) != len(args) {
+		ck.errorf(e.Pos, "E0061", "this constructor takes %d arguments but %d were supplied", len(fields), len(args))
+		return
+	}
+	for i := range fields {
+		ck.expect(e.Args[i].ExprPos(), args[i], ck.fieldTy(def, &fields[i], nil), "E0308")
+	}
+}
+
+// derefBase strips references and boxes (autoderef for field access).
+func derefBase(t *Ty) *Ty {
+	for range 8 {
+		if !t.known() || t.Def != refDef && t.Def != boxDef {
+			return t
+		}
+		t = t.arg(0)
+	}
+	return nil
+}
+
+func (ck *checker) field(e *syntax.FieldExpr) *Ty {
+	x := derefBase(ck.expr(e.X))
+	if !x.known() {
+		return nil
+	}
+	d := x.Def
+	if d == tupleDef {
+		i := 0
+		for _, c := range e.Name {
+			if c < '0' || c > '9' {
+				return nil
+			}
+			i = i*10 + int(c-'0')
+		}
+		if i >= len(x.Args) {
+			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, x)
+			return nil
+		}
+		return x.Args[i]
+	}
+	if d.Kind != TDStruct && d.Kind != TDUnion {
+		return nil
+	}
+	i, ok := d.FieldIdx[e.Name]
+	if !ok {
+		if d.Kind == TDStruct && !ck.hasDeref(d) {
+			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, x)
+		}
+		return nil
+	}
+	return ck.fieldTy(d, &d.Fields[i], x.Args)
+}
+
+func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
+	if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
+		ck.genericArgs(p.Segments[0].Args)
+		if !ck.typeNameKnown(p.Segments[0].Name) {
+			ck.errorf(p.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
+		}
+	} else {
+		ck.typePath(p, false)
+	}
+	vals := make([]*Ty, len(e.Fields))
+	for i, f := range e.Fields {
+		vals[i] = ck.expr(f.Value)
+	}
+	ck.expr(e.Base)
+	var def *TypeDef
+	var variant *VariantDef
+	ck.quiet(func() { def, variant, _ = ck.in.resolveStructPath(e.Path, ck.frame()) })
+	if def == nil {
+		return nil
+	}
+	fields, idx := def.Fields, def.FieldIdx
+	if variant != nil {
+		fields, idx = variant.Fields, variant.FieldIdx
+	} else if def.Kind != TDStruct && def.Kind != TDUnion {
+		return nil
+	}
+	seen := map[string]bool{}
+	for i, f := range e.Fields {
+		j, ok := idx[f.Name]
+		if !ok {
+			ck.errorf(e.Pos, "E0560", "struct `%s` has no field named `%s`", def.Name, f.Name)
+			continue
+		}
+		seen[f.Name] = true
+		ck.expect(f.Value.ExprPos(), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
+	}
+	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
+		for _, f := range fields {
+			if !seen[f.Name] {
+				ck.errorf(e.Pos, "E0063", "missing field `%s` in initializer of `%s`", f.Name, def.Name)
+				break
+			}
+		}
+	}
+	return defTy(def)
+}
+
+func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
+	x := ck.expr(e.X)
+	if !x.known() {
+		return nil
+	}
+	d := x.Def
+	switch e.Op {
+	case "-":
+		if isIntDef(d) && d != litIntDef && !d.IntK.Signed() || d == boolDef || d == charDef || d == strDef || d == stringDef || d == refDef && x.arg(0).known() && x.arg(0).Def == strDef {
+			ck.errorf(e.Pos, "E0600", "cannot apply unary operator `-` to type `%s`", x)
+			return nil
+		}
+		if isIntDef(d) || isFloatDef(d) {
+			return x
+		}
+	case "!":
+		if isFloatDef(d) || d == charDef || d == strDef || d == stringDef || d == refDef && x.arg(0).known() && x.arg(0).Def == strDef {
+			ck.errorf(e.Pos, "E0600", "cannot apply unary operator `!` to type `%s`", x)
+			return nil
+		}
+		if isIntDef(d) || d == boolDef {
+			return x
+		}
+	case "*":
+		if d == refDef || d == boxDef || d == ptrDef {
+			return x.arg(0)
+		}
+		if scalarTy(x) {
+			ck.errorf(e.Pos, "E0614", "type `%s` cannot be dereferenced", x)
+		}
+	}
+	return nil
+}
+
+func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
+	l := ck.expr(e.L)
+	var r *Ty
+	if e.Op == "&&" || e.Op == "||" {
+		ck.cut(func() { r = ck.expr(e.R) })
+	} else {
+		r = ck.expr(e.R)
+	}
+	switch e.Op {
+	case "&&", "||":
+		for _, s := range []struct {
+			t *Ty
+			x syntax.Expr
+		}{{l, e.L}, {r, e.R}} {
+			if s.t.known() && s.t.Def != boolDef {
+				ck.errorf(s.x.ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", s.t)
+			}
+		}
+		return boolTy
+	case "==", "!=", "<", ">", "<=", ">=":
+		if scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
+			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		}
+		return boolTy
+	case "<<", ">>":
+		if l.known() && isIntDef(l.Def) && r.known() && isIntDef(r.Def) {
+			return l
+		}
+		return nil
+	}
+	if !scalarTy(l) || !scalarTy(r) {
+		if l.known() && l.Def == stringDef && e.Op == "+" {
+			return l
+		}
+		return nil
+	}
+	if ck.strictMismatch(l, r) {
+		ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		return nil
+	}
+	if l.Def == boolDef || l.Def == charDef {
+		switch e.Op {
+		case "&", "|", "^":
+			if l.Def == boolDef {
+				return l
+			}
+		}
+		ck.errorf(e.Pos, "E0369", "cannot apply binary operator `%s` to type `%s`", e.Op, l)
+		return nil
+	}
+	if l.Def == litIntDef || l.Def == litFloatDef {
+		return r
+	}
+	return l
+}
+
+func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
+	recv := ck.expr(e.Recv)
+	ck.genericArgs(e.Turbo)
+	ck.exprs(e.Args)
+	b := derefBase(recv)
+	if !b.known() {
+		return nil
+	}
+	d := b.Def
+	native := d.Kind == TDPrim || d == stringDef || d == vecDef
+	if !native {
+		return nil
+	}
+	switch e.Method {
+	case "len", "count_ones", "count_zeros", "leading_zeros", "trailing_zeros":
+		if d == stringDef || d == strDef || d == vecDef || d == sliceDef || d == arrayDef {
+			return usizeTy
+		}
+	case "is_empty", "contains", "starts_with", "ends_with", "is_ascii", "is_alphabetic", "is_numeric", "is_alphanumeric", "is_whitespace":
+		if d == stringDef || d == strDef || d == vecDef || d == sliceDef || d == arrayDef || d == charDef {
+			return boolTy
+		}
+	case "to_string", "to_uppercase", "to_lowercase", "repeat":
+		if d == stringDef || d == strDef || (e.Method == "to_string" && scalarTy(b)) {
+			return stringTy
+		}
+	case "to_owned":
+		if d == strDef {
+			return stringTy
+		}
+	case "as_str":
+		if d == stringDef {
+			return defTy(refDef, defTy(strDef))
+		}
+	case "push", "push_str", "clear", "insert", "truncate", "sort", "reverse":
+		if d == stringDef || d == vecDef {
+			return unitTy
+		}
+	}
+	return nil
+}
+
+func (ck *checker) index(e *syntax.IndexExpr) *Ty {
+	x, i := derefBase(ck.expr(e.X)), ck.expr(e.Index)
+	if !x.known() || !i.known() || !isIntDef(i.Def) {
+		return nil
+	}
+	switch x.Def {
+	case arrayDef, sliceDef, vecDef:
+		return x.arg(0)
+	case strDef, stringDef:
+		ck.errorf(e.Pos, "E0277", "the type `str` cannot be indexed by `%s`", i)
+	}
+	return nil
+}
+
+func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
+	mark := len(ck.vars)
+	ck.cond(e.Cond)
+	var th, el *Ty
+	ck.cut(func() { th = ck.block(e.Then) })
+	ck.vars = ck.vars[:mark]
+	if e.Else == nil {
+		if th.known() && !isUnitTy(th) {
+			ck.errorf(e.Pos, "E0317", "`if` may be missing an `else` clause: expected `()`, found `%s`", th)
+		}
+		return unitTy
+	}
+	ck.cut(func() { el = ck.expr(e.Else) })
+	if ck.strictMismatch(th, el) {
+		ck.errorf(e.Else.ExprPos(), "E0308", "`if` and `else` have incompatible types: `%s` and `%s`", th, el)
+		return nil
+	}
+	return join(th, el)
+}
+
+func (ck *checker) match(e *syntax.MatchExpr) *Ty {
+	x := ck.expr(e.X)
+	res := neverTy
+	for _, arm := range e.Arms {
+		if !ck.in.cfgAttrs(arm.Attrs) {
+			continue
+		}
+		mark := len(ck.vars)
+		if _, ok := arm.Pat.(*syntax.IdentPat); ok {
+			ck.patT(arm.Pat, x)
+		} else {
+			ck.patT(arm.Pat, nil)
+		}
+		var t *Ty
+		ck.cut(func() {
+			if arm.Guard != nil {
+				ck.cond(arm.Guard)
+			}
+			t = ck.expr(arm.Body)
+		})
+		ck.vars = ck.vars[:mark]
+		if res != nil && ck.strictMismatch(t, res) {
+			ck.errorf(arm.Body.ExprPos(), "E0308", "`match` arms have incompatible types: `%s` and `%s`", res, t)
+			res = nil
+			continue
+		}
+		if res != nil {
+			res = join(res, t)
+		}
+	}
+	return res
+}
+
+func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
+	args := make([]*Ty, len(e.Args))
+	for i, a := range e.Args {
+		args[i] = ck.expr(a)
+	}
+	if e.Fmt != nil {
+		ck.exprs(e.Fmt.Args)
+	}
+	switch e.Name {
+	case "format":
+		return stringTy
+	case "print", "eprint":
+		return unitTy
+	case "panic":
+		return neverTy
+	case "assert":
+		if len(args) > 0 && args[0].known() && args[0].Def != boolDef {
+			ck.errorf(e.Args[0].ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", args[0])
+		}
+		return unitTy
+	case "assert_cmp":
+		if len(args) == 2 && scalarTy(args[0]) && scalarTy(args[1]) && ck.strictMismatch(args[0], args[1]) {
+			ck.errorf(e.Args[1].ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", args[0], args[1])
+		}
+		return unitTy
+	case "vec":
+		if len(args) == 1 && args[0].known() && args[0].Def == arrayDef {
+			return defTy(vecDef, args[0].arg(0))
+		}
+		return defTy(vecDef)
+	}
+	return nil
+}
+
+// expr checks an expression and returns its type (nil when unknown). An
+// expression of type `!` marks the enclosing statement as diverging.
+func (ck *checker) expr(e syntax.Expr) *Ty {
+	t := ck.expr0(e)
+	if isNever(t) {
+		ck.div = true
+	}
+	return t
+}
+
+func (ck *checker) expr0(e syntax.Expr) *Ty {
+	switch e := e.(type) {
+	case nil:
+		return nil
+	case *syntax.PathExpr:
+		return ck.valuePath(e.Path)
+	case *syntax.LitExpr:
+		return ck.litTy(e)
+	case *syntax.UnderscoreExpr:
+		return nil
+	case *syntax.ContinueExpr:
+		return neverTy
+	case *syntax.UnaryExpr:
+		return ck.unary(e)
+	case *syntax.RefExpr:
+		x := ck.expr(e.X)
+		if e.Raw {
+			return nil
+		}
+		r := defTy(refDef, x)
+		r.Mut = e.Mut
+		return r
+	case *syntax.BinaryExpr:
+		return ck.binary(e)
+	case *syntax.AssignExpr:
+		r := ck.expr(e.R)
+		l, plain := ck.assignee(e.L)
+		if e.Op == "=" {
+			if plain {
+				ck.expect(e.R.ExprPos(), r, l, "E0308")
+			}
+		} else if e.Op != "<<=" && e.Op != ">>=" && scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
+			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		}
+		return unitTy
+	case *syntax.CastExpr:
+		ck.expr(e.X)
+		ck.ty(e.Type)
+		return ck.resolve(e.Type)
+	case *syntax.TypeAscribeExpr:
+		ck.expr(e.X)
+		return nil
+	case *syntax.CallExpr:
+		return ck.call(e)
+	case *syntax.MethodCallExpr:
+		return ck.method(e)
+	case *syntax.FieldExpr:
+		return ck.field(e)
+	case *syntax.IndexExpr:
+		return ck.index(e)
+	case *syntax.TryExpr:
+		x := ck.expr(e.X)
+		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
+			return x.arg(0)
+		}
+		return nil
+	case *syntax.AwaitExpr:
+		ck.expr(e.X)
+		return nil
+	case *syntax.RangeExpr:
+		ck.expr(e.Lo)
+		ck.expr(e.Hi)
+		return nil
+	case *syntax.TupleExpr:
+		args := make([]*Ty, len(e.Elems))
+		for i, x := range e.Elems {
+			args[i] = ck.expr(x)
+		}
+		return defTy(tupleDef, args...)
+	case *syntax.ParenExpr:
+		return ck.expr(e.X)
+	case *syntax.ArrayExpr:
+		var elem *Ty
+		for _, x := range e.Elems {
+			t := ck.expr(x)
+			switch {
+			case elem == nil:
+				elem = t
+			case scalarTy(elem) && scalarTy(t) && ck.strictMismatch(elem, t):
+				ck.errorf(x.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", elem, t)
+			case ck.strictMismatch(elem, t):
+				elem = nil // elements may coerce to an expected type we do not see
+			default:
+				elem = join(elem, t)
+			}
+		}
+		a := defTy(arrayDef, elem)
+		a.Len = len(e.Elems)
+		return a
+	case *syntax.ArrayRepeatExpr:
+		elem := ck.expr(e.Elem)
+		ck.expr(e.Len)
+		return defTy(arrayDef, elem)
+	case *syntax.StructExpr:
+		return ck.structLit(e)
+	case *syntax.BlockExpr:
+		return ck.block(e)
+	case *syntax.IfExpr:
+		return ck.ifExpr(e)
+	case *syntax.LetExpr:
+		ck.expr(e.X)
+		ck.patT(e.Pat, nil)
+		return boolTy
+	case *syntax.WhileExpr:
+		ck.cut(func() {
+			mark := len(ck.vars)
+			ck.cond(e.Cond)
+			ck.block(e.Body)
+			ck.vars = ck.vars[:mark]
+		})
+		return unitTy
+	case *syntax.LoopExpr:
+		ck.cut(func() { ck.block(e.Body) })
+		return nil
+	case *syntax.ForExpr:
+		ck.expr(e.Iter)
+		ck.cut(func() {
+			mark := len(ck.vars)
+			ck.patT(e.Pat, nil)
+			ck.block(e.Body)
+			ck.vars = ck.vars[:mark]
+		})
+		return unitTy
+	case *syntax.MatchExpr:
+		return ck.match(e)
+	case *syntax.ClosureExpr:
+		mark := len(ck.vars)
+		for _, p := range e.Params {
+			ck.ty(p.Type)
+			ck.patT(p.Pat, ck.resolve(p.Type))
+		}
+		ck.ty(e.Ret)
+		savedRet := ck.retTy
+		ck.retTy = ck.resolve(e.Ret)
+		if e.Async {
+			ck.retTy = nil
+		}
+		var t *Ty
+		ck.cut(func() { t = ck.expr(e.Body) })
+		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
+		ck.retTy = savedRet
+		ck.vars = ck.vars[:mark]
+		return nil
+	case *syntax.ReturnExpr:
+		t := unitTy
+		if e.X != nil {
+			t = ck.expr(e.X)
+		}
+		ck.expect(e.Pos, t, ck.retTy, "E0308")
+		return neverTy
+	case *syntax.BreakExpr:
+		ck.expr(e.X)
+		return neverTy
+	case *syntax.YieldExpr:
+		ck.expr(e.X)
+		return nil
+	case *syntax.BoxExpr:
+		return defTy(boxDef, ck.expr(e.X))
+	case *syntax.MacroExpr:
+		var x syntax.Expr
+		ck.guard(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
+		return ck.expr(x)
+	case *syntax.BuiltinExpr:
+		return ck.builtin(e)
+	case *syntax.FormatArgsExpr:
+		ck.exprs(e.Args)
+		return nil
+	}
+	return nil
+}
+
+// assignee checks the left side of an assignment. Destructuring targets
+// (tuples, arrays, struct and tuple-struct patterns, `_`, `..`) are walked
+// for their names only; plain reports a place expression, whose type is
+// returned.
+func (ck *checker) assignee(e syntax.Expr) (t *Ty, plain bool) {
+	switch e := e.(type) {
+	case *syntax.UnderscoreExpr:
+		return nil, false
+	case *syntax.RangeExpr:
+		if e.Lo == nil && e.Hi == nil {
+			return nil, false
+		}
+	case *syntax.ParenExpr:
+		return ck.assignee(e.X)
+	case *syntax.TupleExpr:
+		for _, x := range e.Elems {
+			ck.assignee(x)
+		}
+		return nil, false
+	case *syntax.ArrayExpr:
+		for _, x := range e.Elems {
+			ck.assignee(x)
+		}
+		return nil, false
+	case *syntax.CallExpr:
+		if pe, ok := e.Fn.(*syntax.PathExpr); ok {
+			ck.valuePath(pe.Path)
+			for _, x := range e.Args {
+				ck.assignee(x)
+			}
+			return nil, false
+		}
+	case *syntax.StructExpr:
+		ck.typePath(e.Path, false)
+		for _, f := range e.Fields {
+			ck.assignee(f.Value)
+		}
+		return nil, false
+	}
+	return ck.expr(e), true
+}
