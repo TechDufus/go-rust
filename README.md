@@ -79,7 +79,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     generic calls and `for` over non-iterables (E0277), argument counts (E0061), missing
     match arms (E0004, by pattern-matrix usefulness) and refutable bindings (E0005), `as` casts rustc rejects (E0605, E0606,
     E0604, E0054), calls of values that are not functions (E0618), and
-    values whose type nothing can fix, such as an unused `let v = Vec::new();` (E0282);
+    values whose type nothing can fix, such as an unused `let v = Vec::new();`
+    (E0282, or E0283 when the type parameter has a trait bound);
   - threads: `Send`/`Sync` bounds of generic calls, shared statics and `trait Foo: Send`
     impls, and closures passed to `thread::spawn` or a `Send` bound that capture such a
     value, given a type that certainly lacks them (`Rc`, raw pointers, `Cell` and `RefCell`

@@ -49,11 +49,15 @@ func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore
 			if a.used || !unresolved(a.t, 0) || (a.name != "" && mentionedInMacros(body, a.name)) {
 				continue
 			}
+			code := "E0282"
+			if v := find(a.t); v.k == tVar && v.bounded {
+				code = "E0283"
+			}
 			switch {
 			case a.name == "" && !a.wild:
-				in.report(a.pos, "E0282", "type annotations needed")
+				in.report(a.pos, code, "type annotations needed")
 			case find(a.t).k == tVar:
-				in.report(a.pos, "E0282", "type annotations needed")
+				in.report(a.pos, code, "type annotations needed")
 			default:
 				in.report(a.pos, "E0282", "type annotations needed for `%s`", termString(a.t))
 			}
@@ -428,7 +432,11 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			}
 		case *syntax.ExprStmt:
 			amb := s.Semi && in.ambigInit(s.Expr)
-			t := in.exprExp(s.Expr, exp)
+			var se *term // only the tail expression takes the block's expectation
+			if last && !s.Semi {
+				se = exp
+			}
+			t := in.exprExp(s.Expr, se)
 			if amb {
 				in.ambigs = append(in.ambigs, &ambig{pos: startPos(s.Expr), t: t})
 			}
@@ -451,8 +459,13 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 				}
 				continue
 			}
+			tail := last && !s.Semi
+			var se *term
+			if tail {
+				se = exp
+			}
 			if ex.expr != nil {
-				t := in.exprExp(ex.expr, exp)
+				t := in.exprExp(ex.expr, se)
 				if last && !s.Semi {
 					return t
 				}
@@ -460,7 +473,7 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 					diverges = true
 				}
 			} else {
-				t := in.stmts(ex.stmts, exp)
+				t := in.stmts(ex.stmts, se)
 				if last && !s.Semi {
 					return t
 				}

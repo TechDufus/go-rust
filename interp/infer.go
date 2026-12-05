@@ -52,6 +52,9 @@ type term struct {
 	name string // tParam
 	id   any    // tFn: the fn item or closure (nil: fn pointer)
 	gen  bool   // tVar: instantiates a generic parameter
+	// bounded is set on a gen variable whose parameter has a trait bound:
+	// rustc reports its ambiguity as E0283 rather than E0282.
+	bounded bool
 }
 
 var errT = &term{k: tErr}
@@ -592,6 +595,18 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 			}
 		}
 	}
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind == syntax.TypeParam && traitBounded(gp.Bounds) {
+			sub[gp.Name].bounded = true
+		}
+	}
+	for _, w := range sig.Generics.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && traitBounded(w.Bounds) {
+			if v, ok := sub[pt.Path.Segments[0].Name]; ok && v.k == tVar {
+				v.bounded = true
+			}
+		}
+	}
 	for _, w := range sig.Generics.Where {
 		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 {
 			if v, ok := sub[pt.Path.Segments[0].Name]; ok {
@@ -610,6 +625,16 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 		}
 	}
 	return params, in.fromTy(r, sub), sub, true
+}
+
+// traitBounded reports whether bs has a trait bound other than `?Sized`.
+func traitBounded(bs []syntax.Bound) bool {
+	for _, b := range bs {
+		if b.Trait != nil && !b.Maybe {
+			return true
+		}
+	}
+	return false
 }
 
 // fnBound returns the fn type of the first Fn, FnMut or FnOnce bound in
