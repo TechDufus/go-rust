@@ -59,7 +59,7 @@ bin/gorust parse program.rs           # syntax check only
   It parses all 15,000 files of the local crates.io cache.
 - `cmd/paritycheck` runs a corpus of programs against rustc's recorded behaviour. On the
   2,170 runnable `run-pass` tests of rustc's own `tests/ui` suite that need no
-  auxiliary crates or special flags, 2,083 (96%) match rustc.
+  auxiliary crates or special flags, 2,118 (97.6%) match rustc.
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt
