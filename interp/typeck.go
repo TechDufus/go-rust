@@ -2171,6 +2171,11 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 		ck.errorf(e.Pos, "E0277", "%s", opMismatchMsg(e.Op, l, r))
 		return nil
 	}
+	if scalarTy(l) && r.known() && r.Def == tupleDef && len(r.Args) == 0 {
+		// No primitive has arithmetic with `()`.
+		ck.errorf(e.Pos, "E0277", "%s", opMismatchMsg(e.Op, l, r))
+		return nil
+	}
 	if !scalarTy(l) || !scalarTy(r) {
 		if l.known() && l.Def == stringDef && e.Op == "+" {
 			return l
@@ -2961,7 +2966,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return nil
 	case *syntax.AwaitExpr:
-		ck.expr(e.X)
+		x := ck.expr(e.X)
+		// `()` and shared references are never futures (`&mut F` may be).
+		if x.known() && (x.Def == tupleDef && len(x.Args) == 0 || x.Def == refDef && !x.Mut) {
+			ck.errorf(syntax.Pos{Line: e.Pos.Line, Col: e.Pos.Col + 1}, "E0277", "`%s` is not a future", diagTypeName(x))
+		}
 		return nil
 	case *syntax.RangeExpr:
 		ck.expr(e.Lo)
@@ -3046,6 +3055,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		it := ck.expr(e.Iter)
 		if ck.notIterable(it) {
 			ck.errorf(e.Iter.ExprPos(), "E0277", "`%s` is not an iterator", diagTypeName(it))
+		} else if rx, ok := unparenExpr(e.Iter).(*syntax.RangeExpr); ok && rx.Lo == nil {
+			// `..n`, `..=n` and `..` have no start to count from.
+			ck.errorf(startPos(e.Iter), "E0277", "range without a start is not an iterator")
 		}
 		ck.noteMove(e.Iter)
 		var item *Ty
