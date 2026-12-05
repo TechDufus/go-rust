@@ -110,9 +110,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     argument of the same type parameter, distinct closure types, and closures that capture
     locals where a fn pointer is expected, `&` patterns on values that are not references,
     range pattern endpoints of another type, and an `if` without `else` whose block has a
-    value (E0317 or E0308 by position, as rustc decides), and `sum`/`product` into a number
-    from items that are not that number or a reference to it (E0277)
-    (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
+    value (E0317 or E0308 by position, as rustc decides)
+    (E0308, E0317, E0369, E0277 for operators), `sum`/`product` into a number from items that
+    are not that number or a reference to it (E0277), operators on user types without the trait
     (E0369), missing methods and associated items, trait methods whose trait is not in scope,
     methods none of a type parameter's crate-trait bounds provide, and derived or inherent
     methods whose derive or impl bounds the receiver's type arguments break, `cloned`/`copied` on an
