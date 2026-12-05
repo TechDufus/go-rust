@@ -154,11 +154,14 @@ type Frame struct {
 	tyEnv   map[string]*Ty
 	retTy   *Ty
 	// lazy generic binding sources
-	args  []Value
-	want  *Ty
-	drops []dropEntry
-	temps []*Value
-	ext   []dropEntry // extended temporaries awaiting the `let` that owns them (see flushExt)
+	args []Value
+	want *Ty
+	// lazyFr is a closure's defining frame: its arguments bind generic
+	// parameters still unbound when the closure runs.
+	lazyFr *Frame
+	drops  []dropEntry
+	temps  []*Value
+	ext    []dropEntry // extended temporaries awaiting the `let` that owns them (see flushExt)
 }
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {

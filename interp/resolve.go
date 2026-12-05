@@ -422,7 +422,11 @@ func (fr *Frame) tyParam(in *Interp, name string) *Ty {
 	if fr.tyEnv != nil {
 		if t, ok := fr.tyEnv[name]; ok {
 			if t == nil || t.K == TyParam {
-				if b := in.bindLazy(fr, name); b != nil {
+				b := in.bindLazy(fr, name)
+				for lf := fr.lazyFr; b == nil && lf != nil; lf = lf.lazyFr {
+					b = in.bindLazy(lf, name)
+				}
+				if b != nil {
 					fr.tyEnv[name] = b
 					return b
 				}
@@ -1114,6 +1118,20 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			// fixes the type of `count` itself.
 			if inner := t.arg(0); inner.known() {
 				p := v.Ref()
+				// Deref coercion: &MyRef -> &u32 through a user Deref,
+				// &Box<T> -> &T.
+				if inner.K == TyDef && p.T == VBox && inner.Def != boxDef {
+					return in.coerce(Value{T: VRef, K: v.K, R: &p.R.(*Box).V}, t)
+				}
+				if inner.K == TyDef && (p.T == VStruct || p.T == VEnum) && typeDefOf(*p) != inner.Def {
+					saved := in.mutPlace
+					in.mutPlace = v.K == 1
+					q := in.userDeref(p, syntax.Pos{})
+					in.mutPlace = saved
+					if q != nil {
+						return in.coerce(Value{T: VRef, K: v.K, R: q}, t)
+					}
+				}
 				if inner.Def == sliceDef && (p.T == VArray || p.T == VVec) {
 					// &[T; N] / &Vec<T> -> &[T]: a slice value shares the storage.
 					*p = in.coerce(*p, defTy(vecDef, inner.arg(0)))

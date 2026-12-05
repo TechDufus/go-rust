@@ -39,6 +39,7 @@ type Closure struct {
 	fn       *FnDef
 	retTy    *Ty
 	paramTys []*Ty
+	defFr    *Frame // defining frame, for lazy generic binding
 	// native closures (e.g. produced by std functions)
 	native NativeFn
 }
@@ -637,6 +638,9 @@ func (in *Interp) callValue(f Value, args []Value, want *Ty, pos syntax.Pos) Val
 
 func (in *Interp) makeClosure(e *syntax.ClosureExpr, fr *Frame, want *Ty) Value {
 	c := &Closure{expr: e, mod: fr.mod, selfTy: fr.selfTy, impl: fr.impl, tyEnv: fr.tyEnv, fn: fr.fn}
+	if len(fr.tyEnv) > 0 {
+		c.defFr = fr
+	}
 	if e.Move {
 		c.captured = make([]binding, len(fr.vars))
 		for i, b := range fr.vars {
@@ -677,7 +681,7 @@ func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos
 	prevT, prevMut := in.tracked, in.mutPlace
 	in.tracked, in.mutPlace = false, false
 	e := c.expr
-	fr := &Frame{mod: c.mod, selfTy: c.selfTy, impl: c.impl, tyEnv: c.tyEnv, fn: c.fn}
+	fr := &Frame{mod: c.mod, selfTy: c.selfTy, impl: c.impl, tyEnv: c.tyEnv, fn: c.fn, lazyFr: c.defFr}
 	fr.vars = make([]binding, len(c.captured), len(c.captured)+len(e.Params)+4)
 	copy(fr.vars, c.captured)
 	fr.retTy = c.retTy
