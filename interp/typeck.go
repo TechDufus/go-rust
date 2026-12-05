@@ -1171,6 +1171,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.immutScrut = ck.immutPlaceName(s.Init)
 			ck.patT(s.Pat, bt)
 			ck.immutScrut = ""
+			ck.noteRefBindings(s.Pat, s.Init, mark)
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patSource = ""
 			ck.patNames(s.Pat)
@@ -3033,6 +3034,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.immutScrut = ck.immutPlaceName(e.X)
 		ck.patT(arm.Pat, x)
 		ck.immutScrut = ""
+		ck.noteRefBindings(arm.Pat, e.X, mark)
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty

@@ -713,8 +713,62 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 		return ck.callLoans(x, depth)
 	case *syntax.MethodCallExpr:
 		return ck.methodLoans(x, depth)
+	case *syntax.TupleExpr:
+		var out []loan
+		for _, a := range x.Elems {
+			out = append(out, ck.loansOf(a, depth+1)...)
+		}
+		return out
+	case *syntax.StructExpr:
+		// A struct literal holds the loans of its field values, except
+		// where a field declared as a raw pointer ends the borrow.
+		var d *TypeDef
+		var v *VariantDef
+		ck.quiet(func() { d, v, _ = ck.in.resolveStructPath(x.Path, ck.frame()) })
+		var fields []FieldDef
+		if v != nil {
+			fields = v.Fields
+		} else if d != nil {
+			fields = d.Fields
+		} else {
+			return nil
+		}
+		var out []loan
+		for _, f := range x.Fields {
+			for _, fd := range fields {
+				if fd.Name == f.Name && !isPtrType(fd.Type) {
+					out = append(out, ck.loansOf(f.Value, depth+1)...)
+				}
+			}
+		}
+		return out
 	}
 	return nil
+}
+
+// isPtrType reports whether a written type is a raw pointer.
+func isPtrType(t syntax.Type) bool {
+	for {
+		p, ok := t.(*syntax.ParenType)
+		if !ok {
+			break
+		}
+		t = p.Elem
+	}
+	_, ok := t.(*syntax.PtrType)
+	return ok
+}
+
+// ctorLoans returns the loans a tuple-struct or variant constructor call
+// holds: those of its arguments, except fields declared as raw pointers.
+func (ck *checker) ctorLoans(e *syntax.CallExpr, fields []FieldDef, depth int) []loan {
+	var out []loan
+	for i, a := range e.Args {
+		if i < len(fields) && !isPtrType(fields[i].Type) {
+			out = append(out, ck.loansOf(a, depth+1)...)
+		}
+	}
+	return out
 }
 
 // stdBorrowMethods are std methods that take a receiver by reference and
@@ -885,6 +939,18 @@ func (ck *checker) callLoans(e *syntax.CallExpr, depth int) []loan {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+	switch c := ent.(type) {
+	case *VariantDef:
+		if c.Kind == syntax.TupleFields {
+			return ck.ctorLoans(e, c.Fields, depth)
+		}
+		return nil
+	case *TypeDef:
+		if c.Kind == TDStruct && c.SKind == syntax.TupleFields {
+			return ck.ctorLoans(e, c.Fields, depth)
+		}
+		return nil
+	}
 	fd, ok := ent.(*FnDef)
 	if !ok || fd.Item == nil || fd.Item.Sig.SelfParam != nil {
 		return nil
@@ -1149,13 +1215,26 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 	if b.call != 0 {
 		return true
 	}
+	if ck.dropHolder(b.ref) {
+		return true // the holder's Drop impl uses it at the end of its scope
+	}
 	name := ck.vars[b.ref].name
+	if n := len(ck.flow.frames); n > 0 {
+		// A `let` rebinding the name in the current statement: later
+		// mentions are of the new binding.
+		fr := ck.flow.frames[n-1]
+		if fr.i < len(fr.stmts) {
+			if ls, ok := fr.stmts[fr.i].(*syntax.LetStmt); ok && patBinds(ls.Pat, name) {
+				return false
+			}
+		}
+	}
 	for f := len(ck.flow.frames) - 1; f >= b.frame && f >= 0; f-- {
 		fr := ck.flow.frames[f]
 		if fr.i+1 > len(fr.stmts) {
 			continue
 		}
-		switch mentions(fr.stmts[fr.i+1:], name) {
+		switch mentionsStmts(fr.stmts[fr.i+1:], name) {
 		case mentionYes:
 			return true
 		case mentionShadowed:
@@ -1163,6 +1242,115 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 		}
 	}
 	return false
+}
+
+// mentionsStmts is mentions over a statement list, where a top-level
+// `name = value;` not reading name ends the old value (like a shadowing
+// binding: later mentions are of the new value).
+func mentionsStmts(stmts []syntax.Stmt, name string) mention {
+	for _, s := range stmts {
+		if es, ok := s.(*syntax.ExprStmt); ok {
+			if a, ok := unparenExpr(es.Expr).(*syntax.AssignExpr); ok && a.Op == "=" {
+				if p, ok := a.L.(*syntax.PathExpr); ok && p.Path.QSelf == nil && !p.Path.Global && len(p.Path.Segments) == 1 && p.Path.Segments[0].Name == name {
+					if mentions(a.R, name) == mentionYes {
+						return mentionYes
+					}
+					return mentionShadowed
+				}
+			}
+		}
+		if m := mentions(s, name); m != mentionNo {
+			return m
+		}
+	}
+	return mentionNo
+}
+
+// patBinds reports whether pattern p binds name.
+func patBinds(p syntax.Pat, name string) bool {
+	found := false
+	visitSyntax(p, func(n any) bool {
+		if ip, ok := n.(*syntax.IdentPat); ok && ip.Name == name {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// noteRefBindings records the loans `ref`/`ref mut` bindings of pattern p
+// (bound from index mark on) hold of the matched place scrut, an owned
+// local or a field path of one: `match x { Some(ref r) => .. }`.
+func (ck *checker) noteRefBindings(p syntax.Pat, scrut syntax.Expr, mark int) {
+	if ck.flow.moved == nil || len(ck.flow.frames) == 0 || scrut == nil {
+		return
+	}
+	target, path := ck.placePath(unparenExpr(scrut))
+	if target < 0 || target >= mark {
+		return
+	}
+	if t := ck.vars[target].ty; !t.known() || t.Def == refDef || t.Def == ptrDef || t.Def == boxDef || t.Def.Kind == TDNative {
+		return
+	}
+	frame := len(ck.flow.frames) - 1
+	var walk func(p syntax.Pat, path []string)
+	walk = func(p syntax.Pat, path []string) {
+		switch q := p.(type) {
+		case *syntax.ParenPat:
+			walk(q.Elem, path)
+		case *syntax.OrPat:
+			for _, a := range q.Alts {
+				walk(a, path)
+			}
+		case *syntax.IdentPat:
+			if q.ByRef {
+				for i := len(ck.vars) - 1; i >= mark; i-- {
+					if ck.vars[i].name == q.Name {
+						ck.flow.origins++
+						ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: i, target: target, path: path, mut: q.Mut, frame: frame, origin: ck.flow.origins})
+						break
+					}
+				}
+			}
+			if q.Sub != nil {
+				walk(q.Sub, path)
+			}
+		case *syntax.TupleStructPat:
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolvePathIn(q.Path, nsValue, ck.mod, nil) })
+			if _, ok := ent.(*VariantDef); ok {
+				for _, e := range q.Elems {
+					walk(e, path) // a variant's payload: the enum place itself
+				}
+			}
+		case *syntax.StructPat:
+			var v *VariantDef
+			ck.quiet(func() { _, v, _ = ck.in.resolveStructPath(q.Path, ck.frame()) })
+			if v != nil {
+				for _, f := range q.Fields {
+					walk(f.Pat, path)
+				}
+			}
+		}
+		// Fields of tuples and structs, slice elements, references, boxes
+		// and macros: parts of the place whose later reads gorust tracks
+		// only as a whole; not judged.
+	}
+	walk(p, path)
+}
+
+// dropHolder reports whether the local i, still unmoved, has a user type
+// implementing Drop: its value is used when its scope ends.
+func (ck *checker) dropHolder(i int) bool {
+	if i < 0 || i >= len(ck.vars) {
+		return false
+	}
+	t := ck.vars[i].ty
+	if !t.known() || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main || !ck.implementsDrop(t.Def) {
+		return false
+	}
+	_, moved := ck.flow.moved[i]
+	return !moved
 }
 
 // iterLoanLive reports whether a for loop's iterator, holding loan b, may
