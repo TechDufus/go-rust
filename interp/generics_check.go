@@ -564,3 +564,73 @@ func (ck *checker) notIterable(t *Ty) bool {
 	}
 	return !ck.implementsTrait(d, ck.stdTrait("iter", "Iterator")) && !ck.implementsTrait(d, ck.stdTrait("iter", "IntoIterator"))
 }
+
+// missingAssoc reports, for `Type::name` with Type a user struct, enum or
+// union, the kind of item rustc looked for when no variant, inherent or
+// trait item, derived or universal method of that name exists ("" when
+// one may exist).
+func (ck *checker) missingAssoc(t *Ty, name string) string {
+	if !t.known() {
+		return ""
+	}
+	d := t.Def
+	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion {
+		return ""
+	}
+	if _, ok := d.VariantIdx[name]; ok {
+		return ""
+	}
+	if universalTable[name] != nil || universalExtra[name] != nil {
+		return ""
+	}
+	if m := ck.in.derivedMethod(d, name); m != nil {
+		return ""
+	}
+	found := true
+	ck.quiet(func() {
+		fn, _, cv, native := ck.in.findAssoc(t, name, nil)
+		found = fn != nil || cv != nil || native != nil
+	})
+	if found || ck.anyTraitItemImplemented(d, name) {
+		return ""
+	}
+	if d.Kind == TDEnum {
+		return "variant, associated function, or constant"
+	}
+	return "associated function or constant"
+}
+
+// anyTraitItemImplemented reports whether some trait that def implements
+// (directly, by derive, or through a blanket impl), or one of its
+// supertraits, has an item called name.
+func (ck *checker) anyTraitItemImplemented(def *TypeDef, name string) bool {
+	has := func(tr *TraitDef) bool {
+		for _, t := range append([]*TraitDef{tr}, ck.in.supertraits(tr)...) {
+			if _, ok := t.Fns[name]; ok {
+				return true
+			}
+			if _, ok := t.Consts[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, im := range def.Impls {
+		if im.Trait != nil && has(im.Trait) {
+			return true
+		}
+	}
+	for _, im := range ck.in.g.blanketImpls {
+		if im.Trait != nil && has(im.Trait) {
+			return true
+		}
+	}
+	for tr := range def.Derives {
+		if mod := deriveTraitMods[tr]; mod != "" {
+			if td := ck.stdTrait(mod, tr); td != nil && has(td) {
+				return true
+			}
+		}
+	}
+	return false
+}

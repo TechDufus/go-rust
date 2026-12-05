@@ -972,6 +972,12 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil && path.QSelf == nil {
+		if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
+			ck.errorf(path.Pos, "E0599", "no %s named `%s` found for %s `%s` in the current scope", kind, ai.Name, kindWord(ai.Ty.Def), ai.Ty.Def.Name)
+			return nil
+		}
+	}
 	var t *Ty
 	ck.quiet(func() {
 		switch d := ent.(type) {
