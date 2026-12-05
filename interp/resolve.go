@@ -448,6 +448,12 @@ func (in *Interp) arrayLen(e syntax.Expr, m *Module, fr *Frame) int {
 			if c := in.lookupVar(fr, seg.Name, seg.Mark); c != nil {
 				return c.Int()
 			}
+			if t := fr.tyEnv[seg.Name]; t != nil && t.Const != nil {
+				return t.Const.Int()
+			}
+			if v, ok := in.implConstParam(seg.Name, fr); ok {
+				return v.Int()
+			}
 		}
 		if in.lookupName(m, seg.Name, nsValue) == nil {
 			return 0
@@ -646,6 +652,22 @@ func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, 
 		case a.Type != nil && a.AssocName == "":
 			t.Args = append(t.Args, in.resolveTyCtx(a.Type, m, fr, env, self))
 		case a.Const != nil:
+			// `S<{N}>` / `S<N>` naming a const generic parameter in scope.
+			if name := constArgParam(a.Const); name != "" {
+				if pt, ok := env[name]; ok {
+					if pt == nil {
+						pt = &Ty{K: TyParam, Name: name}
+					}
+					t.Args = append(t.Args, pt)
+					continue
+				}
+				if fr != nil {
+					if pt, ok := fr.tyEnv[name]; ok && pt != nil {
+						t.Args = append(t.Args, pt)
+						continue
+					}
+				}
+			}
 			// const generic argument: record its value as an array length.
 			var v Value
 			if fr != nil {
@@ -657,6 +679,19 @@ func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, 
 		}
 	}
 	return t
+}
+
+// constArgParam returns the name a const argument `N` or `{N}` refers to.
+func constArgParam(e syntax.Expr) string {
+	if b, ok := e.(*syntax.BlockExpr); ok && len(b.Stmts) == 1 {
+		if es, ok := b.Stmts[0].(*syntax.ExprStmt); ok && !es.Semi {
+			e = es.Expr
+		}
+	}
+	if pe, ok := e.(*syntax.PathExpr); ok && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
+		return pe.Path.Segments[0].Name
+	}
+	return ""
 }
 
 // assocType resolves an associated type projection T::Name.
@@ -736,9 +771,18 @@ func (in *Interp) unifyAST(ast syntax.Type, t *Ty, m *Module, env map[string]*Ty
 		}
 		i := 0
 		for _, ga := range last.Args.Args {
-			if ga.Type != nil && ga.AssocName == "" {
+			switch {
+			case ga.Type != nil && ga.AssocName == "":
 				if i < len(t.Args) {
 					in.unifyAST(ga.Type, t.Args[i], m, env)
+				}
+				i++
+			case ga.Const != nil:
+				// `S<{N}>` binds the const parameter N.
+				if name := constArgParam(ga.Const); name != "" && i < len(t.Args) {
+					if cur, ok := env[name]; ok && (cur == nil || cur.Const == nil) && t.Args[i] != nil && t.Args[i].Const != nil {
+						env[name] = t.Args[i]
+					}
 				}
 				i++
 			}
@@ -1193,6 +1237,15 @@ func (in *Interp) turbofish(g syntax.Generics, args *syntax.GenericArgs, fr *Fra
 			continue
 		}
 		if i < len(names) {
+			if isConstParam(g, names[i]) {
+				// `f::<N>()` naming a const: the argument parses as a type path.
+				if pt, ok := a.Type.(*syntax.PathType); ok {
+					v := in.eval(&syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pt.Path.Pos}, Path: pt.Path}, fr, nil)
+					env[names[i]] = constTy(v)
+					i++
+					continue
+				}
+			}
 			t := in.resolveTy(a.Type, fr)
 			if t.K != TyInfer {
 				env[names[i]] = t
@@ -1201,6 +1254,15 @@ func (in *Interp) turbofish(g syntax.Generics, args *syntax.GenericArgs, fr *Fra
 		i++
 	}
 	return env
+}
+
+func isConstParam(g syntax.Generics, name string) bool {
+	for _, p := range g.Params {
+		if p.Name == name {
+			return p.Kind == syntax.ConstParam
+		}
+	}
+	return false
 }
 
 // constTy wraps a const generic argument value.

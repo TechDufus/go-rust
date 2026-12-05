@@ -1384,6 +1384,19 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	if want.known() && want.Def == refDef {
 		inner = want.arg(0)
 	}
+	if u, ok := e.X.(*syntax.UnaryExpr); ok && u.Op == "*" && inner.known() && inner.Def == arrayDef && inner.Len > 0 {
+		// `&*(ptr as *const _)` expected as &[T; N]: view N elements.
+		p := in.evalPlace(u.X, fr)
+		if in.ctl != ctlNone {
+			return unitV
+		}
+		if v := in.castPtr(*p, defTy(ptrDef, inner)); v.T == VPtr {
+			if cell, ok := v.R.(*Value); ok && cell != nil && cell.T == VArray {
+				return refV(cell, e.Mut)
+			}
+		}
+		return refV(in.derefPlace(*p, u.Pos), e.Mut)
+	}
 	if isPlaceExpr(e.X) {
 		var p *Value
 		if e.Mut {

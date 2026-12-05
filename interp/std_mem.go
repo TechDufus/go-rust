@@ -164,6 +164,16 @@ type danglingKey struct {
 func (in *Interp) castPtr(v Value, t *Ty) Value {
 	elem := t.arg(0)
 	elemKnown := elem.known() && elem.Def != arrayDef && elem.Def != sliceDef && elem.Def != vecDef && elem.Def != strDef
+	if ep, ok := v.R.(*ElemPtr); ok && elem.known() && elem.Def == arrayDef && elem.Len > 0 {
+		// `slice.as_ptr() as *const [T; N]`: an N-element view of the same
+		// storage starting at the pointed-to element.
+		full := ep.L.E[:cap(ep.L.E)]
+		if ep.I >= 0 && ep.I+elem.Len <= len(full) {
+			cell := new(Value)
+			*cell = Value{T: VArray, R: &List{E: full[ep.I : ep.I+elem.Len : ep.I+elem.Len], Elem: ep.L.Elem}}
+			return Value{T: VPtr, R: cell}
+		}
+	}
 	switch v.T {
 	case VInt:
 		if v.N == 0 {
