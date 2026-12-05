@@ -1072,6 +1072,7 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 	}
 	p.next()
 	f.Name = p.expectIdent()
+	f.Sig.GenPos = p.tok().Pos
 	f.Sig.Generics = p.parseGenericParams()
 	p.parseFnParams(&f.Sig)
 	if p.eat("->") {
@@ -1135,17 +1136,18 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 }
 
 func (p *Parser) trySelfParam() *SelfParam {
+	start := p.tok().Pos
 	switch {
 	case p.isKw("self"):
 		p.next()
-		sp := &SelfParam{}
+		sp := &SelfParam{Pos: start}
 		if p.eat(":") {
 			sp.Type = p.parseType()
 		}
 		return sp
 	case p.isKw("mut") && p.isKwAt(1, "self") && !p.isAt(2, "::"):
 		p.pos += 2
-		sp := &SelfParam{Mut: true}
+		sp := &SelfParam{Pos: start, Mut: true}
 		if p.eat(":") {
 			sp.Type = p.parseType()
 		}
@@ -1168,7 +1170,7 @@ func (p *Parser) trySelfParam() *SelfParam {
 		}
 		if p.peek(i).Is("self") && !p.peek(i+1).Is("::") {
 			p.pos += i + 1
-			return &SelfParam{Ref: true, Lifetime: lt, LtPos: ltPos, Mut: mut}
+			return &SelfParam{Pos: start, Ref: true, Lifetime: lt, LtPos: ltPos, Mut: mut}
 		}
 	}
 	return nil

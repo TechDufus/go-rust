@@ -72,7 +72,11 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     is not a tool (`#[stable::skip]`), types used as values (E0423), private items (E0603);
   - items: generic and lifetime argument counts (E0107) of user items and of common std types
     and traits (as std declares them, allocator parameters included), missing lifetime specifiers (E0106), missing
-    trait items (E0046), conflicting impls (E0119), names defined twice in one scope's namespace
+    trait items (E0046), impl items the trait lacks or declares as another kind (E0407,
+    E0437, E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter
+    count or concrete parameter types differ from the trait's (E0185, E0186, E0050, E0049,
+    E0053), unconstrained impl type parameters (E0207),
+    conflicting impls (E0119), names defined twice in one scope's namespace
     or enum (E0428), imported twice into it (E0252) or both imported and declared (E0255),
     generic parameters (E0403), fields (E0124) and impl items (E0592, E0201) declared twice,
     a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
@@ -171,7 +175,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,183 (44.3%).
+  counting a rejection only when it carries one of rustc's error codes: 3,211 (44.7%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

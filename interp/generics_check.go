@@ -429,11 +429,11 @@ func (ck *checker) missingTraitItems(it *syntax.ImplItem) {
 		}
 		switch s := sub.(type) {
 		case *syntax.FnItem:
-			have[s.Name] = true
+			have["fn "+s.Name] = true
 		case *syntax.ConstItem:
-			have[s.Name] = true
+			have["const "+s.Name] = true
 		case *syntax.TypeAliasItem:
-			have[s.Name] = true
+			have["type "+s.Name] = true
 		case *syntax.MacroItem:
 			return // items produced by the expansion are not visible here
 		}
@@ -445,15 +445,15 @@ func (ck *checker) missingTraitItems(it *syntax.ImplItem) {
 		}
 		switch s := sub.(type) {
 		case *syntax.FnItem:
-			if s.Body == nil && !have[s.Name] {
+			if s.Body == nil && !have["fn "+s.Name] {
 				missing = append(missing, s.Name)
 			}
 		case *syntax.ConstItem:
-			if s.Value == nil && !have[s.Name] {
+			if s.Value == nil && !have["const "+s.Name] {
 				missing = append(missing, s.Name)
 			}
 		case *syntax.TypeAliasItem:
-			if s.Type == nil && !have[s.Name] {
+			if s.Type == nil && !have["type "+s.Name] {
 				missing = append(missing, s.Name)
 			}
 		case *syntax.MacroItem:

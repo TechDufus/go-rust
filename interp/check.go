@@ -481,6 +481,7 @@ func (ck *checker) item(it syntax.Item) {
 					ck.implTraitBounds(it, ck.scopeTrait)
 				}
 			}
+			ck.implConformance(it)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}

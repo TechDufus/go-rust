@@ -124,6 +124,7 @@ type FnSig struct {
 	Extern    bool
 	ABI       string
 	Generics  Generics
+	GenPos    Pos // the `<` of the generics, or the `(` when there are none
 	SelfParam *SelfParam
 	Params    []Param
 	Variadic  bool
@@ -133,6 +134,7 @@ type FnSig struct {
 }
 
 type SelfParam struct {
+	Pos      Pos // first token (`self`, `mut` or `&`)
 	Ref      bool
 	Lifetime string
 	LtPos    Pos  // position of Lifetime
