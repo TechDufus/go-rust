@@ -2,6 +2,7 @@ package interp
 
 import (
 	"strings"
+	"unicode"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -55,7 +56,7 @@ func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
 				continue
 			}
 			for _, n := range lintNames(a) {
-				if n != lint && n != "warnings" && !(n == "unused" && unusedGroup[lint]) {
+				if n != lint && n != "warnings" && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) {
 					continue
 				}
 				switch {
@@ -205,8 +206,10 @@ func (ck *checker) fnLints(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		case *syntax.LetStmt:
 			addPat(n.Pat, n.Attrs)
-		case *syntax.MatchArm:
-			addPat(n.Pat, n.Attrs)
+		case *syntax.MatchExpr:
+			for _, a := range n.Arms {
+				addPat(a.Pat, a.Attrs)
+			}
 		case *syntax.IdentPat:
 			binds = append(binds, binding{n, extra[n]})
 		case *syntax.PathExpr:
@@ -482,20 +485,45 @@ func (ck *checker) sourceLints(f *syntax.File) {
 			})
 		}
 	}
-	body = func(b *syntax.BlockExpr) {
-		if b == nil {
-			return
-		}
-		visitSyntax(b, func(n any) bool {
-			if is, ok := n.(*syntax.ItemStmt); ok {
-				items([]syntax.Item{is.Item}, false)
+	// Items declared inside statements see the statements' attributes.
+	var walk func(root any)
+	walk = func(root any) {
+		visitSyntax(root, func(n any) bool {
+			switch n := n.(type) {
+			case *syntax.ItemStmt:
+				items([]syntax.Item{n.Item}, false)
 				return false
+			case *syntax.LetStmt:
+				if len(n.Attrs) > 0 {
+					if ck.in.cfgAttrs(n.Attrs) {
+						ck.withLintAttrs(n.Attrs, func() {
+							if n.Init != nil {
+								walk(n.Init)
+							}
+							if n.Else != nil {
+								walk(n.Else)
+							}
+						})
+					}
+					return false
+				}
+			case *syntax.ExprStmt:
+				if len(n.Attrs) > 0 {
+					ck.withLintAttrs(n.Attrs, func() { walk(n.Expr) })
+					return false
+				}
 			}
 			return true
 		})
 	}
+	body = func(b *syntax.BlockExpr) {
+		if b != nil {
+			walk(b)
+		}
+	}
 	items(f.Items, true)
 	ck.unusedImports(count, strs)
+	ck.styleLints(f, toks)
 }
 
 // unusedImports reports imports of the crate root whose name occurs only
@@ -712,4 +740,266 @@ func (ck *checker) mustUse(s *syntax.ExprStmt, t *Ty) {
 	case t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main && t.Def.Item != nil && hasAttr(itemAttrs(t.Def.Item), "must_use"):
 		ck.errorf(pos, "", "unused `%s` that must be used", t.Def.Name)
 	}
+}
+
+// styleLints are the lints of rustc's nonstandard_style group.
+var styleLints = map[string]bool{"non_camel_case_types": true, "non_snake_case": true, "non_upper_case_globals": true}
+
+// isCamelCase, isSnakeCase and hasLower follow rustc's definitions.
+func isCamelCase(name string) bool {
+	name = strings.Trim(name, "_")
+	if name == "" {
+		return true
+	}
+	rs := []rune(name)
+	if unicode.IsLower(rs[0]) || strings.Contains(name, "__") {
+		return false
+	}
+	hasCase := func(r rune) bool { return unicode.IsLower(r) || unicode.IsUpper(r) }
+	for i := 0; i+1 < len(rs); i++ {
+		if hasCase(rs[i]) && rs[i+1] == '_' || hasCase(rs[i+1]) && rs[i] == '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSnakeCase(name string) bool {
+	name = strings.Trim(strings.TrimLeft(name, "'"), "_")
+	allowUnderscore := true
+	for _, r := range name {
+		switch {
+		case r == '_':
+			if !allowUnderscore {
+				return false
+			}
+			allowUnderscore = false
+		case unicode.IsUpper(r):
+			return false
+		default:
+			allowUnderscore = true
+		}
+	}
+	return true
+}
+
+func hasLower(name string) bool { return strings.IndexFunc(name, unicode.IsLower) >= 0 }
+
+// styleLints reports names that break rustc's naming conventions.
+// Positions come from the source tokens: the first identifier token
+// spelling the name at or after the item's start.
+func (ck *checker) styleLints(f *syntax.File, toks []syntax.Token) {
+	if !ck.lintDenied("non_camel_case_types") && !ck.lintDenied("non_snake_case") && !ck.lintDenied("non_upper_case_globals") &&
+		len(ck.in.g.src) > 0 && !strings.Contains(ck.in.g.src, "non_") && !strings.Contains(ck.in.g.src, "nonstandard_style") {
+		return // no attribute anywhere can enable these lints
+	}
+	nameAt := func(from syntax.Pos, name string) syntax.Pos {
+		for _, t := range toks {
+			if t.Kind == syntax.Ident && t.Text == name && (t.Pos.Line > from.Line || t.Pos.Line == from.Line && t.Pos.Col >= from.Col) {
+				return t.Pos
+			}
+		}
+		return syntax.Pos{}
+	}
+	report := func(lint string, pos syntax.Pos, format string, args ...any) {
+		if pos.Line > 0 && ck.lintDenied(lint) {
+			ck.errorf(pos, "", format, args...)
+		}
+	}
+	camel := func(kind, name string, from syntax.Pos) {
+		if !isCamelCase(name) {
+			report("non_camel_case_types", nameAt(from, name), "%s `%s` should have an upper camel case name", kind, name)
+		}
+	}
+	snake := func(kind, name string, pos syntax.Pos) {
+		if !isSnakeCase(name) {
+			report("non_snake_case", pos, "%s `%s` should have a snake case name", kind, name)
+		}
+	}
+	upper := func(kind, name string, from syntax.Pos) {
+		if name != "_" && hasLower(name) {
+			report("non_upper_case_globals", nameAt(from, name), "%s `%s` should have an upper case name", kind, name)
+		}
+	}
+	typeParams := func(g *syntax.Generics, from syntax.Pos) {
+		for _, p := range g.Params {
+			if p.Kind == syntax.TypeParam {
+				camel("type parameter", p.Name, from)
+			}
+		}
+	}
+	fields := func(fs []syntax.Field, from syntax.Pos) {
+		for _, fd := range fs {
+			if fd.Name != "" && ck.in.cfgAttrs(fd.Attrs) {
+				ck.withLintAttrs(fd.Attrs, func() { snake("structure field", fd.Name, nameAt(from, fd.Name)) })
+			}
+		}
+	}
+	var items func(list []syntax.Item)
+	fnBody := func(sig *syntax.FnSig, body *syntax.BlockExpr) {
+		var bind func(p syntax.Pat, attrs []syntax.Attr)
+		bind = func(p syntax.Pat, attrs []syntax.Attr) {
+			visitSyntax(p, func(n any) bool {
+				switch n := n.(type) {
+				case *syntax.IdentPat:
+					if n.Mark == 0 && !isSnakeCase(n.Name) && ck.in.identIsBinding(n, ck.frame()) {
+						ck.withLintAttrs(attrs, func() { snake("variable", n.Name, n.Pos) })
+					}
+				case *syntax.StructPat:
+					for _, fp := range n.Fields {
+						if fp.Shorthand {
+							continue // named after the field, whose definition decides
+						}
+						bind(fp.Pat, append(append([]syntax.Attr(nil), attrs...), fp.Attrs...))
+					}
+					return false
+				}
+				return true
+			})
+		}
+		for _, p := range sig.Params {
+			bind(p.Pat, p.Attrs)
+		}
+		if body == nil {
+			return
+		}
+		// Statement attributes apply to everything inside the statement,
+		// items declared in it included.
+		var walk func(root any)
+		walk = func(root any) {
+			visitSyntax(root, func(n any) bool {
+				switch n := n.(type) {
+				case *syntax.ItemStmt:
+					items([]syntax.Item{n.Item})
+					return false
+				case *syntax.MacroCall:
+					return false
+				case *syntax.LetStmt:
+					if !ck.in.cfgAttrs(n.Attrs) {
+						return false
+					}
+					ck.withLintAttrs(n.Attrs, func() {
+						bind(n.Pat, nil)
+						if n.Init != nil {
+							walk(n.Init)
+						}
+						if n.Else != nil {
+							walk(n.Else)
+						}
+					})
+					return false
+				case *syntax.ExprStmt:
+					if len(n.Attrs) > 0 {
+						ck.withLintAttrs(n.Attrs, func() { walk(n.Expr) })
+						return false
+					}
+				case *syntax.MatchExpr:
+					walk(n.X)
+					for _, a := range n.Arms {
+						ck.withLintAttrs(a.Attrs, func() {
+							bind(a.Pat, nil)
+							if a.Guard != nil {
+								walk(a.Guard)
+							}
+							walk(a.Body)
+						})
+					}
+					return false
+				case *syntax.ClosureExpr:
+					for _, p := range n.Params {
+						bind(p.Pat, nil)
+					}
+				case *syntax.ForExpr:
+					bind(n.Pat, nil)
+				case *syntax.LetExpr:
+					bind(n.Pat, nil)
+				}
+				return true
+			})
+		}
+		walk(body)
+	}
+	items = func(list []syntax.Item) {
+		for _, it := range list {
+			attrs := itemAttrs(it)
+			if !ck.in.cfgAttrs(attrs) || hasAttr(attrs, "no_mangle") || hasAttr(attrs, "export_name") {
+				continue
+			}
+			ck.withLintAttrs(attrs, func() {
+				switch it := it.(type) {
+				case *syntax.StructItem:
+					camel("type", it.Name, it.Pos)
+					typeParams(&it.Generics, it.Pos)
+					fields(it.Fields, it.Pos)
+				case *syntax.EnumItem:
+					camel("type", it.Name, it.Pos)
+					typeParams(&it.Generics, it.Pos)
+					for _, v := range it.Variants {
+						if ck.in.cfgAttrs(v.Attrs) {
+							ck.withLintAttrs(v.Attrs, func() {
+								camel("variant", v.Name, it.Pos)
+								fields(v.Fields, it.Pos)
+							})
+						}
+					}
+				case *syntax.TraitItem:
+					camel("trait", it.Name, it.Pos)
+					typeParams(&it.Generics, it.Pos)
+					for _, sub := range it.Items {
+						sa := itemAttrs(sub)
+						if !ck.in.cfgAttrs(sa) {
+							continue
+						}
+						ck.withLintAttrs(sa, func() {
+							switch m := sub.(type) {
+							case *syntax.FnItem:
+								snake("trait method", m.Name, nameAt(m.Pos, m.Name))
+								fnBody(&m.Sig, m.Body)
+							case *syntax.ConstItem:
+								upper("associated constant", m.Name, m.Pos)
+							}
+						})
+					}
+				case *syntax.TypeAliasItem:
+					camel("type", it.Name, it.Pos)
+				case *syntax.ConstItem:
+					upper("constant", it.Name, it.Pos)
+				case *syntax.StaticItem:
+					upper("static variable", it.Name, it.Pos)
+				case *syntax.ModItem:
+					snake("module", it.Name, nameAt(it.Pos, it.Name))
+					if it.Inline {
+						items(it.Items)
+					}
+				case *syntax.FnItem:
+					if it.Sig.ABI == "" {
+						snake("function", it.Name, nameAt(it.Pos, it.Name))
+					}
+					typeParams(&it.Sig.Generics, it.Pos)
+					fnBody(&it.Sig, it.Body)
+				case *syntax.ImplItem:
+					for _, sub := range it.Items {
+						sa := itemAttrs(sub)
+						if !ck.in.cfgAttrs(sa) {
+							continue
+						}
+						ck.withLintAttrs(sa, func() {
+							switch m := sub.(type) {
+							case *syntax.FnItem:
+								if it.Trait == nil && m.Sig.ABI == "" && !hasAttr(sa, "no_mangle") && !hasAttr(sa, "export_name") {
+									snake("method", m.Name, nameAt(m.Pos, m.Name))
+								}
+								fnBody(&m.Sig, m.Body)
+							case *syntax.ConstItem:
+								if it.Trait == nil {
+									upper("associated constant", m.Name, m.Pos)
+								}
+							}
+						})
+					}
+				}
+			})
+		}
+	}
+	items(f.Items)
 }
