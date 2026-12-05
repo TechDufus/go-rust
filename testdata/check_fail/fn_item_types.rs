@@ -50,3 +50,23 @@ fn main() {
     let fs: Vec<fn(u8)> = vec![foo, bar];
     fs[0](6);
 }
+// A closure or fn item is not a type parameter of the enclosing function.
+fn boxed<F: Fn()>() {
+    let _: Box<F> = Box::new(|| ());
+}
+fn item<F: Fn(u8)>() -> F {
+    foo
+}
+// fine: values of the parameter's own type, also through Fn-bounded calls
+fn subslice<F>(v: F) -> F
+where
+    F: FnOnce(),
+{
+    v
+}
+fn both<F>(v: F) -> F
+where
+    F: FnOnce(),
+{
+    subslice(subslice(v))
+}

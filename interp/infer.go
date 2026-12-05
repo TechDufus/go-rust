@@ -352,6 +352,11 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 		// A fn item does not coerce to a different fn item.
 		in.report(pos, "E0308", "mismatched types: expected fn item, found a different fn item")
 		return
+	case f.k == tFn && f.id != nil && e.k == tParam:
+		// A closure or fn item is not the caller's type (a term without
+		// an id may be a variable shaped by an Fn bound).
+		in.mismatch(pos, e, f)
+		return
 	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
 		in.try(f, e)
 		return
