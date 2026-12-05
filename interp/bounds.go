@@ -168,6 +168,17 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 					ck.autoErr(pos, c)
 				}
 				continue
+			case isStdConvTrait(ck, tr, "Into"):
+				// `impl Into<T>` / `U: Into<T>`: T must have a From
+				// conversion from the argument's type.
+				if ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args; ga != nil && len(ga.Args) == 1 && ga.Args[0].Type != nil {
+					var target *Ty
+					ck.quiet(func() { target = ck.in.resolveTyIn(ga.Args[0].Type, fd.Mod, nil, nil) })
+					if ck.fromMissing(target, a) {
+						ck.errorf(at[name], "E0277", "the trait bound `%s: From<%s>` is not satisfied", diagTypeName(target), diagTypeName(a))
+					}
+				}
+				continue
 			default:
 				// Derivable std traits by derives and field types; user traits by
 				// their impls; type parameters by their declared bounds.

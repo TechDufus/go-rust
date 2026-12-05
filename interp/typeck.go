@@ -1149,6 +1149,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.flow.partial = false
 				}
 				ck.expectValue(s.Init, got, want)
+				ck.intoLet(s.Init, want)
 				ip, isIdent := s.Pat.(*syntax.IdentPat)
 				u, isDeref := unparenExpr(s.Init).(*syntax.UnaryExpr)
 				if isIdent && isDeref && u.Op == "*" && s.Type == nil && !ip.ByRef && ip.Sub == nil && got != nil && (got.K == TyDyn || got.known() && (got.Def == strDef || got.Def == sliceDef)) {
@@ -1785,6 +1786,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
 	})
+	ck.fromCall(e, args)
 	// Calling an FnOnce closure moves it: a second call is E0382.
 	if i := ck.varIdx(pe); i >= 0 && ck.onceClosures[ck.vars[i].ty] {
 		ck.noteMove(e.Fn)

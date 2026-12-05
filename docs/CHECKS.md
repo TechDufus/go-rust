@@ -107,7 +107,9 @@ impls written for those shapes (`&S` needs `impl Tr for &S`, not `for S` or `for
 `impl Tr for &S` does not cover `S`; explicit type arguments the argument coerces to take its
 place), `Option`/`Result`/tuples/arrays by their contents), of the `Pattern` argument of str
 methods (an owned `String`, a number, a bool or a `&char`: `s.contains(owned)`,
-`s.strip_suffix(b'\n')`), of user types' parameters where the types
+`s.strip_suffix(b'\n')`), of conversions into user types none of whose `From` impls (nor a
+user `Into`) takes the source (`let b: Bar = foo.into();`, `Target::from(1u8)`, an `impl
+Into<Tuple>` argument), of user types' parameters where the types
 are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, of
 concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`)
 the selected impl contradicts (E0271) and of `[x; n]` repeats needing `Copy`, `for` over
