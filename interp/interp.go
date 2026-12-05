@@ -48,19 +48,41 @@ type CompileError struct {
 }
 
 // methodWantsMut reports whether a call of method name certainly takes
-// `&mut self`, decided before the receiver is evaluated: every user method
-// of that name takes `&mut self`, or no user method has the name and the
-// std method does. The receiver then resolves user Deref/Index through
-// deref_mut/index_mut, as rustc does.
+// `&mut self`, decided before the receiver is evaluated: every method of
+// that name, user or std, takes `&mut self` (a user `fn len(&mut self)`
+// does not make `Vec::len` mutable), or no user method has the name and
+// the std method does. The receiver then resolves user Deref/Index
+// through deref_mut/index_mut, as rustc does.
 func (in *Interp) methodWantsMut(name string) bool {
-	switch in.g.recvMut[name] {
+	mask := in.g.recvMut[name]
+	user, std := mask&3, mask>>2&3
+	switch user {
 	case 1:
-		return true
+		return std&2 == 0 && !stdNonMutNatives()[name]
 	case 0:
 		return mutatingNatives[name]
 	}
 	return false
 }
+
+// stdNonMutNatives is the set of runtime-provided method names that do not
+// take `&mut self`.
+var stdNonMutNatives = sync.OnceValue(func() map[string]bool {
+	set := map[string]bool{}
+	for _, tbl := range methodTables {
+		for name := range tbl {
+			if !mutatingNatives[name] {
+				set[name] = true
+			}
+		}
+	}
+	for name := range universalTable {
+		if !mutatingNatives[name] {
+			set[name] = true
+		}
+	}
+	return set
+})
 
 func (e *CompileError) Error() string { return fmt.Sprintf("error: %s (at %s)", e.Msg, e.Pos) }
 

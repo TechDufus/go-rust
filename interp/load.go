@@ -629,17 +629,19 @@ func (in *Interp) noteImplBody(f *syntax.FnItem, m *Module) {
 
 // registerImpl resolves an impl's trait and self type and attaches it.
 func (in *Interp) registerImpl(im *Impl) {
-	if im.Mod.Crate != in.g.std {
-		for name, f := range im.Fns {
-			if sp := f.Item.Sig.SelfParam; sp != nil {
-				if in.g.recvMut == nil {
-					in.g.recvMut = map[string]uint8{}
-				}
-				if sp.Ref && sp.Mut && sp.Type == nil {
-					in.g.recvMut[name] |= 1
-				} else {
-					in.g.recvMut[name] |= 2
-				}
+	shift := uint8(0)
+	if im.Mod.Crate == in.g.std {
+		shift = 2 // std methods are recorded in the upper bits
+	}
+	for name, f := range im.Fns {
+		if sp := f.Item.Sig.SelfParam; sp != nil {
+			if in.g.recvMut == nil {
+				in.g.recvMut = map[string]uint8{}
+			}
+			if sp.Ref && sp.Mut && sp.Type == nil {
+				in.g.recvMut[name] |= 1 << shift
+			} else {
+				in.g.recvMut[name] |= 2 << shift
 			}
 		}
 	}
