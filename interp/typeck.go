@@ -2073,7 +2073,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		li, lp := ck.placePath(e.L)
 		ck.access(li, lp, accWrite, startPos(e.L))
 		ck.assignTarget(e.L, e.Op)
+		// `x = v` writes x without reading it (compound `x += v` reads).
+		savedPlace := ck.flow.placeOnly
+		if _, bare := unparenExpr(e.L).(*syntax.PathExpr); bare && e.Op == "=" {
+			ck.flow.placeOnly = true
+		}
 		l, plain := ck.assignee(e.L)
+		ck.flow.placeOnly = savedPlace
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
@@ -2284,6 +2290,17 @@ func (ck *checker) assignee(e syntax.Expr) (t *Ty, plain bool) {
 		return nil, false
 	}
 	return ck.expr(e), true
+}
+
+// unparenExpr strips parentheses.
+func unparenExpr(e syntax.Expr) syntax.Expr {
+	for {
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
 }
 
 // fmtArgs checks format arguments against the traits their placeholders

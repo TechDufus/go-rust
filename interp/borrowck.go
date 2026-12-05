@@ -176,27 +176,36 @@ const (
 )
 
 // placePath returns the local a place expression is rooted at and its
-// field path (`s.a.b` → s, [a b]), or -1. Indexing borrows the whole
-// indexed value (`s.v[i].x` → s, [v]).
+// projection path (`s.a.b` → s, [a b]; `(*r).x` → r, [* x]), or -1.
+// Built-in indexing projects (`a[i].x` → a, [[_] x]); overloaded indexing
+// borrows the whole container (`s.v[i].x` → s, [v] for a Vec). A place
+// reached through a reference local by auto-deref (`r.x`, `r[i]`) is
+// normalized to the explicit form ([* x]).
 func (ck *checker) placePath(e syntax.Expr) (int, []string) {
 	var rev []string
+	projected := false
 	for {
 		switch x := e.(type) {
 		case *syntax.ParenExpr:
 			e = x.X
 		case *syntax.FieldExpr:
 			rev = append(rev, x.Name)
+			projected = true
+			e = x.X
+		case *syntax.UnaryExpr:
+			if x.Op != "*" {
+				return -1, nil
+			}
+			rev = append(rev, "*")
+			projected = true
 			e = x.X
 		case *syntax.IndexExpr:
-			// Built-in indexing (arrays, slices) is a place projection:
-			// `a[i].x` and `a[j].y` are disjoint, `a[i]` and `a[j]` may
-			// overlap. Overloaded indexing (Vec, maps) borrows the whole
-			// container.
 			if bt := derefBase(ck.exprTys[x.X]); bt.known() && bt.Def != arrayDef && bt.Def != sliceDef {
 				rev = rev[:0]
 			} else {
 				rev = append(rev, "[_]")
 			}
+			projected = true
 			e = x.X
 		case *syntax.PathExpr:
 			i := ck.varIdx(x)
@@ -204,6 +213,9 @@ func (ck *checker) placePath(e syntax.Expr) (int, []string) {
 				return -1, nil
 			}
 			var path []string
+			if t := ck.vars[i].ty; projected && t.known() && t.Def == refDef && (len(rev) == 0 || rev[len(rev)-1] != "*") {
+				path = append(path, "*")
+			}
 			for k := len(rev) - 1; k >= 0; k-- {
 				path = append(path, rev[k])
 			}
@@ -224,6 +236,28 @@ func overlaps(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// placeName renders a place as rustc's diagnostics do: fields through a
+// dereference are written as fields (`r.x`), a bare dereference as `*r`,
+// built-in indexing as `a[_]`.
+func placeName(root string, path []string) string {
+	name := root
+	for k, s := range path {
+		switch s {
+		case fruRead:
+		case "*":
+			if k+1 < len(path) && path[k+1] != "*" && path[k+1] != fruRead {
+				continue // auto-deref before a field or index
+			}
+			name = "*" + name
+		case "[_]":
+			name += s
+		default:
+			name += "." + s
+		}
+	}
+	return name
 }
 
 // stmtFrame is a statement list being checked and the current index.
@@ -294,9 +328,9 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			return nil
 		}
 		held := ck.heldLoans(t)
-		if tt := ck.vars[t].ty; len(path) > 0 && (!tt.known() || tt.Def == refDef || tt.Def == ptrDef) {
-			// `&r.f` through a reference borrows (*r).f, not r: only r's
-			// own loans stay alive.
+		if tt := ck.vars[t].ty; len(path) > 0 && (!tt.known() || tt.Def == ptrDef) {
+			// Through a raw pointer or a local of unknown type: only the
+			// local's own loans stay alive.
 			return held
 		}
 		ck.flow.origins++
@@ -564,6 +598,13 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		if b.target != idx || !b.mut && (kind == accRead || kind == accShared) || !overlaps(b.path, path) {
 			continue
 		}
+		// Overwriting a reference local does not invalidate its referent:
+		// loans of `*r` survive `r = ...`.
+		if kind == accWrite && len(path) == 0 && len(b.path) > 0 && b.path[0] == "*" {
+			if t := ck.vars[idx].ty; t.known() && t.Def == refDef {
+				continue
+			}
+		}
 		// Closures capture precisely (patterns that inspect nothing capture
 		// nothing): only their writes are certain conflicts.
 		if ck.flow.closure > 0 && (kind == accRead || kind == accShared) {
@@ -572,16 +613,7 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		if !ck.borrowLive(b) {
 			continue
 		}
-		name := ck.vars[idx].name
-		for _, s := range path {
-			switch {
-			case s == fruRead:
-				continue // the unwritten fields of a struct update base
-			case s != "[_]":
-				name += "."
-			}
-			name += s
-		}
+		name := placeName(ck.vars[idx].name, path)
 		switch {
 		case kind == accMut && b.mut:
 			ck.errorf(pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
