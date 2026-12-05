@@ -710,9 +710,25 @@ type stmtExpansion struct {
 func (in *Interp) macroFor(mac *syntax.MacroCall, m *Module) *MacroDef {
 	md := in.findMacro(mac.Path, m)
 	if md == nil {
-		fail(mac.Pos, "cannot find macro `%s` in this scope", pathText(mac.Path))
+		name := pathText(mac.Path)
+		switch {
+		case len(mac.Path.Segments) > 1:
+			failCode(mac.Pos, "E0433", "cannot find macro `%s` in this scope", name)
+		case unstableStdMacros[name]:
+			failCode(mac.Pos, "E0658", "use of unstable library feature: macro `%s`", name)
+		}
+		fail(mac.Pos, "cannot find macro `%s` in this scope", name)
 	}
 	return md
+}
+
+// unstableStdMacros are std macros that exist only behind a #![feature]
+// (gorust does not provide them).
+var unstableStdMacros = map[string]bool{
+	"concat_bytes": true, "concat_idents": true, "format_args_nl": true,
+	"type_ascribe": true, "trace_macros": true, "log_syntax": true,
+	"const_format_args": true, "cfg_match": true, "deref": true,
+	"pattern_type": true,
 }
 
 // offsetOf evaluates offset_of!(Type, field.path): the byte offset of a

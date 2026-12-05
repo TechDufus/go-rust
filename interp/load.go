@@ -293,7 +293,7 @@ func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
 		in.collectItems(child, f.Items)
 		return
 	}
-	fail(it.Pos, "file not found for module `%s`", it.Name)
+	failCode(it.Pos, "E0583", "file not found for module `%s`", it.Name)
 }
 
 // addUse registers the imports of a use tree.
@@ -318,7 +318,7 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 		importPath = path[:len(path)-1]
 		if len(importPath) == 0 {
 			if t.Rename == "" {
-				fail(syntax.Pos{}, "E0431: `self` import can only appear in an import list with a non-empty prefix")
+				failCode(syntax.Pos{}, "E0431", "`self` import can only appear in an import list with a non-empty prefix")
 			}
 			importPath = []string{"self"} // `use self as m;`: the current module
 		}
@@ -572,7 +572,7 @@ func (in *Interp) discOf(vd *VariantDef) int64 {
 	case discKnown:
 		return vd.Disc
 	case discEvaluating:
-		fail(vd.Def.Item.ItemPos(), "cycle evaluating the discriminant of `%s::%s`", vd.Def.Name, vd.Name)
+		failCode(vd.Def.Item.ItemPos(), "E0391", "cycle evaluating the discriminant of `%s::%s`", vd.Def.Name, vd.Name)
 	}
 	vd.discState = discEvaluating
 	switch {
@@ -708,9 +708,9 @@ func (in *Interp) registerImpl(im *Impl) {
 				return // unresolved single name: the static checker reports E0405
 			}
 			if t == nil {
-				fail(im.TraitPath.Pos, "E0405: cannot find trait `%s`", pathText(im.TraitPath))
+				failCode(im.TraitPath.Pos, "E0405", "cannot find trait `%s` in this scope", pathText(im.TraitPath))
 			}
-			fail(im.TraitPath.Pos, "E0404: expected trait, found %s", describeEntity(t))
+			failCode(im.TraitPath.Pos, "E0404", "expected trait, found %s", describeEntity(t))
 		}
 		im.Trait = td
 		td.Impls = append(td.Impls, im)
