@@ -130,10 +130,11 @@ certainly captures a local by reference (reported only in bodies that type-check
 
 Use after move (E0382), including receivers of methods taking `self` (user, bound-trait and
 listed std methods), closures that write their captures (not `Copy`), values moved in a branch,
-in a previous loop iteration or by an earlier operand of the same expression (`(x, x)`,
+in a previous loop iteration, by an earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
-reported at the closure), moving out of a borrow (E0507), moving a field out of a type
-implementing `Drop` (E0509), mutability (E0384, E0596, E0594 including writes and `&mut` borrows
+reported at the closure) or by an earlier call of an `FnOnce` closure, moving out of a borrow
+(E0507), moving a field out of a type implementing `Drop` (E0509), mutability (E0384, E0596,
+E0594 including writes and `&mut` borrows
 through an index of a `HashMap` or `BTreeMap`, assignments through `&` references and `*const`
 pointers and to immutable statics, E0596 including `&mut self` methods through a `&` reference
 and calls of `FnMut` closures or parameters through a binding not declared `mut`), uninitialized

@@ -150,6 +150,9 @@ type checker struct {
 	// mutClosures holds the types of closures that write or mutably borrow
 	// a captured local: they implement FnMut, not Fn.
 	mutClosures map[*Ty]bool
+	// onceClosures holds the types of closures whose body moves a captured
+	// local: they are only FnOnce, so a call moves them.
+	onceClosures map[*Ty]bool
 	// closureKinds holds the closures whose body makes them only FnMut or
 	// FnOnce (E0525).
 	closureKinds map[*syntax.ClosureExpr]string

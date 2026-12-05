@@ -1637,6 +1637,10 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
 	})
+	// Calling an FnOnce closure moves it: a second call is E0382.
+	if i := ck.varIdx(pe); i >= 0 && ck.onceClosures[ck.vars[i].ty] {
+		ck.noteMove(e.Fn)
+	}
 	p := pe.Path
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
 		if p.QSelf == nil && !ck.blockItemNamed(p.Segments[0].Name) {
@@ -3226,6 +3230,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		switch {
 		case scope.moves:
 			ck.setClosureKind(e, "FnOnce")
+			if ck.onceClosures == nil {
+				ck.onceClosures = map[*Ty]bool{}
+			}
+			ck.onceClosures[ct] = true
 		case scope.mutates:
 			ck.setClosureKind(e, "FnMut")
 		}
