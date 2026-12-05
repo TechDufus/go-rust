@@ -495,8 +495,24 @@ func isRangeValue(v Value) bool {
 // honoured).
 func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 	switch v.T {
-	case VUnit, VBool, VChar, VInt, VFloat, VStr, VFn, VPtr, VRef:
+	case VUnit, VBool, VChar, VInt, VFloat, VStr, VPtr, VRef:
 		return v
+	case VFn:
+		c := v.R.(*Callable)
+		if c.Kind != CClosure || c.Closure.expr == nil || !c.Closure.expr.Move {
+			return v
+		}
+		// A move closure owns its captures: the clone gets its own copies.
+		cl := *c.Closure
+		cl.captured = make([]binding, len(c.Closure.captured))
+		for i, b := range c.Closure.captured {
+			cell := new(Value)
+			*cell = in.cloneValue(*b.cell, pos)
+			cl.captured[i] = binding{name: b.name, mark: b.mark, cell: cell}
+		}
+		nc := *c
+		nc.Closure = &cl
+		return fnV(&nc)
 	case VString:
 		return stringBV(append([]byte(nil), v.StrBuf().B...))
 	case VTuple, VArray, VVec, VSlice:

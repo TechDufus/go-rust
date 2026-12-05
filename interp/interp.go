@@ -1022,12 +1022,27 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 		return
 	}
 	op := e.Op[:len(e.Op)-1]
-	p := in.evalPlace(e.L, fr)
-	if in.ctl != ctlNone {
-		return
+	var p *Value
+	var r, old Value
+	if isSimpleOperand(e.R) {
+		// Side-effect-free RHS: evaluate the place first so a literal RHS
+		// can take the place's numeric type.
+		p = in.evalPlace(e.L, fr)
+		if in.ctl != ctlNone {
+			return
+		}
+		old = *p
+		r = in.eval(e.R, fr, in.typeHintOf(deref(old)))
+	} else {
+		// For primitive operands Rust evaluates the right operand first.
+		r = in.eval(e.R, fr, nil)
+		if in.ctl != ctlNone {
+			return
+		}
+		p = in.evalPlace(e.L, fr)
+		old = *p
+		r = coerceLike(r, deref(old))
 	}
-	old := *p
-	r := in.eval(e.R, fr, in.typeHintOf(deref(old)))
 	if in.ctl != ctlNone {
 		return
 	}
@@ -1474,5 +1489,24 @@ func (in *Interp) writeOut(s string) {
 func (in *Interp) writeErr(s string) {
 	in.g.Stdout.Flush()
 	io.WriteString(in.g.Stderr, s)
+}
+
+// isSimpleOperand reports whether evaluating e has no side effects.
+func isSimpleOperand(e syntax.Expr) bool {
+	switch e := e.(type) {
+	case *syntax.LitExpr, *syntax.PathExpr:
+		return true
+	case *syntax.UnaryExpr:
+		return e.Op != "*" && isSimpleOperand(e.X)
+	case *syntax.ParenExpr:
+		return isSimpleOperand(e.X)
+	case *syntax.FieldExpr:
+		return isSimpleOperand(e.X)
+	case *syntax.CastExpr:
+		return isSimpleOperand(e.X)
+	case *syntax.BinaryExpr:
+		return isSimpleOperand(e.L) && isSimpleOperand(e.R)
+	}
+	return false
 }
 

@@ -71,13 +71,7 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 		sb.WriteString("]")
 	case VStruct:
 		s := v.Struct()
-		if m := in.userTraitMethod(s.Def, "Hash", "hash"); m != nil {
-			h := newHasher()
-			cell := new(Value)
-			*cell = nativeV(h)
-			in.invokeMethod(m, refTo(v), []Value{refV(cell, true)}, nil, syntax.Pos{})
-			sb.WriteString("h")
-			sb.WriteString(itoa(int(h.h.Sum64())))
+		if in.writeUserHash(sb, s.Def, v) {
 			return
 		}
 		sb.WriteString(s.Def.Name)
@@ -89,6 +83,9 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 		sb.WriteString("}")
 	case VEnum:
 		en := v.Enum()
+		if in.writeUserHash(sb, en.Def, v) {
+			return
+		}
 		sb.WriteString(en.Def.Name)
 		sb.WriteByte(':')
 		sb.WriteString(itoa(en.V))
@@ -114,6 +111,21 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 	default:
 		sb.WriteString("?")
 	}
+}
+
+// writeUserHash encodes a value through its user `Hash` impl, if any.
+func (in *Interp) writeUserHash(sb *strings.Builder, def *TypeDef, v Value) bool {
+	m := in.userTraitMethod(def, "Hash", "hash")
+	if m == nil {
+		return false
+	}
+	h := newHasher()
+	cell := new(Value)
+	*cell = nativeV(h)
+	in.invokeMethod(m, refTo(v), []Value{refV(cell, true)}, nil, syntax.Pos{})
+	sb.WriteString("h")
+	sb.WriteString(itoa(int(h.h.Sum64())))
+	return true
 }
 
 func init() {

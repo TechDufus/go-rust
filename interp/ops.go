@@ -689,7 +689,7 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 	case VBox:
 		return in.valEq(a.R.(*Box).V, b.R.(*Box).V, pos)
 	case VFn:
-		return a.R == b.R
+		return sameCallable(a.R.(*Callable), b.R.(*Callable))
 	case VPtr:
 		return a.R.(*Value) == b.R.(*Value)
 	case VNative:
@@ -796,6 +796,9 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 		}
 		if ea.V != eb.V {
 			da, db := ea.Def.Variants[ea.V].Disc, eb.Def.Variants[eb.V].Disc
+			if k := ea.Def.ReprInt; k != IUnk && !k.Signed() {
+				return cmpU64(uint64(da), uint64(db)), true
+			}
 			if da < db {
 				return -1, true
 			}
@@ -1087,4 +1090,24 @@ func ptrAddr(v Value) uint64 {
 	id := uint64(0x5000_0000) + uint64(len(ptrIDs))*16
 	ptrIDs[key] = id
 	return id
+}
+
+// sameCallable compares function values: fn items and constructors by
+// identity of what they name, closures by object identity.
+func sameCallable(a, b *Callable) bool {
+	if a == b {
+		return true
+	}
+	if a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case CUser:
+		return a.Fn == b.Fn
+	case CCtor:
+		return a.Ctor == b.Ctor && a.Variant == b.Variant
+	case CNative:
+		return a.Name == b.Name && a.Name != ""
+	}
+	return false
 }
