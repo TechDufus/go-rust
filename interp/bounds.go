@@ -17,6 +17,7 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		return
 	}
 	bound := map[string]*Ty{}
+	at := map[string]syntax.Pos{} // the argument that binds each parameter
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -39,20 +40,30 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		}
 		if _, seen := bound[name]; !seen {
 			bound[name] = a
+			at[name] = e.Args[i].ExprPos()
 		}
 	}
 	for name, a := range bound {
-		if !ck.concreteForBounds(a) {
-			continue
-		}
 		for _, b := range paramBounds(&sig.Generics, name) {
 			if b.Maybe || b.Trait == nil {
 				continue
 			}
 			var tr *TraitDef
 			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
-			if tr != nil && ck.certainlyNotImpl(a, tr) {
-				ck.errorf(e.Pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
+			if tr == nil {
+				continue
+			}
+			lacks := false
+			switch {
+			case tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && deriveTraitMods[tr.Name] != "":
+				// A derivable std trait: a user type without impl or derive,
+				// a float for Eq/Ord/Hash, an owning type for Copy.
+				lacks = ck.fieldLacks(a, tr.Name)
+			case ck.concreteForBounds(a):
+				lacks = ck.certainlyNotImpl(a, tr)
+			}
+			if lacks {
+				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
 			}
 		}
 	}

@@ -519,7 +519,7 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 	switch {
 	case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion):
 		return !ck.userImplements(d, tr)
-	case d == f32Def || d == f64Def:
+	case d == f32Def || d == f64Def || d == litFloatDef:
 		return tr == "Eq" || tr == "Ord" || tr == "Hash"
 	case tr == "Copy":
 		return d == stringDef || d == vecDef || d == boxDef || d == refDef && t.Mut
