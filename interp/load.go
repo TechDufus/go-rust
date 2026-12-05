@@ -208,7 +208,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		}
 	case *syntax.UseItem:
 		in.addUse(m, it.Tree, nil, it.Vis.Pub)
-		in.recordUses(m, it.Tree, nil, it.Pos)
+		in.recordUses(m, it.Tree, nil, it)
 	case *syntax.ExternCrateItem:
 		name := it.Name
 		if it.Rename != "" {
@@ -393,20 +393,22 @@ func privateDecl(it syntax.Item) (string, uint8) {
 
 // useRecord is one imported path, kept for the static checker.
 type useRecord struct {
-	mod  *Module
-	path []string
-	glob bool
-	pos  syntax.Pos
+	mod    *Module
+	path   []string
+	glob   bool
+	pos    syntax.Pos
+	rename string // `as name` ("" when absent)
+	item   *syntax.UseItem
 }
 
-func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, pos syntax.Pos) {
+func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, it *syntax.UseItem) {
 	if m.Crate == in.g.std {
 		return
 	}
 	path := append(append([]string(nil), prefix...), t.Path...)
 	if t.Nested {
 		for _, c := range t.Children {
-			in.recordUses(m, c, path, pos)
+			in.recordUses(m, c, path, it)
 		}
 		return
 	}
@@ -414,7 +416,7 @@ func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, pos 
 		path = path[:len(path)-1]
 	}
 	if len(path) > 0 {
-		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: pos})
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, rename: t.Rename, item: it})
 	}
 }
 

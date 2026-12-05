@@ -250,9 +250,10 @@ func inFormatString(strs []string, name string) bool {
 	return false
 }
 
-// deadCode reports private items of the user crate whose name occurs only
-// once in the source: at their own declaration.
-func (ck *checker) deadCode(f *syntax.File) {
+// sourceLints runs the lints decided by counting the identifiers of the
+// source: dead_code for private items whose name occurs only once (their
+// declaration), and unused_imports.
+func (ck *checker) sourceLints(f *syntax.File) {
 	if ck.in.g.src == "" {
 		return
 	}
@@ -369,6 +370,41 @@ func (ck *checker) deadCode(f *syntax.File) {
 		})
 	}
 	items(f.Items, true)
+	ck.unusedImports(count, strs)
+}
+
+// unusedImports reports imports of the crate root whose name occurs only
+// once in the source (the import itself). Traits are not judged: their
+// methods are used without naming them.
+func (ck *checker) unusedImports(count map[string]int, strs []string) {
+	for _, u := range ck.in.g.uses {
+		if u.glob || u.item == nil || u.item.Vis.Pub || u.mod != ck.in.g.main.Root || strings.HasPrefix(u.path[0], "$") {
+			continue
+		}
+		name := u.rename
+		if name == "" {
+			name = u.path[len(u.path)-1]
+		}
+		if name == "_" || name == "" || count[name] != 1 || inFormatString(strs, name) {
+			continue
+		}
+		if !ck.in.cfgAttrs(u.item.Attrs) {
+			continue
+		}
+		trait, resolved := false, false
+		ck.quiet(func() {
+			ir := &importRef{Path: u.path, From: u.mod}
+			t := ck.in.resolveImport(ir, nsType)
+			_, trait = t.(*TraitDef)
+			resolved = t != nil || ck.in.resolveImport(ir, nsValue) != nil
+		})
+		if trait || !resolved {
+			continue
+		}
+		if ck.lintDenied("unused_imports", u.item.Attrs) {
+			ck.errorf(u.pos, "", "unused import: `%s`", strings.Join(u.path, "::"))
+		}
+	}
 }
 
 // blockOf returns e when it is a block expression (nil otherwise).
