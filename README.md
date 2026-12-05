@@ -79,7 +79,8 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     argument of the same type parameter, distinct closure types, and closures that capture
     locals where a fn pointer is expected
     (E0308, E0317, E0369, E0277 for operators), operators on user types without the trait
-    (E0369), missing methods and associated items, and trait methods whose trait is not in scope
+    (E0369), missing methods and associated items, trait methods whose trait is not in scope,
+    and methods none of a type parameter's crate-trait bounds provide
     (E0599), unsized values, unsatisfied trait bounds (E0277) of generic calls (type
     parameters judged by their declared bounds), of user types' parameters where the types
     are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, associated type bindings (`T: Tr<Out = u32>`) the selected impl
