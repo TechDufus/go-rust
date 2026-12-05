@@ -117,11 +117,36 @@ func (ck *checker) methodConformance(im, tm *syntax.FnItem, tr *TraitDef) {
 		}
 		return
 	}
+	if is.Unsafe != ts.Unsafe {
+		want, got := "safe", "unsafe"
+		if ts.Unsafe {
+			want, got = got, want
+		}
+		ck.errorf(im.Pos, "E0053", "method `%s` has an incompatible type for trait: expected %s fn, found %s fn", im.Name, want, got)
+		return
+	}
+	if isp, tsp := is.SelfParam, ts.SelfParam; isp != nil && tsp != nil && isp.Type == nil && tsp.Type == nil &&
+		isp.Ref && tsp.Ref && isp.Mut != tsp.Mut && isp.Pos.Line > 0 {
+		ck.errorf(isp.Pos, "E0053", "method `%s` has an incompatible type for trait: types differ in mutability", im.Name)
+	}
 	if len(is.Generics.Params) > 0 || len(ts.Generics.Params) > 0 {
 		return // parameter types may name the generics
 	}
 	for i := range is.Params {
 		ck.conformType(im.Name, ts.Params[i].Type, is.Params[i].Type, tr)
+	}
+	switch {
+	case is.Async || ts.Async:
+		// An async fn returns a future of its written type.
+	case ts.Ret != nil:
+		ck.conformType(im.Name, ts.Ret, is.Ret, tr)
+	case is.Ret != nil:
+		// The trait returns `()`.
+		if got := ck.resolve(is.Ret); concreteTy(got, 0) && ck.mismatch(got, unitTy) {
+			if pos := typePos(is.Ret); pos.Line > 0 {
+				ck.errorf(pos, "E0053", "method `%s` has an incompatible type for trait: expected `()`, found `%s`", im.Name, diagTypeName(got))
+			}
+		}
 	}
 }
 
@@ -131,8 +156,26 @@ func (ck *checker) conformType(method string, tt, it syntax.Type, tr *TraitDef) 
 	if tt == nil || it == nil {
 		return
 	}
+	// A name the trait declares as an associated type is that type, not an
+	// item of the trait's module (`type Result; fn f() -> Result`).
+	for name := range tr.Types {
+		if namesIn(tt, name) {
+			return
+		}
+	}
+	// `&T` against `&mut T` differ whatever T is.
+	if tref, ok := tt.(*syntax.RefType); ok {
+		if ir, ok := it.(*syntax.RefType); ok && tref.Mut != ir.Mut && ir.Pos.Line > 0 {
+			ck.errorf(ir.Pos, "E0053", "method `%s` has an incompatible type for trait: types differ in mutability", method)
+			return
+		}
+	}
 	var want, got *Ty
-	ck.quiet(func() { want = ck.in.resolveTyIn(tt, tr.Mod, map[string]*Ty{}, nil) })
+	env := map[string]*Ty{}
+	for _, p := range tr.Params {
+		env[p] = &Ty{K: TyParam, Name: p} // the trait's own generics
+	}
+	ck.quiet(func() { want = ck.in.resolveTyIn(tt, tr.Mod, env, nil) })
 	got = ck.resolve(it)
 	if !concreteTy(want, 0) || !concreteTy(got, 0) || !ck.mismatch(got, want) {
 		return
