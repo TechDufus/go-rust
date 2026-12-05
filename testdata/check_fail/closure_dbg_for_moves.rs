@@ -42,6 +42,13 @@ fn ok(n: u32, s: String) {
     for _ in it.by_ref() {}
     let _ = it.next();
 }
+fn iter_consumed() {
+    let v = vec![1, 2, 3];
+    let mut iter = v.iter();
+    for _i in iter {
+        iter.next();
+    }
+}
 struct P { x: i32 }
 fn projected() {
     let mut c = P { x: 1 };

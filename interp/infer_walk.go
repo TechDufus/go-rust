@@ -6,13 +6,16 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
-// inferFn runs type inference over the body of a function with signature
-// sig (generic parameters and the impl's self type are in scope).
-func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore int) {
+// preInfer runs type inference over the body of a function with signature
+// sig (generic parameters and the impl's self type are in scope) before
+// the checker walks it: the checker takes the inferred types of bindings
+// it cannot type itself (inferredLocals). Its reports are held until
+// finishInfer.
+func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer {
 	if body == nil || sig.Async || declaresTypes(body) {
-		return
+		return nil
 	}
-	in := &inferer{ck: ck, sub: map[string]*term{}}
+	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}}
 	for _, g := range ck.generics {
 		in.sub[g] = &term{k: tParam, name: g}
 	}
@@ -42,6 +45,29 @@ func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore
 			in.coerce(t, in.ret, startPos(es.Expr))
 		}
 	}
+	if ck.inferredLocals == nil {
+		ck.inferredLocals = map[*syntax.IdentPat]*Ty{}
+	}
+	for p, pt := range in.patTerms {
+		if ty := toTy(pt, 0); ty != nil {
+			ck.inferredLocals[p] = ty
+		}
+	}
+	return in
+}
+
+// finishInfer reports what inference found in a body the checker has
+// walked (errors at positions the checker already reported are dropped),
+// then its lints and the body's first ambiguity.
+func (ck *checker) finishInfer(in *inferer, body *syntax.BlockExpr, errsBefore int) {
+	if in == nil {
+		return
+	}
+	held := *in.buffer
+	in.buffer = nil
+	for _, e := range held {
+		in.report(e.Pos, e.Code, "%s", e.Msg)
+	}
 	if !ck.codedErrsSince(errsBefore) {
 		in.overflowingLits() // lints run once the body type-checks
 	}
@@ -67,6 +93,21 @@ func (ck *checker) inferFn(sig *syntax.FnSig, body *syntax.BlockExpr, errsBefore
 			break
 		}
 	}
+}
+
+// expand runs a macro expansion for the inferer. A failed expansion (a
+// recursion limit, an unknown macro) stops all later ones in the body:
+// retrying the same expansion in every branch can take exponential time.
+func (in *inferer) expand(f func()) {
+	if in.expandFailed {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			in.expandFailed = true
+		}
+	}()
+	f()
 }
 
 // ambig is a value whose type may stay ambiguous (E0282): an unannotated
@@ -291,6 +332,9 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 			in.pat(p.Sub, t, mode)
 		}
 		in.declare(p.Name, p.Mark, bt)
+		if in.patTerms != nil {
+			in.patTerms[p] = bt
+		}
 	case *syntax.ParenPat:
 		in.pat(p.Elem, t, mode)
 	case *syntax.RefPat:
@@ -388,7 +432,7 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		}
 	case *syntax.MacroPat:
 		var q syntax.Pat
-		ck.quiet(func() { q = ck.in.expandPatMacro(p.Mac, ck.frame()) })
+		in.expand(func() { q = ck.in.expandPatMacro(p.Mac, ck.frame()) })
 		if q != nil {
 			in.pat(q, t, mode)
 		}
@@ -519,7 +563,7 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			}
 			var ex stmtExpansion
 			ok := false
-			in.ck.quiet(func() { ex = in.ck.in.expandStmtMacro(s.Mac, in.ck.frame()); ok = true })
+			in.expand(func() { ex = in.ck.in.expandStmtMacro(s.Mac, in.ck.frame()); ok = true })
 			if !ok {
 				if last && !s.Semi {
 					return errT
@@ -856,7 +900,7 @@ func (in *inferer) exprExp(e syntax.Expr, exp *term) *term {
 		return errT
 	case *syntax.MacroExpr:
 		var x syntax.Expr
-		ck.quiet(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
+		in.expand(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
 		if x == nil {
 			return errT
 		}

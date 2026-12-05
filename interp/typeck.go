@@ -523,8 +523,8 @@ func (ck *checker) movesTy(t *Ty) bool {
 	}
 	d := t.Def
 	switch {
-	case d == stringDef || d == vecDef || d == boxDef:
-		return true
+	case d == stringDef || d == vecDef || d == boxDef || d == iterDef:
+		return true // std iterators are not Copy
 	case d == closureDef:
 		return ck.uniqueClosures[t]
 	case d == optionDef || d == resultDef || d == tupleDef || d == arrayDef:
@@ -801,6 +801,11 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			bt := t
 			if p.ByRef || p.Sub != nil {
 				bt = nil
+			}
+			if !bt.known() {
+				if it := ck.inferredLocals[p]; it != nil {
+					bt = it // fixed by the inference pass (also by later uses)
+				}
 			}
 			ck.bindVar(p.Name, p.Mark, bt, !p.Mut)
 		}

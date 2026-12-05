@@ -153,6 +153,9 @@ type checker struct {
 	// refAt is the position of a `&x`/`&mut x` whose operand, a local, is
 	// being read: rustc reports a borrow of a moved value there.
 	refAt syntax.Pos
+	// inferredLocals holds the types the inference pass (run before the
+	// checker walks a body) fixed for binding patterns.
+	inferredLocals map[*syntax.IdentPat]*Ty
 	// immutScrut names the local not declared mut that the `match`/`let`
 	// pattern being checked matches by value: `ref mut` bindings in it are
 	// E0596.
@@ -802,6 +805,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if sig.Const {
 			ck.constCtx = "constant functions"
 		}
+		inf := ck.preInfer(sig, body)
 		got := ck.block(body)
 		ck.constCtx = savedConst
 		if sig.Unsafe {
@@ -823,7 +827,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		ck.expect(at, got, ck.retTy, "E0308")
 		ck.boxedTail(sig.Ret, body)
-		ck.inferFn(sig, body, errsBefore)
+		ck.finishInfer(inf, body, errsBefore)
 		if len(ck.errs) == errsBefore {
 			// Borrow and unsafety checking run only on bodies that type-check.
 			ck.errs = append(ck.errs, ck.deferred...)

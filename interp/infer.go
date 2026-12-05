@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -89,6 +90,12 @@ type inferer struct {
 	// lits are the integer literals of the body, judged against their
 	// final types for overflowing_literals.
 	lits []litUse
+	// buffer collects reports while inference runs before the checker;
+	// patTerms the term of each binding pattern, for the checker.
+	buffer   *[]CheckError
+	patTerms map[*syntax.IdentPat]*term
+	// expandFailed is set once a macro expansion failed (see expand).
+	expandFailed bool
 }
 
 // litUse is an integer literal (possibly negated) and its type term.
@@ -394,12 +401,81 @@ func (in *inferer) report(pos syntax.Pos, code, format string, args ...any) {
 	if pos.Line == 0 {
 		return
 	}
+	if in.buffer != nil {
+		// Inference running before the checker: reported once the
+		// checker has walked the body (see finishInfer).
+		*in.buffer = append(*in.buffer, CheckError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)})
+		return
+	}
 	for _, e := range in.ck.errs {
 		if e.Pos == pos {
 			return
 		}
 	}
 	in.ck.errorf(pos, code, format, args...)
+}
+
+// toTy converts a fully resolved term to a checker type, or nil when any
+// part is unresolved, erroneous, a fn item or closure, or `!`.
+func toTy(t *term, depth int) *Ty {
+	t = find(t)
+	if depth > 16 {
+		return nil
+	}
+	args := func() ([]*Ty, bool) {
+		out := make([]*Ty, len(t.args))
+		for i, x := range t.args {
+			if out[i] = toTy(x, depth+1); out[i] == nil {
+				return nil, false
+			}
+		}
+		return out, true
+	}
+	switch t.k {
+	case tVar:
+		// An unresolved literal variable: the checker's untyped literal
+		// types accept any integer (float) type.
+		switch t.lit {
+		case litInt:
+			return defTy(litIntDef)
+		case litFloat:
+			return defTy(litFloatDef)
+		}
+		return nil
+	case tParam:
+		return &Ty{K: TyParam, Name: t.name}
+	case tRef, tPtr, tSlice, tArray, tTuple, tCon:
+		a, ok := args()
+		if !ok {
+			return nil
+		}
+		switch t.k {
+		case tRef, tPtr:
+			d := refDef
+			if t.k == tPtr {
+				d = ptrDef
+			}
+			r := defTy(d, a...)
+			r.Mut = t.mut
+			return r
+		case tSlice:
+			return defTy(sliceDef, a...)
+		case tArray:
+			if t.n < 0 {
+				return nil
+			}
+			r := defTy(arrayDef, a...)
+			r.Len = t.n
+			return r
+		case tTuple:
+			return defTy(tupleDef, a...)
+		}
+		if t.def == nil {
+			return nil
+		}
+		return defTy(t.def, a...)
+	}
+	return nil
 }
 
 func termString(t *term) string {
