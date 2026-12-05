@@ -506,6 +506,11 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		if p.Sub != nil {
 			ck.patT(p.Sub, nil)
 		}
+		if !ck.in.identIsBinding(p, ck.frame()) {
+			var ent any
+			ck.quiet(func() { ent = ck.in.identEntity(p, ck.frame()) })
+			ck.patEntity(p.Pos, ent, t)
+		}
 	case *syntax.RefPat:
 		var inner *Ty
 		if t.known() && t.Def == refDef {
@@ -540,16 +545,47 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		}
 	case *syntax.TupleStructPat:
 		ck.pathPrefixIfQualified(p.Path)
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		def, fields := ck.patEntity(p.Path.Pos, ent, t)
+		rest := false
 		for _, e := range p.Elems {
-			ck.patT(e, nil)
+			if _, ok := e.(*syntax.RestPat); ok {
+				rest = true
+			}
+		}
+		// Sub-patterns are typed only for a value matched directly (not
+		// through a reference, which changes the binding mode).
+		typed := def != nil && t.known() && t.Def == def && !rest && len(fields) == len(p.Elems)
+		for i, e := range p.Elems {
+			if typed {
+				ck.patT(e, ck.fieldTy(def, &fields[i], t.Args))
+			} else {
+				ck.patT(e, nil)
+			}
 		}
 	case *syntax.StructPat:
 		ck.pathPrefixIfQualified(p.Path)
+		var ent any
+		ck.quiet(func() {
+			d, v, _ := ck.in.resolveStructPath(p.Path, ck.frame())
+			if v != nil {
+				ent = v
+			} else if d != nil {
+				ent = d
+			}
+		})
+		ck.patEntity(p.Path.Pos, ent, t)
 		for _, f := range p.Fields {
 			ck.patT(f.Pat, nil)
 		}
 	case *syntax.PathPat:
 		ck.pathPrefixIfQualified(p.Path)
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		ck.patEntity(p.Path.Pos, ent, t)
+	case *syntax.LitPat:
+		ck.litPat(p, t)
 	case *syntax.OrPat:
 		// Every alternative binds the same names.
 		for i, a := range p.Alts {
@@ -567,6 +603,49 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		if q != nil {
 			ck.patT(q, t)
 		}
+	}
+}
+
+// patEntity checks that a pattern naming a variant or struct matches a
+// scrutinee of type t (references stripped: match ergonomics), returning
+// the matched ADT and the variant's or struct's fields.
+func (ck *checker) patEntity(pos syntax.Pos, ent any, t *Ty) (*TypeDef, []FieldDef) {
+	var d *TypeDef
+	var fields []FieldDef
+	switch e := ent.(type) {
+	case *VariantDef:
+		d, fields = e.Def, e.Fields
+	case *TypeDef:
+		if e.Kind != TDStruct {
+			return nil, nil
+		}
+		d, fields = e, e.Fields
+	default:
+		return nil, nil
+	}
+	if u := stripRefs(t); u.known() && u.Def != d {
+		ck.errorf(pos, "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(u), d.Name)
+		return nil, nil
+	}
+	return d, fields
+}
+
+// litPat checks a literal pattern against a primitive or string scrutinee.
+func (ck *checker) litPat(p *syntax.LitPat, t *Ty) {
+	e := p.Lit
+	if u, ok := e.(*syntax.UnaryExpr); ok && u.Op == "-" {
+		e = u.X
+	}
+	lit, ok := e.(*syntax.LitExpr)
+	if !ok {
+		return
+	}
+	u, l := stripRefs(t), stripRefs(ck.litTy(lit))
+	if !u.known() || !l.known() || !(scalarTy(u) || u.Def == strDef || u.Def == stringDef) {
+		return
+	}
+	if ck.strictMismatch(l, u) {
+		ck.errorf(lit.Pos, "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(u), diagTypeName(l))
 	}
 }
 
@@ -1488,16 +1567,13 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	x := ck.expr(e.X)
 	ck.flow.placeOnly = false
 	res := neverTy
+	errs := len(ck.errs)
 	for _, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {
 			continue
 		}
 		mark := len(ck.vars)
-		if _, ok := arm.Pat.(*syntax.IdentPat); ok {
-			ck.patT(arm.Pat, x)
-		} else {
-			ck.patT(arm.Pat, nil)
-		}
+		ck.patT(arm.Pat, x)
 		var t *Ty
 		ck.cut(func() {
 			if arm.Guard != nil {
@@ -1515,7 +1591,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			res = join(res, t)
 		}
 	}
-	ck.exhaustive(e, x)
+	if len(ck.errs) == errs { // ill-typed arms are not judged for coverage
+		ck.exhaustive(e, x)
+	}
 	return res
 }
 
