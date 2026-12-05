@@ -71,12 +71,16 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     (`m::missing::f`), a variant followed by more segments, and attribute paths whose head
     is not a tool (`#[stable::skip]`), types used as values (E0423), private items (E0603),
     generic parameters of an enclosing item used in a nested one (E0401), traits written as
-    types without `dyn` since edition 2021 (E0782),
+    types without `dyn` since edition 2021 (E0782), private fields read outside their module
+    (E0616), `break`/`continue` outside a loop or inside a closure (E0268, E0267),
     tuple struct constructors with private fields used outside their module (E0603, E0423, E0532),
     names that two glob imports provide with different items of the crate, used in a path,
     pattern, struct literal or import (E0659);
   - items: generic arguments where none are allowed (on a module, builtin type, type parameter,
-    `Self` or a local variable: E0109), generic and lifetime argument counts (E0107) of user items and of common std types
+    `Self` or a local variable: E0109), associated item constraints on a type that is not a
+    trait (`Vec<u8, Item = u8>`: E0229), `impl Trait` outside function signatures (in fields,
+    consts, statics, `fn` pointers, `Fn` bounds, closure parameters, casts, paths and `let`
+    types: E0562), generic and lifetime argument counts (E0107) of user items and of common std types
     and traits (as std declares them, allocator parameters included), missing lifetime specifiers (E0106), missing
     trait items (E0046), impl items the trait lacks or declares as another kind (E0407,
     E0437, E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter
@@ -188,7 +192,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 3,294 (45.9%).
+  counting a rejection only when it carries one of rustc's error codes: 3,322 (46.3%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

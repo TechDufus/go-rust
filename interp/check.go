@@ -121,6 +121,11 @@ type checker struct {
 	// uniqueClosures holds the types of closures that are not Copy (see
 	// closureScope.unique).
 	uniqueClosures map[*Ty]bool
+	// implTraitSeen holds the `impl Trait` positions already reported
+	// (E0562).
+	implTraitSeen map[syntax.Pos]bool
+	// loop is the loop context of the current body (break/continue).
+	loop loopState
 	// outerGenerics are the generic parameters of the items enclosing the
 	// current one, which it cannot use (E0401).
 	outerGenerics []string
@@ -433,6 +438,9 @@ func (ck *checker) item(it syntax.Item) {
 	savedOuter := ck.outerGenerics
 	ck.outerGenerics = append(append([]string(nil), savedOuter...), ck.generics...)
 	ck.generics = nil
+	savedLoop := ck.loop
+	ck.loop = loopState{}
+	defer func() { ck.loop = savedLoop }()
 	defer func() {
 		ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks, ck.outerGenerics = savedUnsafe, savedImpl, savedBlocks, savedOuter
 	}()
@@ -527,12 +535,14 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.ConstItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.ty(it.Type)
+			ck.noImplTrait(it.Type, "const types")
 			ck.requireSized(it.Type, it.Pos)
 			ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
 			ck.constEval(it.Value, it.Type, false, it.Pos)
 		})
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
+		ck.noImplTrait(it.Type, "static types")
 		ck.requireSized(it.Type, it.Pos)
 		if !it.Mut && ck.threadLocal == 0 {
 			// A shared static is reachable from every thread.
@@ -780,6 +790,7 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 	for i, f := range fs {
 		if ck.in.cfgAttrs(f.Attrs) {
 			ck.ty(f.Type)
+			ck.noImplTrait(f.Type, "field types")
 			if i != last || !lastMayUnsize {
 				ck.requireSized(f.Type, pos)
 			}
@@ -884,8 +895,10 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.FnPtrType:
 		ck.withBinder(t.ForLifetimes, func() {
 			for _, p := range t.Params {
+				ck.noImplTrait(p, "`fn` pointer parameters")
 				ck.ty(p)
 			}
+			ck.noImplTrait(t.Ret, "`fn` pointer return types")
 			ck.ty(t.Ret)
 		})
 	case *syntax.ImplTraitType:
@@ -937,6 +950,9 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 		ck.globAmbiguity(path, nsType)
 	}
 	ck.argsNotAllowed(path, false)
+	if !trait {
+		ck.assocNotAllowed(path)
+	}
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)
 	}
@@ -976,8 +992,10 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 		}
 	}
 	for _, t := range a.Inputs {
+		ck.noImplTrait(t, "the parameters of `Fn` trait bounds")
 		ck.ty(t)
 	}
+	ck.noImplTrait(a.Output, "the return type of `Fn` trait bounds")
 	ck.ty(a.Output)
 }
 

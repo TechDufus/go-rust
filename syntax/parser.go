@@ -1739,7 +1739,8 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 			a.Lifetime, a.LtPos = t.Text, t.Pos
 			p.next()
 		case t.Kind == Ident && t.IsPlainIdent() && (p.isAt(1, "=") || (p.isAt(1, ":") && !p.isAt(1, "::"))):
-			a.AssocName = p.next().Text
+			a.AssocName, a.AssocPos = t.Text, t.Pos
+			p.next()
 			if p.eat("=") {
 				if p.is("{") || p.tok().IsLiteral() {
 					a.Const = p.parseConstArg()
@@ -1751,7 +1752,8 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 				a.AssocBound = p.parseBounds()
 			}
 		case t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, "<") && p.assocWithArgsAhead():
-			a.AssocName = p.next().Text
+			a.AssocName, a.AssocPos = t.Text, t.Pos
+			p.next()
 			a.AssocArgs = p.parseGenericArgs()
 			if p.eat("=") {
 				a.Type = p.parseType()
@@ -1927,9 +1929,9 @@ func (p *Parser) parseTypeImpl(allowPlus bool) Type {
 	case p.isKw("impl"):
 		p.next()
 		if allowPlus {
-			return &ImplTraitType{Bounds: p.parseBounds()}
+			return &ImplTraitType{Pos: t.Pos, Bounds: p.parseBounds()}
 		}
-		return &ImplTraitType{Bounds: []Bound{p.parseBound()}}
+		return &ImplTraitType{Pos: t.Pos, Bounds: []Bound{p.parseBound()}}
 	case p.isKw("dyn"):
 		p.next()
 		if allowPlus {

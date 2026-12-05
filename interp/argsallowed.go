@@ -57,6 +57,34 @@ func (ck *checker) argsNotAllowed(path *syntax.Path, value bool) {
 	}
 }
 
+// assocNotAllowed reports E0229 for an associated item constraint
+// (`Item = u8`) in the arguments of a type path that names a struct,
+// enum, union or builtin type rather than a trait.
+func (ck *checker) assocNotAllowed(path *syntax.Path) {
+	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
+		return
+	}
+	last := path.Segments[len(path.Segments)-1]
+	if last.Args == nil || last.Args.Paren {
+		return
+	}
+	var at syntax.Pos
+	for _, a := range last.Args.Args {
+		if a.AssocName != "" {
+			at = a.AssocPos
+			break
+		}
+	}
+	if at.Line == 0 {
+		return
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsType, ck.mod, nil) })
+	if _, ok := ent.(*TypeDef); ok {
+		ck.errorf(at, "E0229", "associated item constraints are not allowed here")
+	}
+}
+
 // userTypeNamed returns what a single-segment type name resolves to in
 // the current scope (nil for builtin types nothing shadows).
 func (ck *checker) userTypeNamed(name string) any {

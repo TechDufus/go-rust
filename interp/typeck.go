@@ -913,6 +913,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				break
 			}
 			ck.ty(s.Type)
+			ck.noImplTrait(s.Type, "the type of variable bindings")
 			ck.requireSizedValue(s.Type, s.Pos)
 			ck.staticRefs(s.Type, true)
 			want := ck.resolve(s.Type)
@@ -1211,6 +1212,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	first := path.Segments[0]
 	ck.argsNotAllowed(path, true)
+	ck.noImplTraitArgs(path)
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
 		ck.globAmbiguity(path, nsValue)
 		var ent any
@@ -1845,6 +1847,13 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 			}
 		}
 		return nil
+	}
+	if f := &d.Fields[i]; f.Private && user && !ck.mod.within(d.Mod) {
+		kind := "struct"
+		if d.Kind == TDUnion {
+			kind = "union"
+		}
+		ck.errorf(e.Pos, "E0616", "field `%s` of %s `%s` is private", e.Name, kind, d.Name)
 	}
 	return ck.fieldTy(d, &d.Fields[i], x.Args)
 }
@@ -2750,6 +2759,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.UnderscoreExpr:
 		return nil
 	case *syntax.ContinueExpr:
+		ck.jumpOutside(e.Pos, "continue", e.Label)
 		return neverTy
 	case *syntax.UnaryExpr:
 		return ck.unary(e)
@@ -2826,6 +2836,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.CastExpr:
 		from := ck.expr(e.X)
 		ck.checkStaticBorrow(e.Type, e.X)
+		ck.noImplTrait(e.Type, "cast expression types")
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)
 		ck.castCheck(e, from, to)
@@ -2904,8 +2915,17 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BlockExpr:
 		if e.Const {
 			var t *Ty
-			ck.inConst("constants", func() { t = ck.block(e) })
+			ck.inBody("const", func() { ck.inConst("constants", func() { t = ck.block(e) }) })
 			return t
+		}
+		if e.Async {
+			var t *Ty
+			ck.inBody("async block", func() { t = ck.block(e) })
+			return t
+		}
+		if e.Label != "" {
+			ck.loop.labeled++
+			defer func() { ck.loop.labeled-- }()
 		}
 		return ck.block(e)
 	case *syntax.IfExpr:
@@ -2919,12 +2939,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
 			ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
-			ck.block(e.Body)
+			ck.inLoop(func() { ck.block(e.Body) })
 			ck.popVars(mark)
 		}))
 		return unitTy
 	case *syntax.LoopExpr:
-		ck.loopMoves(ck.cut(func() { ck.block(e.Body) }))
+		ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.block(e.Body) }) }))
 		return nil
 	case *syntax.ForExpr:
 		it := ck.expr(e.Iter)
@@ -2941,7 +2961,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.patT(e.Pat, item)
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
-			ck.block(e.Body)
+			ck.inLoop(func() { ck.block(e.Body) })
 			ck.popVars(mark)
 		}))
 		return unitTy
@@ -2949,9 +2969,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.match(e)
 	case *syntax.ClosureExpr:
 		mark := len(ck.vars)
+		savedLoop := ck.loop
+		ck.loop = loopState{ctx: "closure"}
+		defer func() { ck.loop = savedLoop }()
 		ck.withBinder(e.BinderNames, func() {
 			pats := make([]syntax.Pat, 0, len(e.Params))
 			for _, p := range e.Params {
+				ck.noImplTrait(p.Type, "closure parameters")
 				ck.ty(p.Type)
 				ck.patT(p.Pat, ck.resolve(p.Type))
 				pats = append(pats, p.Pat)
@@ -3013,6 +3037,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.expect(e.Pos, t, ck.retTy, "E0308")
 		return neverTy
 	case *syntax.BreakExpr:
+		ck.jumpOutside(e.Pos, "break", e.Label)
 		ck.expr(e.X)
 		return neverTy
 	case *syntax.YeetExpr:

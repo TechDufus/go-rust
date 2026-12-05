@@ -26,6 +26,7 @@ type GenericArg struct {
 	Const    Expr
 	// Associated type binding (Name = Type) or constraint (Name: Bounds).
 	AssocName  string
+	AssocPos   Pos // position of AssocName
 	AssocArgs  *GenericArgs
 	AssocBound []Bound
 }
@@ -393,7 +394,10 @@ type TupleType struct {
 }
 type NeverType struct{}
 type InferType struct{ Pos Pos } // Pos is zero for a 2015 anonymous parameter's implied type
-type ImplTraitType struct{ Bounds []Bound }
+type ImplTraitType struct {
+	Pos    Pos // the `impl` keyword
+	Bounds []Bound
+}
 type DynTraitType struct {
 	Pos    Pos // the `dyn` keyword (or the first bound of a bare trait object)
 	Bounds []Bound

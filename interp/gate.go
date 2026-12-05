@@ -242,10 +242,14 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		case *ctx == gateInherentImpl:
 			g.report(n.Pos, "inherent associated types are unstable")
 		case n.Type != nil && hasImplTrait(n.Type):
+			pos := firstImplTrait(n.Type)
+			if pos.Line == 0 {
+				pos = n.Pos
+			}
 			if *ctx == gateTraitImpl {
-				g.report(n.Pos, "`impl Trait` in associated types is unstable")
+				g.report(pos, "`impl Trait` in associated types is unstable")
 			} else {
-				g.report(n.Pos, "`impl Trait` in type aliases is unstable")
+				g.report(pos, "`impl Trait` in type aliases is unstable")
 			}
 		}
 		*ctx = gateNone
