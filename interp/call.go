@@ -1434,6 +1434,15 @@ func (in *Interp) selfArg(fn *FnDef, selfPlace, recvPlace *Value) Value {
 		}
 		return in.moveSelf(selfPlace)
 	}
+	if fn.Impl != nil {
+		if rt, ok := fn.Impl.SelfAST.(*syntax.RefType); ok {
+			// `impl Tr for &T { fn f(self) }`: self is the reference.
+			if selfPlace.T == VRef {
+				return copyVal(*selfPlace)
+			}
+			return refV(selfPlace, rt.Mut)
+		}
+	}
 	return in.moveSelf(selfPlace)
 }
 
@@ -1465,8 +1474,18 @@ func (in *Interp) invokeMethod(m *methodRef, self Value, args []Value, want *Ty,
 				self = refTo(self)
 			}
 		} else if sp.Type == nil {
-			for self.T == VRef {
-				self = copyVal(*self.Ref())
+			if m.impl != nil && isRefTypeAST(m.impl.SelfAST) {
+				// `impl Tr for &T { fn f(self) }`: self is the reference.
+				for self.T == VRef && self.Ref().T == VRef {
+					self = *self.Ref()
+				}
+				if self.T != VRef {
+					self = refTo(self)
+				}
+			} else {
+				for self.T == VRef {
+					self = copyVal(*self.Ref())
+				}
 			}
 		}
 	}
@@ -1554,9 +1573,24 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			if v.R.(*Value) == nil {
 				return nil, nil
 			}
+			// `impl Tr for &T`: the reference itself is the receiver.
+			if v.T == VRef {
+				pv := *v.Ref()
+				if def := typeDefOf(pv); def != nil {
+					if m := in.methodOf(def, name, pv); m != nil && m.impl != nil && isRefTypeAST(m.impl.SelfAST) {
+						return m, p
+					}
+				}
+			}
 			p = v.Ref()
 			continue
 		case VBox:
+			// Box<T>: Clone clones the box, not the pointee.
+			if name == "clone" {
+				if m := universalMethod(in, name, v); m != nil {
+					return m, p
+				}
+			}
 			p = &v.R.(*Box).V
 			continue
 		case VNative:
@@ -1577,6 +1611,11 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 		return m, start
 	}
 	return nil, nil
+}
+
+func isRefTypeAST(t syntax.Type) bool {
+	_, ok := t.(*syntax.RefType)
+	return ok
 }
 
 // intLiteralKinds are tried, after the default i32, for untyped integer
