@@ -87,7 +87,9 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 		default:
 			v = copyVal(*place)
 			if in.g.anyDrop && place.T != VRef && place.T != VUnit && place.T != VInt {
-				in.moves = append(in.moves, place)
+				cell := fr.bind(p.Name, p.Mark, v)
+				in.moves = append(in.moves, moveRec{src: place, dst: cell})
+				return true
 			}
 		}
 		fr.bind(p.Name, p.Mark, v)
@@ -96,10 +98,15 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 		return in.matchPat(p.Elem, place, mode, fr)
 	case *syntax.OrPat:
 		mark := len(fr.vars)
-		for _, alt := range p.Alts {
+		mm := len(in.moves)
+		for i, alt := range p.Alts {
 			if in.matchPat(alt, place, mode, fr) {
+				if i > 0 && len(in.moves) > mm+1 {
+					in.orderMoves(p.Alts[0], fr, mark, mm)
+				}
 				return true
 			}
+			in.moves = in.moves[:mm]
 			fr.vars = fr.vars[:mark]
 		}
 		return false
@@ -110,6 +117,9 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 			return in.matchPat(p.Elem, v.Ref(), bindMove, fr)
 		case VStr, VSlice:
 			// &str / &[T] values are references already.
+			if sp, ok := p.Elem.(*syntax.SlicePat); ok && v.T == VSlice {
+				return in.matchSeq(sp.Elems, v.List().E, bindMove, fr, &v)
+			}
 			return in.matchPat(p.Elem, place, bindMove, fr)
 		}
 		return in.matchPat(p.Elem, place, bindMove, fr)
@@ -137,6 +147,13 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 	case *syntax.SlicePat:
 		place, mode = derefForPattern(place, mode)
 		v := *place
+		if v.T == VSlice && mode == bindMove {
+			// A slice value is a reference: default binding modes borrow.
+			mode = bindRef
+			if v.K == 1 {
+				mode = bindRefMut
+			}
+		}
 		switch v.T {
 		case VArray, VVec, VSlice:
 			return in.matchSeq(p.Elems, v.List().E, mode, fr, &v)

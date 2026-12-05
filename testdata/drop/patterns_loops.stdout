@@ -1,0 +1,81 @@
+== match by value
+circle circle
+drop circle
+1
+rect rect.w
+drop rect.w
+drop rect.h
+2
+0
+== match on borrowed
+saw borrowed
+after match
+drop borrowed
+== match moves whole value
+got whole
+drop whole
+after match
+== if let and while let
+popped s2
+drop s2
+popped s1
+drop s1
+popped s0
+drop s0
+stack empty
+matched iflet
+drop iflet
+after if let
+== for loop
+iter f0
+drop f0
+iter f1
+drop f1
+iter f2
+drop f2
+after for
+iter b0
+drop b0
+drop b1
+drop b2
+after break
+enum 0 e0
+drop e0
+enum 1 e1
+drop e1
+after enumerate
+destructure d0
+drop d0
+drop d0x
+destructure d1
+drop d1
+drop d1x
+after destructure
+== into_iter consumption
+drop c1
+drop c2
+first c0
+drop c0
+== ref patterns
+refs pair0 pair1
+mixed mix0 mix1
+drop mix0
+drop mix1
+drop pair0
+drop pair1
+== let-else
+let-else bound parsed
+a is_some true
+let-else fallback
+b is_some false
+drop parsed
+== option combinators
+drop mapped
+len Some(6)
+drop filtered
+q is_none true
+handling err
+drop err
+result fallback
+drop fallback
+== done

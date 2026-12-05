@@ -463,21 +463,21 @@ var opTraits = map[string][2]string{
 func (in *Interp) evalBinary(e *syntax.BinaryExpr, fr *Frame, want *Ty) Value {
 	switch e.Op {
 	case "&&":
-		l := in.eval(e.L, fr, boolTy)
+		l := in.evalLazyOperand(e.L, fr)
 		if in.ctl != ctlNone || l.N == 0 {
 			return boolV(false)
 		}
-		r := in.eval(e.R, fr, boolTy)
+		r := in.evalLazyOperand(e.R, fr)
 		return boolV(r.N != 0)
 	case "||":
-		l := in.eval(e.L, fr, boolTy)
+		l := in.evalLazyOperand(e.L, fr)
 		if in.ctl != ctlNone {
 			return unitV
 		}
 		if l.N != 0 {
 			return boolV(true)
 		}
-		r := in.eval(e.R, fr, boolTy)
+		r := in.evalLazyOperand(e.R, fr)
 		return boolV(r.N != 0)
 	}
 	var lwant *Ty
@@ -511,11 +511,30 @@ func (in *Interp) evalBinary(e *syntax.BinaryExpr, fr *Frame, want *Ty) Value {
 	return in.binaryOp(e.Op, l, r, e.Pos, fr)
 }
 
+// evalLazyOperand evaluates an operand of `&&`/`||`: each operand is its own
+// temporary scope.
+func (in *Interp) evalLazyOperand(e syntax.Expr, fr *Frame) Value {
+	tm := len(fr.temps)
+	v := in.eval(e, fr, boolTy)
+	if len(fr.temps) > tm {
+		in.dropTemps(fr, tm)
+	}
+	return v
+}
+
 // evalOperand evaluates a binary operand. Comparison operators take their
 // operands by reference, so places are read without moving.
 func (in *Interp) evalOperand(e syntax.Expr, fr *Frame, want *Ty, borrow bool) Value {
-	if borrow && isPlaceExpr(e) {
-		return *in.evalPlace(e, fr)
+	if borrow {
+		if isPlaceExpr(e) {
+			return *in.evalPlace(e, fr)
+		}
+		v := in.eval(e, fr, want)
+		if in.g.anyDrop {
+			// compared by reference: the operand is a temporary of the statement
+			in.tempCell(v, fr)
+		}
+		return v
 	}
 	return in.eval(e, fr, want)
 }

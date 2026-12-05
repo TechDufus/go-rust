@@ -65,6 +65,8 @@ type Global struct {
 	tyCache     map[syntax.Type]*Ty
 	statics     map[*ConstDef]*Value
 	anyDrop     bool
+	extended    map[syntax.Expr]bool // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement
+	extScanned  map[*syntax.LetStmt]bool
 
 	prelude       *Module
 	iteratorTrait *TraitDef
@@ -83,7 +85,7 @@ type Interp struct {
 	// tyArgs holds the explicit generic arguments (turbofish) of the native
 	// function being called, e.g. T in `size_of::<T>()` / `TypeId::of::<T>()`.
 	tyArgs []*Ty
-	moves  []*Value // by-move pattern bindings pending commit (see commitMoves)
+	moves  []moveRec // by-move pattern bindings pending commit (see commitMoves)
 	// Lock guards created by the current statement that no binding owns yet
 	// (see tempGuard); claiming is set while a binding takes ownership.
 	tempGuards []tempGuard
@@ -116,6 +118,7 @@ type Frame struct {
 	want  *Ty
 	drops []dropEntry
 	temps []*Value
+	ext   []dropEntry // extended temporaries awaiting the `let` that owns them (see flushExt)
 }
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
@@ -265,15 +268,13 @@ func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
 	mark := len(fr.vars)
 	dmark := len(fr.drops)
 	savedMod := fr.mod
-	tmark := len(fr.temps)
 	if m := in.blockModule(b, fr); m != nil {
 		fr.mod = m
 	}
 	v := in.evalStmts(b.Stmts, fr, want)
 	fr.mod = savedMod
-	if len(fr.temps) > tmark {
-		in.dropTemps(fr, tmark)
-	}
+	// Temporaries of the tail expression outlive the block's locals: they
+	// belong to the enclosing statement (or function/loop/arm body).
 	if len(fr.drops) > dmark {
 		in.runDrops(fr, dmark)
 	}
@@ -298,15 +299,15 @@ func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
 				continue
 			}
 			in.execLet(s, fr)
-			if _, ok := s.Init.(*syntax.RefExpr); ok {
-				tm = len(fr.temps)
-			}
 		case *syntax.ExprStmt:
 			if last && !s.Semi {
 				return in.eval(s.Expr, fr, want)
 			}
 			v := in.eval(s.Expr, fr, nil)
 			if in.ctl != ctlNone {
+				if len(fr.temps) > tm {
+					in.dropTemps(fr, tm)
+				}
 				return unitV
 			}
 			if last && isDiverging(s.Expr) {
@@ -393,32 +394,52 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 		in.declarePat(s.Pat, fr, ty)
 		return
 	}
+	tm := len(fr.temps)
+	ext0 := len(fr.ext)
+	if in.g.anyDrop {
+		in.scanExtended(s)
+	}
 	// Destructuring a place binds into it: `let (ref mut a, _) = pair;`
 	// borrows from `pair`, and by-value bindings copy out of it.
 	var place *Value
 	if ip, simple := s.Pat.(*syntax.IdentPat); (!simple || ip.ByRef) && ty == nil && isPlaceExpr(s.Init) {
 		place = in.evalPlace(s.Init, fr)
 		if in.ctl != ctlNone {
+			in.flushExt(fr, ext0)
 			return
 		}
 	} else {
 		v := in.eval(s.Init, fr, ty)
 		if in.ctl != ctlNone {
+			in.flushExt(fr, ext0)
 			return
 		}
 		if ty != nil {
 			v = in.coerce(v, ty)
 		}
-		if s.Else == nil {
+		in.flushExt(fr, ext0)
+		if _, isIdent := s.Pat.(*syntax.IdentPat); isIdent && s.Else == nil {
 			in.bindPatValue(s.Pat, v, fr, s.Pos)
 			return
 		}
-		place = &v
+		if in.g.anyDrop && patHasRef(s.Pat) {
+			// `let (ref a, _) = make();` borrows from the initializer, which
+			// then lives as long as the bindings.
+			place = new(Value)
+			*place = v
+			in.trackDrop(fr, place, v)
+		} else {
+			// The initializer is a temporary the pattern matches against;
+			// what the pattern leaves behind is dropped when the statement
+			// ends.
+			place = in.tempCell(v, fr)
+		}
 	}
+	in.flushExt(fr, ext0)
 	mark := len(fr.vars)
 	mm := len(in.moves)
 	if in.matchPat(s.Pat, place, bindMove, fr) {
-		in.commitMoves(mm)
+		in.commitMoves(fr, mm)
 		return
 	}
 	in.discardMoves(mm)
@@ -426,13 +447,17 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
 	if s.Else == nil {
 		in.panicf(s.Pos, "refutable pattern did not match")
 	}
+	if len(fr.temps) > tm {
+		in.dropTemps(fr, tm)
+	}
 	in.evalBlock(s.Else, fr, nil)
 	if in.ctl == ctlNone {
 		fail(s.Pos, "let-else block did not diverge")
 	}
 }
 
-// bindPatValue binds an irrefutable pattern to a value.
+// bindPatValue binds an irrefutable pattern to a value owned by the new
+// bindings (function parameters, simple `let`s).
 func (in *Interp) bindPatValue(p syntax.Pat, v Value, fr *Frame, pos syntax.Pos) {
 	if ip, ok := p.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
 		if in.identIsBinding(ip, fr) {
@@ -441,23 +466,25 @@ func (in *Interp) bindPatValue(p syntax.Pat, v Value, fr *Frame, pos syntax.Pos)
 			return
 		}
 	}
-	tmp := v
-	if !in.matchPat(p, &tmp, bindMove, fr) {
+	tmp := new(Value)
+	*tmp = v
+	mm := len(in.moves)
+	// What the pattern does not bind is dropped after the bindings.
+	in.trackDrop(fr, tmp, v)
+	if !in.matchPat(p, tmp, bindMove, fr) {
 		in.panicf(pos, "refutable pattern did not match")
 	}
+	in.commitMoves(fr, mm)
 }
 
 func (in *Interp) declarePat(p syntax.Pat, fr *Frame, ty *Ty) {
-	switch p := p.(type) {
-	case *syntax.IdentPat:
-		cell := fr.bind(p.Name, p.Mark, Value{T: VUnit})
-		_ = cell
-	case *syntax.TuplePat:
-		for _, e := range p.Elems {
-			in.declarePat(e, fr, nil)
+	for _, ip := range in.patBindings(p, fr, nil) {
+		cell := fr.bind(ip.Name, ip.Mark, Value{T: VUnit})
+		if in.g.anyDrop {
+			// A later assignment initializes the binding; it is dropped at
+			// scope end if still owned then.
+			fr.drops = append(fr.drops, dropEntry{cell: cell})
 		}
-	case *syntax.ParenPat:
-		in.declarePat(p.Elem, fr, ty)
 	}
 }
 
@@ -483,7 +510,11 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		return copyVal(*p)
+		v := copyVal(*p)
+		if in.g.anyDrop {
+			in.markMoved(p) // partial move out of a field
+		}
+		return v
 	case *syntax.IndexExpr:
 		return in.evalIndex(e, fr)
 	case *syntax.BlockExpr:
@@ -516,6 +547,7 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 		for i, x := range e.Elems {
 			vals[i] = in.eval(x, fr, want.arg(i))
 			if in.ctl != ctlNone {
+				in.dropPartial(vals[:i])
 				return unitV
 			}
 		}
@@ -529,6 +561,7 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 		for i, x := range e.Elems {
 			vals[i] = in.eval(x, fr, et)
 			if in.ctl != ctlNone {
+				in.dropPartial(vals[:i])
 				return unitV
 			}
 			if et != nil {
@@ -820,7 +853,7 @@ func (in *Interp) evalCond(e syntax.Expr, fr *Frame) bool {
 		mm := len(in.moves)
 		ok := in.matchPat(c.Pat, p, bindMove, fr)
 		if ok {
-			in.commitMoves(mm)
+			in.commitMoves(fr, mm)
 		} else {
 			in.discardMoves(mm)
 		}
@@ -851,15 +884,25 @@ func hasLet(e syntax.Expr) bool {
 
 func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
 	mark := len(fr.vars)
+	dmark := len(fr.drops)
+	tmark := len(fr.temps)
 	gm := len(in.tempGuards)
 	cond := in.evalCond(e.Cond, fr)
+	if len(fr.temps) > tmark && !hasLet(e.Cond) {
+		// A plain condition's temporaries die before the branch runs.
+		in.dropTemps(fr, tmark)
+	}
 	if len(in.tempGuards) > gm && in.ctl == ctlNone && !hasLet(e.Cond) {
 		in.sweepGuards(gm)
 	}
 	if in.ctl != ctlNone {
 		fr.vars = fr.vars[:mark]
+		if len(fr.drops) > dmark {
+			in.runDrops(fr, dmark)
+		}
 		return unitV
 	}
+	bmark := len(fr.temps)
 	var v Value
 	if cond {
 		v = in.evalBlock(e.Then, fr, want)
@@ -870,6 +913,12 @@ func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
 		} else {
 			v = unitV
 		}
+	}
+	if len(fr.temps) > bmark {
+		in.dropTemps(fr, bmark)
+	}
+	if len(fr.drops) > dmark {
+		in.runDrops(fr, dmark)
 	}
 	clear(fr.vars[mark:])
 	fr.vars = fr.vars[:mark]
@@ -903,8 +952,16 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 					continue
 				}
 			}
-			in.commitMoves(mm)
+			dmark := len(fr.drops)
+			in.commitMoves(fr, mm)
+			tmark := len(fr.temps)
 			v := in.eval(arm.Body, fr, want)
+			if len(fr.temps) > tmark {
+				in.dropTemps(fr, tmark)
+			}
+			if len(fr.drops) > dmark {
+				in.runDrops(fr, dmark)
+			}
 			clear(fr.vars[mark:])
 			fr.vars = fr.vars[:mark]
 			return v
@@ -943,7 +1000,11 @@ func (in *Interp) loopCtl(label string) (exit bool) {
 
 func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
 	for {
+		tm := len(fr.temps)
 		in.evalBlock(e.Body, fr, nil)
+		if len(fr.temps) > tm {
+			in.dropTemps(fr, tm)
+		}
 		if in.ctl != ctlNone {
 			brk := in.ctl == ctlBreak && (in.label == "" || in.label == e.Label)
 			if in.loopCtl(e.Label) {
@@ -961,20 +1022,41 @@ func (in *Interp) evalLoop(e *syntax.LoopExpr, fr *Frame, want *Ty) Value {
 func (in *Interp) evalWhile(e *syntax.WhileExpr, fr *Frame) Value {
 	for {
 		mark := len(fr.vars)
+		dmark := len(fr.drops)
+		tmark := len(fr.temps)
 		gm := len(in.tempGuards)
 		cond := in.evalCond(e.Cond, fr)
-		if in.ctl != ctlNone {
+		if in.ctl != ctlNone || !cond {
+			// Leaving the loop: drop what the condition left behind.
 			fr.vars = fr.vars[:mark]
+			if len(fr.drops) > dmark {
+				in.runDrops(fr, dmark)
+			}
+			if len(fr.temps) > tmark {
+				in.dropTemps(fr, tmark)
+			}
+			if in.ctl == ctlNone && len(in.tempGuards) > gm {
+				in.sweepGuards(gm)
+			}
 			return unitV
 		}
-		if len(in.tempGuards) > gm && (!cond || !hasLet(e.Cond)) {
+		if len(fr.temps) > tmark && !hasLet(e.Cond) {
+			in.dropTemps(fr, tmark)
+		}
+		if len(in.tempGuards) > gm && !hasLet(e.Cond) {
 			in.sweepGuards(gm)
 		}
-		if !cond {
-			fr.vars = fr.vars[:mark]
-			return unitV
-		}
+		bmark := len(fr.temps)
 		in.evalBlock(e.Body, fr, nil)
+		if len(fr.temps) > bmark {
+			in.dropTemps(fr, bmark)
+		}
+		if len(fr.drops) > dmark {
+			in.runDrops(fr, dmark)
+		}
+		if len(fr.temps) > tmark {
+			in.dropTemps(fr, tmark)
+		}
 		if len(in.tempGuards) > gm && in.ctl == ctlNone {
 			in.sweepGuards(gm)
 		}
@@ -996,27 +1078,49 @@ func (in *Interp) evalFor(e *syntax.ForExpr, fr *Frame) Value {
 	if isSimple && (simple.ByRef || simple.Sub != nil || !in.identIsBinding(simple, fr)) {
 		isSimple = false
 	}
+	drops := in.g.anyDrop
 	for {
 		item, ok := it.Next(in, nil)
 		if !ok {
-			return unitV
+			break
 		}
 		mark := len(fr.vars)
+		dmark := len(fr.drops)
+		tm := len(fr.temps)
 		if isSimple {
-			fr.bind(simple.Name, simple.Mark, item)
+			cell := fr.bind(simple.Name, simple.Mark, item)
+			if drops {
+				in.trackDrop(fr, cell, item)
+			}
 		} else {
-			tmp := item
-			if !in.matchPat(e.Pat, &tmp, bindMove, fr) {
+			tmp := new(Value)
+			*tmp = item
+			mm := len(in.moves)
+			if drops {
+				in.trackDrop(fr, tmp, item)
+			}
+			if !in.matchPat(e.Pat, tmp, bindMove, fr) {
 				in.panicf(e.Pos, "refutable pattern in for loop")
 			}
+			in.commitMoves(fr, mm)
 		}
 		in.evalBlock(e.Body, fr, nil)
+		if len(fr.temps) > tm {
+			in.dropTemps(fr, tm)
+		}
+		if len(fr.drops) > dmark {
+			in.runDrops(fr, dmark)
+		}
 		clear(fr.vars[mark:])
 		fr.vars = fr.vars[:mark]
 		if in.ctl != ctlNone && in.loopCtl(e.Label) {
-			return unitV
+			break
 		}
 	}
+	if drops && iterV.T != VRef {
+		in.dropIter(it)
+	}
+	return unitV
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,7 +1134,7 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			if in.ctl != ctlNone {
 				return
 			}
-			in.destructureAssign(l, v, fr)
+			in.destructureAssign(l, in.tempCell(v, fr), fr)
 			return
 		case *syntax.ParenExpr:
 			if _, ok := l.X.(*syntax.TupleExpr); ok {
@@ -1038,24 +1142,45 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 				if in.ctl != ctlNone {
 					return
 				}
-				in.destructureAssign(l.X, v, fr)
+				in.destructureAssign(l.X, in.tempCell(v, fr), fr)
 				return
 			}
 		}
-		// Evaluate the place first to find the expected type, then the value.
-		p := in.evalPlace(e.L, fr)
-		if in.ctl != ctlNone {
-			return
-		}
-		old := *p
-		v := in.eval(e.R, fr, in.typeHintOf(old))
-		if in.ctl != ctlNone {
-			return
+		// A side-effect free place is evaluated first to find the expected
+		// type; otherwise the value is evaluated before the place, as rustc
+		// does (`*{ x = z; &mut *y } = x;` reads `x` before the block runs).
+		var p *Value
+		var old, v Value
+		if pureLHS(e.L) {
+			p = in.evalPlace(e.L, fr)
+			if in.ctl != ctlNone {
+				return
+			}
+			old = *p
+			v = in.eval(e.R, fr, in.typeHintOf(old))
+			if in.ctl != ctlNone {
+				return
+			}
+		} else {
+			v = in.eval(e.R, fr, nil)
+			if in.ctl != ctlNone {
+				return
+			}
+			p = in.evalPlace(e.L, fr)
+			if in.ctl != ctlNone {
+				in.dropTemp(v)
+				return
+			}
+			old = *p
 		}
 		in.claimGuards(v)
 		v = coerceLike(v, old)
-		if in.g.anyDrop && old.T != VUnit {
-			in.dropValue(old)
+		if in.g.anyDrop {
+			// The old value is dropped after the new one is evaluated; the
+			// evaluation itself may have moved it out of the place.
+			if cur := *p; cur.T != VUnit {
+				in.dropValue(cur)
+			}
 		}
 		*p = v
 		return
@@ -1102,23 +1227,23 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 	*p = in.binaryOp(op, old, r, e.Pos, fr)
 }
 
-func (in *Interp) destructureAssign(l syntax.Expr, v Value, fr *Frame) {
+func (in *Interp) destructureAssign(l syntax.Expr, src *Value, fr *Frame) {
 	switch l := l.(type) {
 	case *syntax.UnderscoreExpr:
 		return
 	case *syntax.ParenExpr:
-		in.destructureAssign(l.X, v, fr)
+		in.destructureAssign(l.X, src, fr)
 	case *syntax.TupleExpr:
 		if len(l.Elems) == 0 { // `() = expr`
 			return
 		}
-		elems := deref(v).List().E
+		elems := deref(*src).List().E
 		in.destructureSeq(l.Elems, elems, fr)
 	case *syntax.ArrayExpr:
-		elems := deref(v).List().E
+		elems := deref(*src).List().E
 		in.destructureSeq(l.Elems, elems, fr)
 	case *syntax.CallExpr:
-		dv := deref(v)
+		dv := deref(*src)
 		var fields []Value
 		switch dv.T {
 		case VStruct:
@@ -1128,14 +1253,21 @@ func (in *Interp) destructureAssign(l syntax.Expr, v Value, fr *Frame) {
 		}
 		in.destructureSeq(l.Args, fields, fr)
 	case *syntax.StructExpr:
-		dv := deref(v)
+		dv := deref(*src)
 		s := dv.Struct()
 		for _, f := range l.Fields {
-			in.destructureAssign(f.Value, s.F[s.Def.FieldIdx[f.Name]], fr)
+			in.destructureAssign(f.Value, &s.F[s.Def.FieldIdx[f.Name]], fr)
 		}
 	default:
 		p := in.evalPlace(l, fr)
-		*p = coerceLike(v, *p)
+		v := coerceLike(copyVal(*src), *p)
+		if in.g.anyDrop {
+			if cur := *p; cur.T != VUnit {
+				in.dropValue(cur)
+			}
+			in.markMoved(src)
+		}
+		*p = v
 	}
 }
 
@@ -1148,16 +1280,16 @@ func (in *Interp) destructureSeq(pats []syntax.Expr, elems []Value, fr *Frame) {
 	}
 	if rest < 0 {
 		for i, p := range pats {
-			in.destructureAssign(p, elems[i], fr)
+			in.destructureAssign(p, &elems[i], fr)
 		}
 		return
 	}
 	for i := 0; i < rest; i++ {
-		in.destructureAssign(pats[i], elems[i], fr)
+		in.destructureAssign(pats[i], &elems[i], fr)
 	}
 	after := len(pats) - rest - 1
 	for i := 0; i < after; i++ {
-		in.destructureAssign(pats[rest+1+i], elems[len(elems)-after+i], fr)
+		in.destructureAssign(pats[rest+1+i], &elems[len(elems)-after+i], fr)
 	}
 }
 
@@ -1211,7 +1343,12 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	cell := new(Value)
 	*cell = v
 	if in.g.anyDrop && v.T != VRef && in.needsDrop(v, 0) {
-		fr.temps = append(fr.temps, cell)
+		if in.g.extended[e] {
+			// `let x = &temp();` extends the temporary to the enclosing block.
+			fr.ext = append(fr.ext, dropEntry{cell: cell})
+		} else {
+			fr.temps = append(fr.temps, cell)
+		}
 	}
 	return refV(cell, e.Mut)
 }
@@ -1266,9 +1403,15 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 		}
 	}
 	v := in.eval(e, fr, nil)
-	cell := new(Value)
-	*cell = v
-	return cell
+	if in.g.anyDrop && in.g.extended[e] {
+		cell := new(Value)
+		*cell = v
+		if v.T != VRef && in.needsDrop(v, 0) {
+			fr.ext = append(fr.ext, dropEntry{cell: cell})
+		}
+		return cell
+	}
+	return in.tempCell(v, fr)
 }
 
 // derefPlace returns the place a pointer-like value points to.
@@ -1408,11 +1551,18 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 				bt = defTy(def)
 			}
 		}
-		base := in.eval(e.Base, fr, bt)
+		// The base is a place (or a temporary) the unset fields are moved out
+		// of; whatever is left behind is dropped with its owner.
+		var bp *Value
+		if isPlaceExpr(e.Base) {
+			bp = in.evalPlace(e.Base, fr)
+		} else {
+			bp = in.tempCell(in.eval(e.Base, fr, bt), fr)
+		}
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		bs := deref(base)
+		bs := deref(*bp)
 		var bf []Value
 		if bs.T == VStruct {
 			bf = bs.Struct().F
@@ -1422,6 +1572,9 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 		for i := range vals {
 			if !set[i] {
 				vals[i] = copyVal(bf[i])
+				if in.g.anyDrop {
+					in.markMoved(&bf[i])
+				}
 			}
 		}
 	} else {

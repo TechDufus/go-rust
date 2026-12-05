@@ -1,0 +1,31 @@
+== vec of none
+assigned
+drop v1
+== array of none
+assigned
+drop a0
+drop a2
+== struct with nones
+assigned
+drop h.slot0
+drop h.one
+== box none
+assigned
+drop boxed-none
+== tuple none
+assigned
+drop t.1
+== empty hashmap
+inserted
+drop m1
+== nested option
+assigned
+drop nested
+== vec of vec
+pushed
+drop vv
+== reinit after move
+moved true now true
+drop first
+drop second
+== done

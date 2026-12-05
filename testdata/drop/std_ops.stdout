@@ -1,0 +1,86 @@
+== builder
+built 2
+drop b1
+drop b2
+== struct update
+c2 new.a
+drop new.a
+drop base.b
+drop base.c
+drop base.a
+== struct update temp
+drop tmp.a
+c2 tmp.b
+drop new2.a
+drop tmp.b
+drop tmp.c
+== box self
+sq sq
+consuming
+drop sq
+got from-sq
+drop from-sq
+== generic
+gen N("gen")
+after gen gen
+drop gen
+== collect map
+w ["m0", "m1"]
+drop m0
+drop m1
+u 2
+drop m0!
+drop m1!
+== clone
+clone orig
+clone orig
+clone orig'
+v 2
+drop orig'
+drop orig''
+drop orig'
+drop orig
+== retain / dedup / sort
+drop r2
+retained
+sorted
+drop r1
+deduped
+drop r1
+drop r3
+== extend / append / split_off
+appended 3 0
+split 1 2
+extended 3
+drop a0
+drop b0
+drop b1
+== array into_iter
+n x0
+drop x0
+n x1
+drop x1
+drop x2
+after
+== slice patterns
+first sp0 rest 2
+x ap0 z ap2
+drop ap2
+drop ap0
+drop ap1
+drop sp0
+drop sp1
+drop sp2
+== guards
+short guard
+drop guard
+after guard
+== hashmap entry
+entries 2
+drop e0
+drop e1
+== shared mutable
+len 2
+drop sh0
+drop sh1
+== done

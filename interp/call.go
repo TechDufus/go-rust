@@ -200,6 +200,9 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 	} else if in.ctl != ctlNone {
 		in.ctl = ctlNone
 	}
+	if len(fr.temps) > 0 {
+		in.dropTemps(fr, 0)
+	}
 	if len(fr.drops) > 0 {
 		in.runDrops(fr, 0)
 	}
@@ -611,6 +614,9 @@ func (in *Interp) callClosure(c *Closure, args []Value, want *Ty, pos syntax.Pos
 		in.ctl = ctlNone
 		in.ctlVal = Value{}
 	}
+	if len(fr.temps) > 0 {
+		in.dropTemps(fr, 0)
+	}
 	if len(fr.drops) > 0 {
 		in.runDrops(fr, 0)
 	}
@@ -641,6 +647,7 @@ func (in *Interp) evalArgs(exprs []syntax.Expr, fr *Frame, wants []*Ty) []Value 
 		}
 		args[i] = in.eval(a, fr, w)
 		if in.ctl != ctlNone {
+			in.dropPartial(args[:i])
 			return nil
 		}
 	}
@@ -1372,12 +1379,13 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		return m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, turbo: e.Turbo, fr: fr, name: e.Method})
+		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, turbo: e.Turbo, fr: fr, name: e.Method})
+		if in.g.anyDrop && recvPlace.T != VRef && consumesSelf[e.Method] {
+			in.markMoved(selfPlace) // the by-value receiver now belongs to the result
+		}
+		return res
 	}
 	fn := m.fn
-	if in.g.anyDrop && fn.Item.Sig.SelfParam != nil && fn.Item.Sig.SelfParam.Ref && recvPlace.T != VRef && !isPlaceExpr(e.Recv) && in.needsDrop(*recvPlace, 0) {
-		fr.temps = append(fr.temps, recvPlace) // `temp().by_ref_method()`: the temporary dies with the statement
-	}
 	var tyArgs map[string]*Ty
 	if e.Turbo != nil {
 		tyArgs = in.turbofish(fn.Item.Sig.Generics, e.Turbo, fr)

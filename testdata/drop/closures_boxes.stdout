@@ -1,0 +1,42 @@
+== move closure dropped with owner
+call 5
+end of block
+drop cap-a
+== closure consumed by value
+run_once start
+closure owns cap-b
+drop cap-b
+run_once end
+result 5
+after run_once
+== closure captured and dropped early
+drop cap-c
+closure dropped
+== returned closure
+count 7
+count 7
+drop counter
+== boxed closure
+boxed closure sees boxed-cap
+result 2
+boxed closure sees boxed-cap
+result 3
+drop boxed-cap
+== non-move closure borrows
+len 8
+still owned borrowed
+drop borrowed
+== trait objects
+job job1
+job job2
+jobs done
+drop job1
+drop job2
+== closure arguments
+took arg1
+drop arg1
+after take
+saw arg2
+apply end
+drop arg2
+== done

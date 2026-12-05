@@ -1,0 +1,72 @@
+== early return
+make ret.a
+make ret.b
+drop ret.b
+drop ret.a
+-> 1
+make ret.a
+make ret.c
+drop ret.c
+drop ret.a
+-> 2
+== question mark
+make q.guard
+make fallible.local
+drop fallible.local
+make q.after
+drop q.after
+drop q.guard
+-> Ok(10)
+make q.guard
+make fallible.local
+drop fallible.local
+drop q.guard
+-> Err("bad")
+== partially built tuple
+make args.first
+make args.second
+-> true
+drop args.first
+drop args.second
+make args.first
+drop args.first
+-> false
+== loops
+make l0
+body 0
+drop l0
+make l1
+continue
+drop l1
+make l2
+break
+drop l2
+after for
+== labeled
+make o0
+make i0
+drop i0
+make i1
+continue outer
+drop i1
+drop o0
+make o1
+make i0
+break outer
+drop i0
+drop o1
+after labeled
+== loop value
+make lv.temp
+drop lv.temp
+make lv.temp
+returning from loop
+make lv.result
+drop lv.temp
+got lv.result
+== labeled block
+make blk.x
+drop blk.x
+-> 7
+== done
+drop lv.result

@@ -406,6 +406,7 @@ func (m *filterIter) Next(in *Interp, want *Ty) (Value, bool) {
 		if in.callValue(m.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N != 0 {
 			return x, true
 		}
+		in.dropTemp(x)
 	}
 }
 
@@ -418,6 +419,7 @@ func (m *filterIter) NextBack(in *Interp, want *Ty) (Value, bool) {
 		if in.callValue(m.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N != 0 {
 			return x, true
 		}
+		in.dropTemp(x)
 	}
 }
 
@@ -636,9 +638,11 @@ type skipIter struct {
 func (s *skipIter) Next(in *Interp, want *Ty) (Value, bool) {
 	for s.n > 0 {
 		s.n--
-		if _, ok := s.src.Next(in, nil); !ok {
+		v, ok := s.src.Next(in, nil)
+		if !ok {
 			return Value{}, false
 		}
+		in.dropTemp(v)
 	}
 	return s.src.Next(in, want)
 }
@@ -676,8 +680,13 @@ func (t *takeWhileIter) Next(in *Interp, want *Ty) (Value, bool) {
 		return Value{}, false
 	}
 	x, ok := t.src.Next(in, want)
-	if !ok || in.callValue(t.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N == 0 {
+	if !ok {
 		t.done = true
+		return Value{}, false
+	}
+	if in.callValue(t.f, []Value{refTo(x)}, boolTy, syntax.Pos{}).N == 0 {
+		t.done = true
+		in.dropTemp(x)
 		return Value{}, false
 	}
 	return x, true
@@ -699,6 +708,7 @@ func (t *skipWhileIter) Next(in *Interp, want *Ty) (Value, bool) {
 			t.done = true
 			return x, true
 		}
+		in.dropTemp(x)
 	}
 }
 
@@ -739,9 +749,11 @@ func (s *stepByIter) Next(in *Interp, want *Ty) (Value, bool) {
 		return s.src.Next(in, want)
 	}
 	for i := 0; i < s.step-1; i++ {
-		if _, ok := s.src.Next(in, nil); !ok {
+		v, ok := s.src.Next(in, nil)
+		if !ok {
 			return Value{}, false
 		}
+		in.dropTemp(v)
 	}
 	return s.src.Next(in, want)
 }
@@ -1066,7 +1078,7 @@ func init() {
 		},
 		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
 		"iter":      func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
-		"by_ref":    func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"by_ref":    func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return refV(recv, true) },
 		"map": adapt(func(in *Interp, src Iter, args []Value, c *callCtx) Iter {
 			return &mapIter{src: src, f: args[0]}
 		}),
@@ -1180,9 +1192,11 @@ func init() {
 			it := itOf(recv)
 			n := 0
 			for {
-				if _, ok := it.Next(in, nil); !ok {
+				v, ok := it.Next(in, nil)
+				if !ok {
 					return usizeV(n)
 				}
+				in.dropTemp(v)
 				n++
 			}
 		},
@@ -1194,6 +1208,9 @@ func init() {
 				v, ok := it.Next(in, nil)
 				if !ok {
 					return optV(last, found)
+				}
+				if found {
+					in.dropTemp(last)
 				}
 				last, found = v, true
 			}
@@ -1209,6 +1226,7 @@ func init() {
 				if n == 0 {
 					return someV(v)
 				}
+				in.dropTemp(v)
 				n--
 			}
 		},
@@ -1364,6 +1382,7 @@ func init() {
 				if in.callValue(args[0], []Value{refTo(v)}, boolTy, c.pos).N != 0 {
 					return someV(v)
 				}
+				in.dropTemp(v)
 			}
 		},
 		"rfind": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {

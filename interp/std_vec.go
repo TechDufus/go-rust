@@ -346,6 +346,8 @@ func init() {
 			for i := range l.E {
 				if in.callValue(args[0], []Value{refV(&l.E[i], false)}, boolTy, c.pos).N != 0 {
 					out = append(out, l.E[i])
+				} else {
+					in.dropTemp(l.E[i])
 				}
 			}
 			l.E = out
@@ -357,6 +359,8 @@ func init() {
 			for i := range l.E {
 				if in.callValue(args[0], []Value{refV(&l.E[i], true)}, boolTy, c.pos).N != 0 {
 					out = append(out, l.E[i])
+				} else {
+					in.dropTemp(l.E[i])
 				}
 			}
 			l.E = out
@@ -371,6 +375,8 @@ func init() {
 			for _, v := range l.E[1:] {
 				if !in.valEq(v, out[len(out)-1], c.pos) {
 					out = append(out, v)
+				} else {
+					in.dropTemp(v)
 				}
 			}
 			l.E = out
@@ -387,6 +393,8 @@ func init() {
 				k := in.callValue(args[0], []Value{refV(&l.E[i], true)}, nil, c.pos)
 				if !in.valEq(k, prev, c.pos) {
 					out = append(out, l.E[i])
+				} else {
+					in.dropTemp(l.E[i])
 				}
 				prev = k
 			}
@@ -402,6 +410,8 @@ func init() {
 			for i := 1; i < len(l.E); i++ {
 				if in.callValue(args[0], []Value{refV(&l.E[i], true), refV(&out[len(out)-1], true)}, boolTy, c.pos).N == 0 {
 					out = append(out, l.E[i])
+				} else {
+					in.dropTemp(l.E[i])
 				}
 			}
 			l.E = out

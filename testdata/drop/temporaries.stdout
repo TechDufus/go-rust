@@ -1,0 +1,107 @@
+== let underscore
+make wild
+drop wild
+after wild
+make named
+after named
+drop place-underscore
+make kept
+kept still alive
+drop kept
+drop named
+== expression statement
+make stmt
+drop stmt
+after stmt
+make stmt2
+val stmt2
+drop stmt2
+after stmt2
+== function argument temporaries
+make arg
+take_ref arg first
+drop arg
+after call
+make chain
+take_ref chain chain
+drop chain
+after chain
+== extended temporary
+make extended
+holding extended
+make ext-a
+tuple ext-a
+drop ext-a
+drop extended
+== if condition
+make cond
+flag cond
+drop cond
+in then
+after if
+make cond2
+flag cond2
+drop cond2
+then2
+== if let scrutinee
+make iflet
+in iflet iflet
+drop iflet
+after iflet
+make iflet-val
+val iflet-val
+matched
+drop iflet-val
+after iflet-val
+== while condition
+make loop-cond
+val loop-cond
+drop loop-cond
+body 0
+make loop-cond
+val loop-cond
+drop loop-cond
+after while
+== match scrutinee
+make scrut
+val scrut
+one
+drop scrut
+after match
+make scrut2
+val scrut2
+arm
+drop scrut2
+after match2
+== tail expression
+make tail.local
+make tail.temp
+val tail.temp
+drop tail.local
+drop tail.temp
+tail 1
+make block.inner
+make block.tail
+val block.tail
+drop block.inner
+drop block.tail
+block value 1
+block 1
+== nested call chain
+make a
+val a
+make b
+val b
+drop b
+drop a
+sum 2
+== short circuit
+make lhs
+flag lhs
+drop lhs
+make rhs
+flag rhs
+drop rhs
+result true
+result false
+== done

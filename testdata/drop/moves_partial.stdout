@@ -1,0 +1,56 @@
+== moved into call
+consume x
+drop x
+after consume
+drop y
+== moved through return
+pass x
+got x
+drop x
+== partial move out of struct
+moved p.b
+end of block
+drop p.b
+drop p.a
+drop p.c
+== partial move by destructuring
+took q.a
+drop q.a
+drop q.b
+drop q.c
+== partial move out of tuple
+first t0
+drop t0
+drop t1
+== conditional move
+consume cond-true
+drop cond-true
+end of iteration true
+end of iteration false
+drop cond-false
+== move in loop
+visit i0
+drop i0
+visit i1
+drop i1
+visit i2
+drop i2
+after loop
+== move then reinit
+consume slot1
+drop slot1
+reinit slot2
+drop slot2
+== late init
+initialized late
+drop late
+== option take
+taken true
+left true
+drop opt
+== struct move into field
+built inner
+drop inner
+drop b
+drop c
+== done

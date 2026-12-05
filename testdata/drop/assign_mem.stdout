@@ -1,0 +1,100 @@
+== reassignment
+make x1
+make x2
+drop x1
+assigned x2
+make x3
+drop x2
+assigned x3
+drop x3
+== field assignment
+make cur1
+make other1
+make cur2
+drop cur1
+field assigned
+make other2
+drop other1
+drop cur2
+drop other2
+== assign from itself
+make self1
+make tmp
+evaluating tmp
+make self2
+drop tmp
+drop self1
+now self2
+drop self2
+== replace
+make r.cur
+make r.other
+make r.new
+old is r.cur
+make r.new2
+drop r.other
+replaced and discarded
+drop r.cur
+drop r.new
+drop r.new2
+== take
+make t0
+make t1
+took 2 left 0
+drop t0
+drop t1
+== swap
+make swap.a
+make swap.b
+a=swap.b b=swap.a
+drop swap.a
+drop swap.b
+== drop and forget
+make explicit
+make forgotten
+make keep
+drop explicit
+after drop
+after forget keep
+drop keep
+== option replace and assign
+make o1
+drop o1
+cleared true
+make o2
+make o3
+prev true
+drop o2
+drop o3
+== vec mutators
+make v0
+make v1
+make v2
+make v3
+make v4
+popped v4
+drop v0
+removed
+drop v3
+truncated
+drop v1
+drop v2
+cleared
+make v5
+make v6
+drop v5
+index assigned
+drop v4
+drop v6
+== swap_remove / insert / drain
+make w0
+make w1
+make w2
+swap_removed w0
+make w3
+drained 1
+drop w3
+drop w0
+drop w2
+drop w1
+== done

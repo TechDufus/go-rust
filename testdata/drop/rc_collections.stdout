@@ -1,0 +1,47 @@
+== rc last reference
+count 2
+dropped first handle, count 1
+drop shared
+dropped last handle
+== rc in struct and vec
+vec len 3
+drop in-vec
+== weak does not own
+upgrade some true
+drop weak-target
+upgrade none true
+== parent child cycle broken by weak
+parent strong 1 child strong 2
+drop parent parent
+drop child child
+== linked list
+drop node n1
+drop node n2
+drop node n3
+== hashmap and btreemap
+replaced true
+drop map-one
+drop map-one-b
+removed
+end of block
+drop bt-one
+drop bt-two
+drop bt-three
+drop map-two
+== deque
+popped dq-front
+drop dq-front
+drop dq-back
+== option box
+drop slot1
+replaced slot
+took slot2
+drop slot2
+after take
+== refcell contents
+drop cell1
+assigned through refcell
+replaced cell2
+drop cell2
+drop cell3
+== done

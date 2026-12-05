@@ -1,0 +1,55 @@
+== locals
+end of block
+drop c
+drop b
+drop a
+== shadowing
+shadowed x2
+drop x2
+drop x1
+== params
+in params p1 p2
+drop params.l2
+drop params.l1
+drop p2
+drop p1
+== by-value self
+in by_value arg
+drop by_value.local
+drop arg
+drop Holder
+== struct fields
+drop Wrapper w
+drop w.inner.first
+drop w.inner.second
+drop w.last
+== tuple and array
+drop arr0
+drop arr1
+drop arr2
+drop t0
+drop t1
+drop t2
+== enum payloads
+drop named.a
+drop named.b
+drop two.0
+drop two.1
+== vec
+len 3
+drop v0
+drop v1
+drop v2
+== boxed
+speak dog
+speak cat
+box holds boxed
+drop dog
+drop cat
+drop boxed
+== nested blocks
+inner scope
+drop inner
+after inner
+drop outer
+== done

@@ -1,0 +1,120 @@
+== field of temp
+make pair f
+drop pb
+got pa
+drop pa
+== &mut temp
+make mut
+use_mut mut
+make argmut
+use_mut argmut
+drop argmut
+end
+drop mut
+== struct ref ext
+make refs
+r refs
+drop refs
+== block init
+make blk
+drop blk
+x 5
+make blk2
+val blk2
+drop blk2
+y 1
+== assignment temps
+make a-old
+make rhs-temp
+val rhs-temp
+drop rhs-temp
+drop a-old
+assigned a-new
+drop a-new
+== return temp
+make ret.local
+make ret.temp
+val ret.temp
+drop ret.temp
+drop ret.local
+1
+== field method on temp
+make pair fm
+val pa
+drop pa
+drop pb
+v 1
+== deref box
+make box db
+val boxed
+drop boxed
+v 1
+make box db2
+n boxed
+drop boxed
+== index temp
+make vec ix
+val v1
+drop v0
+drop v1
+v 1
+== operators
+make l
+make r
+add l r
+drop r
+drop l
+s sum
+make el
+make er
+eq el er
+drop er
+drop el
+e true
+drop sum
+== macros
+make fmt
+val fmt
+fmt 1
+drop fmt
+make as
+val as
+drop as
+make aeq
+val aeq
+drop aeq
+make w
+val w
+drop w
+end
+== scrutinee ref
+make opt iflet
+in opt
+drop opt
+after
+make vec for
+it v0
+it v1
+drop v0
+drop v1
+after for
+make matchref
+m matchref
+drop matchref
+after match
+make opt
+val opt
+some opt
+drop opt
+after guard
+== while let temp
+make opt wl
+iter 0 opt
+drop opt
+make opt wl
+iter 1 opt
+drop opt
+make opt wl
+drop opt
+after while
+== done
