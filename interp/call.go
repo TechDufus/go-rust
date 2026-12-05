@@ -1394,15 +1394,16 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
 	}
-	if t := in.boundParamTy(fr, r.Trait); t != nil {
-		// `fn compare<F: Float>() { Float::two_pi() }`: Self is F.
-		return in.callAssocValues(&assocItem{Ty: t, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
-	}
 	if r.Name == "from" || r.Name == "into" {
 		return args[0]
 	}
 	if r.Name == "default" && len(args) == 0 {
 		return nativeV(&LazyDefault{})
+	}
+	if t := in.boundParamTy(fr, r.Trait); t != nil {
+		// Last resort, `fn compare<F: Float>() { Float::two_pi() }`: the
+		// only type parameter bounded by the trait is Self.
+		return in.callAssocValues(&assocItem{Ty: t, Name: r.Name, Trait: r.Trait}, args, fr, want, pos)
 	}
 	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
 	return unitV
