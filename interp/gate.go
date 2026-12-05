@@ -124,6 +124,19 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 				g.attr(a)
 				return
 			}
+			switch x := v.Interface().(type) {
+			case syntax.GenericArg:
+				if x.AssocName != "" && x.Const != nil {
+					g.report(syntax.Pos{}, "associated const equality is incomplete")
+				}
+			case syntax.Bound:
+				if x.Async {
+					g.report(syntax.Pos{}, "`async` trait bounds are unstable")
+				}
+				if x.Trait != nil && fnFamilyAngle(x.Trait) {
+					g.report(x.Trait.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
+				}
+			}
 		}
 		if f := v.FieldByName("Attrs"); f.IsValid() && f.Type() == reflect.TypeOf([]syntax.Attr(nil)) && !g.ck.in.cfgAttrs(f.Interface().([]syntax.Attr)) {
 			return // stripped by cfg: feature gates apply after expansion
@@ -156,6 +169,14 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 	case *syntax.NeverType:
 		if !neverOK {
 			g.report(syntax.Pos{}, "the `!` type is experimental")
+		}
+	case *syntax.PathType:
+		if fnFamilyAngle(n.Path) {
+			g.report(n.Path.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
+		}
+	case *syntax.ClosureExpr:
+		if n.Binder {
+			g.report(n.Pos, "`for<...>` binders for closures are experimental")
 		}
 	case *syntax.FnItem:
 		*ctx = gateNone // items in a body are not impl or extern items
@@ -221,14 +242,24 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		g.report(n.Pos, "yield syntax is experimental")
 	case *syntax.BoxPat:
 		g.report(syntax.Pos{}, "box pattern syntax is experimental")
-	case *syntax.GenericArg:
-		if n.AssocName != "" && n.Const != nil {
-			g.report(syntax.Pos{}, "associated const equality is incomplete")
-		}
 	case *syntax.MacroCall:
 		if n.Path != nil && len(n.Path.Segments) == 1 && n.Path.Segments[0].Name == "cfg" {
 			g.cfgTokens(n.Pos, n.Tokens)
 		}
+	}
+	return false
+}
+
+// fnFamilyAngle reports whether a trait path names Fn, FnMut or FnOnce
+// without the parenthesized sugar (`Fn<(u8,)>`, a bare `dyn Fn`).
+func fnFamilyAngle(p *syntax.Path) bool {
+	if p == nil || len(p.Segments) == 0 {
+		return false
+	}
+	s := p.Segments[len(p.Segments)-1]
+	switch s.Name {
+	case "Fn", "FnMut", "FnOnce":
+		return s.Args == nil || !s.Args.Paren
 	}
 	return false
 }

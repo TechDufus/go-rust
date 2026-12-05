@@ -1452,7 +1452,7 @@ func (p *Parser) parseBound() Bound {
 		p.next()
 		b.Const = true
 	}
-	p.eat("async")
+	b.Async = p.eat("async")
 	if p.eat("?") {
 		b.Maybe = true
 	}
@@ -2845,7 +2845,11 @@ func (p *Parser) parsePrimary() Expr {
 			if p.isAt(1, "<") {
 				// for<'a> |x| closure
 				p.parseForLifetimes()
-				return p.parsePrimary()
+				e := p.parsePrimary()
+				if c, ok := e.(*ClosureExpr); ok {
+					c.Binder = true
+				}
+				return e
 			}
 			return p.parseFor("")
 		case "unsafe":

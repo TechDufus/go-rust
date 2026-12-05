@@ -90,6 +90,7 @@ type Bound struct {
 	Lifetime     string
 	Maybe        bool // ?Sized
 	Const        bool // ~const / const
+	Async        bool // async Fn() (unstable)
 	ForLifetimes []string
 	Trait        *Path
 }
@@ -713,6 +714,7 @@ type ClosureExpr struct {
 	ExprBase
 	Move   bool
 	Async  bool
+	Binder bool // for<'a> |x| ... (unstable)
 	Params []ClosureParam
 	Ret    Type
 	Body   Expr
