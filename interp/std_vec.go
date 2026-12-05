@@ -216,7 +216,9 @@ func init() {
 		"push": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			l := listOf(recv)
 			v := args[0]
-			if len(l.E) > 0 {
+			if l.Elem != nil && needsCoerce(v) {
+				v = in.coerce(v, l.Elem)
+			} else if len(l.E) > 0 {
 				v = coerceLike(v, l.E[0])
 			}
 			l.E = append(l.E, v)

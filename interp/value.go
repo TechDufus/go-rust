@@ -98,6 +98,9 @@ const (
 // List is the backing store of tuples, arrays, vectors and slices.
 type List struct {
 	E []Value
+	// Elem is the declared element type of a Vec/array when known, so that
+	// empty or literal-only containers keep their type.
+	Elem *Ty
 }
 
 // StrBuf is the heap buffer of a String.
@@ -116,6 +119,8 @@ type Enum struct {
 	Def *TypeDef
 	V   int // variant index
 	F   []Value
+	// Ty is the declared type when known (e.g. `let x: Option<u8> = None`).
+	Ty *Ty
 }
 
 // Box is a Box<T>.
@@ -281,7 +286,7 @@ func copyVal(v Value) Value {
 		for i, x := range src {
 			e[i] = copyVal(x)
 		}
-		v.R = &List{E: e}
+		v.R = &List{E: e, Elem: v.R.(*List).Elem}
 	case VStruct:
 		s := v.R.(*Struct)
 		if len(s.F) == 0 {
@@ -301,7 +306,7 @@ func copyVal(v Value) Value {
 		for i, x := range en.F {
 			f[i] = copyVal(x)
 		}
-		v.R = &Enum{Def: en.Def, V: en.V, F: f}
+		v.R = &Enum{Def: en.Def, V: en.V, F: f, Ty: en.Ty}
 	}
 	return v
 }

@@ -870,6 +870,11 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		}
 		return defTy(tupleDef, args...)
 	case VArray, VVec, VSlice:
+		if el := v.List().Elem; el != nil {
+			t := defTy(typeDefOf(v), el)
+			t.Len = len(v.List().E)
+			return t
+		}
 		l := v.List().E
 		var et *Ty = inferTy
 		if len(l) > 0 {
@@ -889,6 +894,9 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		return in.adtValueTy(s.Def, s.Def.Fields, s.F, depth)
 	case VEnum:
 		en := v.Enum()
+		if en.Ty != nil {
+			return en.Ty
+		}
 		return in.adtValueTy(en.Def, en.Def.Variants[en.V].Fields, en.F, depth)
 	case VNative:
 		if tn, ok := v.R.(interface{ valueTy(*Interp) *Ty }); ok {
@@ -993,15 +1001,22 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 			}
 		}
 	case VArray, VVec:
-		if a := t.arg(0); a.known() && (a.Def.IntK != IUnk || a.Def.FloatK != 0 || len(a.Args) > 0) {
+		a := t.arg(0)
+		if a.known() && (a.Def.IntK != IUnk || a.Def.FloatK != 0 || len(a.Args) > 0) {
 			l := v.List()
 			for i := range l.E {
 				l.E[i] = in.coerce(l.E[i], a)
 			}
 		}
+		if isConcrete(a) && (d == vecDef || d == arrayDef) {
+			v.List().Elem = a
+		}
 	case VEnum:
 		en := v.Enum()
-		if en.Def == d && len(en.F) > 0 && len(t.Args) > 0 {
+		if en.Def != d || len(t.Args) == 0 {
+			break
+		}
+		if len(en.F) > 0 {
 			switch d {
 			case optionDef:
 				en.F[0] = in.coerce(en.F[0], t.arg(0))
@@ -1009,19 +1024,24 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 				en.F[0] = in.coerce(en.F[0], t.arg(en.V))
 			}
 		}
+		if en.Ty == nil && isConcrete(t) {
+			// Remember the declared type: a payload-less value such as
+			// `None` cannot otherwise recover its type arguments.
+			if len(en.F) == 0 {
+				tagged := *en
+				tagged.Ty = t
+				v.R = &tagged
+			} else {
+				en.Ty = t
+			}
+		}
 	case VRef:
 		if d == refDef {
-			inner := t.arg(0)
-			if inner.known() && (inner.Def.IntK != IUnk || inner.Def.FloatK != 0) {
+			// Type the referent in place: `&mut count` passed as `&mut u32`
+			// fixes the type of `count` itself.
+			if inner := t.arg(0); inner.known() {
 				p := v.Ref()
-				if p.T == VInt && p.K == uint8(IUnk) || p.T == VFloat && p.K == FUnk {
-					cell := new(Value)
-					*cell = in.coerce(*p, inner)
-					return refV(cell, v.K == 1)
-				}
-			}
-			if p := v.Ref(); p.T == VNative && inner.known() {
-				in.coerce(*p, inner)
+				*p = in.coerce(*p, inner)
 			}
 		}
 	case VBox:
@@ -1035,6 +1055,19 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 	}
 	return v
+}
+
+// isConcrete reports whether t is fully known (no parameters or holes).
+func isConcrete(t *Ty) bool {
+	if !t.known() {
+		return false
+	}
+	for _, a := range t.Args {
+		if !isConcrete(a) {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------

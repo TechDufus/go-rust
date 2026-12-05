@@ -499,7 +499,7 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		if t == VSlice {
 			t = VVec
 		}
-		return Value{T: t, R: &List{E: e}}
+		return Value{T: t, R: &List{E: e, Elem: v.List().Elem}}
 	case VStruct:
 		s := v.Struct()
 		if m := in.userTraitMethod(s.Def, "Clone", "clone"); m != nil {
@@ -522,7 +522,7 @@ func (in *Interp) cloneValue(v Value, pos syntax.Pos) Value {
 		for i, x := range en.F {
 			f[i] = in.cloneValue(x, pos)
 		}
-		return Value{T: VEnum, R: &Enum{Def: en.Def, V: en.V, F: f}}
+		return Value{T: VEnum, R: &Enum{Def: en.Def, V: en.V, F: f, Ty: en.Ty}}
 	case VBox:
 		return boxV(in.cloneValue(v.R.(*Box).V, pos))
 	case VNative:
