@@ -299,7 +299,42 @@ func (g *gateWalker) attr(a syntax.Attr) {
 		}
 	case a.Path == "cfg" || a.Path == "cfg_attr":
 		g.cfgTokens(a.Pos, a.Tokens)
+	case !strings.Contains(a.Path, "::") && a.Path != "" && !builtinAttrs[a.Path]:
+		pos := a.Pos
+		pos.Col += 2 // rustc points at the name, after `#[`
+		if a.Inner {
+			pos.Col++
+		}
+		g.ck.errorf(pos, "", "cannot find attribute `%s` in this scope", a.Path)
 	}
+}
+
+// builtinAttrs are the attributes stable rustc knows without a feature or
+// a proc-macro crate: built-in attributes and attribute macros, and the
+// helper attributes of built-in derives. Paths with `::` are tool
+// attributes (rustfmt::, clippy::, diagnostic::) and are not judged.
+var builtinAttrs = map[string]bool{
+	"cfg": true, "cfg_attr": true, "test": true, "ignore": true, "should_panic": true,
+	"bench": true, "derive": true, "automatically_derived": true, "macro_export": true,
+	"macro_use": true, "macro_escape": true, "path": true, "no_std": true,
+	"no_implicit_prelude": true, "allow": true, "warn": true, "deny": true, "forbid": true,
+	"expect": true, "must_use": true, "deprecated": true, "doc": true, "inline": true,
+	"cold": true, "no_builtins": true, "no_mangle": true, "export_name": true,
+	"link_section": true, "used": true, "link": true, "link_name": true,
+	"link_ordinal": true, "no_link": true, "repr": true, "crate_name": true,
+	"crate_type": true, "recursion_limit": true, "type_length_limit": true,
+	"windows_subsystem": true, "no_main": true, "non_exhaustive": true,
+	"track_caller": true, "target_feature": true, "instruction_set": true,
+	"feature": true, "global_allocator": true, "panic_handler": true,
+	"proc_macro": true, "proc_macro_derive": true, "proc_macro_attribute": true,
+	"debugger_visualizer": true, "collapse_debuginfo": true, "naked": true,
+	"default": true, "pointee": true, "unsafe": true, "start": true, "plugin": true,
+	"plugin_registrar": true, "main": true, "test_case": true, "test_runner": true,
+	"reexport_test_harness_main": true, "no_sanitize": true, "sanitize": true,
+	"cfg_eval": true, "derive_const": true, "alloc_error_handler": true,
+	"define_opaque": true, "align": true, "loop_match": true, "const_continue": true,
+	"pattern_complexity_limit": true, "type_const": true, "crate_id": true,
+	"no_start": true, "unwind": true, "pin_v2": true, "ffi_returns_twice": true,
 }
 
 // cfgTokens reports unstable predicates in a cfg expression.
