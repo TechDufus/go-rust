@@ -1009,6 +1009,7 @@ func (p *Parser) parseUseTree() *UseTree {
 					ut.Path = append(ut.Path, "")
 				}
 				for _, s := range path.Segments {
+					ut.LastPos = s.Pos
 					ut.Path = append(ut.Path, s.Name)
 				}
 				if !p.eat("::") {
@@ -1017,6 +1018,7 @@ func (p *Parser) parseUseTree() *UseTree {
 				continue
 			}
 		}
+		ut.LastPos = p.tok().Pos
 		ut.Path = append(ut.Path, p.expectAnyIdent())
 		if !p.eat("::") {
 			break

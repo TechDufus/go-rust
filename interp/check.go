@@ -341,6 +341,7 @@ func (ck *checker) imports() {
 			ck.errorf(u.pos, "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
 		} else if !u.glob {
 			ck.checkPathPrivacy(u.mod, u.path, false, -1, u.pos)
+			ck.useAmbiguity(u)
 		} else {
 			ck.checkPathPrivacy(u.mod, u.path, false, nsType, u.pos)
 		}
@@ -872,6 +873,9 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 			ck.typePath(path.QTrait, true)
 			ck.projectionBound(path, false)
 		}
+	}
+	if path.QSelf == nil && !(len(path.Segments) == 1 && !path.Global && ck.isGeneric(path.Segments[0].Name)) {
+		ck.globAmbiguity(path, nsType)
 	}
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)

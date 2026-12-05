@@ -654,6 +654,12 @@ func join(a, b *Ty) *Ty {
 func (ck *checker) patT(p syntax.Pat, t *Ty) {
 	switch p := p.(type) {
 	case *syntax.IdentPat:
+		if !p.ByRef && !p.Mut && p.Sub == nil {
+			// An identifier pattern may name an item: when the name is
+			// glob-ambiguous, rustc cannot tell (unless `mut`/`ref` make it
+			// a fresh binding).
+			ck.globAmbiguity(&syntax.Path{Pos: p.Pos, Segments: []syntax.PathSegment{{Pos: p.Pos, Name: p.Name, Mark: p.Mark}}}, nsValue)
+		}
 		if ck.in.identIsBinding(p, ck.frame()) {
 			bt := t
 			if p.ByRef || p.Sub != nil {
@@ -712,6 +718,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		}
 	case *syntax.TupleStructPat:
 		ck.pathPrefixIfQualified(p.Path)
+		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
@@ -733,6 +740,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		}
 	case *syntax.StructPat:
 		ck.pathPrefixIfQualified(p.Path)
+		ck.globAmbiguity(p.Path, nsType)
 		var ent any
 		ck.quiet(func() {
 			d, v, _ := ck.in.resolveStructPath(p.Path, ck.frame())
@@ -748,6 +756,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		}
 	case *syntax.PathPat:
 		ck.pathPrefixIfQualified(p.Path)
+		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
 		ck.patEntity(p.Path.Pos, ent, t)
@@ -1190,6 +1199,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		return nil
 	}
 	first := path.Segments[0]
+	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
+		ck.globAmbiguity(path, nsValue)
+	}
 	if len(path.Segments) == 1 && !path.Global {
 		if first.Mark != 0 && first.Name != "self" && ck.hasVar(first.Name) && !ck.hasMarkedVar(first.Name, first.Mark) && ck.moduleMacroMark(first.Mark) {
 			// A local named in a module-level macro_rules! body sees only
@@ -1820,6 +1832,7 @@ func hasInherentFn(d *TypeDef, name string) bool {
 }
 
 func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
+	ck.globAmbiguity(e.Path, nsType)
 	if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
 		ck.genericArgs(p.Segments[0].Args)
 		if !ck.typeNameKnown(p.Segments[0].Name) {

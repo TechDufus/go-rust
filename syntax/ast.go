@@ -260,6 +260,7 @@ type ModItem struct {
 
 type UseTree struct {
 	Pos      Pos      // first token of this (sub)tree
+	LastPos  Pos      // the last segment of Path
 	Path     []string // prefix segments (may start with "" for global ::)
 	Glob     bool
 	Children []*UseTree // { ... }

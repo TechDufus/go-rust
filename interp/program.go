@@ -293,6 +293,7 @@ type importRef struct {
 	resolved any
 	busy     bool
 	ns       int
+	pub      bool // glob imports: `pub use path::*` (re-exports what it imports)
 }
 
 const (

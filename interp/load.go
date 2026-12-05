@@ -312,7 +312,7 @@ func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
 func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool) {
 	path := append(append([]string(nil), prefix...), t.Path...)
 	if t.Glob {
-		m.Globs = append(m.Globs, &importRef{Path: path, From: m})
+		m.Globs = append(m.Globs, &importRef{Path: path, From: m, pub: pub})
 		return
 	}
 	if t.Nested {
@@ -410,6 +410,7 @@ type useRecord struct {
 	glob   bool
 	pos    syntax.Pos
 	leaf   syntax.Pos // the use tree naming this import
+	last   syntax.Pos // its last path segment
 	rename string     // `as name` ("" when absent)
 	item   *syntax.UseItem
 }
@@ -429,7 +430,7 @@ func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, it *
 		path = path[:len(path)-1]
 	}
 	if len(path) > 0 {
-		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, leaf: t.Pos, rename: t.Rename, item: it})
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, glob: t.Glob, pos: it.Pos, leaf: t.Pos, last: t.LastPos, rename: t.Rename, item: it})
 	}
 }
 
