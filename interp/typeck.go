@@ -2735,13 +2735,18 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.loopMoves(ck.cut(func() { ck.block(e.Body) }))
 		return nil
 	case *syntax.ForExpr:
-		if it := ck.expr(e.Iter); ck.notIterable(it) {
+		it := ck.expr(e.Iter)
+		if ck.notIterable(it) {
 			ck.errorf(e.Iter.ExprPos(), "E0277", "`%s` is not an iterator", diagTypeName(it))
 		}
 		ck.noteMove(e.Iter)
+		var item *Ty
+		if _, ok := e.Pat.(*syntax.IdentPat); ok {
+			item = ck.forItemTy(it, e.Iter)
+		}
 		ck.loopMoves(ck.cut(func() {
 			mark := len(ck.vars)
-			ck.patT(e.Pat, nil)
+			ck.patT(e.Pat, item)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
 			ck.block(e.Body)
 			ck.popVars(mark)
@@ -2964,39 +2969,70 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 // whether it may be mutated (1), certainly may not (0), or is unknown (-1).
 // It is pure: no errors are reported.
 func (ck *checker) placeMut(e syntax.Expr) (*Ty, int) {
+	t, m, _ := ck.placeMutWhy(e)
+	return t, m
+}
+
+// mutReason says why placeMutWhy found a place immutable.
+type mutReason uint8
+
+const (
+	mutBinding   mutReason = iota // a local not declared mut
+	mutBehindRef                  // reached through a `&` reference
+	mutBehindPtr                  // through a `*const` pointer
+	mutStatic                     // an immutable static item
+)
+
+// placeMutWhy is placeMut with the reason an immutable place (m == 0) is
+// immutable. A `&mut` reached through a `&` reference stays immutable.
+func (ck *checker) placeMutWhy(e syntax.Expr) (*Ty, int, mutReason) {
 	switch e := e.(type) {
 	case *syntax.ParenExpr:
-		return ck.placeMut(e.X)
+		return ck.placeMutWhy(e.X)
 	case *syntax.PathExpr:
 		p := e.Path
-		if p.QSelf != nil || p.Global || len(p.Segments) != 1 {
-			return nil, -1
+		if p.QSelf != nil {
+			return nil, -1, 0
 		}
-		v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark)
-		if v == nil {
-			return nil, -1
+		if !p.Global && len(p.Segments) == 1 {
+			if v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark); v != nil {
+				if v.immut && !v.lateInit {
+					return v.ty, 0, mutBinding
+				}
+				return v.ty, 1, mutBinding
+			}
 		}
-		if v.immut && !v.lateInit {
-			return v.ty, 0
+		if cd := ck.staticItem(p); cd != nil {
+			var t *Ty
+			ck.quiet(func() { t = ck.in.resolveTyIn(cd.Type, cd.Mod, nil, nil) })
+			if cd.Mut {
+				return t, 1, mutStatic
+			}
+			return t, 0, mutStatic
 		}
-		return v.ty, 1
+		return nil, -1, 0
 	case *syntax.UnaryExpr:
 		if e.Op != "*" {
-			return nil, -1
+			return nil, -1, 0
 		}
-		t, m := ck.placeMut(e.X)
+		t, m, why := ck.placeMutWhy(e.X)
 		switch {
 		case !t.known():
-			return nil, -1
+			return nil, -1, 0
 		case t.Def == refDef:
-			if t.Mut {
-				return t.arg(0), 1
+			if !t.Mut || m == 0 && why == mutBehindRef {
+				return t.arg(0), 0, mutBehindRef
 			}
-			return t.arg(0), 0
+			return t.arg(0), 1, mutBinding
 		case t.Def == boxDef:
-			return t.arg(0), m
+			return t.arg(0), m, why
+		case t.Def == ptrDef:
+			if t.Mut {
+				return t.arg(0), 1, mutBinding
+			}
+			return t.arg(0), 0, mutBehindPtr
 		}
-		return nil, -1
+		return nil, -1, 0
 	case *syntax.FieldExpr, *syntax.IndexExpr:
 		var base syntax.Expr
 		if f, ok := e.(*syntax.FieldExpr); ok {
@@ -3004,19 +3040,19 @@ func (ck *checker) placeMut(e syntax.Expr) (*Ty, int) {
 		} else {
 			base = e.(*syntax.IndexExpr).X
 		}
-		t, m := ck.placeMut(base)
+		t, m, why := ck.placeMutWhy(base)
 		if m < 0 {
-			return nil, -1
+			return nil, -1, 0
 		}
 		for range 8 {
 			if !t.known() {
-				return nil, -1
+				return nil, -1, 0
 			}
 			if t.Def == refDef {
-				if t.Mut {
-					m = 1
+				if !t.Mut || m == 0 && why == mutBehindRef {
+					m, why = 0, mutBehindRef
 				} else {
-					m = 0
+					m, why = 1, mutBinding
 				}
 				t = t.arg(0)
 				continue
@@ -3034,27 +3070,37 @@ func (ck *checker) placeMut(e syntax.Expr) (*Ty, int) {
 				i := 0
 				for _, c := range f.Name {
 					if c < '0' || c > '9' {
-						return nil, -1
+						return nil, -1, 0
 					}
 					i = i*10 + int(c-'0')
 				}
-				return t.arg(i), m
+				return t.arg(i), m, why
 			case d.Kind == TDStruct || d.Kind == TDUnion:
 				i, ok := d.FieldIdx[f.Name]
 				if !ok || ck.hasDeref(d) {
-					return nil, -1
+					return nil, -1, 0
 				}
-				return ck.fieldTy(d, &d.Fields[i], t.Args), m
+				return ck.fieldTy(d, &d.Fields[i], t.Args), m, why
 			}
-			return nil, -1
+			return nil, -1, 0
 		}
 		switch d {
 		case arrayDef, sliceDef, vecDef:
-			return t.arg(0), m
+			return t.arg(0), m, why
 		}
-		return nil, -1
+		return nil, -1, 0
 	}
-	return nil, -1
+	return nil, -1, 0
+}
+
+// staticItem returns the static item a value path names, if any.
+func (ck *checker) staticItem(p *syntax.Path) *ConstDef {
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	if cd, ok := ent.(*ConstDef); ok && cd.Static && cd.Type != nil {
+		return cd
+	}
+	return nil
 }
 
 // assignTarget checks that the left side of an assignment may be written:
@@ -3082,6 +3128,14 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 				}
 				ck.flow.pending = kept
 			}
+			if ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark) != nil {
+				return
+			}
+		}
+		if p.QSelf == nil {
+			if cd := ck.staticItem(p); cd != nil && !cd.Mut {
+				ck.errorf(p.Pos, "E0594", "cannot assign to immutable static item `%s`", cd.Name)
+			}
 		}
 		return
 	case *syntax.TupleExpr:
@@ -3101,8 +3155,19 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 			ck.assignTarget(f.Value, op)
 		}
 	case *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
-		if _, m := ck.placeMut(e); m == 0 {
-			ck.errorf(e.ExprPos(), "E0594", "cannot assign to `%s`, as it is not declared as mutable", exprText(e))
+		_, m, why := ck.placeMutWhy(e)
+		if m != 0 {
+			return
+		}
+		switch why {
+		case mutBehindRef:
+			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, which is behind a `&` reference", exprText(e))
+		case mutBehindPtr:
+			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, which is behind a `*const` pointer", exprText(e))
+		case mutStatic:
+			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, as it is an immutable static item", exprText(e))
+		default:
+			ck.errorf(startPos(e), "E0594", "cannot assign to `%s`, as it is not declared as mutable", exprText(e))
 		}
 	}
 }

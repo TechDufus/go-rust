@@ -249,3 +249,39 @@ func (ck *checker) stmtTemps(e syntax.Expr) {
 		}
 	}
 }
+
+// forItemTy returns the item type of a `for` loop over iter (of type it)
+// when it is certain: a reference to a Vec, slice or array yields
+// references to its elements, as do `.iter()` / `.iter_mut()` on them.
+func (ck *checker) forItemTy(it *Ty, iter syntax.Expr) *Ty {
+	elem := func(t *Ty) *Ty {
+		for range 8 {
+			if !t.known() || t.Def != refDef {
+				break
+			}
+			t = t.arg(0)
+		}
+		if t.known() && (t.Def == vecDef || t.Def == sliceDef || t.Def == arrayDef) && t.arg(0).known() {
+			return t.arg(0)
+		}
+		return nil
+	}
+	if it.known() && it.Def == refDef {
+		if el := elem(it.arg(0)); el != nil && it.arg(0).known() && it.arg(0).Def != refDef {
+			r := defTy(refDef, el)
+			r.Mut = it.Mut
+			return r
+		}
+		return nil
+	}
+	mc, ok := unparenExpr(iter).(*syntax.MethodCallExpr)
+	if !ok || len(mc.Args) != 0 || mc.Method != "iter" && mc.Method != "iter_mut" {
+		return nil
+	}
+	if el := elem(ck.exprTys[mc.Recv]); el != nil {
+		r := defTy(refDef, el)
+		r.Mut = mc.Method == "iter_mut"
+		return r
+	}
+	return nil
+}
