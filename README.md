@@ -106,7 +106,9 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
     uninitialized use (E0381), and borrow conflicts within straight-line code (E0499, E0502,
     E0505, E0506, E0515, E0597, also `&local` forced to `&'static` or to a lifetime parameter of the function or impl, including
     through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> { t: &c }`)), following loans through
-    references, calls of functions returning references, and borrowing methods, precise per field and through dereferences, with call arguments, raw borrows and moves of non-`Copy` generic values (built-in indexing projects, `Vec` indexing borrows the whole);
+    references, calls of functions returning references, and borrowing methods, precise per field and through dereferences, with call arguments (including
+    arguments that mutably borrow a method's receiver place: two-phase `&mut self` receivers allow
+    only shared reads), raw borrows and moves of non-`Copy` generic values (built-in indexing projects, `Vec` indexing borrows the whole);
     type parameters that must outlive `'static` (`&'static T` in a field or annotation,
     `TypeId::of::<T>()`, a `'static`-bounded call, `Box::new(v)` returned as `Box<dyn Trait>`) (E0310);
     temporaries a later-used binding, assignment or pushed element still borrows through a call
@@ -148,7 +150,7 @@ and `try` as identifiers, crate-root `use` paths, unformatted single-argument `p
   need companion files the corpus copy lacks (out-of-line modules, `include!` targets); the
   rest need NFC normalization of non-ASCII identifiers, `offset_of!` on a temporary's type,
   or a parser edge case. `-check reject` runs it over rustc's 7,180 compile-fail tests,
-  counting a rejection only when it carries one of rustc's error codes: 2,951 (41.1%).
+  counting a rejection only when it carries one of rustc's error codes: 2,954 (41.1%).
 
   ```sh
   go run ./cmd/paritycheck -dir <corpus> -j 16 -list fails.txt

@@ -935,3 +935,93 @@ func (ck *checker) fnMutParam(t *Ty) bool {
 	}
 	return fnMut
 }
+
+// recvConflicts reports a method call whose arguments take a mutable
+// borrow of the receiver place while it is borrowed for the call. A
+// `&mut self` receiver is a two-phase borrow: shared reads in the
+// arguments are fine, a nested `&mut self` call or `&mut place` on an
+// overlapping place is E0499. A `&self` method of a crate type on an
+// owned local conflicts with a nested mutable call (E0502).
+func (ck *checker) recvConflicts(e *syntax.MethodCallExpr, recvMut, recvShared bool) {
+	if ck.flow.moved == nil || !recvMut && !recvShared {
+		return
+	}
+	ri, rp := ck.placePath(e.Recv)
+	if ri < 0 {
+		return
+	}
+	viaRef := ck.vars[ri].ty.known() && ck.vars[ri].ty.Def == refDef
+	if recvShared && (viaRef || len(rp) > 0 && rp[0] == "*") {
+		return
+	}
+	name := placeName(ck.vars[ri].name, rp)
+	if viaRef && len(rp) == 0 {
+		name = "*" + name
+	}
+	for _, a := range e.Args {
+		visitSyntax(a, func(n any) bool {
+			switch x := n.(type) {
+			case *syntax.ClosureExpr:
+				return false
+			case *syntax.MethodCallExpr:
+				i, p := ck.placePath(x.Recv)
+				if i != ri || !overlaps(p, rp) {
+					return true
+				}
+				if t := ck.exprTys[x.Recv]; !ck.needsMutSelf(derefBase(t), x.Method) {
+					return true
+				}
+				if recvMut {
+					ck.errorf(startPos(x), "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
+				} else {
+					ck.errorf(startPos(x), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
+				}
+				return false
+			case *syntax.RefExpr:
+				if !x.Mut || x.Raw {
+					return true
+				}
+				i, p := ck.placePath(x.X)
+				if i != ri || !overlaps(p, rp) {
+					return true
+				}
+				if recvMut {
+					ck.errorf(startPos(e.Recv), "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
+					ck.errorf(startPos(x), "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
+				} else {
+					ck.errorf(startPos(x), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
+				}
+				return false
+			}
+			return true
+		})
+	}
+}
+
+// refSelfMethod reports whether name is an inherent `&self` method of a
+// crate type t (the only method of that name among its inherent impls).
+func (ck *checker) refSelfMethod(t *Ty, name string) bool {
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	if d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion || d.Mod == nil || d.Mod.Crate != ck.in.g.main {
+		return false
+	}
+	found := false
+	for _, im := range d.Impls {
+		if im.Trait != nil {
+			continue
+		}
+		f, ok := im.Fns[name]
+		if !ok || !f.HasSelf() {
+			continue
+		}
+		sp := f.Item.Sig.SelfParam
+		if !sp.Ref || sp.Mut || sp.Type != nil || found {
+			return false
+		}
+		found = true
+	}
+	return found
+}
