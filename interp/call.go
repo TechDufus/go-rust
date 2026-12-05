@@ -1424,6 +1424,12 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 				return in.invokeMethod(m, args[0], args[1:], want, pos)
 			})
 		}
+		if a.Name == "default" {
+			// `i32::default` as a function value.
+			return nativeClosure("default", func(in *Interp, args []Value, _ *Ty) Value {
+				return in.defaultFor(t, pos)
+			})
+		}
 	}
 	fail(pos, "no associated item named `%s` found for `%s`", a.Name, t)
 	return unitV
@@ -1553,7 +1559,25 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 	}
 	name := r.Name
 	tr := r.Trait
+	// `let f: fn() -> i32 = Default::default;`: Self from the fn pointer type.
+	var fnSelf *Ty
+	if tf := tr.Fns[name]; tf != nil && !tf.HasSelf() && want.known() && want.Def == fnPtrDef {
+		env := map[string]*Ty{"Self": nil}
+		sig := &tf.Item.Sig
+		if out := want.Assoc["Output"]; out != nil && sig.Ret != nil {
+			in.unifyAST(sig.Ret, out, tr.Mod, env)
+		}
+		for i, p := range sig.Params {
+			if i < len(want.Args) && !env["Self"].known() {
+				in.unifyAST(p.Type, want.Args[i], tr.Mod, env)
+			}
+		}
+		fnSelf = env["Self"]
+	}
 	return nativeClosure(name, func(in *Interp, args []Value, w *Ty) Value {
+		if fnSelf.known() {
+			return in.callAssocValues(&assocItem{Ty: fnSelf, Name: name, Trait: tr}, args, fr, w, pos)
+		}
 		if len(args) > 0 {
 			if m := in.tryLookupMethod(args[0], name); m != nil {
 				return in.invokeMethod(m, args[0], args[1:], w, pos)
@@ -1570,6 +1594,18 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 		}
 		if name == "default" && len(args) == 0 {
 			return nativeV(&LazyDefault{})
+		}
+		if (name == "deref" || name == "deref_mut") && len(args) == 1 && args[0].T == VRef && tr.Mod.Crate == in.g.std {
+			// `.map(Deref::deref)` on std smart pointers and containers.
+			mut := name == "deref_mut"
+			switch p := args[0].Ref(); p.T {
+			case VString:
+				return strV(p.Str())
+			case VVec:
+				return Value{T: VSlice, K: args[0].K, R: p.R}
+			case VBox:
+				return refV(&p.R.(*Box).V, mut)
+			}
 		}
 		fail(pos, "type annotations needed for `%s::%s`", tr.Name, name)
 		return unitV
