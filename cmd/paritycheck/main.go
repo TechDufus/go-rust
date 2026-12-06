@@ -212,8 +212,11 @@ func testName(file string) string {
 }
 
 func check(bin, file string, timeout time.Duration) result {
-	base := strings.TrimSuffix(file, ".rs")
 	name := testName(file)
+	base := strings.TrimSuffix(file, ".rs")
+	if filepath.Base(file) == "main.rs" {
+		base = strings.TrimSuffix(filepath.Dir(file), ".rs") // NAME.rs/main.rs records NAME.stdout
+	}
 	want, err := os.ReadFile(base + ".stdout")
 	if err != nil {
 		return result{name: name, status: "fail", reason: "no recorded output"}

@@ -22,6 +22,8 @@ type traitItemRef struct {
 	Trait *TraitDef
 	Name  string
 	Args  *syntax.GenericArgs
+	// TraitArgs are the arguments written on the trait segment.
+	TraitArgs *syntax.GenericArgs
 }
 
 // nativeFnEntity is a runtime-provided free function.
@@ -399,7 +401,11 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 			if i != len(segs)-1 {
 				return nil, false
 			}
-			return &traitItemRef{Trait: c, Name: segs[i].Name, Args: segs[i].Args}, cacheable
+			var targs *syntax.GenericArgs
+			if i > 0 {
+				targs = segs[i-1].Args // `Bar::<bool>::bar`
+			}
+			return &traitItemRef{Trait: c, Name: segs[i].Name, Args: segs[i].Args, TraitArgs: targs}, cacheable
 		case *Ty:
 			return in.typeRelative(c, segs[i:]), false
 		}

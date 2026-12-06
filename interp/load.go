@@ -876,10 +876,18 @@ func (in *Interp) registerImpl(im *Impl) {
 		env[p] = &Ty{K: TyParam, Name: p}
 	}
 	selfTy := in.resolveTyIn(im.SelfAST, im.Mod, env, nil)
-	if pt, ok := im.SelfAST.(*syntax.PathType); ok && pt.Path.QSelf != nil && (selfTy == nil || selfTy.K == TyInfer) {
-		// A projection self type gorust cannot normalize (`impl Q for
-		// <dyn Q as Mirror>::Assoc`): not an impl for every type.
-		return
+	if pt, ok := im.SelfAST.(*syntax.PathType); ok && pt.Path.QSelf != nil && (selfTy == nil || selfTy.K == TyInfer) && im.Trait != nil {
+		// `impl Q for <dyn Q as Mirror>::Assoc`, a projection gorust cannot
+		// normalize whose base is an object of the impl's own trait: the
+		// object's built-in candidate wins, so the impl is never selected
+		// (other unnormalized projections stay blanket impls).
+		if q := in.resolveTyIn(pt.Path.QSelf, im.Mod, env, nil); q != nil && q.K == TyDyn {
+			for _, tr := range q.Traits {
+				if tr == im.Trait || slices.Contains(in.supertraits(tr), im.Trait) {
+					return
+				}
+			}
+		}
 	}
 	for selfTy.known() && (selfTy.Def == refDef || selfTy.Def == boxDef) && len(selfTy.Args) > 0 && selfTy.Args[0].known() {
 		// impl Trait for &Foo / Box<Foo>: dispatch from Foo values as well.

@@ -44,6 +44,7 @@ fn main() {
     println!("{}", <S2 as Bar<bool>>::bar(&s2));
     println!("{}", <S2 as Bar<i32>>::bar(&s2));
     let d: &dyn Bar<bool> = &s2;
+    println!("{}", Bar::<bool>::bar(&s2));
     println!("{}", d.bar());
     let d: &dyn Bar<i32> = &s2;
     println!("{}", d.bar());

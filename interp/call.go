@@ -1668,6 +1668,10 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 		// `Trait::m(x)` names the trait: use x's impl of it, not whatever
 		// method lookup would find first (an inherent `len`, say).
 		if def := typeDefOf(unwrapRefs(args[0])); def != nil {
+			var traitArgs []*Ty // `Bar::<bool>::bar(&s)`: the impl of Bar<bool>
+			if r.TraitArgs != nil && !r.TraitArgs.Paren {
+				traitArgs = in.genericArgTys(r.TraitArgs, fr)
+			}
 			for _, im := range def.Impls {
 				if im.Trait != r.Trait {
 					continue
@@ -1676,7 +1680,7 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 				if !ok {
 					f = in.traitDefaultFn(r.Trait, r.Name)
 				}
-				if f != nil && in.implMatchesTy(im, in.valueTy(unwrapRefs(args[0]))) && in.traitArgsMatch(im, r.Args, fr) {
+				if f != nil && in.implMatchesTy(im, in.valueTy(unwrapRefs(args[0]))) && in.implMatchesTraitArgs(im, traitArgs) {
 					return in.invokeMethod(&methodRef{fn: f, impl: im}, args[0], args[1:], want, pos)
 				}
 			}
@@ -1713,36 +1717,6 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 	}
 	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
 	return unitV
-}
-
-// traitArgsMatch reports whether impl im implements the trait with the
-// type arguments ga written at a call (`<S as Bar<bool>>::bar`); arguments
-// gorust cannot resolve, or `_`, match anything.
-func (in *Interp) traitArgsMatch(im *Impl, ga *syntax.GenericArgs, fr *Frame) bool {
-	if ga == nil || ga.Paren || len(im.Trait.Params) == 0 {
-		return true
-	}
-	have := in.implTraitArgs(im, nil)
-	k := 0
-	for _, a := range ga.Args {
-		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
-			continue
-		}
-		if k < len(im.Trait.Params) {
-			if _, infer := a.Type.(*syntax.InferType); !infer {
-				var want *Ty
-				func() {
-					defer func() { recover() }()
-					want = in.resolveTy(a.Type, fr)
-				}()
-				if h := have[im.Trait.Params[k]]; want.known() && h.known() && rustTypeName(want) != rustTypeName(h) {
-					return false
-				}
-			}
-		}
-		k++
-	}
-	return true
 }
 
 // boundParamTy returns the binding of the enclosing function's only type
@@ -2091,7 +2065,14 @@ func (in *Interp) implTraitArgs(im *Impl, selfTy *Ty) map[string]*Ty {
 		if k < len(im.Trait.Params) {
 			var t *Ty
 			func() {
-				defer func() { recover() }() // an argument gorust cannot resolve stays unbound
+				// An argument gorust cannot resolve stays unbound.
+				defer func() {
+					if r := recover(); r != nil {
+						if _, ok := r.(*CompileError); !ok {
+							panic(r)
+						}
+					}
+				}()
 				t = in.resolveTyIn(a.Type, im.Mod, env, nil)
 			}()
 			if t.known() {
