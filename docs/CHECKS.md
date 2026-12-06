@@ -88,7 +88,8 @@ static initializers that write a static, read themselves by value or read an ext
 Unification-based inference over function bodies (std methods typed from `interp/std_sigs.rs`,
 including the inherent methods of integers and floats,
 iterators as one `Iter<Item>` type with their producers and common adapters, ranges iterated or
-called on as iterators over their start's type; it runs first, and the other checks take the
+called on as iterators over their start's type, range expressions of the std range types; it runs
+first, and the other checks take the
 inferred type of each binding and method-call result they cannot type themselves, such as types
 fixed by later uses or iterator chains), with mismatches in annotations, arguments,
 returns (also a value returned from a `-> !` function), operators, conditions (an assignment

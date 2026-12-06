@@ -2475,6 +2475,11 @@ func startPos(e syntax.Expr) syntax.Pos {
 			e = x.X
 		case *syntax.MethodCallExpr:
 			e = x.Recv
+		case *syntax.RangeExpr:
+			if x.Lo == nil {
+				return x.ExprPos()
+			}
+			e = x.Lo
 		default:
 			return e.ExprPos()
 		}
@@ -4027,7 +4032,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			// Both ends are one type parameter of the range struct.
 			ck.errorf(startPos(e.Hi), "E0308", "mismatched types: expected `%s`, found `%s`", diagTypeName(lo), diagTypeName(hi))
 		}
-		return nil
+		return rangeTy(e, lo, hi)
 	case *syntax.TupleExpr:
 		args := make([]*Ty, len(e.Elems))
 		for i, x := range e.Elems {
