@@ -195,6 +195,10 @@ func (ck *checker) attrShape(a syntax.Attr) {
 	code := ""
 	word, list, isList, value, isValue := attrForm(a.Tokens)
 	formed := word || isList || isValue
+	if isValue && (builtinAttrs[a.Path] || strings.HasPrefix(a.Path, "diagnostic::")) && !attrLitValue(a.Path, a.Inner, value) {
+		ck.errorf(value[0].Pos, "", "attribute value must be a literal")
+		return
+	}
 	switch {
 	case !formed:
 		return
@@ -248,6 +252,44 @@ func (ck *checker) attrShape(a syntax.Attr) {
 	}
 	ck.errorf(attrNamePos(a), code, "malformed `%s` attribute input", a.Path)
 }
+
+// attrLitValue reports whether value may be the value of the built-in
+// key-value attribute path: a literal (also negated), a macro fragment, or a
+// macro call, which is expanded except in the crate attributes rustc reads
+// before expansion (`#![crate_name = concat!(..)]`).
+func attrLitValue(path string, inner bool, value []syntax.Token) bool {
+	for _, t := range value {
+		if t.Kind == syntax.Interp {
+			return true
+		}
+	}
+	if len(value) == 2 && value[0].Is("-") {
+		value = value[1:]
+	}
+	if len(value) == 1 && (value[0].IsLiteral() || value[0].Is("true") || value[0].Is("false")) {
+		return true
+	}
+	if inner && earlyCrateAttrs[path] {
+		return false
+	}
+	// A macro call: a path (`core::include_str`) followed by `!`.
+	i := 0
+	if i < len(value) && value[i].Is("::") {
+		i++
+	}
+	for i < len(value) && value[i].Kind == syntax.Ident {
+		i++
+		if i < len(value) && value[i].Is("::") {
+			i++
+			continue
+		}
+		break
+	}
+	return i > 0 && i < len(value) && value[i].Is("!")
+}
+
+// earlyCrateAttrs are read before macro expansion.
+var earlyCrateAttrs = map[string]bool{"crate_name": true, "crate_type": true, "recursion_limit": true, "type_length_limit": true}
 
 func reprShape(list [][]syntax.Token, isList bool) string {
 	if !isList || len(list) == 0 {

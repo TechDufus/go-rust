@@ -352,7 +352,9 @@ apply to (`#[inline] struct`, `#[used] fn`, `#[repr(u8)] struct`, `#[repr(packed
 trait methods under `unused_attributes`). Only unsafe attributes (`no_mangle`, `export_name`,
 `link_section`, ...) may be written `#[unsafe(..)]` (`#[unsafe(repr(C))]` is rejected), and in
 edition 2024 they must be (earlier, under `unsafe_attr_outside_unsafe` or
-`rust_2024_compatibility`).
+`rust_2024_compatibility`). The value of a built-in key-value attribute must be a literal
+(`#[doc = MyTrait]`); a macro call is expanded, except in the crate attributes read before
+expansion (`#![crate_name = concat!(..)]`, `crate_type`, `recursion_limit`).
 
 ## Lints
 
