@@ -268,6 +268,55 @@ func (ck *checker) boundErr(pos syntax.Pos, t *Ty, tr *TraitDef) {
 	ck.errorf(pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(t), tr.Name)
 }
 
+// traitPathSelf checks a call of trait method d through the trait's path
+// (`Tr::f(x)`): Self is the type of the first argument declared as Self
+// (or `&Self`, `&mut Self`), which must implement the trait. rustc points
+// at that argument.
+func (ck *checker) traitPathSelf(d *FnDef, tr *TraitDef, e *syntax.CallExpr, args []*Ty) {
+	if ck.isMarker(tr) {
+		return
+	}
+	sig := &d.Item.Sig
+	var types []syntax.Type
+	if sp := sig.SelfParam; sp != nil {
+		var st syntax.Type = &syntax.PathType{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: "Self"}}}}
+		switch {
+		case sp.Type != nil:
+			st = sp.Type
+		case sp.Ref:
+			st = &syntax.RefType{Mut: sp.Mut, Elem: st}
+		}
+		types = append(types, st)
+	}
+	for _, prm := range sig.Params {
+		types = append(types, prm.Type)
+	}
+	isSelf := func(t syntax.Type) bool {
+		pt, ok := unparenType(t).(*syntax.PathType)
+		return ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && pt.Path.Segments[0].Args == nil
+	}
+	for i, t := range types {
+		if i >= len(args) {
+			return
+		}
+		a := args[i]
+		switch {
+		case isSelf(t):
+		case func() bool { rt, ok := unparenType(t).(*syntax.RefType); return ok && isSelf(rt.Elem) }():
+			if !a.known() || a.Def != refDef {
+				return
+			}
+			a = a.arg(0)
+		default:
+			continue
+		}
+		if a.known() && a.K == TyDef && ck.lacksTrait(a, tr) {
+			ck.boundErr(startPos(e.Args[i]), a, tr)
+		}
+		return
+	}
+}
+
 // boundTraits resolves the trait bounds bs in module m: the bounds without
 // generic arguments (whose meaning would depend on them), user traits first
 // as rustc reports them.

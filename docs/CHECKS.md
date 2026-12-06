@@ -133,12 +133,14 @@ methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
 value (also of a struct whose last field is unsized), `?Sized` parameters and a trait's `Self`
 given to ADT parameters that need Sized, unsized trait arguments and self types in impls of user
-traits, and unsized `extern` statics), unsatisfied trait bounds (E0277) of generic calls and
-inherent method calls (type parameters and `impl Trait` argument positions judged by their
-declared bounds, untyped literals by every type they may become, references and `Box`es by the
-impls written for those shapes (`&S` needs `impl Tr for &S`, not `for S` or `for &mut S`, and
-`impl Tr for &S` does not cover `S`; explicit type arguments the argument coerces to take its
-place), `Option`/`Result`/tuples/arrays by their contents), of the `Pattern` argument of str
+traits, and unsized `extern` statics), unsatisfied trait bounds (E0277) of generic calls,
+trait methods called through the trait's path (`Tr::f(x)`: Self is the first argument declared
+`Self`, `&Self` or `&mut Self`) and inherent method calls (type parameters and `impl Trait`
+argument positions judged by their declared bounds, untyped literals by every type they may
+become, references and `Box`es by the impls written for those shapes (`&S` needs
+`impl Tr for &S`, not `for S` or `for &mut S`, and `impl Tr for &S` does not cover `S`; explicit
+type arguments the argument coerces to take its place), `Option`/`Result`/tuples/arrays by their
+contents), of the `Pattern` argument of str
 methods (an owned `String`, a number, a bool or a `&char`: `s.contains(owned)`,
 `s.strip_suffix(b'\n')`), of values that are certainly not callable where an `Fn`-trait bound
 asks for a closure (`call(4)` with `F: FnOnce()`, `x.or_else(4)`, `opt.map(Bar)`), of

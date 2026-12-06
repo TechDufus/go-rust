@@ -2232,6 +2232,10 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 				}
 			}
 		}
+	case *traitItemRef:
+		if f := d.Trait.Fns[d.Name]; f != nil {
+			ck.traitPathSelf(f, d.Trait, e, args)
+		}
 	}
 	return nil
 }
