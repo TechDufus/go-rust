@@ -134,8 +134,15 @@ func evalCfg(toks []Token) (bool, int) {
 			return val == "gnu", i + 2
 		case "target_vendor":
 			return val == "unknown", i + 2
-		case "target_has_atomic":
+		case "target_has_atomic", "target_has_atomic_primitive_alignment":
 			return val == "8" || val == "16" || val == "32" || val == "64" || val == "ptr", i + 2
+		case "target_feature":
+			// rustc's x86_64 baseline enables fxsr, sse and sse2, but code
+			// gated on them uses core::arch SIMD intrinsics gorust does not
+			// provide: the portable paths are checked instead.
+			return false, i + 2
+		case "target_abi":
+			return val == "", i + 2
 		}
 		return false, i + 2
 	}
