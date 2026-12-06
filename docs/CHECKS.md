@@ -218,15 +218,14 @@ self` methods through a `&` reference (also to a trait object, or to a `&mut` fi
 through `&`, which stays shared), on a `Box` bound without `mut`, and calls of `FnMut` closures
 or parameters through a binding not declared `mut`, `ref mut` bindings in a pattern matching a
 local not declared `mut`, and data in an `Rc`/`Arc`), uninitialized use (E0381: a `let x;`
-local used where some path
-leaves it unassigned, through `if`/`else` and `match` branches, the right side of `&&`/`||`,
-`for` bodies and the `break`s leaving a `loop` or labeled block; a local named in a macro call
-the checker cannot expand, such as `asm!`, counts as assigned), and borrow conflicts within
-straight-line code and with the loans a `for` loop's iterator holds for its body (`for x in
-v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `break` or `return`
-is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515 for references
-returned to locals, by-value parameters and temporaries rustc does not promote: `&id(3)`,
-`&mut 4`, `&[x]` with `x` a local,
+local used where some path leaves it unassigned, through `if`/`else` and `match` branches, the
+right side of `&&`/`||`, `for` bodies and the `break`s leaving a `loop` or labeled block; a local
+named in a macro call the checker cannot expand, such as `asm!`, counts as assigned), and borrow
+conflicts within straight-line code and with the loans a `for` loop's iterator holds for its body
+(`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `break` or
+`return` is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515 for
+references returned to locals, by-value parameters and temporaries rustc does not promote:
+`&id(3)`, `&mut 4`, `&[x]` with `x` a local,
 E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r = Some(&x)`,
 `f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
 `s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and
