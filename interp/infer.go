@@ -100,6 +100,8 @@ type inferer struct {
 	exprTerms map[syntax.Expr]*term
 	// sig is the signature of the function whose body is inferred.
 	sig *syntax.FnSig
+	// occursT records a recursive type hit during bindVar (E0275).
+	occursT *term
 }
 
 // litUse is an integer literal (possibly negated) and its type term.
@@ -250,6 +252,9 @@ func (in *inferer) bindVar(v, t *term) bool {
 		}
 	}
 	if in.occurs(v, t) {
+		if t.k != tRef {
+			in.occursT = t
+		}
 		return true // recursive: leave unbound rather than guess
 	}
 	in.bind(v, t)
@@ -483,10 +488,22 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 		in.mismatch(pos, e, f)
 		return
 	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
+		in.occursT = nil
 		in.try(f, e)
+		if in.occursT != nil && pos.Line > 0 {
+			in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
+			in.occursT = nil
+		}
 		return
 	}
-	if !in.try(f, e) && !in.unsizes(f, e) && (rigid(f) || f.k == tRef) && (rigid(e) || e.k == tRef) {
+	in.occursT = nil
+	ok := in.try(f, e)
+	if in.occursT != nil && pos.Line > 0 {
+		in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
+		in.occursT = nil
+		return
+	}
+	if !ok && !in.unsizes(f, e) && (rigid(f) || f.k == tRef) && (rigid(e) || e.k == tRef) {
 		in.mismatch(pos, e, f)
 	}
 }

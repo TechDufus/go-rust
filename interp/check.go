@@ -739,6 +739,7 @@ func (ck *checker) item(it syntax.Item) {
 		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
+			ck.checkStructSelfWF(&it.Generics)
 			ck.fields(it.Fields, !it.Union, it.Pos)
 			for _, f := range it.Fields {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
@@ -755,6 +756,7 @@ func (ck *checker) item(it syntax.Item) {
 		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
+			ck.checkStructSelfWF(&it.Generics)
 			for _, v := range it.Variants {
 				if ck.in.cfgAttrs(v.Attrs) {
 					ck.fields(v.Fields, false, it.Pos)

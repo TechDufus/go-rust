@@ -20,6 +20,7 @@ func (ck *checker) implConformance(it *syntax.ImplItem) {
 	if !ok || tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil {
 		return
 	}
+	ck.checkImplOverflow(it, tr)
 	// Trait item name -> kinds declared under it ("fn", "const", "type"):
 	// a type and a method or const may share a name (different namespaces).
 	kinds := map[string]map[string]bool{}

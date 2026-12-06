@@ -305,7 +305,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			} else {
 				ck.assocBindings(b, tr, a, at[name], fd.Mod)
 				if a != nil && a.known() && tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
-					ck.checkBlanketWhereAssoc(tr, a, at[name])
+					if !ck.checkBlanketCycle(a, tr, startPos(site)) {
+						ck.checkBlanketWhereAssoc(tr, a, at[name])
+					}
 				}
 			}
 		}

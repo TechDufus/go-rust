@@ -76,7 +76,10 @@ E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter 
 mutability, safety (`unsafe fn`), or concrete parameter and return types differ from the trait's
 (E0185, E0186, E0050, E0049, E0053), impl methods and generic associated types with stricter trait,
 `Sized`, lifetime-outlives, type-outlives, or projection-outlives requirements than the trait
-declares (E0276), unconstrained impl type parameters (E0207), conflicting
+declares (E0276), impl well-formedness cycles (`where Self::A: ...` on an associated type of the
+trait being implemented), directly recursive associated types (`type A = <S as Tr>::A;`), empty
+self-referential struct/enum `where` predicates (`where Self: ;`), inductive blanket-impl cycles,
+and inference occurs-check cycles (`f = Box::new(f)`) (E0275), unconstrained impl type parameters (E0207), conflicting
 impls (E0119, including bounded and blanket impls whose bounds may both hold, and impls
 overlapping core's `From<T> for T` or `Into<U> for T`: `impl<I> From<I> for S`,
 `impl<U> Into<U> for S`), names defined
