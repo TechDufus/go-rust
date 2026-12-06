@@ -114,7 +114,10 @@ type (`self: Box<Self>`, `self: &&A`)
 the receiver cannot reach, trait methods whose trait is not in scope, methods none of a type
 parameter's crate-trait bounds provide, and derived or inherent methods whose derive or impl
 bounds the receiver's type arguments break, `cloned`/`copied` on an `Option`/`Result` of a
-non-reference, and methods no integer type has on an untyped integer (E0599), unsized values
+non-reference, methods no integer type has on an untyped integer, a user trait's method on a std
+type none of the trait's impls covers (`().f()`, `1i32.f()` with only `impl Tr for u8`), and
+methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo.bar()`,
+`Some.x()`), the last two only when every `use` of the file resolves (E0599), unsized values
 (including by-value `?Sized` type parameters, `?Sized` explicit arguments to Sized parameters,
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
 value (also of a struct whose last field is unsized), `?Sized` parameters and a trait's `Self`

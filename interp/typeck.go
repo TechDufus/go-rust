@@ -2923,7 +2923,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if !b.known() {
 		return nil
 	}
-	if b.Def == tupleDef && len(b.Args) == 0 && !unitMethods[e.Method] && !ck.anyMethodNamed(e.Method) {
+	if b.Def == tupleDef && len(b.Args) == 0 && !unitMethods[e.Method] && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.userMayProvide([]*TypeDef{tupleDef}, e.Method) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for unit type `()` in the current scope", e.Method)
 		return nil
 	}

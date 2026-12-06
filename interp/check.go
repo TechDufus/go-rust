@@ -128,6 +128,8 @@ type checker struct {
 	// selfScope counts the enclosing impls, traits and type definitions,
 	// where `Self` names a type; outside them `Self::X` is E0433.
 	selfScope int
+	// closed caches closedCrate (0 unknown, 1 yes, -1 no).
+	closed int8
 	// sigStatic is set while checking a function body whose signature
 	// (or impl header) mentions 'static: the bounds it implies are not
 	// modelled, so E0310 is not judged there.

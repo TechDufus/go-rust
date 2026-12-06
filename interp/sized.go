@@ -8,15 +8,15 @@ import (
 )
 
 // stdMissingMethod reports whether a std receiver type (Vec, String, str,
-// slice, array, Option, Result, a primitive) certainly has no method name:
-// Rust's std does not provide it (realStdMethods, generated from rustdoc;
-// a real std method gorust lacks is left to fail at run time, if reached),
-// neither does gorust's runtime (also through Vec -> [T], String -> str,
-// [T; N] -> [T]) or a blanket impl, it is not universal, and no impl or
-// implemented trait of the user crate has a method of that name.
+// slice, array, Option, Result, a primitive, a fn item) certainly has no
+// method name: Rust's std does not provide it (realStdMethods, generated
+// from rustdoc; a real std method gorust lacks is left to fail at run time,
+// if reached), neither does gorust's runtime (also through Vec -> [T],
+// String -> str, [T; N] -> [T]) or a blanket impl, it is not universal, and
+// no impl of the user crate gives the type a method of that name.
 func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	in := ck.in
-	if in.g.userMethods[name] || universalTable[name] != nil || universalExtra[name] != nil {
+	if universalTable[name] != nil || universalExtra[name] != nil {
 		return false
 	}
 	// An untyped literal misses a method no type it may become has.
@@ -30,6 +30,11 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 		return true
 	case litFloatDef:
 		return false // rustc reports E0689 (ambiguous numeric type) there
+	case fnItemDef:
+		// A fn item or constructor has the Fn-trait and Clone methods only
+		// (it is not coerced to a fn pointer for a method call); judged only
+		// when every trait that may add methods to it is visible.
+		return ck.closedCrate() && !fnTraitCalls[name] && !fnItemMethods[name] && !ck.userMayProvide([]*TypeDef{d}, name)
 	}
 	key := stdMethodKey(d)
 	if key == "" || realStdMethods[key][name] {
@@ -42,6 +47,9 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	case stringDef:
 		chain = append(chain, strDef)
 	}
+	if ck.userMayProvide(chain, name) {
+		return false
+	}
 	for _, c := range chain {
 		found := true
 		ck.quiet(func() {
@@ -52,6 +60,99 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 		}
 	}
 	return true
+}
+
+// fnItemMethods are the methods of the std traits a fn item implements
+// besides the Fn traits (Clone, Copy and the blanket conversions).
+var fnItemMethods = map[string]bool{
+	"clone": true, "clone_from": true, "to_owned": true, "clone_into": true, "into": true,
+	"try_into": true, "borrow": true, "borrow_mut": true, "type_id": true,
+}
+
+// userMayProvide reports whether an impl of the user crate may give a
+// receiver whose autoderef steps are chain a method name: a trait impl
+// declaring it (also as a provided trait method) for one of those types
+// (`impl Tr for &T` counts for T), for a generic parameter (blanket), a
+// trait object or a type the checker does not resolve. Inherent impls of
+// the user crate are on its own types only.
+func (ck *checker) userMayProvide(chain []*TypeDef, name string) bool {
+	g := ck.in.g
+	if !g.userMethods[name] {
+		return false
+	}
+	if !ck.closedCrate() {
+		return true // an import the checker cannot follow may bring the trait
+	}
+	has := func(im *Impl) bool {
+		if _, ok := im.Fns[name]; ok {
+			return true
+		}
+		if _, ok := im.Consts[name]; ok {
+			return true
+		}
+		if im.Trait != nil {
+			if _, ok := im.Trait.Fns[name]; ok {
+				return true
+			}
+			if _, ok := im.Trait.Consts[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	for _, im := range g.blanketImpls {
+		if has(im) {
+			return true
+		}
+	}
+	for _, im := range g.userImpls {
+		if !has(im) {
+			continue
+		}
+		if im.SelfDef == nil {
+			return true
+		}
+		for _, c := range chain {
+			if im.SelfDef == c {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// closedCrate reports whether every `use` of the user crate resolves (or
+// names std, core or alloc): only then are all the trait impls that may
+// give a type a method visible. A file checked alone that imports from
+// other files or crates is not closed.
+func (ck *checker) closedCrate() bool {
+	if ck.closed != 0 {
+		return ck.closed > 0
+	}
+	ck.closed = 1
+	for _, u := range ck.in.g.uses {
+		path := u.path
+		if len(path) > 0 && path[0] == "" {
+			path = path[1:]
+		}
+		if len(path) == 0 || path[0] == "std" || path[0] == "core" || path[0] == "alloc" {
+			continue
+		}
+		found := false
+		for _, ns := range []int{nsType, nsValue, nsMacro} {
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolveImport(&importRef{Path: u.path, From: u.mod}, ns) })
+			if ent != nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			ck.closed = -1
+			break
+		}
+	}
+	return ck.closed > 0
 }
 
 // stdMethodKey is d's key in realStdMethods, or "" for types not covered.
