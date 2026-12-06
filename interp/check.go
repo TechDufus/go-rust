@@ -1020,6 +1020,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		ck.ty(sig.Ret)
 		ck.checkFnLifetimes(sig, syntax.Pos{})
+		ck.lifetimeSyntaxes(sig)
 	})
 	if body == nil {
 		return
