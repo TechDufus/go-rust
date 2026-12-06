@@ -70,6 +70,10 @@ func abortExh() { panic(exhAbort{}) }
 type exh struct {
 	ck    *checker
 	steps int
+	// litOpen lowers integer patterns against an unsuffixed integer type
+	// (`[{integer}; 3]`) in an open domain no ranges exhaust: enough to find
+	// arms earlier ones shadow, never to claim a match exhaustive.
+	litOpen bool
 }
 
 // catchAbort runs f, reporting false when the analysis gave up.
@@ -248,7 +252,7 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 	case *syntax.LitPat:
 		return ex.lit(p.Lit, t)
 	case *syntax.RangePat:
-		dom := intDomOf(t)
+		dom := ex.domOf(t)
 		if dom == nil {
 			abortExh()
 		}
@@ -342,6 +346,13 @@ func (ex *exh) entity(ent any, elems []syntax.Pat, named map[string]syntax.Pat, 
 		}
 		def, fields = e, e.Fields
 		p.k, p.shape, p.tuple = cSingle, e.Name, e.SKind == syntax.TupleFields
+	case *ConstDef:
+		// A constant whose initializer is built from literals matches
+		// that value.
+		if !e.Static && e.Expr != nil {
+			return ex.constValue(e.Expr, t)
+		}
+		abortExh()
 	default:
 		abortExh()
 	}
@@ -381,6 +392,8 @@ func (ex *exh) entity(ent any, elems []syntax.Pat, named map[string]syntax.Pat, 
 func (ex *exh) lit(e syntax.Expr, t *Ty) *dpat {
 	if l, ok := e.(*syntax.LitExpr); ok {
 		switch l.Kind {
+		case syntax.LitByteStr:
+			return ex.byteStr(l.Val, t)
 		case syntax.LitBool:
 			if l.Bool {
 				return &dpat{k: cBool, idx: 1}
@@ -390,12 +403,45 @@ func (ex *exh) lit(e syntax.Expr, t *Ty) *dpat {
 			return &dpat{k: cOpaque, text: l.Text}
 		}
 	}
-	dom := intDomOf(t)
+	dom := ex.domOf(t)
 	if dom == nil {
 		abortExh()
 	}
 	v := ex.value(e, dom)
 	return &dpat{k: cRange, r: rng{v, v}, dom: dom}
+}
+
+// byteStr lowers a byte string pattern (`b"AAAA"`), which matches a
+// reference to the array (or slice) of its bytes, against t.
+func (ex *exh) byteStr(bs string, t *Ty) *dpat {
+	if !t.known() {
+		abortExh()
+	}
+	if t.Def == refDef {
+		return &dpat{k: cSingle, shape: "ref", fields: []*dpat{ex.byteStr(bs, t.arg(0))}}
+	}
+	elems := make([]*dpat, len(bs))
+	if len(bs) > 0 {
+		dom := ex.domOf(t.arg(0))
+		if dom == nil || dom.char {
+			abortExh()
+		}
+		for i := 0; i < len(bs); i++ {
+			v := dom.bias(uint64(bs[i]), false)
+			elems[i] = &dpat{k: cRange, r: rng{v, v}, dom: dom}
+		}
+	}
+	switch t.Def {
+	case arrayDef:
+		if t.Len != len(bs) {
+			abortExh()
+		}
+		return &dpat{k: cSingle, shape: "array", fields: elems}
+	case sliceDef:
+		return &dpat{k: cSlice, pre: elems}
+	}
+	abortExh()
+	return nil
 }
 
 // value evaluates an integer or char pattern bound to its biased value.
@@ -430,6 +476,45 @@ func (ex *exh) value(e syntax.Expr, dom *intDom) uint64 {
 	return 0
 }
 
+// constValue lowers the initializer of a constant used as a pattern:
+// literals, references, arrays and tuples of them.
+func (ex *exh) constValue(e syntax.Expr, t *Ty) *dpat {
+	switch x := unparenExpr(e).(type) {
+	case *syntax.LitExpr:
+		return ex.lit(x, t)
+	case *syntax.UnaryExpr:
+		if x.Op == "-" {
+			return ex.lit(x, t)
+		}
+	case *syntax.RefExpr:
+		if x.Mut || x.Raw {
+			break
+		}
+		if t.known() && t.Def == refDef {
+			return &dpat{k: cSingle, shape: "ref", fields: []*dpat{ex.constValue(x.X, t.arg(0))}}
+		}
+		return ex.constValue(x.X, t) // the reference level the pattern's position consumed
+	case *syntax.ArrayExpr:
+		if !t.known() {
+			break
+		}
+		elems := make([]*dpat, len(x.Elems))
+		for i, el := range x.Elems {
+			elems[i] = ex.constValue(el, t.arg(0))
+		}
+		switch t.Def {
+		case arrayDef:
+			if t.Len == len(elems) {
+				return &dpat{k: cSingle, shape: "array", fields: elems}
+			}
+		case sliceDef:
+			return &dpat{k: cSlice, pre: elems}
+		}
+	}
+	abortExh()
+	return nil
+}
+
 func (d *intDom) min() uint64 { return d.ranges[0].lo }
 func (d *intDom) max() uint64 { return d.ranges[len(d.ranges)-1].hi }
 
@@ -452,6 +537,15 @@ func (d *intDom) bias(u uint64, neg bool) uint64 {
 		abortExh()
 	}
 	return half + u
+}
+
+// domOf is intDomOf, with an unsuffixed integer type lowered to an open
+// signed 64-bit domain when ex.litOpen is set.
+func (ex *exh) domOf(t *Ty) *intDom {
+	if ex.litOpen && t.known() && t.Def == litIntDef {
+		return &intDom{ranges: []rng{{0, math.MaxUint64}}, open: true, signed: true, bits: 64}
+	}
+	return intDomOf(t)
 }
 
 func intDomOf(t *Ty) *intDom {

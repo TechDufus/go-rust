@@ -2770,6 +2770,12 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 		if d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc") && d.Mod != nil && d.Mod.Crate == ck.in.g.std {
 			return x.arg(0)
 		}
+		if d == vecDef && len(x.Args) == 1 {
+			return defTy(sliceDef, x.arg(0)) // `*v`: [T]
+		}
+		if d == stringDef {
+			return defTy(strDef)
+		}
 		if scalarTy(x) {
 			ck.errorf(e.Pos, "E0614", "type `%s` cannot be dereferenced", x)
 		}

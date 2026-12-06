@@ -19,7 +19,7 @@ func (ck *checker) unreachableAlts(e *syntax.MatchExpr, x *Ty) {
 	if !ck.lintDenied("unreachable_patterns") {
 		return
 	}
-	ex := &exh{ck: ck}
+	ex := &exh{ck: ck, litOpen: true}
 	var rows [][]*dpat
 	for _, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {

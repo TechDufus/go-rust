@@ -360,7 +360,8 @@ through a reference do not count, and anything the checker cannot see through co
 mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, and calls of
 `-> !` closures or awaits of `async fn -> !`; lint levels also apply from statement attributes),
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
-usefulness against the unguarded arms before them),
+usefulness against the unguarded arms before them, also over arrays of unsuffixed integers,
+byte string patterns and constants whose value is built from literals, arrays and references),
 `keyword_idents` (identifiers that are keywords of a later edition, `async`/`await`/`try`/`dyn`
 in 2015 and `gen` before 2024, also in macro definitions and inputs, at the level the attributes
 over each token give), `single_use_lifetimes` and `unused_lifetimes` (lifetime parameters of fns
