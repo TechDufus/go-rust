@@ -1194,6 +1194,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.patT(s.Pat, bt)
 			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
+			if !ck.patMoveOutOfRef(s.Init, s.Pat, mark) && s.Init != nil {
+				ck.mutUnderImplicitRef(s.Init, ck.exprTys[s.Init], s.Pat, mark)
+			}
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patSource = ""
 			ck.patNames(s.Pat)
@@ -1319,6 +1322,9 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		ck.patT(c.Pat, x)
 		ck.scrutVar = 0
 		ck.patNames(c.Pat)
+		if !ck.patMoveOutOfRef(c.X, c.Pat, mark) {
+			ck.mutUnderImplicitRef(c.X, x, c.Pat, mark)
+		}
 		return ck.patternMove(c.X, x, c.Pat, mark)
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" {
@@ -1359,6 +1365,124 @@ func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) 
 		return []moveAt{{i, pos}}
 	}
 	return nil
+}
+
+// patMoveOutOfRef reports E0507 when a pattern matched against a place
+// behind a reference (`match *s { S(v) => .. }`, `let X(t) = *s;`) binds a
+// non-Copy part by value; rustc points at the matched expression. The
+// bindings declared from mark on carry their types (under default binding
+// modes they are references, so they do not count). It returns whether it
+// reported.
+func (ck *checker) patMoveOutOfRef(scrut syntax.Expr, pat syntax.Pat, mark int) bool {
+	if scrut == nil || ck.flow.moved == nil || !ck.behindRef(scrut) {
+		return false
+	}
+	for j := mark; j < len(ck.vars); j++ {
+		v := ck.vars[j]
+		if !ck.movesTy(v.ty) {
+			continue
+		}
+		byValue := false
+		visitSyntax(pat, func(n any) bool {
+			if ip, ok := n.(*syntax.IdentPat); ok && ip.Name == v.name && !ip.ByRef {
+				byValue = true
+			}
+			return !byValue
+		})
+		if byValue {
+			ck.errorf(startPos(scrut), "E0507", "cannot move out of `%s` which is behind a reference", exprText(unparenExpr(scrut)))
+			return true
+		}
+	}
+	return false
+}
+
+// mutUnderImplicitRef judges the `mut x` bindings of pat (matched against
+// a value of type t, the value of scrut) that sit under an implicit borrow:
+// a structural pattern matched against a reference, with no `&` pattern
+// between. Such a binding binds by value. From edition 2024 rustc rejects
+// the `mut` there; in every edition, binding a non-Copy value that way
+// moves it out of the reference (E0507, at scrut, once).
+func (ck *checker) mutUnderImplicitRef(scrut syntax.Expr, t *Ty, pat syntax.Pat, mark int) {
+	if scrut == nil || ck.flow.moved == nil {
+		return
+	}
+	var muts []*syntax.IdentPat
+	var under func(p syntax.Pat)
+	under = func(p syntax.Pat) { // p is matched implicitly through a reference
+		switch p := p.(type) {
+		case *syntax.IdentPat:
+			if p.Mut && !p.ByRef && ck.in.identIsBinding(p, ck.frame()) {
+				muts = append(muts, p)
+			}
+			if p.Sub != nil {
+				under(p.Sub)
+			}
+		case *syntax.ParenPat:
+			under(p.Elem)
+		case *syntax.TuplePat:
+			for _, e := range p.Elems {
+				under(e)
+			}
+		case *syntax.TupleStructPat:
+			for _, e := range p.Elems {
+				under(e)
+			}
+		case *syntax.StructPat:
+			for _, f := range p.Fields {
+				under(f.Pat)
+			}
+		case *syntax.SlicePat:
+			for _, e := range p.Elems {
+				under(e)
+			}
+		case *syntax.OrPat:
+			for _, a := range p.Alts {
+				under(a)
+			}
+		}
+	}
+	var walk func(p syntax.Pat, t *Ty)
+	walk = func(p syntax.Pat, t *Ty) {
+		if !t.known() {
+			return
+		}
+		switch p := p.(type) {
+		case *syntax.ParenPat:
+			walk(p.Elem, t)
+		case *syntax.OrPat:
+			for _, a := range p.Alts {
+				walk(a, t)
+			}
+		case *syntax.TuplePat, *syntax.TupleStructPat, *syntax.StructPat, *syntax.SlicePat:
+			if t.Def == refDef {
+				under(p)
+				return
+			}
+			if tp, ok := p.(*syntax.TuplePat); ok && t.Def == tupleDef && len(tp.Elems) == len(t.Args) {
+				for i, e := range tp.Elems {
+					walk(e, t.Args[i])
+				}
+			}
+		}
+	}
+	walk(pat, t)
+	moved := false
+	for _, ip := range muts {
+		if ck.in.g.edition >= syntax.Edition2024 {
+			ck.errorf(ip.Pos, "", "cannot mutably bind by value within an implicitly-borrowing pattern")
+		}
+		if moved {
+			continue
+		}
+		for j := mark; j < len(ck.vars); j++ {
+			if v := ck.vars[j]; v.name == ip.Name && v.mark == ip.Mark && ck.movesTy(v.ty) {
+				ck.errorf(startPos(scrut), "E0507", "cannot move out of a shared reference")
+				moved = true
+				break
+			}
+		}
+	}
 }
 
 // wildOnly reports whether p matches anything without binding or
@@ -3105,6 +3229,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	ck.flow.placeOnly = false
 	res := neverTy
 	errs := len(ck.errs)
+	reportedRefMove := false
 	for _, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {
 			continue
@@ -3114,6 +3239,10 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patT(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
+		if !reportedRefMove {
+			reportedRefMove = ck.patMoveOutOfRef(e.X, arm.Pat, mark)
+		}
+		ck.mutUnderImplicitRef(e.X, x, arm.Pat, mark)
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
@@ -3513,6 +3642,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			mark := len(ck.vars)
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
 			ck.patT(e.Pat, item)
+			ck.mutUnderImplicitRef(e.Iter, ck.forItemTy(it, e.Iter), e.Pat, mark)
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
