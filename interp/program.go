@@ -354,6 +354,9 @@ type Ty struct {
 	Assoc map[string]*Ty
 	// Const is the value of a const generic argument (`Foo<3>`, `f::<N>()`).
 	Const *Value
+	// TraitArgs are the type arguments of a dyn type's first trait
+	// (`dyn Bar<bool>`: [bool]).
+	TraitArgs []*Ty
 }
 
 var inferTy = &Ty{K: TyInfer}

@@ -3138,6 +3138,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	e.DynRecv = b != nil && b.K == TyDyn
+	if e.DynRecv && len(b.TraitArgs) > 0 {
+		e.DynArgs = b.TraitArgs
+	}
 	if e.DynRecv && !viaRef && ck.dynLacksMethod(b, e.Method) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for `%s` in the current scope", e.Method, rustTypeName(recv))
 		return nil

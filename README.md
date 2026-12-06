@@ -93,12 +93,15 @@ go run ./cmd/paritycheck -check reject -dir <corpus> -j 16     # compile-fail te
 Each program under [`testdata/`](testdata/) carries the output recorded from rustc
 (`scripts/gen-expected.sh`); each file under `testdata/check_fail/` carries rustc's errors by
 line, column and code (`scripts/gen-check-expected.sh`), which `gorust check` must match exactly,
-and includes valid look-alikes that must stay accepted.
+and includes valid look-alikes that must stay accepted. A corpus test that needs other files
+(`mod` files, `include!`) is a directory holding `main.rs`. Run-pass tests whose recorded output
+can't be a target (it differs between two rustc runs, or rustc itself miscompiles the program)
+are listed with the reason in `scripts/runpass-exclude.txt` and skipped when running.
 
 ## Roadmap
 
 - [x] Full Rust grammar (all 15,000 crates.io files parse)
-- [x] Interpreter and std for real programs (98.6% of rustc's run-pass tests)
+- [x] Interpreter and std for real programs (99.0% of rustc's run-pass tests)
 - [x] Compile-time checks with zero false rejections
 - [ ] Type inference before running, for programs whose meaning depends on it
 - [ ] A complete trait solver and borrow checker

@@ -157,7 +157,9 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		}
 		if fn.Trait != nil {
 			for _, p := range fn.Trait.Params {
-				if _, exists := fr.tyEnv[p]; !exists {
+				if t, ok := tyArgs[p]; ok {
+					fr.tyEnv[p] = t
+				} else if _, exists := fr.tyEnv[p]; !exists {
 					fr.tyEnv[p] = nil
 				}
 			}
@@ -1258,10 +1260,18 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 	if a.TraitArgs != nil && !a.TraitArgs.Paren {
 		traitArgs = in.genericArgTys(a.TraitArgs, fr)
 		if fn != nil && im != nil && im.Trait != nil {
-			// `<W as T<2>>::f`: the impl of T<2>, not the first impl of T.
+			// `<W as T<2>>::f`: the impl of T<2>, not the first impl of T
+			// (also for a provided method the impls do not define).
 			for _, i := range t.Def.Impls {
-				if f, ok := i.Fns[a.Name]; ok && i.Trait == im.Trait && in.implMatchesTraitArgs(i, traitArgs) {
+				if i.Trait != im.Trait || !in.implMatchesTraitArgs(i, traitArgs) {
+					continue
+				}
+				if f, ok := i.Fns[a.Name]; ok {
 					fn, im = f, i
+					break
+				}
+				if fn.Trait != nil {
+					im = i
 					break
 				}
 			}
@@ -1283,6 +1293,17 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		}
 		tyArgs = in.implTyArgs(im, t, tyArgs)
 		tyArgs = in.traitArgBindings(im, traitArgs, fr, tyArgs)
+		if fn.Trait != nil && im != nil && len(fn.Trait.Params) > 0 {
+			// A provided method: bind the trait's parameters from the impl.
+			for p, pt := range in.implTraitArgs(im, t) {
+				if tyArgs == nil {
+					tyArgs = map[string]*Ty{}
+				}
+				if _, set := tyArgs[p]; !set {
+					tyArgs[p] = pt
+				}
+			}
+		}
 		if fn.HasSelf() && len(args) > 0 {
 			args[0] = adaptSelf(fn, args[0])
 		}
@@ -1655,7 +1676,7 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 				if !ok {
 					f = in.traitDefaultFn(r.Trait, r.Name)
 				}
-				if f != nil && in.implMatchesTy(im, in.valueTy(unwrapRefs(args[0]))) {
+				if f != nil && in.implMatchesTy(im, in.valueTy(unwrapRefs(args[0]))) && in.traitArgsMatch(im, r.Args, fr) {
 					return in.invokeMethod(&methodRef{fn: f, impl: im}, args[0], args[1:], want, pos)
 				}
 			}
@@ -1692,6 +1713,36 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 	}
 	fail(pos, "type annotations needed for `%s::%s`", r.Trait.Name, r.Name)
 	return unitV
+}
+
+// traitArgsMatch reports whether impl im implements the trait with the
+// type arguments ga written at a call (`<S as Bar<bool>>::bar`); arguments
+// gorust cannot resolve, or `_`, match anything.
+func (in *Interp) traitArgsMatch(im *Impl, ga *syntax.GenericArgs, fr *Frame) bool {
+	if ga == nil || ga.Paren || len(im.Trait.Params) == 0 {
+		return true
+	}
+	have := in.implTraitArgs(im, nil)
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+			continue
+		}
+		if k < len(im.Trait.Params) {
+			if _, infer := a.Type.(*syntax.InferType); !infer {
+				var want *Ty
+				func() {
+					defer func() { recover() }()
+					want = in.resolveTy(a.Type, fr)
+				}()
+				if h := have[im.Trait.Params[k]]; want.known() && h.known() && rustTypeName(want) != rustTypeName(h) {
+					return false
+				}
+			}
+		}
+		k++
+	}
+	return true
 }
 
 // boundParamTy returns the binding of the enclosing function's only type
@@ -1847,7 +1898,10 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	in.callerMod = fr.mod
 	savedFr := in.callerFr
 	in.callerFr = fr
+	savedDyn := in.dynArgs
+	in.dynArgs, _ = e.DynArgs.([]*Ty)
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	in.dynArgs = savedDyn
 	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
@@ -1883,6 +1937,17 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		selfTy = defTy(m.impl.SelfDef)
 	} else if fn.Trait != nil || (m.impl != nil && m.impl.SelfDef == nil) {
 		selfTy = in.valueTy(*selfPlace)
+	}
+	if fn.Trait != nil && m.impl != nil && len(fn.Trait.Params) > 0 {
+		// A provided method called through `impl Bar<u8> for S`: T = u8.
+		for p, t := range in.implTraitArgs(m.impl, selfTy) {
+			if tyArgs == nil {
+				tyArgs = map[string]*Ty{}
+			}
+			if _, set := tyArgs[p]; !set {
+				tyArgs[p] = t
+			}
+		}
 	}
 	if e.DynRecv && fn.Impl != nil && fn.Impl.Trait != nil && hasTrackCaller(fn.Item.Attrs) && !fn.traitDeclTracked() {
 		// Through a vtable only the trait declaration's #[track_caller]
@@ -1998,7 +2063,44 @@ func (in *Interp) invokeMethod(m *methodRef, self Value, args []Value, want *Ty,
 	if fn.Trait != nil || (m.impl != nil && m.impl.SelfDef == nil) {
 		selfTy = in.valueTy(deref(self))
 	}
-	return in.callUser(fn, all, nil, selfTy, want, pos)
+	var tyArgs map[string]*Ty
+	if fn.Trait != nil && m.impl != nil && len(fn.Trait.Params) > 0 {
+		tyArgs = in.implTraitArgs(m.impl, selfTy)
+	}
+	return in.callUser(fn, all, tyArgs, selfTy, want, pos)
+}
+
+// implTraitArgs maps the type parameters of im's trait to the arguments
+// im gives it (`impl Bar<u8> for S`: T = u8), for a provided method of
+// the trait called through im.
+func (in *Interp) implTraitArgs(im *Impl, selfTy *Ty) map[string]*Ty {
+	if im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return nil
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return nil
+	}
+	env := in.implEnvFor(im, selfTy)
+	out := map[string]*Ty{}
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+			continue
+		}
+		if k < len(im.Trait.Params) {
+			var t *Ty
+			func() {
+				defer func() { recover() }() // an argument gorust cannot resolve stays unbound
+				t = in.resolveTyIn(a.Type, im.Mod, env, nil)
+			}()
+			if t.known() {
+				out[im.Trait.Params[k]] = t
+			}
+		}
+		k++
+	}
+	return out
 }
 
 func (in *Interp) methodHasSelf(m *methodRef) bool {
@@ -2191,6 +2293,18 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 					continue
 				}
 				boundsFailed = true
+			}
+		}
+		if len(match) > 1 && in.dynArgs != nil {
+			// `d.bar()` with `d: &dyn Bar<bool>`: the impl of Bar<bool>.
+			var picked []*methodRef
+			for _, alt := range match {
+				if in.implMatchesTraitArgs(alt.impl, in.dynArgs) {
+					picked = append(picked, alt)
+				}
+			}
+			if len(picked) > 0 {
+				match = picked
 			}
 		}
 		if len(match) > 1 {

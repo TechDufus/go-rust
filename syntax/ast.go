@@ -666,6 +666,9 @@ type MethodCallExpr struct {
 	// DynRecv is set by the static checker when the receiver is known to
 	// be a trait object (after autoderef), e.g. `&dyn Tr` or `Box<dyn Tr>`.
 	DynRecv bool
+	// DynArgs is set by the static checker alongside DynRecv: the
+	// interpreter's resolved type arguments of the object's trait.
+	DynArgs any
 }
 
 type FieldExpr struct {

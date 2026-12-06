@@ -3,6 +3,7 @@ package interp
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -875,6 +876,11 @@ func (in *Interp) registerImpl(im *Impl) {
 		env[p] = &Ty{K: TyParam, Name: p}
 	}
 	selfTy := in.resolveTyIn(im.SelfAST, im.Mod, env, nil)
+	if pt, ok := im.SelfAST.(*syntax.PathType); ok && pt.Path.QSelf != nil && (selfTy == nil || selfTy.K == TyInfer) {
+		// A projection self type gorust cannot normalize (`impl Q for
+		// <dyn Q as Mirror>::Assoc`): not an impl for every type.
+		return
+	}
 	for selfTy.known() && (selfTy.Def == refDef || selfTy.Def == boxDef) && len(selfTy.Args) > 0 && selfTy.Args[0].known() {
 		// impl Trait for &Foo / Box<Foo>: dispatch from Foo values as well.
 		if selfTy.Def == refDef {
@@ -892,8 +898,14 @@ func (in *Interp) registerImpl(im *Impl) {
 			selfTy.Def.hasRefImpls = true
 		}
 	case selfTy.K == TyDyn:
-		// impl dyn Trait { ... }: methods callable on any implementor.
+		// impl dyn Trait { ... }: methods callable on any implementor. An
+		// impl of the object's own trait (or a supertrait) for it, which
+		// rustc accepts only behind a projection, is never selected: the
+		// built-in object candidate dispatches through the vtable.
 		for _, tr := range selfTy.Traits {
+			if im.Trait != nil && (im.Trait == tr || slices.Contains(in.supertraits(tr), im.Trait)) {
+				continue
+			}
 			tr.dynImpls = append(tr.dynImpls, im)
 		}
 	default:

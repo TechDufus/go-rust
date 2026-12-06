@@ -645,6 +645,8 @@ func (in *Interp) boundsTy(bounds []syntax.Bound, m *Module, fr *Frame, env map[
 		for _, a := range last.Args.Args {
 			if a.AssocName != "" && a.Type != nil {
 				r.Assoc[a.AssocName] = in.resolveTyCtx(a.Type, m, fr, env, self)
+			} else if len(r.Traits) == 1 && a.AssocName == "" && a.Lifetime == "" && a.Type != nil {
+				r.TraitArgs = append(r.TraitArgs, in.resolveTyCtx(a.Type, m, fr, env, self))
 			}
 		}
 	}

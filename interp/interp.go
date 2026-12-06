@@ -237,6 +237,10 @@ type Interp struct {
 	// callerFr is the frame of the method call being resolved (generic
 	// bounds select among multidispatch impls).
 	callerFr *Frame
+	// dynArgs holds the trait arguments of the `dyn Tr<..>` receiver of the
+	// method call being looked up (MethodCallExpr.DynArgs), which pick among
+	// impls of Tr with different arguments.
+	dynArgs []*Ty
 }
 
 // matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.
