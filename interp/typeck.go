@@ -937,6 +937,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		}
 		if p.Sub != nil {
 			ck.patT(p.Sub, nil)
+			if ck.in.identIsBinding(p, ck.frame()) {
+				ck.atConflicts(p, t)
+			}
 		}
 		if !ck.in.identIsBinding(p, ck.frame()) {
 			var ent any

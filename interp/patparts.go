@@ -21,7 +21,8 @@ func (ck *checker) partsPat(p syntax.Pat, t *Ty, depth int) bool {
 	case *syntax.WildPat:
 		return depth > 0
 	case *syntax.IdentPat:
-		return depth > 0 && q.Sub == nil && ck.in.identIsBinding(q, ck.frame())
+		// `c @ sub` is a leaf here: it binds the whole part.
+		return depth > 0 && ck.in.identIsBinding(q, ck.frame())
 	case *syntax.TuplePat:
 		if t.Def != tupleDef {
 			return false
@@ -209,4 +210,66 @@ func (ck *checker) refParts(target int, p syntax.Pat, mark int) {
 			}
 		}
 	})
+}
+
+// atConflicts checks a binding `name @ sub` of a value of type t (matched
+// directly, so binding modes are as written) against the bindings of sub,
+// reported at the pattern as rustc does: a by-value name of a non-Copy type
+// is moved before sub binds, so a by-value non-Copy binding in sub uses the
+// moved value (E0382) and a `ref` one borrows it; a `ref` name borrows it,
+// so a by-value non-Copy binding in sub moves out of the borrow and a `ref`
+// one of the other mutability conflicts with it (no error code).
+func (ck *checker) atConflicts(p *syntax.IdentPat, t *Ty) {
+	if !t.known() || t.Def == refDef || p.Sub == nil {
+		return
+	}
+	sub := p.Sub
+	for {
+		pp, ok := sub.(*syntax.ParenPat)
+		if !ok {
+			break
+		}
+		sub = pp.Elem
+	}
+	if ip, ok := sub.(*syntax.IdentPat); !ok || ip.Sub != nil || !ck.in.identIsBinding(ip, ck.frame()) {
+		if !ck.partsPat(sub, t, 0) {
+			return
+		}
+	}
+	_, whole := sub.(*syntax.IdentPat)
+	var moves, refs, mutRefs bool
+	ck.walkParts(nil, sub, t, func(_ []string, q *syntax.IdentPat, qt *Ty) {
+		switch {
+		case q.ByRef && q.Mut:
+			refs, mutRefs = true, true
+		case q.ByRef:
+			refs = true
+		case ck.movesTy(qt):
+			moves = true
+		}
+	})
+	switch {
+	case !p.ByRef && ck.movesTy(t):
+		if moves {
+			what := "partially moved"
+			if whole {
+				what = "moved"
+			}
+			if !ck.flow.unreachable { // a borrow-check error: not reported in dead code
+				ck.errorf(p.Pos, "E0382", "use of %s value", what)
+			}
+		} else if refs {
+			ck.errorf(p.Pos, "", "borrow of moved value")
+		}
+	case p.ByRef && moves:
+		ck.errorf(p.Pos, "", "cannot move out of value because it is borrowed")
+	case p.ByRef && p.Mut && refs:
+		if mutRefs {
+			ck.errorf(p.Pos, "", "cannot borrow value as mutable more than once at a time")
+		} else {
+			ck.errorf(p.Pos, "", "cannot borrow value as immutable because it is also borrowed as mutable")
+		}
+	case p.ByRef && mutRefs:
+		ck.errorf(p.Pos, "", "cannot borrow value as mutable because it is also borrowed as immutable")
+	}
 }
