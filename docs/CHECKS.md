@@ -216,7 +216,9 @@ literals and tuple-struct or variant constructors of single-lifetime types, incl
 to reach it since the last shared one. Elided result lifetimes of methods are the receiver's when
 it holds a reference to `Self` (`&self`, `self: &S`, `Box<&S>`, `Pin<&S>`), also in `async fn`s.
 A call's result keeps the borrows its signature passes on: `f(&mut y)` with `p: &'a mut &'b T`
-returning `&'b T` keeps what y borrows, not y itself.
+returning `&'b T` keeps what y borrows, not y itself. A closure returning its parameter typed `&T`
+with an elided lifetime (also in a tuple, or reborrowed through it: `&x[1..]`), written so in an
+unannotated `let` or given by the callee's bound `F: Fn(&T) -> B`, is rejected at the result.
 
 ## Closure kinds
 

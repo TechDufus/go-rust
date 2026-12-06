@@ -246,6 +246,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if k, ok := kindArg[name]; ok && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std {
 				ck.closureKindErr(k.cl, tr.Name, k.viaRef)
 			}
+			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] {
+				ck.argClosureEscape(cl, b.Trait.Segments[len(b.Trait.Segments)-1].Args, &sig.Generics)
+			}
 			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && (tr.Name == "Fn" || tr.Name == "FnMut") {
 				// A closure written where Fn/FnMut is required takes that
 				// kind: moving a captured local in it is E0507 at the move.

@@ -1363,6 +1363,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.accessParts(parts, s.Pat)
 				}
 				ck.checkStaticBorrow(s.Type, s.Init)
+				ck.letClosureEscape(s)
 				ck.closureSiteKind(s.Type, s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
