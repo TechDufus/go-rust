@@ -471,6 +471,17 @@ func (p *Parser) expectAnyIdent() string {
 	return ""
 }
 
+// expectNameIdent expects an identifier that names a field or binding:
+// reserved keywords are rejected (`struct S { let: i32 }`), raw
+// identifiers (`r#let`) are accepted.
+func (p *Parser) expectNameIdent() string {
+	t := p.tok()
+	if t.Kind == Ident && !t.IsPlainIdent() && !t.Raw {
+		p.fail("expected identifier, found keyword `%s`", t.Text)
+	}
+	return p.expectAnyIdent()
+}
+
 func (p *Parser) isKw(s string) bool {
 	t := p.tok()
 	return t.Kind == Ident && !t.Raw && t.Text == s
@@ -1316,7 +1327,7 @@ func (p *Parser) parseNamedFields() []Field {
 		f.Vis = p.parseVis()
 		p.eat("unsafe")
 		f.Pos = p.tok().Pos
-		f.Name = p.expectAnyIdent()
+		f.Name = p.expectNameIdent()
 		p.expect(":")
 		f.Type = p.parseType()
 		if p.is("=") {
@@ -2302,7 +2313,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			ip.Mut = true
 		}
 		ip.Mark = p.tok().Mark
-		ip.Name = p.expectAnyIdent()
+		ip.Name = p.expectNameIdent()
 		if p.eat("@") {
 			ip.Sub = p.parsePatNoTopAlt()
 		}
@@ -2463,7 +2474,7 @@ func (p *Parser) parseStructPat(path *Path) Pat {
 			if t.Kind == Int {
 				name = p.next().Text
 			} else {
-				name = p.expectAnyIdent()
+				name = p.expectNameIdent()
 			}
 			if p.eat(":") {
 				fp = FieldPat{Name: name, Pat: p.parsePat()}
@@ -2526,6 +2537,12 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 				cfgTail = false
 				p.noStruct, p.guard = saved, savedGuard
 				p.syncStmt(start)
+				if p.atBlockEnd(kind, closer) {
+					// The failed statement may have been the block's tail:
+					// its value is unknown (`_`), not `()`, so the checker
+					// does not report a mismatch rustc's recovery avoids.
+					stmts = append(stmts, &ExprStmt{Expr: &UnderscoreExpr{ExprBase: ExprBase{e.(*Error).Pos}}})
+				}
 				continue
 			}
 		} else {
@@ -3437,7 +3454,7 @@ func (p *Parser) parseStructLit(path *Path) Expr {
 		if t.Kind == Int {
 			name = p.next().Text
 		} else {
-			name = p.expectAnyIdent()
+			name = p.expectNameIdent()
 		}
 		if p.eat(":") {
 			se.Fields = append(se.Fields, FieldInit{Pos: t.Pos, Name: name, Value: p.parseExpr()})

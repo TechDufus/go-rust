@@ -715,6 +715,7 @@ func (ck *checker) item(it syntax.Item) {
 	ck.signaturePlaceholders(it, false)
 	switch it := it.(type) {
 	case *syntax.FnItem:
+		ck.freeSelfParam(&it.Sig)
 		ck.fn(&it.Sig, it.Body)
 	case *syntax.StructItem:
 		ck.selfScope++
@@ -844,7 +845,14 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {
 			if f, ok := sub.(*syntax.FnItem); ok && ck.in.cfgAttrs(f.Attrs) {
+				ck.freeSelfParam(&f.Sig)
+				ck.externFnQualifiers(it, f)
 				ck.fn(&f.Sig, nil)
+				if f.Body != nil {
+					pos := f.Sig.GenPos
+					pos.Col -= int32(len(f.Name))
+					ck.errorf(pos, "", "incorrect function inside `extern` block")
+				}
 			}
 			if s, ok := sub.(*syntax.StaticItem); ok && ck.in.cfgAttrs(s.Attrs) {
 				if u := ck.unsizedTy(s.Type); u != nil {
@@ -872,6 +880,32 @@ func (ck *checker) item(it syntax.Item) {
 			defer func() { ck.threadLocal-- }()
 		}
 		ck.items(items)
+	}
+}
+
+// freeSelfParam reports a `self` parameter of a function that is not an
+// associated function (a free function or a foreign one).
+func (ck *checker) freeSelfParam(sig *syntax.FnSig) {
+	if sig.SelfParam != nil {
+		ck.errorf(sig.SelfParam.Pos, "", "`self` parameter is only allowed in associated functions")
+	}
+}
+
+// externFnQualifiers reports the qualifiers a foreign function cannot
+// have: `const`, `async`, and `unsafe`/`safe` in a block not written
+// `unsafe extern`. rustc points at the qualifier, which starts the item when
+// it has no visibility.
+func (ck *checker) externFnQualifiers(eb *syntax.ExternBlockItem, f *syntax.FnItem) {
+	if f.Vis.Pub {
+		return
+	}
+	switch {
+	case f.Sig.Const:
+		ck.errorf(f.Pos, "", "functions in `extern` blocks cannot have `const` qualifier")
+	case f.Sig.Async:
+		ck.errorf(f.Pos, "", "functions in `extern` blocks cannot have `async` qualifier")
+	case (f.Sig.Unsafe || f.Sig.Safe) && !eb.Unsafe:
+		ck.errorf(f.Pos, "", "items in `extern` blocks without an `unsafe` qualifier cannot have safety qualifiers")
 	}
 }
 

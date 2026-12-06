@@ -22,7 +22,10 @@ parsing, as in rustc), parameters without a type outside edition 2015 trait meth
 (`fn f(x)`), chained ranges (`1..2..3`), `let` outside `if`/`while` conditions and match guards
 (`!let x = 1`, `if (let ..)`), and let chains (`if let .. && ..`) before edition 2024; the last
 two, like in rustc, without dropping the item. A `?` bound on a trait other than `Sized`
-(`T: ?Send`) is rejected at the `?`.
+(`T: ?Send`) is rejected at the `?`, and a reserved keyword as a field name, field pattern or
+`ref`/`mut` binding (`struct S { let: i32 }`; a failed last statement leaves the block's value
+unknown). Foreign functions cannot have a body, `const`, `async`, or a safety qualifier outside
+`unsafe extern`, and only associated functions take `self`.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
