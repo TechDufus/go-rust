@@ -19,6 +19,11 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	if universalTable[name] != nil || universalExtra[name] != nil {
 		return false
 	}
+	// A trait from a file or crate that is not loaded may give std types
+	// any method.
+	if !ck.in.g.userMethods[name] && !ck.closedCrate() {
+		return false
+	}
 	// An untyped literal misses a method no type it may become has.
 	switch d {
 	case litIntDef:
