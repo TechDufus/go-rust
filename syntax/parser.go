@@ -1870,7 +1870,7 @@ func (p *Parser) parseParenArgs() *GenericArgs {
 	}
 	p.expect(")")
 	if p.eat("->") {
-		ga.Output = p.parseTypeNoBoundsPlus()
+		ga.Output = p.parseTypeImpl(false)
 	}
 	return ga
 }

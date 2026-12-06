@@ -277,12 +277,18 @@ and anonymous lifetimes inside ADT parameters) whose lifetime does not outlive t
 when an anonymous non-`self` parameter lifetime conflicts with a named non-`'static` lifetime, and
 rustc's "lifetime may not live long enough" otherwise). Returned values are compared structurally:
 through tuples (also tuple expressions), covariant std containers (`Option<&'a T>`), simple
-`dyn Trait` objects (with `&'r dyn Trait` and RFC 599 `T: 'a` object-lifetime defaults), user
-types with lifetime or type parameters (each one's variance computed from the fields: covariant,
-contravariant through fn pointer arguments, invariant behind `&mut`, `*mut` and `Cell`-like types;
-fields read through `y.b` with the struct's regions), struct literals and tuple-struct or variant
-constructors of single-lifetime types (with or without type parameters), including
-`Self { .. }`. A reborrow (`&mut **p`, `&mut *p.f`) lives no longer than each `&mut` dereferenced
+`dyn Trait` objects (with `&'r dyn Trait`, `Box<dyn Trait + 'a>` unsize coercions and casts,
+closure unsizing `Box::new(move || ...)`, and RFC 599 `T: 'a` object-lifetime defaults), raw
+pointers (`*const`/`*mut` coercions, casts, and comparisons), function pointers (including
+higher-ranked `fn(&T)` vs `fn(&'a T)`), user types with lifetime or type parameters (each one's
+variance computed from the fields, including through type aliases and `Cell`-like / raw-pointer
+std containers: covariant, contravariant through fn pointer arguments, invariant behind `&mut`,
+`*mut`, and `Cell`-like types; fields read through `y.b` with the struct's regions), struct
+literals and tuple-struct or variant constructors (including `Self { .. }` and standalone
+where-clause checks), associated constants (`T::C`, `<Foo<'a>>::C`), early-bound method calls
+and receiver/argument/where-clause region constraints (respecting covariance for `&'a self` on
+inherent ADT methods), turbofish `'static` bounds, and `let` binding type-annotation WF and
+initializer flows. A reborrow (`&mut **p`, `&mut *p.f`) lives no longer than each `&mut` dereferenced
 to reach it since the last shared one. Elided result lifetimes of methods are the receiver's when
 it holds a reference to `Self` (`&self`, `self: &S`, `Box<&S>`, `Pin<&S>`), also in `async fn`s.
 A call's result keeps the borrows its signature passes on: `f(&mut y)` with `p: &'a mut &'b T`

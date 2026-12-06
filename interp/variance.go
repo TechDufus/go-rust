@@ -1,6 +1,11 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"slices"
+	"strconv"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Variance of generic parameters, for region checking (rustc's variance
 // inference over the field types of an ADT). A parameter that occurs only
@@ -52,7 +57,7 @@ func (outer variance) xform(inner variance) variance {
 }
 
 // invariantStd are std types whose type parameters are invariant.
-var invariantStd = words("Cell RefCell UnsafeCell OnceCell Mutex RwLock")
+var invariantStd = words("Cell RefCell UnsafeCell OnceCell Mutex RwLock OccupiedEntry VacantEntry")
 
 // varKey names a generic parameter of a user ADT: its kind and index among
 // the parameters of that kind.
@@ -88,7 +93,7 @@ func (rc *regionCk) adtVariance(d *TypeDef, lt bool, k int) variance {
 			v = vBi
 			for _, fs := range adtFieldLists(d) {
 				for _, f := range fs {
-					v = v.join(rc.varianceIn(d, f.Type, name, lt, 0))
+					v = v.join(rc.varianceIn(d.Mod, f.Type, name, lt, 0))
 				}
 			}
 		}
@@ -113,12 +118,12 @@ func adtFieldLists(d *TypeDef) [][]syntax.Field {
 }
 
 // varianceIn is the variance of parameter name (a lifetime when lt) in
-// type t, written in the definition of ADT owner.
-func (rc *regionCk) varianceIn(owner *TypeDef, t syntax.Type, name string, lt bool, depth int) variance {
+// type t, written in module mod.
+func (rc *regionCk) varianceIn(mod *Module, t syntax.Type, name string, lt bool, depth int) variance {
 	if depth > 12 {
 		return vUnknown
 	}
-	rec := func(t syntax.Type) variance { return rc.varianceIn(owner, t, name, lt, depth+1) }
+	rec := func(t syntax.Type) variance { return rc.varianceIn(mod, t, name, lt, depth+1) }
 	switch t := t.(type) {
 	case nil:
 		return vBi
@@ -150,13 +155,66 @@ func (rc *regionCk) varianceIn(owner *TypeDef, t syntax.Type, name string, lt bo
 	case *syntax.ArrayType:
 		return rec(t.Elem)
 	case *syntax.FnPtrType:
+		if lt && slices.Contains(t.ForLifetimes, name) {
+			return vBi
+		}
 		v := rec(t.Ret)
 		for _, p := range t.Params {
 			v = v.join(vContra.xform(rec(p)))
 		}
 		return v
+	case *syntax.DynTraitType:
+		v := vBi
+		for _, b := range t.Bounds {
+			if len(b.ForLifetimes) > 0 {
+				if lt && slices.Contains(b.ForLifetimes, name) {
+					continue
+				}
+				if mentionsGeneric(t, name, lt) {
+					return vUnknown
+				}
+				continue
+			}
+			if b.Lifetime != "" {
+				if lt && b.Lifetime == name {
+					v = v.join(vCo)
+				}
+				continue
+			}
+			if b.Trait == nil {
+				continue
+			}
+			for _, seg := range b.Trait.Segments {
+				if seg.Args == nil {
+					continue
+				}
+				if seg.Args.Paren {
+					for _, inp := range seg.Args.Inputs {
+						v = v.join(vInv.xform(rec(inp)))
+					}
+					if seg.Args.Output != nil {
+						v = v.join(vInv.xform(rec(seg.Args.Output)))
+					}
+				}
+				for _, a := range seg.Args.Args {
+					switch {
+					case a.Lifetime != "":
+						if lt && a.Lifetime == name {
+							v = v.join(vInv)
+						}
+					case a.AssocName != "":
+						if a.Type != nil {
+							v = v.join(vInv.xform(rec(a.Type)))
+						}
+					case a.Type != nil:
+						v = v.join(vInv.xform(rec(a.Type)))
+					}
+				}
+			}
+		}
+		return v
 	case *syntax.PathType:
-		return rc.pathVariance(owner, t, name, lt, depth)
+		return rc.pathVariance(mod, t, name, lt, depth)
 	}
 	if mentionsGeneric(t, name, lt) {
 		return vUnknown
@@ -164,7 +222,7 @@ func (rc *regionCk) varianceIn(owner *TypeDef, t syntax.Type, name string, lt bo
 	return vBi
 }
 
-func (rc *regionCk) pathVariance(owner *TypeDef, t *syntax.PathType, name string, lt bool, depth int) variance {
+func (rc *regionCk) pathVariance(mod *Module, t *syntax.PathType, name string, lt bool, depth int) variance {
 	p := t.Path
 	if p.QSelf != nil || len(p.Segments) == 0 {
 		if mentionsGeneric(t, name, lt) {
@@ -188,7 +246,42 @@ func (rc *regionCk) pathVariance(owner *TypeDef, t *syntax.PathType, name string
 		return vUnknown
 	}
 	var ent any
-	rc.ck.quiet(func() { ent = rc.ck.in.resolvePathIn(p, nsType, owner.Mod, nil) })
+	rc.ck.quiet(func() { ent = rc.ck.in.resolvePathIn(p, nsType, mod, nil) })
+	if ta, ok := ent.(*TypeAlias); ok && ta.Item != nil && ta.Item.Type != nil {
+		var ltNames, tyNames []string
+		for _, gp := range ta.Item.Generics.Params {
+			switch gp.Kind {
+			case syntax.LifetimeParam:
+				ltNames = append(ltNames, gp.Name)
+			case syntax.TypeParam:
+				tyNames = append(tyNames, gp.Name)
+			}
+		}
+		v := vBi
+		li, ti := 0, 0
+		for _, a := range last.Args.Args {
+			switch {
+			case a.AssocName != "" || a.Const != nil:
+				return vUnknown
+			case a.Lifetime != "":
+				if lt && a.Lifetime == name {
+					if li >= len(ltNames) {
+						return vUnknown
+					}
+					v = v.join(rc.varianceIn(ta.Mod, ta.Item.Type, ltNames[li], true, depth+1))
+				}
+				li++
+			default:
+				if ti >= len(tyNames) {
+					return vUnknown
+				}
+				pos := rc.varianceIn(ta.Mod, ta.Item.Type, tyNames[ti], false, depth+1)
+				v = v.join(pos.xform(rc.varianceIn(mod, a.Type, name, lt, depth+1)))
+				ti++
+			}
+		}
+		return v
+	}
 	d, _ := ent.(*TypeDef)
 	if d == nil {
 		return vUnknown
@@ -210,6 +303,11 @@ func (rc *regionCk) pathVariance(owner *TypeDef, t *syntax.PathType, name string
 				continue
 			}
 			if !user {
+				if d.Name == "OccupiedEntry" || d.Name == "VacantEntry" {
+					v = v.join(vCo)
+					li++
+					continue
+				}
 				return vUnknown
 			}
 			v = v.join(rc.adtVariance(d, true, li))
@@ -225,7 +323,7 @@ func (rc *regionCk) pathVariance(owner *TypeDef, t *syntax.PathType, name string
 			pos = vUnknown
 		}
 		ti++
-		v = v.join(pos.xform(rc.varianceIn(owner, a.Type, name, lt, depth+1)))
+		v = v.join(pos.xform(rc.varianceIn(mod, a.Type, name, lt, depth+1)))
 	}
 	return v
 }
@@ -270,15 +368,26 @@ func (rc *regionCk) plainField(t *rty, name string) *rty {
 	if !ok || len(st.Generics.Params) > 0 {
 		return nil
 	}
-	for _, f := range st.Fields {
-		if f.Name == name {
-			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
-			ft := sub.typ(f.Type, nil, 0)
-			if sub.bad {
-				return nil
-			}
-			return ft
+	var fType syntax.Type
+	if st.Kind == syntax.TupleFields {
+		if idx, err := strconv.Atoi(name); err == nil && idx >= 0 && idx < len(st.Fields) {
+			fType = st.Fields[idx].Type
 		}
+	} else {
+		for _, f := range st.Fields {
+			if f.Name == name {
+				fType = f.Type
+				break
+			}
+		}
+	}
+	if fType != nil {
+		sub := &regionCk{ck: rc.ck, mod: t.def.Mod, anon: map[string]bool{}, fresh: 1 << 20}
+		ft := sub.typ(fType, nil, 0)
+		if sub.bad {
+			return nil
+		}
+		return ft
 	}
 	return nil
 }
