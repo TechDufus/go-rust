@@ -387,7 +387,9 @@ one, a block where the lint is allowed counting as used), `unused_must_use` (Res
 of the main file's modules named nowhere else, or, in a crate whose modules are all inline, not
 named by their own module's code; lint levels of enclosing modules apply; traits excepted),
 `dangling_pointers_from_temporaries` (`.as_ptr()`/`.as_mut_ptr()` on a temporary `String`, `Vec`,
-`CString`, `Cell`, ... outside a call argument of the same statement).
+`CString`, `Cell`, ... outside a call argument of the same statement), and `dropping_copy_types`,
+`forgetting_copy_types`, `dropping_references`, `forgetting_references` (`std::mem::drop`/`forget`
+of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference).
 
 ## Feature gates
 

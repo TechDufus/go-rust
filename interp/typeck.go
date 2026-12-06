@@ -2258,6 +2258,11 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.closureEscape(e.Args[0]) // F: 'static
 		}
 	}
+	if ne, ok := ent.(*nativeFnEntity); ok && len(args) == 1 && (ne.Name == "drop" || ne.Name == "forget") {
+		if m := ck.in.stdModule("mem"); m != nil && m.Values[ne.Name] == any(ne) {
+			ck.dropForgetLint(e, ne.Name, args[0])
+		}
+	}
 	ck.stdUnsafeAssoc(e)
 	ck.forcedCall(ent, p, e)
 	switch d := ent.(type) {
