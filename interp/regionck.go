@@ -61,6 +61,8 @@ type regionCk struct {
 	// noE0621 is set while checking struct literal fields, which rustc
 	// reports as region errors rather than E0621.
 	noE0621 bool
+	// variances caches the variance of user ADTs' generic parameters.
+	variances map[varKey]variance
 }
 
 // noLifetimeStd are std types known to have no lifetime parameters.
@@ -505,7 +507,7 @@ func (rc *regionCk) value(e syntax.Expr, out []valueAt) []valueAt {
 		p := e.Path
 		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 && p.Segments[0].Args == nil {
 			if t, ok := rc.vars[p.Segments[0].Name]; ok {
-				return append(out, valueAt{t, e.Pos, p.Segments[0].Name})
+				return append(out, valueAt{t: t, pos: e.Pos, name: p.Segments[0].Name})
 			}
 		}
 	case *syntax.UnaryExpr:
@@ -514,27 +516,29 @@ func (rc *regionCk) value(e syntax.Expr, out []valueAt) []valueAt {
 		}
 		for _, v := range rc.value(e.X, nil) {
 			if v.t.ref && v.t.elem.ref && !v.t.elem.mut {
-				out = append(out, valueAt{v.t.elem, e.Pos, ""})
+				out = append(out, valueAt{t: v.t.elem, pos: e.Pos, name: ""})
 			}
 		}
 	case *syntax.FieldExpr:
 		for _, v := range rc.value(e.X, nil) {
 			if ft := rc.fieldRty(v.t, e.Name); ft != nil {
-				out = append(out, valueAt{ft, e.Pos, ""})
+				out = append(out, valueAt{t: ft, pos: e.Pos, name: ""})
 			}
 		}
 	case *syntax.RefExpr:
-		u, ok := e.X.(*syntax.UnaryExpr)
-		if e.Raw || !ok || u.Op != "*" {
+		if e.Raw {
 			return out
 		}
-		for _, v := range rc.value(u.X, nil) {
-			if v.t.ref && (!e.Mut || v.t.mut) {
-				t := *v.t
-				t.mut = e.Mut
-				out = append(out, valueAt{&t, e.Pos, ""})
-			}
+		// A reborrow `&*x` / `&mut *x.f` of a place reached through
+		// references: it lives no longer than any `&mut` dereferenced on
+		// the way since the last shared one (a shared reference can be
+		// copied out, a mutable one only reborrowed).
+		regs, t, shared, ok := rc.place(e.X)
+		if !ok || len(regs) == 0 || e.Mut && shared {
+			return out
 		}
+		r := &rty{ref: true, mut: e.Mut, region: regs[len(regs)-1], elem: t, shape: "&" + t.shape}
+		return append(out, valueAt{t: r, pos: e.Pos, bounds: regs[:len(regs)-1]})
 	case *syntax.BlockExpr:
 		if e.Async || e.Const || e.Label != "" {
 			return out
@@ -563,6 +567,72 @@ type valueAt struct {
 	t    *rty
 	pos  syntax.Pos
 	name string // the parameter, when the value is one
+	// bounds are further regions a reborrowed value must not outlive
+	// (the `&mut` references dereferenced to reach it).
+	bounds []string
+}
+
+// boundsOutlive checks the further regions bounding a reborrowed value
+// (valueAt.bounds) against region to, reporting the first that does not
+// outlive it.
+func (rc *regionCk) boundsOutlive(v valueAt, to string, pos syntax.Pos, what string) bool {
+	for _, b := range v.bounds {
+		if !rc.outlive(b, to) {
+			rc.regionErr(pos, what, b, to)
+			return false
+		}
+	}
+	return true
+}
+
+// place returns, for a place expression rooted at a parameter, the
+// regions of the references dereferenced to reach it that bound a reborrow
+// of it (see value), the place's type, and whether a shared reference was
+// dereferenced on the way.
+func (rc *regionCk) place(e syntax.Expr) (regs []string, t *rty, shared, ok bool) {
+	deref := func() bool {
+		if t == nil || !t.ref || t.elem == nil {
+			return false
+		}
+		if t.mut {
+			regs = append(regs, t.region)
+		} else {
+			regs, shared = []string{t.region}, true
+		}
+		t = t.elem
+		return true
+	}
+	switch e := e.(type) {
+	case *syntax.ParenExpr:
+		return rc.place(e.X)
+	case *syntax.PathExpr:
+		p := e.Path
+		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 && p.Segments[0].Args == nil {
+			if v, found := rc.vars[p.Segments[0].Name]; found {
+				return nil, v, false, true
+			}
+		}
+	case *syntax.UnaryExpr:
+		if e.Op != "*" {
+			return nil, nil, false, false
+		}
+		if regs, t, shared, ok = rc.place(e.X); ok && deref() {
+			return regs, t, shared, true
+		}
+	case *syntax.FieldExpr:
+		if regs, t, shared, ok = rc.place(e.X); !ok {
+			return nil, nil, false, false
+		}
+		for t.ref { // auto-deref
+			if !deref() {
+				return nil, nil, false, false
+			}
+		}
+		if ft := rc.fieldRty(t, e.Name); ft != nil {
+			return regs, ft, shared, true
+		}
+	}
+	return nil, nil, false, false
 }
 
 // flow checks that e's certain values may be stored in a place of type to.
@@ -611,13 +681,16 @@ func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
 			rc.regionErr(pos, what, v.t.region, to.region)
 			continue
 		}
+		if to.ref && !rc.boundsOutlive(v, to.region, pos, what) {
+			continue
+		}
 		if to.ref && !rc.outlive(v.t.region, to.region) {
 			if p, ok := rc.paramOf[v.t.region]; ok && !rc.anon[to.region] {
 				rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, to.region)
 				continue
 			}
 		}
-		if sub, sup, ok := rc.within(v.t, to, true); !ok {
+		if sub, sup, ok := rc.within(v.t, to, vCo); !ok {
 			rc.regionErr(pos, what, sub, sup)
 		}
 	}
@@ -736,33 +809,62 @@ func (rc *regionCk) regionErr(pos syntax.Pos, what, sub, sup string) {
 }
 
 // within reports whether a value of type v (same shape as to) may be used
-// as a to, returning the first pair of regions that breaks it. co is set
-// while the position is known to be covariant, where v's region must
-// outlive to's; elsewhere (invariant, or a variance the checker does not
-// know) a pair is reported only when neither region outlives the other,
+// as a to in a position of variance mode, returning the first pair of
+// regions that breaks it: covariant, v's region must outlive to's;
+// contravariant the reverse; invariant both; where the variance is not
+// known a pair is reported only when neither region outlives the other,
 // which no variance allows.
-func (rc *regionCk) within(v, to *rty, co bool) (string, string, bool) {
-	related := func(a, b string, co bool) bool {
-		return rc.outlive(a, b) || !co && rc.outlive(b, a)
+func (rc *regionCk) within(v, to *rty, mode variance) (string, string, bool) {
+	related := func(a, b string, mode variance) (string, string, bool) {
+		switch mode {
+		case vCo:
+			return a, b, rc.outlive(a, b)
+		case vContra:
+			return b, a, rc.outlive(b, a)
+		case vInv:
+			if !rc.outlive(a, b) {
+				return a, b, false
+			}
+			return b, a, rc.outlive(b, a)
+		case vUnknown:
+			return a, b, rc.outlive(a, b) || rc.outlive(b, a)
+		}
+		return a, b, true
 	}
 	if v.ref != to.ref || v.def != to.def || len(v.lts) != len(to.lts) || len(v.args) != len(to.args) {
 		return "", "", true
 	}
 	if v.ref {
-		if !related(v.region, to.region, co) {
-			return v.region, to.region, false
+		if sub, sup, ok := related(v.region, to.region, mode); !ok {
+			return sub, sup, false
 		}
-		return rc.within(v.elem, to.elem, co && !to.mut)
+		inner := mode
+		if to.mut {
+			inner = mode.xform(vInv)
+		}
+		return rc.within(v.elem, to.elem, inner)
 	}
 	for i := range v.lts {
-		ltCo := co && v.def != nil && adtLifetimeCovariant(v.def, i)
-		if !related(v.lts[i], to.lts[i], ltCo) {
-			return v.lts[i], to.lts[i], false
+		m := vUnknown
+		if v.def != nil {
+			m = mode.xform(rc.adtVariance(v.def, true, i))
+		}
+		if sub, sup, ok := related(v.lts[i], to.lts[i], m); !ok {
+			return sub, sup, false
 		}
 	}
-	argCo := co && v.def == nil && covariantStd(to.shape)
+	name, _, _ := strings.Cut(to.shape, "<")
 	for i := range v.args {
-		if sub, sup, ok := rc.within(v.args[i], to.args[i], argCo); !ok {
+		m := vUnknown
+		switch {
+		case v.def != nil:
+			m = rc.adtVariance(v.def, false, i)
+		case covariantStd(to.shape):
+			m = vCo
+		case invariantStd[name]:
+			m = vInv
+		}
+		if sub, sup, ok := rc.within(v.args[i], to.args[i], mode.xform(m)); !ok {
 			return sub, sup, false
 		}
 	}
@@ -781,88 +883,6 @@ func covariantStd(shape string) bool {
 		return true
 	}
 	return false
-}
-
-// adtLifetimeCovariant reports whether a user ADT's k-th lifetime
-// parameter occurs only in covariant positions of its field types: in the
-// region of a reference, inside shared references, tuples, slices, arrays
-// and the covariant std types. Any other occurrence (behind `&mut`, in a fn
-// pointer, trait object or another ADT) leaves the variance unknown.
-func adtLifetimeCovariant(d *TypeDef, k int) bool {
-	g := adtGenerics(d)
-	if g == nil {
-		return false
-	}
-	lt := ""
-	n := 0
-	for _, p := range g.Params {
-		if p.Kind == syntax.LifetimeParam {
-			if n == k {
-				lt = p.Name
-			}
-			n++
-		}
-	}
-	if lt == "" {
-		return false
-	}
-	var lists [][]syntax.Field
-	switch it := d.Item.(type) {
-	case *syntax.StructItem:
-		lists = append(lists, it.Fields)
-	case *syntax.EnumItem:
-		for _, v := range it.Variants {
-			lists = append(lists, v.Fields)
-		}
-	default:
-		return false
-	}
-	for _, fs := range lists {
-		for _, f := range fs {
-			if !ltCovariantIn(f.Type, lt) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func ltCovariantIn(t syntax.Type, lt string) bool {
-	switch t := t.(type) {
-	case nil:
-		return true
-	case *syntax.ParenType:
-		return ltCovariantIn(t.Elem, lt)
-	case *syntax.RefType:
-		if t.Mut {
-			return !mentionsLifetime(t.Elem, lt)
-		}
-		return ltCovariantIn(t.Elem, lt)
-	case *syntax.TupleType:
-		for _, e := range t.Elems {
-			if !ltCovariantIn(e, lt) {
-				return false
-			}
-		}
-		return true
-	case *syntax.SliceType:
-		return ltCovariantIn(t.Elem, lt)
-	case *syntax.ArrayType:
-		return ltCovariantIn(t.Elem, lt)
-	case *syntax.PathType:
-		p := t.Path
-		last := p.Segments[len(p.Segments)-1]
-		if p.QSelf != nil || len(p.Segments) != 1 || last.Args == nil || last.Args.Paren || !covariantStd(last.Name+"<") {
-			return !mentionsLifetime(t, lt)
-		}
-		for _, a := range last.Args.Args {
-			if a.Lifetime == lt || a.Type != nil && !ltCovariantIn(a.Type, lt) || a.Type == nil && mentionsLifetime(t, lt) {
-				return false
-			}
-		}
-		return true
-	}
-	return !mentionsLifetime(t, lt)
 }
 
 // mentionsLifetime reports whether lifetime lt is written anywhere in node.

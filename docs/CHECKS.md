@@ -181,11 +181,15 @@ A reference returned, pushed into `&mut Vec<&'r T>` or a `mut v: Vec<..>` parame
 through `&mut` or into a field of a struct parameter, from a parameter whose lifetime does not
 outlive the target's (E0621 and rustc's "lifetime may not live long enough"). Returned values are
 compared structurally: through tuples (also tuple expressions), covariant std containers
-(`Option<&'a T>`), user types with lifetime parameters (each one's variance computed from the
-fields, fields read through `y.b` with the struct's regions), struct literals and tuple-struct
-or variant constructors of single-lifetime types, including `Self { .. }`. Elided
-result lifetimes of methods are the receiver's when it holds a reference to `Self` (`&self`,
-`self: &S`, `Box<&S>`, `Pin<&S>`), also in `async fn`s.
+(`Option<&'a T>`), user types with lifetime or type parameters (each one's variance computed from
+the fields: covariant, contravariant through fn pointer arguments, invariant behind `&mut`,
+`*mut` and `Cell`-like types; fields read through `y.b` with the struct's regions), struct
+literals and tuple-struct or variant constructors of single-lifetime types, including
+`Self { .. }`. A reborrow (`&mut **p`, `&mut *p.f`) lives no longer than each `&mut` dereferenced
+to reach it since the last shared one. Elided result lifetimes of methods are the receiver's when
+it holds a reference to `Self` (`&self`, `self: &S`, `Box<&S>`, `Pin<&S>`), also in `async fn`s.
+A call's result keeps the borrows its signature passes on: `f(&mut y)` with `p: &'a mut &'b T`
+returning `&'b T` keeps what y borrows, not y itself.
 
 ## Closure kinds
 

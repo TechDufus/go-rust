@@ -1149,10 +1149,24 @@ func (ck *checker) callLoans(e *syntax.CallExpr, depth int) []loan {
 		return nil
 	}
 	var out []loan
+	retLt := ""
+	if rt, ok := unparenType(fd.Item.Sig.Ret).(*syntax.RefType); ok {
+		retLt = rt.Lifetime
+	}
 	for _, i := range retSources(&fd.Item.Sig) {
-		if i < len(e.Args) {
-			out = append(out, ck.loansOf(e.Args[i], depth+1)...)
+		if i >= len(e.Args) {
+			continue
 		}
+		// `fn f<'a, 'b>(p: &'a mut &'b mut T) -> &'b mut T` called as
+		// `f(&mut y)`: the result keeps what y borrows, not the borrow of
+		// y itself, whose lifetime 'a the result does not mention.
+		if pt, ok := unparenType(fd.Item.Sig.Params[i].Type).(*syntax.RefType); ok && retLt != "" && retLt != "'_" && pt.Lifetime != "" && pt.Lifetime != "'_" && pt.Lifetime != retLt {
+			if re, ok := unparenExpr(e.Args[i]).(*syntax.RefExpr); ok && !re.Raw {
+				out = append(out, ck.loansOf(re.X, depth+1)...)
+				continue
+			}
+		}
+		out = append(out, ck.loansOf(e.Args[i], depth+1)...)
 	}
 	// A function returning its own type parameter P passes on the loans
 	// of the arguments declared as P: `fn to_fn_mut<F>(f: F) -> F`.
