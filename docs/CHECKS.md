@@ -273,4 +273,6 @@ calling closures by `Fn::call` (a crate that enables any feature is not judged).
 
 ## Macros
 
-Macro recursion limit and empty-matching repetitions.
+Macro recursion limit and empty-matching repetitions. Format strings: arguments that no
+placeholder, width or precision refers to (`println!("Hello", "World")`: "argument never
+used", also for named arguments and several at once).

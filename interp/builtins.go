@@ -443,15 +443,24 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 		}
 	}
 	named := map[string]int{}
+	var argPos []syntax.Pos // where each written argument's value starts
+	isNamed := map[int]bool{}
 	for _, a := range args[1:] {
 		if len(a) == 0 {
 			continue // trailing comma
 		}
 		if len(a) >= 2 && a[0].Kind == syntax.Ident && a[1].Is("=") {
 			named[a[0].Text] = len(fa.Args)
+			isNamed[len(fa.Args)] = true
+			if len(a) > 2 {
+				argPos = append(argPos, a[2].Pos)
+			} else {
+				argPos = append(argPos, a[0].Pos)
+			}
 			fa.Args = append(fa.Args, in.parseExprToks(a[2:], pos))
 			continue
 		}
+		argPos = append(argPos, a[0].Pos)
 		fa.Args = append(fa.Args, in.parseExprToks(a, pos))
 	}
 	captured := map[string]int{}
@@ -528,7 +537,43 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 		i++
 	}
 	flush()
+	in.unusedFormatArgs(fa, argPos, isNamed)
 	return fa
+}
+
+// unusedFormatArgs fails, as rustc does, when a written argument of a
+// format string is referred to by no placeholder, width or precision:
+// at the first unused one ("argument never used", "named argument never
+// used", or "multiple unused formatting arguments" for several).
+func (in *Interp) unusedFormatArgs(fa *syntax.FormatArgsExpr, argPos []syntax.Pos, isNamed map[int]bool) {
+	used := make([]bool, len(fa.Args))
+	mark := func(i int) {
+		if i >= 0 && i < len(used) {
+			used[i] = true
+		}
+	}
+	for _, p := range fa.Pieces {
+		if p.IsArg {
+			mark(p.Arg)
+			mark(p.Spec.WidthArg)
+			mark(p.Spec.PrecArg)
+		}
+	}
+	var unused []int
+	for i := range argPos {
+		if !used[i] {
+			unused = append(unused, i)
+		}
+	}
+	switch {
+	case len(unused) == 0 || argPos[unused[0]].Line == 0:
+	case len(unused) > 1:
+		failNoCode(argPos[unused[0]], "multiple unused formatting arguments")
+	case isNamed[unused[0]]:
+		failNoCode(argPos[unused[0]], "named argument never used")
+	default:
+		failNoCode(argPos[unused[0]], "argument never used")
+	}
 }
 
 func isDigits(s string) bool {

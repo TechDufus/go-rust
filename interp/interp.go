@@ -50,6 +50,9 @@ type CompileError struct {
 	Fatal bool
 	// Code is rustc's error code when the error certainly has one ("" else).
 	Code string
+	// NoCode marks an error rustc certainly reports without a code (the
+	// checker then prints none, instead of its placeholder E0000).
+	NoCode bool
 }
 
 // methodWantsMut reports whether a call of method name certainly takes
@@ -279,6 +282,11 @@ func fail(pos syntax.Pos, format string, args ...any) {
 // failCode is fail for an error rustc reports with the given code.
 func failCode(pos syntax.Pos, code, format string, args ...any) {
 	panic(&CompileError{Pos: pos, Code: code, Msg: fmt.Sprintf(format, args...)})
+}
+
+// failNoCode is fail for an error rustc reports without a code.
+func failNoCode(pos syntax.Pos, format string, args ...any) {
+	panic(&CompileError{Pos: pos, NoCode: true, Msg: fmt.Sprintf(format, args...)})
 }
 
 // Run loads and executes a Rust program of the given edition, returning

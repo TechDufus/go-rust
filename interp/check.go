@@ -488,7 +488,7 @@ func (ck *checker) guard(f func()) {
 		if r := recover(); r != nil {
 			if e, ok := r.(*CompileError); ok && !e.Fatal {
 				code := e.Code
-				if code == "" {
+				if code == "" && !e.NoCode {
 					code = "E0000"
 				}
 				ck.errorf(e.Pos, code, "%s", e.Msg)
