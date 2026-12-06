@@ -321,6 +321,129 @@ func (in *inferer) derefTo(from *term) bool {
 	return false
 }
 
+// fnBoundTag marks a `tFn` term produced from an `Fn`/`FnMut`/`FnOnce`/
+// `AsyncFn` trait bound (as opposed to a `fn(...)` pointer type, where a
+// mismatch is E0308 rather than E0631).
+type fnBoundTag struct {
+	conflict bool // multiple Fn bounds on the same param have incompatible arg types
+}
+
+func isFnBound(id any) bool {
+	_, ok := id.(fnBoundTag)
+	return ok
+}
+
+// coerceArg checks an argument expression `arg` (with inferred type `found`)
+// against a callee parameter `exp`. When `exp` is an `Fn`-family trait bound
+// (`fnBoundTag`), parameter-type clashes are reported as E0631 (at `callPos`
+// for inline closure literals, or `startPos(arg)` for named functions/locals).
+func (in *inferer) coerceArg(found, exp *term, arg syntax.Expr, callPos syntax.Pos) {
+	if found == nil || exp == nil {
+		return
+	}
+	f, e := find(found), find(exp)
+	if bt, isBound := e.id.(fnBoundTag); isBound && e.k == tFn {
+		errPos := startPos(arg)
+		_, isInlineCl := unparenExpr(arg).(*syntax.ClosureExpr)
+		if isInlineCl && callPos.Line > 0 {
+			errPos = callPos
+		}
+		if bt.conflict {
+			if errPos.Line > 0 {
+				in.report(errPos, "E0631", "type mismatch in closure arguments")
+			}
+			return
+		}
+		if f.k == tFn && len(f.args) == len(e.args) {
+			reported := false
+			for i := 0; i < len(e.args)-1; i++ {
+				if !in.try(f.args[i], e.args[i]) && !reported && fnArgClash(e.args[i], f.args[i], 0) {
+					msg := "type mismatch in function arguments"
+					if _, isCl := f.id.(*syntax.ClosureExpr); isCl {
+						msg = "type mismatch in closure arguments"
+					}
+					if errPos.Line > 0 {
+						in.report(errPos, "E0631", "%s", msg)
+					}
+					reported = true
+				}
+			}
+			// Also unify return type softly as before.
+			in.try(f.args[len(f.args)-1], e.args[len(e.args)-1])
+			return
+		}
+	}
+	in.coerce(found, exp, startPos(arg))
+}
+
+// fnArgClash reports whether expected `Fn`-bound parameter type `want` and
+// actual closure/function parameter type `got` certainly cannot match.
+func fnArgClash(want, got *term, depth int) bool {
+	if want == nil || got == nil || depth > 8 {
+		return false
+	}
+	a, b := find(want), find(got)
+	if a == b || a.k == tErr || b.k == tErr || a.k == tNever || b.k == tNever {
+		return false
+	}
+	if a.k == tVar {
+		if a.lit == litInt && b.k != tVar {
+			return b.k != tCon || !isIntDef(b.def)
+		}
+		if a.lit == litFloat && b.k != tVar {
+			return b.k != tCon || !isFloatDef(b.def)
+		}
+		return false
+	}
+	if b.k == tVar {
+		return fnArgClash(b, a, depth+1)
+	}
+	if a.k == tParam || b.k == tParam {
+		if a.k == tParam && b.k == tParam {
+			return a.name != b.name
+		}
+		// An abstract type parameter `T` does not match a concrete ref/tuple/nominal type.
+		other := a
+		if a.k == tParam {
+			other = b
+		}
+		return other.k == tRef || other.k == tPtr || other.k == tTuple || other.k == tArray || other.k == tSlice || other.k == tCon
+	}
+	if a.k != b.k {
+		return true
+	}
+	switch a.k {
+	case tRef, tPtr:
+		return a.mut != b.mut || (len(a.args) == 1 && len(b.args) == 1 && fnArgClash(a.args[0], b.args[0], depth+1))
+	case tSlice:
+		return len(a.args) == 1 && len(b.args) == 1 && fnArgClash(a.args[0], b.args[0], depth+1)
+	case tArray:
+		if a.n >= 0 && b.n >= 0 && a.n != b.n {
+			return true
+		}
+		return len(a.args) == 1 && len(b.args) == 1 && fnArgClash(a.args[0], b.args[0], depth+1)
+	case tCon:
+		if a.def != b.def {
+			return true
+		}
+		for i := 0; i < len(a.args) && i < len(b.args); i++ {
+			if fnArgClash(a.args[i], b.args[i], depth+1) {
+				return true
+			}
+		}
+	case tTuple:
+		if len(a.args) != len(b.args) {
+			return true
+		}
+		for i := range a.args {
+			if fnArgClash(a.args[i], b.args[i], depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // coerce checks found against expected at a coercion site, reporting
 // E0308 at pos when no coercion could reconcile them.
 func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
@@ -354,9 +477,9 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 		// A fn item does not coerce to a different fn item.
 		in.report(pos, "E0308", "mismatched types: expected fn item, found a different fn item")
 		return
-	case f.k == tFn && f.id != nil && e.k == tParam:
+	case f.k == tFn && f.id != nil && !isFnBound(f.id) && e.k == tParam:
 		// A closure or fn item is not the caller's type (a term without
-		// an id may be a variable shaped by an Fn bound).
+		// an id, or tagged fnBoundTag, may be a variable shaped by an Fn bound).
 		in.mismatch(pos, e, f)
 		return
 	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
@@ -768,9 +891,11 @@ func traitBounded(bs []syntax.Bound) bool {
 	return false
 }
 
-// fnBound returns the fn type of the first Fn, FnMut or FnOnce bound in
-// bs (types resolved in fd's scope under sub), or nil.
+// fnBound returns the fn type of the Fn, FnMut, FnOnce or AsyncFn* bound in
+// bs (types resolved in fd's scope under sub), or nil. If bs contains multiple
+// Fn bounds with conflicting parameter types, marks the tag with conflict=true.
 func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *term {
+	var first *term
 	for _, b := range bs {
 		if b.Trait == nil || b.Async || len(b.Trait.Segments) == 0 {
 			continue
@@ -780,7 +905,7 @@ func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *
 			continue
 		}
 		switch last.Name {
-		case "Fn", "FnMut", "FnOnce":
+		case "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce":
 		default:
 			continue
 		}
@@ -800,9 +925,19 @@ func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *
 		for _, t := range last.Args.Inputs {
 			args = append(args, res(t))
 		}
-		return &term{k: tFn, args: append(args, res(last.Args.Output))}
+		cur := &term{k: tFn, args: append(args, res(last.Args.Output)), id: fnBoundTag{}}
+		if first == nil {
+			first = cur
+		} else if len(first.args) == len(cur.args) {
+			for i := 0; i < len(first.args)-1; i++ {
+				if fnArgClash(first.args[i], cur.args[i], 0) {
+					first.id = fnBoundTag{conflict: true}
+					break
+				}
+			}
+		}
 	}
-	return nil
+	return first
 }
 
 // implSelf returns the self type of fd's impl under sub.

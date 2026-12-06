@@ -303,6 +303,7 @@ impl<T> Iter<T> {
     fn filter_map<B, F: FnMut(T) -> Option<B>>(self, f: F) -> Iter<B>;
     fn enumerate(self) -> Iter<(usize, T)>;
     fn rev(self) -> Iter<T>;
+    fn fuse(self) -> Iter<T>;
     fn skip(self, n: usize) -> Iter<T>;
     fn take(self, n: usize) -> Iter<T>;
     fn step_by(self, step: usize) -> Iter<T>;

@@ -199,7 +199,9 @@ static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, 
 E0054: non-primitive casts including `()`, `!`, non-unit-only enums, casts to references or
 function pointers, capturing closures or mismatched `fn` items cast to `fn` pointers; invalid casts
 including float/pointer, unit-only enum/pointer, integer to wide pointer, `&T as *mut U`, and
-mismatched `&T as *const U`), calls of values that are not functions (E0618), and values whose type nothing can fix,
+mismatched `&T as *const U`), closure and function argument types that clash with an `Fn`,
+`FnMut`, `FnOnce`, or `AsyncFn` bound (including std methods like `Iterator::map`, `Option::and_then`,
+`Vec::sort_by`, tuple-variant constructors, and conflicting multiple `Fn` bounds: E0631), calls of values that are not functions (E0618), and values whose type nothing can fix,
 such as an unused `let v = Vec::new();`, `let x = [];`, `let x = vec![];`, a never-assigned `let
 x;` or a bare `[];`, also behind `&`, in a tuple pattern, an annotation with `_` (`let x: Vec<_>
 = Vec::new();`) or a `for` loop, also when its only use is `let _ = v;` or argument-less std

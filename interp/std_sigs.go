@@ -161,7 +161,7 @@ func (in *inferer) stdInstance(s stdSig) (self *term, params []*term, ret *term)
 			for _, t := range last.Args.Inputs {
 				args = append(args, in.sigTerm(t, sub))
 			}
-			in.try(sub[p.Name], &term{k: tFn, args: append(args, in.sigTerm(last.Args.Output, sub))})
+			in.try(sub[p.Name], &term{k: tFn, args: append(args, in.sigTerm(last.Args.Output, sub)), id: fnBoundTag{}})
 		}
 	}
 	for _, p := range s.fn.Sig.Params {
@@ -194,7 +194,7 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 			return nil
 		}
 		if cands := sigs[key+"::"+e.Method]; len(cands) > 0 {
-			return in.stdCall(e.Args, t, cands)
+			return in.stdCall(e.Args, t, cands, e.Pos)
 		}
 		switch {
 		case key == "Vec" && len(t.args) == 1:
@@ -213,7 +213,7 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 // stdCall types a call of the one method among cands whose self type
 // matches base and whose arity matches args; nil when there is not
 // exactly one.
-func (in *inferer) stdCall(args []syntax.Expr, base *term, cands []stdSig) *term {
+func (in *inferer) stdCall(args []syntax.Expr, base *term, cands []stdSig, callPos syntax.Pos) *term {
 	var pick *stdSig
 	for i := range cands {
 		c := &cands[i]
@@ -237,7 +237,7 @@ func (in *inferer) stdCall(args []syntax.Expr, base *term, cands []stdSig) *term
 	self, params, ret := in.stdInstance(*pick)
 	in.unify(self, base)
 	for i, a := range args {
-		in.coerce(in.exprExp(a, params[i]), params[i], startPos(a))
+		in.coerceArg(in.exprExp(a, params[i]), params[i], a, callPos)
 	}
 	return ret
 }

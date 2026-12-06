@@ -1488,8 +1488,9 @@ func (in *inferer) call(e *syntax.CallExpr, exp *term) *term {
 		in.try(ret, exp) // the expected type flows into the arguments
 	}
 	obls := in.fnObls[f]
+	callPos := startPos(e.Fn)
 	for i, a := range e.Args {
-		in.coerce(in.exprExp(a, f.args[i]), f.args[i], startPos(a))
+		in.coerceArg(in.exprExp(a, f.args[i]), f.args[i], a, callPos)
 		in.selectImpls(obls)
 	}
 	return ret
@@ -1546,7 +1547,7 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		return errT
 	}
 	for i, a := range e.Args {
-		in.coerce(in.exprExp(a, params[i+1]), params[i+1], startPos(a))
+		in.coerceArg(in.exprExp(a, params[i+1]), params[i+1], a, e.Pos)
 	}
 	return ret
 }
