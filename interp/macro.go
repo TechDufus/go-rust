@@ -158,7 +158,7 @@ func parseMatcher(toks []syntax.Token) []*mnode {
 		if t.Is("$") && i+1 < len(toks) {
 			n := toks[i+1]
 			if n.Kind == syntax.Ident && i+3 < len(toks) && toks[i+2].Is(":") {
-				nodes = append(nodes, &mnode{kind: mFrag, name: n.Text, frag: toks[i+3].Text})
+				nodes = append(nodes, &mnode{kind: mFrag, tok: t, name: n.Text, frag: toks[i+3].Text})
 				i += 3
 				continue
 			}
@@ -181,7 +181,7 @@ func parseMatcher(toks []syntax.Token) []*mnode {
 		}
 		if isOpenDelim(t) {
 			end := groupEnd(toks, i)
-			nodes = append(nodes, &mnode{kind: mGroup, open: t.Text, close: closeOf(t.Text), sub: parseMatcher(toks[i+1 : end])})
+			nodes = append(nodes, &mnode{kind: mGroup, tok: t, open: t.Text, close: closeOf(t.Text), sub: parseMatcher(toks[i+1 : end])})
 			i = end
 			continue
 		}
@@ -395,6 +395,9 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 
 // expandUser expands a macro_rules! invocation into tokens.
 func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token {
+	if md.item != nil && in.g.invalidMacros[md.item] {
+		panic(&CompileError{Pos: mac.Path.Pos, Msg: "invocation of an invalid macro", Opaque: true})
+	}
 	mm := &macroMatcher{in: in, file: in.g.file}
 	mm.patParam = md.mod != nil && md.mod.Crate == in.g.main && in.g.edition < syntax.Edition2021
 	toks := mac.Tokens

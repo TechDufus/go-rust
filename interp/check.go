@@ -415,6 +415,7 @@ func (ck *checker) popVars(mark int) {
 // checkCrate statically checks the items of the user crate parsed as f.
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
+	ck.macroMatchers(f)
 	ck.items(f.Items)
 	ck.imports()
 	ck.duplicateImports()

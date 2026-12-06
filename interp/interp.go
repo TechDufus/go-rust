@@ -146,6 +146,9 @@ type Global struct {
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef
+	// invalidMacros are the macro_rules! definitions the checker rejected
+	// (an invalid matcher): rustc does not expand their invocations.
+	invalidMacros map[*syntax.MacroRulesItem]bool
 	// markParent links a mark given to a token that already carried one
 	// (a macro defined by another macro's expansion) to that earlier mark;
 	// markPairs interns those composite marks.

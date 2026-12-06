@@ -419,4 +419,8 @@ structs, enums and unions is E0774, and `#[test]` on anything but a function is 
 
 Macro recursion limit and empty-matching repetitions. Format strings: arguments that no
 placeholder, width or precision refers to (`println!("Hello", "World")`: "argument never
-used", also for named arguments and several at once).
+used", also for named arguments and several at once). `macro_rules!` matchers, checked where
+the macro is defined: unknown fragment specifiers (`$x:t_ty`), and fragments followed by a token
+or fragment outside their FOLLOW set (`$e:expr +`, `$t:ty <`, `$a:expr $($b:tt)*`, `$p:pat |`
+in edition 2021), counting a repetition's separator and what follows it. Invocations of such
+a macro are not expanded.
