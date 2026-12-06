@@ -3,6 +3,7 @@ package interp
 import (
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -461,10 +462,17 @@ func (in *Interp) finishModules(root *Module) {
 		}
 		seen[m] = true
 		in.settleModule(m)
-		for _, t := range m.Types {
+		// Children in name order: impl registration stops at the first
+		// error, which must not depend on map iteration.
+		var names []string
+		for name, t := range m.Types {
 			if c, ok := t.(*Module); ok && c.Parent == m {
-				walk(c)
+				names = append(names, name)
 			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			walk(m.Types[name].(*Module))
 		}
 	}
 	walk(root)
