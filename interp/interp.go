@@ -113,6 +113,9 @@ func (g *Global) noteUserMethod(name string) {
 type Global struct {
 	// uses lists the user crate's imports (checked statically).
 	uses []useRecord
+	// emptyUses are `use a::b::{};` trees (checked only for a::b naming a
+	// module).
+	emptyUses []useRecord
 	// deferring delays item macros not yet defined during crate collection.
 	deferring bool
 	deferred  []deferredMacro

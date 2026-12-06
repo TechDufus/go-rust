@@ -412,6 +412,7 @@ type useRecord struct {
 	pos    syntax.Pos
 	leaf   syntax.Pos // the use tree naming this import
 	rename string     // `as name` ("" when absent)
+	self   bool       // `a::b::{self}`: path names the module itself
 	item   *syntax.UseItem
 }
 
@@ -422,16 +423,22 @@ func (in *Interp) recordUses(m *Module, t *syntax.UseTree, prefix []string, pref
 	path := append(append([]string(nil), prefix...), t.Path...)
 	segPos := append(append([]syntax.Pos(nil), prefixPos...), t.SegPos...)
 	if t.Nested {
+		if len(t.Children) == 0 && len(path) > 0 {
+			// `use a::b::{};` imports nothing, but a::b must still be a module.
+			in.g.emptyUses = append(in.g.emptyUses, useRecord{mod: m, path: path, segPos: segPos, pos: it.Pos, leaf: t.Pos, item: it, self: true})
+		}
 		for _, c := range t.Children {
 			in.recordUses(m, c, path, segPos, it)
 		}
 		return
 	}
-	if len(path) > 0 && path[len(path)-1] == "self" {
+	self := false
+	if len(path) > 0 && path[len(path)-1] == "self" && !t.Glob {
 		path, segPos = path[:len(path)-1], segPos[:len(segPos)-1]
+		self = true
 	}
 	if len(path) > 0 {
-		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, segPos: segPos, glob: t.Glob, pos: it.Pos, leaf: t.Pos, rename: t.Rename, item: it})
+		in.g.uses = append(in.g.uses, useRecord{mod: m, path: path, segPos: segPos, glob: t.Glob, pos: it.Pos, leaf: t.Pos, rename: t.Rename, item: it, self: self})
 	}
 }
 

@@ -28,13 +28,15 @@ Unresolved values (including a local named in a module-level `macro_rules!` body
 only its own expansion's locals), types, traits, modules and imports (E0425, E0405, E0433,
 E0432, E0422), including a missing middle segment of a path into a crate module
 (`m::missing::f`) or into the root of std, core or alloc (`std::hahmap::HashMap`, checked against
-the modules rustdoc lists), `Self::X` outside an impl, trait or type definition, a variant
-followed by more segments, attribute paths whose head is not a tool (`#[stable::skip]`), derive
-macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a `use` imports count, and a file
-with another `extern crate` or a glob import is not judged), `macro_rules!` macros used before
-their definition (textual scope; not for `#[macro_export]` ones), types used as values (E0423),
-private items (E0603), generic
-parameters of an enclosing item used in a nested one (E0401), traits written as types without
+the modules rustdoc lists), imports through a struct, type alias, function or variant
+(`use S::new;`, `use E::V::{self};`, `use Alias::*;`, also empty `use S::{};`), a module
+glob-imported into itself (`use self::*;`), `Self::X` outside an impl, trait or type definition,
+a variant followed by more segments, attribute paths whose head is not a tool
+(`#[stable::skip]`), derive macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a
+`use` imports count, and a file with another `extern crate` or a glob import is not judged),
+`macro_rules!` macros used before their definition (textual scope; not for `#[macro_export]`
+ones), types used as values (E0423), private items (E0603), generic parameters of an enclosing
+item used in a nested one (E0401), traits written as types without
 `dyn` since edition 2021 (E0782), private fields read outside their module (E0616), fields named
 on raw pointers, `str`, arrays and slices (E0609, or E0615 for a std method name),
 `break`/`continue` outside a loop or inside a closure (E0268, E0267), tuple struct constructors

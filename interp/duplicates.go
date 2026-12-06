@@ -141,7 +141,7 @@ func (ck *checker) duplicateImports() {
 	groups := map[key][]useRecord{}
 	var keys []key
 	for _, u := range ck.in.g.uses {
-		if u.glob || u.rename == "_" || u.leaf.Line == 0 || len(u.path) == 0 {
+		if u.glob || u.rename == "_" || u.leaf.Line == 0 || len(u.path) == 0 || ck.badUses[u.leaf] {
 			continue
 		}
 		name := u.path[len(u.path)-1]

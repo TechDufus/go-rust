@@ -111,6 +111,10 @@ type checker struct {
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
+	// badUses holds the use trees (by position) of imports reported as
+	// unresolved because a segment that must be a module is not one; they
+	// define nothing (so no E0252 for them).
+	badUses map[syntax.Pos]bool
 	// selfScope counts the enclosing impls, traits and type definitions,
 	// where `Self` names a type; outside them `Self::X` is E0433.
 	selfScope int
@@ -390,7 +394,13 @@ func (ck *checker) errorf(pos syntax.Pos, code, format string, args ...any) {
 // (E0432). Paths into std are not checked: gorust's std is incomplete.
 func (ck *checker) imports() {
 	in := ck.in
+	for _, u := range in.g.emptyUses {
+		ck.importPrefixes(u, true)
+	}
 	for _, u := range in.g.uses {
+		if ck.importPrefixes(u, false) {
+			continue
+		}
 		if strings.HasPrefix(u.path[0], "$") {
 			continue
 		}
@@ -461,6 +471,106 @@ func (ck *checker) unresolvedImportPos(u useRecord) syntax.Pos {
 		}
 	}
 	return u.leaf
+}
+
+// importPrefixes reports E0432 for an import whose segments that must name
+// a module (every one before the last; also the last of a glob, a
+// `{self}` or an empty `{}` import) do not: a struct, type alias, variant
+// or function (`use S::new;`, `use E::V::{self};`), a module glob-imported
+// into itself (`use self::*;`), a missing root module of std, core or
+// alloc (`use std::bar::x;`), and, for empty imports, any segment naming
+// nothing. Other unresolved imports are left to imports(). Std's items are
+// not judged. It returns whether it reported (the import then defines
+// nothing).
+func (ck *checker) importPrefixes(u useRecord, empty bool) bool {
+	in := ck.in
+	n := len(u.path)
+	if n > 1 && u.path[0] == u.path[n-1] {
+		// `use Same::Same`: the name the import defines also takes part in
+		// resolving its own prefix (see imports()); not judged.
+		return false
+	}
+	must := n - 1
+	if u.glob || u.self {
+		must = n
+	}
+	report := func(k int, detail string) bool {
+		msg := "unresolved import `" + strings.Join(u.path[:k], "::") + "`"
+		if detail != "" {
+			msg += ": " + detail
+		}
+		ck.errorf(u.segAt(k-1), "E0432", "%s", msg)
+		if ck.badUses == nil {
+			ck.badUses = map[syntax.Pos]bool{}
+		}
+		ck.badUses[u.leaf] = true
+		return true
+	}
+	off := 0
+	if n > 0 && u.path[0] == "" {
+		off = 1
+	}
+	if off < n {
+		if root := u.path[off]; root == "std" || root == "core" || root == "alloc" {
+			var head any
+			ck.quiet(func() { head = in.resolveImport(&importRef{Path: u.path[:off+1], From: u.mod}, nsType) })
+			if m, ok := head.(*Module); ok && m.Crate == in.g.std {
+				if must >= off+2 {
+					if name := u.path[off+1]; !realStdModules[root][name] && !stdHiddenModules[name] {
+						return report(off+2, "could not find `"+name+"` in `"+root+"`")
+					}
+				}
+				return false
+			}
+		}
+	}
+	for k := 1; k <= must; k++ {
+		name := u.path[k-1]
+		if name == "" || strings.HasPrefix(name, "$") {
+			continue
+		}
+		var ent any
+		ck.quiet(func() { ent = in.resolveImport(&importRef{Path: u.path[:k], From: u.mod}, nsType) })
+		switch e := ent.(type) {
+		case nil:
+			if empty || k == n {
+				return report(k, "")
+			}
+			return false // left to imports()
+		case *Module:
+			if u.glob && k == n && !u.mod.isBlock && e == u.mod {
+				// rustc points at the start of the path.
+				ck.errorf(u.segAt(0), "E0432", "unresolved import `%s::*`: cannot glob-import a module into itself", strings.Join(u.path, "::"))
+				if ck.badUses == nil {
+					ck.badUses = map[syntax.Pos]bool{}
+				}
+				ck.badUses[u.leaf] = true
+				return true
+			}
+		case *TraitDef:
+		case *TypeDef:
+			if e.Kind == TDEnum {
+				continue
+			}
+			if e.Mod == nil || e.Mod.Crate != in.g.main {
+				return false
+			}
+			return report(k, "`"+name+"` is not a module")
+		case *TypeAlias:
+			if e.Mod == nil || e.Mod.Crate != in.g.main {
+				return false
+			}
+			return report(k, "`"+name+"` is a type alias, not a module")
+		case *VariantDef:
+			if e.Def == nil || e.Def.Mod == nil || e.Def.Mod.Crate != in.g.main {
+				return false
+			}
+			return report(k, "`"+name+"` is a variant, not a module")
+		default:
+			return false // not judged
+		}
+	}
+	return false
 }
 
 // macroDefined reports whether a macro_rules! macro named name is defined
