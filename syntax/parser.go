@@ -2463,6 +2463,7 @@ func (p *Parser) parseBlock() *BlockExpr {
 
 func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 	var stmts []Stmt
+	cfgTail := false // the statements after the last kept one were cfg-removed
 	for {
 		t := p.tok()
 		if (kind == EOF && t.Kind == EOF) || (kind == Punct && t.Is(closer)) {
@@ -2481,6 +2482,7 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 				}
 				p.lets = p.lets[:nlets]
 				p.noteErr(e.(*Error))
+				cfgTail = false
 				p.noStruct, p.guard = saved, savedGuard
 				p.syncStmt(start)
 				continue
@@ -2490,6 +2492,14 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 		}
 		if s != nil {
 			stmts = append(stmts, s)
+		}
+		cfgTail = s == nil
+	}
+	// A block-like statement followed only by statements #[cfg] removed is
+	// the block's tail (`{ #[cfg(a)] { x } #[cfg(b)] { y } }`), as in rustc.
+	if n := len(stmts); n > 0 && cfgTail {
+		if es, ok := stmts[n-1].(*ExprStmt); ok && es.Implicit {
+			es.Semi, es.Implicit = false, false
 		}
 	}
 	return stmts
@@ -2507,7 +2517,7 @@ func (p *Parser) parseStmt(kind Kind, closer string) Stmt {
 	attrs := p.parseOuterAttrs()
 	s := p.parseStmtBody(kind, closer, attrs)
 	if !CfgTrue(attrs) {
-		return &EmptyStmt{}
+		return nil // removed by #[cfg]
 	}
 	return s
 }
