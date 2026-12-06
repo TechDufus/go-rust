@@ -19,6 +19,8 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 	pos := mac.Pos
 	toks := mac.Tokens
 	switch name {
+	case "asm", "naked_asm":
+		panic(&CompileError{Pos: pos, Msg: "inline assembly is not supported by gorust", Opaque: true})
 	case "println", "print", "eprintln", "eprint", "format", "format_args", "const_format_args":
 		nl := name == "println" || name == "eprintln"
 		var fa *syntax.FormatArgsExpr
@@ -367,6 +369,8 @@ func (in *Interp) literalText(toks []syntax.Token, pos syntax.Pos, m *Module) st
 func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Module) []syntax.Item {
 	pos := mac.Pos
 	switch name {
+	case "global_asm":
+		return nil // module-level assembly defines no Rust items
 	case "cfg_select":
 		p := syntax.NewParser(in.g.file, cfgSelect(mac))
 		items, err := p.ParseItemsAll()

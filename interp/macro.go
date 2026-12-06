@@ -641,7 +641,7 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 				return r
 			}
 		}
-		if md, ok := in.g.std.Root.Macros[name]; ok {
+		if md, ok := in.g.std.Root.Macros[name]; ok && !pathOnlyStdMacros[name] {
 			return md
 		}
 		return nil
@@ -970,8 +970,12 @@ var builtinMacroNames = []string{
 	"option_env", "include_str", "include_bytes", "include", "dbg", "compile_error",
 	"thread_local", "try", "addr_of", "addr_of_mut", "const_format_args", "assert_matches",
 	"debug_assert_matches", "trace_macros", "log_syntax", "concat_idents", "macro_rules",
-	"write_str", "cfg_select", "offset_of",
+	"write_str", "cfg_select", "offset_of", "asm", "global_asm", "naked_asm",
 }
+
+// pathOnlyStdMacros are std macros not in the prelude: they are found only
+// through a path or import (`use core::arch::asm;`, `std::arch::asm!`).
+var pathOnlyStdMacros = map[string]bool{"asm": true, "global_asm": true, "naked_asm": true}
 
 func splitArgs(toks []syntax.Token) [][]syntax.Token {
 	var args [][]syntax.Token

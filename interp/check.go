@@ -633,6 +633,9 @@ func (ck *checker) macroDefined(root *Module, name string) bool {
 func (ck *checker) guard(f func()) {
 	defer func() {
 		if r := recover(); r != nil {
+			if e, ok := r.(*CompileError); ok && e.Opaque {
+				return
+			}
 			if e, ok := r.(*CompileError); ok && !e.Fatal {
 				code := e.Code
 				if code == "" && !e.NoCode {

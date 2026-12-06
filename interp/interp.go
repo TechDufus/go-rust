@@ -53,6 +53,10 @@ type CompileError struct {
 	// NoCode marks an error rustc certainly reports without a code (the
 	// checker then prints none, instead of its placeholder E0000).
 	NoCode bool
+	// Opaque marks an expansion gorust does not model (inline assembly):
+	// the checker treats the call as one it cannot see into, reporting
+	// nothing; running the program fails with Msg.
+	Opaque bool
 }
 
 // methodWantsMut reports whether a call of method name certainly takes
