@@ -421,11 +421,7 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 		return
 	}
 	if ix, ok := e.(*syntax.IndexExpr); ok {
-		xt := stripRefs(ck.exprTys[ix.X])
-		it := ck.exprTys[ix.Index]
-		if xt.known() && (xt.Def == vecDef || xt.Def == sliceDef) && it.known() && isIntDef(it.Def) {
-			ck.errorf(startPos(e), "E0507", "cannot move out of index of `%s`", diagTypeName(xt))
-		}
+		ck.indexMove(ix)
 		return
 	}
 	if ck.behindRef(e) {
@@ -439,6 +435,28 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 			return
 		}
 	}
+}
+
+// indexMove reports E0507 for the value of ix moved out by value: indexing
+// a Vec or slice by an integer, a std map, or a user type through its
+// Index impl yields a place behind a reference.
+func (ck *checker) indexMove(ix *syntax.IndexExpr) {
+	xt := stripRefs(ck.exprTys[ix.X])
+	if !xt.known() {
+		return
+	}
+	d := xt.Def
+	switch {
+	case d == vecDef || d == sliceDef:
+		if it := ck.exprTys[ix.Index]; !it.known() || !isIntDef(it.Def) {
+			return
+		}
+	case d.Kind == TDNative && (d.Name == "HashMap" || d.Name == "BTreeMap" || d.Name == "VecDeque"):
+	case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum):
+	default:
+		return
+	}
+	ck.errorf(startPos(ix), "E0507", "cannot move out of index of `%s`", diagTypeName(xt))
 }
 
 // implementsDrop reports whether user type d has an `impl Drop`.
@@ -1270,6 +1288,17 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.flow.partial = !whole
 					ck.noteMove(s.Init)
 					ck.flow.partial = false
+				}
+				if ix, ok := unparenExpr(s.Init).(*syntax.IndexExpr); ok && !whole && ck.flow.moved != nil && ck.partsPat(s.Pat, got, 0) {
+					// `let (a, b) = v[0];` moves the non-Copy parts it binds by
+					// value out of the indexed place.
+					moves := false
+					ck.walkParts(nil, s.Pat, got, func(_ []string, q *syntax.IdentPat, t *Ty) {
+						moves = moves || !q.ByRef && ck.movesTy(t)
+					})
+					if moves {
+						ck.indexMove(ix)
+					}
 				}
 				if _, whole := s.Pat.(*syntax.IdentPat); !whole {
 					ck.patPartMoves(s.Init, got, s.Pat)
@@ -2918,6 +2947,13 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 				ck.errorf(startPos(e.Recv), "E0507", "cannot move out of a %s reference", kind)
 			}
 		}
+	} else if recv.known() && recv.Def.Kind == TDNative && (recv.Def.Name == "Rc" || recv.Def.Name == "Arc") && ck.flow.moved != nil {
+		// Autoderef through an Rc/Arc to a `self` method moves out of it.
+		inner := recv.arg(0)
+		own := len(stdSigs()[recv.Def.Name+"::"+e.Method]) > 0 || traitBackedNatives[e.Method] && e.Method != "into_iter"
+		if !own && inner.known() && inner.K != TyParam && !inner.Def.hasRefImpls && ck.consumesSelf(inner, e.Method) && ck.movesTy(inner) {
+			ck.errorf(startPos(e.Recv), "E0507", "cannot move out of an `%s`", recv.Def.Name)
+		}
 	}
 	ck.genericArgs(e.Turbo)
 	ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
@@ -3323,6 +3359,16 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 		}
 		return nil
 	}
+	if x.known() {
+		switch d := x.Def; {
+		case d.Kind == TDNative && (d.Name == "HashMap" || d.Name == "BTreeMap") && len(x.Args) == 2:
+			return x.Args[1]
+		case d.Kind == TDNative && d.Name == "VecDeque" && len(x.Args) == 1 && i.known() && isIntDef(i.Def):
+			return x.Args[0]
+		case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum):
+			return ck.userIndexOutput(x)
+		}
+	}
 	if !x.known() || !i.known() || !isIntDef(i.Def) {
 		return nil
 	}
@@ -3345,6 +3391,58 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 		ck.errorf(at, "E0277", "the type `str` cannot be indexed by `%s`", i)
 	}
 	return nil
+}
+
+// userIndexOutput returns `<X as Index<_>>::Output` for user type x when x
+// has exactly one `impl Index`, whose self type names its parameters in
+// order (`impl<T> Index<usize> for MyVec<T>`), or nil.
+func (ck *checker) userIndexOutput(x *Ty) *Ty {
+	var found *Impl
+	for _, im := range x.Def.Impls {
+		if im.Trait == nil || im.Trait.Name != "Index" || im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.std {
+			continue
+		}
+		if found != nil {
+			return nil // several Index impls: the key type selects one
+		}
+		found = im
+	}
+	if found == nil {
+		return nil
+	}
+	out, ok := found.Types["Output"]
+	if !ok {
+		return nil
+	}
+	env := map[string]*Ty{}
+	if len(found.Params) > 0 {
+		pt, ok := found.SelfAST.(*syntax.PathType)
+		if !ok || len(pt.Path.Segments) == 0 {
+			return nil
+		}
+		ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+		if ga == nil || len(ga.Args) != len(x.Args) {
+			return nil
+		}
+		for k, a := range ga.Args {
+			apt, ok := a.Type.(*syntax.PathType)
+			if !ok || len(apt.Path.Segments) != 1 {
+				return nil
+			}
+			env[apt.Path.Segments[0].Name] = x.Args[k]
+		}
+		for _, p := range found.Params {
+			if env[p] == nil {
+				return nil
+			}
+		}
+	}
+	var t *Ty
+	ck.quiet(func() { t = ck.in.resolveTyIn(out, found.Mod, env, nil) })
+	if !t.known() {
+		return nil
+	}
+	return t
 }
 
 func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {

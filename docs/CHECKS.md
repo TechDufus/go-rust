@@ -204,7 +204,9 @@ the moved scrutinee, and by an or-pattern's later alternatives), uses of a field
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
 `take(s.name); &s`; also the parts a destructuring `let` binds by value, array elements by
 constant index, `let [x, ..] = a; let z = a;`; moving a union field moves the whole union), moving
-out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
+out of a borrow, an index (of a `Vec` or slice, a std map, or a user type's `Index::Output`; also
+destructured by value, `let (a, b) = v[0];`), an `Rc`/`Arc` through a `self` method of its contents
+(`Rc::new(v).into_iter()`), a static item (`test(BAR)`), a `&x` pattern binding
 a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy`
 part out of a place behind a reference (`match *s { S(v) => v }`, `let X(t) = *s;`), a `mut`
 binding under default binding modes (`let (a, mut b) = p;` with `p: &(String, String)`; from
