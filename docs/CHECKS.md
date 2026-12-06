@@ -330,9 +330,12 @@ ends), calls of functions returning references, and borrowing methods, precise p
 through dereferences, with call arguments (including arguments that mutably borrow a method's
 receiver place: two-phase `&mut self` receivers allow only shared reads, and `IndexMut` indexes
 reading the indexed place), raw borrows and moves of non-`Copy` generic values (built-in indexing
-projects, `Vec` indexing borrows the whole); type parameters that must outlive `'static`
-(`&'static T` in a field or annotation, `TypeId::of::<T>()`, a `'static`-bounded call,
-`Box::new(v)` returned as `Box<dyn Trait>`) (E0310); temporaries a later-used binding (or one
+projects, `Vec` indexing borrows the whole); type parameters (and `Self` in traits, and `impl
+Trait` parameters) that must outlive `'static` or a named lifetime `'a` (`&'static T` and user
+types requiring `T: 'static` in fields or annotations, `&'a T` and `Ref<'a, T>` in impl associated
+types, `TypeId::of::<T>()`, calls with `T: 'static` or `T: 'a` bounds, `Box::new(v)` / `Box<T>`
+coercions to `Box<dyn Trait>` / `Box<dyn Trait + 'a>`, `Box<dyn Any>` struct fields, and `impl
+Trait + 'static` / `+ 'a` return tails) (E0309, E0310); temporaries a later-used binding (or one
 whose type implements `Drop`), assignment or pushed element still borrows through a call
 argument (of a function or user method whose result carries the argument's lifetime: `&'a T`,
 `Holder<'a>`) or an autoref'd receiver (`let p = id(&String::new());`,

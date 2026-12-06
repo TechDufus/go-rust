@@ -154,6 +154,8 @@ type checker struct {
 	// (or impl header) mentions 'static: the bounds it implies are not
 	// modelled, so E0310 is not judged there.
 	sigStatic bool
+	curSig    *syntax.FnSig
+	curImpl   *syntax.ImplItem
 	// topMacros holds the macro_rules! items written at module level of the
 	// crate file (see moduleMacroMark).
 	topMacros map[*syntax.MacroRulesItem]bool
@@ -789,8 +791,10 @@ func (ck *checker) item(it syntax.Item) {
 		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.dupImplItems(it)
 		saved := ck.scopeTrait
-		defer func() { ck.scopeTrait = saved }()
+		savedCurImpl := ck.curImpl
+		defer func() { ck.scopeTrait = saved; ck.curImpl = savedCurImpl }()
 		ck.scopeTrait = nil
+		ck.curImpl = it
 		if it.Trait != nil {
 			ck.quiet(func() { ck.scopeTrait, _ = ck.in.resolvePathIn(it.Trait, nsType, ck.mod, nil).(*TraitDef) })
 		}
@@ -944,6 +948,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
 			ck.checkFieldLifetimes(it.Type, it.Pos)
+			ck.checkImplAssocOutlives(it)
 		})
 	case *syntax.MacroItem:
 		var items []syntax.Item
@@ -1044,8 +1049,10 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	ck.flow = flowState{moved: map[int]syntax.Pos{}}
 	defer func() { ck.flow = savedFlow }()
 	savedStatic := ck.sigStatic
-	ck.sigStatic = ck.impliesStatic(sig) || ck.implSelf != nil && ck.impliesStatic(ck.implSelf)
-	defer func() { ck.sigStatic = savedStatic }()
+	savedCurSig := ck.curSig
+	ck.curSig = sig
+	ck.sigStatic = ck.sigImpliesStatic(sig) || ck.implSelf != nil && ck.impliesStatic(ck.implSelf)
+	defer func() { ck.sigStatic = savedStatic; ck.curSig = savedCurSig }()
 	ck.withGenerics(&sig.Generics, func() {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {

@@ -230,16 +230,13 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		}
 		ck.errorf(at[name], "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(t))
 	}
+	ck.callOutlivesBounds(fd, site, argExprs, args, bound, implBounds)
 	for name, a := range bound {
 		bs := paramBounds(&sig.Generics, name)
 		if ib, ok := implBounds[name]; ok {
 			bs = ib
 		}
 		for _, b := range bs {
-			if b.Trait == nil && b.Lifetime == "'static" && a != nil && a.K == TyParam && !ck.staticOK(a.Name, true) {
-				ck.staticErr(startPos(site), a.Name)
-				continue
-			}
 			if b.Maybe || b.Trait == nil {
 				continue
 			}
