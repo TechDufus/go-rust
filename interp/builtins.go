@@ -463,6 +463,25 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 		argPos = append(argPos, a[0].Pos)
 		fa.Args = append(fa.Args, in.parseExprToks(a, pos))
 	}
+	// litPos is the source position of byte off of the format string, when
+	// the literal spells it as written (a plain, one-line ASCII string with
+	// no escape before it); rustc points at inline captures (`{x}`) there.
+	litPos := func(off int) syntax.Pos {
+		if len(fmtToks) != 1 || fmtToks[0].Kind != syntax.Str || fmtToks[0].Raw {
+			return pos
+		}
+		t := fmtToks[0]
+		if !strings.HasPrefix(t.Text, `"`) || off+1 > len(t.Text) || t.Text[1:1+off] != fmtStr[:off] {
+			return pos
+		}
+		for k := 0; k < off; k++ {
+			if c := fmtStr[k]; c == '\n' || c >= 0x80 {
+				return pos
+			}
+		}
+		return syntax.Pos{Line: t.Pos.Line, Col: t.Pos.Col + 1 + int32(off)}
+	}
+	capAt := pos // where the capture being added is written
 	captured := map[string]int{}
 	argIndex := func(name string) int {
 		if i, ok := named[name]; ok {
@@ -472,7 +491,7 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 			return i
 		}
 		i := len(fa.Args)
-		fa.Args = append(fa.Args, &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: name, Mark: mark}}}})
+		fa.Args = append(fa.Args, &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: capAt}, Path: &syntax.Path{Pos: capAt, Segments: []syntax.PathSegment{{Pos: capAt, Name: name, Mark: mark}}}})
 		captured[name] = i
 		return i
 	}
@@ -498,6 +517,7 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 				fail(pos, "invalid format string: expected `}` but string was terminated")
 			}
 			spec := s[i+1 : i+end]
+			open := i
 			i += end + 1
 			flush()
 			argPart, fmtPart, _ := strings.Cut(spec, ":")
@@ -516,7 +536,12 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 			case isDigits(argPart):
 				idx, _ = strconv.Atoi(argPart)
 			default:
+				capAt = pos
+				if k := strings.Index(spec, argPart); k >= 0 {
+					capAt = litPos(open + 1 + k)
+				}
 				idx = argIndex(argPart)
+				capAt = pos
 			}
 			in.parseSpec(fmtPart, &fs, argIndex, pos)
 			if idx >= len(fa.Args) {

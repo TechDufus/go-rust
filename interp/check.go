@@ -68,6 +68,9 @@ type checkVar struct {
 	// uninitReported is set once E0381 was reported for this local: it is
 	// treated as initialized from then on (one report per local, as rustc).
 	uninitReported bool
+	// maybeInit marks a `let x;` local that an assignment may have reached
+	// (on some path): assigning it again is E0384 when it is immutable.
+	maybeInit bool
 	// shortLived is set once E0597 was reported for this local: rustc
 	// reports a local that does not live long enough once.
 	shortLived bool
@@ -1011,8 +1014,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.boxedTail(sig.Ret, body)
 		ck.finishInfer(inf, body, errsBefore)
 		ck.unusedMut(mark) // parameters and self, before the deferred errors are taken
-		if len(ck.errs) == errsBefore {
-			// Borrow and unsafety checking run only on bodies that type-check.
+		if !ck.nonBorrowErrsSince(errsBefore) {
+			// Borrow and unsafety checking run only on bodies that
+			// type-check; borrow errors themselves are reported together.
 			ck.errs = append(ck.errs, ck.deferred...)
 		}
 		ck.retTy = savedRet
@@ -1020,6 +1024,26 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.regionCheck(sig, body)
 		ck.fnLints(sig, body)
 	})
+}
+
+// borrowCodes are rustc's borrow-checker errors: reported together, they
+// do not stop the other borrow and unsafety checks of a body.
+var borrowCodes = map[string]bool{
+	"E0381": true, "E0382": true, "E0384": true, "E0499": true, "E0502": true,
+	"E0503": true, "E0505": true, "E0506": true, "E0507": true, "E0508": true,
+	"E0509": true, "E0515": true, "E0521": true, "E0594": true, "E0596": true,
+	"E0597": true, "E0716": true, "E0373": true, "E0501": true, "E0500": true,
+}
+
+// nonBorrowErrsSince reports whether an error other than a borrow-check
+// error was reported after the first n.
+func (ck *checker) nonBorrowErrsSince(n int) bool {
+	for _, e := range ck.errs[n:] {
+		if !borrowCodes[e.Code] {
+			return true
+		}
+	}
+	return false
 }
 
 // fields checks the field types of a struct, union or enum variant. Every

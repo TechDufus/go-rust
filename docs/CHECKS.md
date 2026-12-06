@@ -196,7 +196,8 @@ part out of a place behind a reference (`match *s { S(v) => v }`, `let X(t) = *s
 binding under default binding modes (`let (a, mut b) = p;` with `p: &(String, String)`; from
 edition 2024 any such `mut` is an error) or a match guard's bindings
 (`A(v) if { drop(v); false }`) (E0507), moving a field out of a type implementing `Drop` (E0509),
-mutability (E0384, E0596, E0594
+mutability (E0384, also an immutable `let x;` assigned where an earlier assignment may have run,
+on one path or in a loop body that runs again; E0596, E0594
 including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
 self` methods through a `&` reference and calls of `FnMut` closures or parameters through a

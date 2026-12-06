@@ -18,21 +18,95 @@ type loopState struct {
 // breakFrame is a target of `break` (a loop or labeled block) in the
 // current body. sets records, at each break reaching it, the `let x;`
 // locals initialized there, for initialization after a `loop` or a
-// labeled block (E0381).
+// labeled block (E0381). For a loop, assigns records the assignments in
+// its body to immutable `let x;` locals declared before it (mark), and
+// conts the locals maybe assigned at each `continue` (E0384, see
+// loopRepeat).
 type breakFrame struct {
-	label string
-	loop  bool
-	sets  []map[int]bool
+	label   string
+	loop    bool
+	sets    []map[int]bool
+	mark    int
+	assigns []loopAssign
+	conts   []map[int]bool
+}
+
+type loopAssign struct {
+	idx int
+	pos syntax.Pos
 }
 
 // breakTarget runs f (the body of a loop or labeled block) as a target of
 // `break` and returns its frame.
 func (ck *checker) breakTarget(label string, loop bool, f func()) *breakFrame {
-	fr := &breakFrame{label: label, loop: loop}
+	fr := &breakFrame{label: label, loop: loop, mark: len(ck.vars)}
 	ck.loop.frames = append(ck.loop.frames, fr)
 	defer func() { ck.loop.frames = ck.loop.frames[:len(ck.loop.frames)-1] }()
 	f()
 	return fr
+}
+
+// noteLoopAssign records an assignment to the immutable `let x;` local i
+// in every enclosing loop declared after it.
+func (ck *checker) noteLoopAssign(i int, pos syntax.Pos) {
+	for _, fr := range ck.loop.frames {
+		if fr.loop && i < fr.mark {
+			fr.assigns = append(fr.assigns, loopAssign{i, pos})
+		}
+	}
+}
+
+// noteContinue records the maybe-assigned locals at a `continue` in the
+// loop it targets: the next iteration starts with them.
+func (ck *checker) noteContinue(label string) {
+	for k := len(ck.loop.frames) - 1; k >= 0; k-- {
+		fr := ck.loop.frames[k]
+		if fr.loop && (label == "" || fr.label == label) {
+			fr.conts = append(fr.conts, ck.maybeAssigned())
+			return
+		}
+	}
+}
+
+// maybeAssigned returns the `let x;` locals an assignment may have reached.
+func (ck *checker) maybeAssigned() map[int]bool {
+	set := map[int]bool{}
+	for i := range ck.vars {
+		if ck.vars[i].lateInit && ck.vars[i].maybeInit {
+			set[i] = true
+		}
+	}
+	return set
+}
+
+// loopRepeat reports E0384 for the assignments in a loop body to an
+// immutable `let x;` declared before the loop that may already be assigned
+// when the body runs again: where it ends normally (end, nil when it
+// cannot) or at a `continue`.
+func (ck *checker) loopRepeat(fr *breakFrame, end map[int]bool) {
+	sets := fr.conts
+	if end != nil {
+		sets = append(sets, end)
+	}
+	for _, a := range fr.assigns {
+		for _, s := range sets {
+			if s[a.idx] {
+				ck.deferErr(CheckError{Pos: a.pos, Code: "E0384", Msg: "cannot assign twice to immutable variable `" + ck.vars[a.idx].name + "`"})
+				break
+			}
+		}
+	}
+}
+
+// deferErr defers e (a borrow-check error, emitted only when the body
+// type-checks) unless it is already deferred.
+func (ck *checker) deferErr(e CheckError) {
+	for _, x := range ck.deferred {
+		if x == e {
+			return
+		}
+	}
+	ck.deferred = append(ck.deferred, e)
 }
 
 // restoreInits runs f and then undoes its initialization of the `let x;`
