@@ -1820,6 +1820,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 						}
 					}
 					ck.errorf(at, "E0382", "use of moved value: `%s` (moved at %d:%d)", first.Name, mv.Line, mv.Col)
+					delete(ck.flow.contPending, mv) // rustc reports a move once
 					delete(ck.flow.moved, i)
 				} else if len(ck.flow.partMoved[i]) > 0 && !ck.flow.unreachable && !ck.flow.placeOnly && !ck.flow.scrutRead {
 					if ck.refAt.Line > 0 {
@@ -4007,6 +4008,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.popVars(mark)
 			}))
 		})
+		ck.contMovesAfter(fr, len(ck.vars), e.Cond, e.Body)
 		ck.loopRepeat(fr, end)
 		return unitTy
 	case *syntax.LoopExpr:
@@ -4022,6 +4024,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				}))
 			})
 		})
+		ck.contMovesAfter(fr, len(ck.vars), e.Body)
 		ck.loopRepeat(fr, end)
 		ck.applyBreakInits(fr, mark, nil)
 		if !breaksOut(e.Body, e.Label, false) {
@@ -4047,6 +4050,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 		}
 		id := ck.holdLoans(ck.iterLoans(e.Iter))
+		var forFrame *breakFrame
+		forMark := len(ck.vars)                           // the loop pattern's bindings are fresh each iteration
 		moves, _, bodyMaybe, _ := ck.branchInits(func() { // the body may not run
 			mark := len(ck.vars)
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
@@ -4062,10 +4067,14 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 					end = ck.maybeAssigned()
 				}
 			})
+			forFrame = fr
 			ck.loopRepeat(fr, end)
 			ck.popVars(mark)
 		})
 		ck.loopMoves(moves)
+		if forFrame != nil {
+			ck.contMovesAfter(forFrame, forMark, e.Body)
+		}
 		ck.setMaybe(bodyMaybe)
 		ck.releaseLoans(id)
 		return unitTy

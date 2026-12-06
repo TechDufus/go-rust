@@ -326,6 +326,9 @@ type flowState struct {
 	// loopReported holds move positions already reported as moves in a
 	// previous loop iteration.
 	loopReported map[syntax.Pos]bool
+	// contPending holds, by move position, the E0382s for moves reaching
+	// a `continue` not yet reported at a later use (see contMovesAfter).
+	contPending map[syntax.Pos]contCand
 	// partial is set while a destructuring let moves its initializer
 	// (only the bound fields move).
 	partial bool
@@ -1036,6 +1039,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		ck.boxedTail(sig.Ret, body)
 		ck.finishInfer(inf, body, errsBefore)
+		ck.flushContMoves()
 		ck.unusedMut(mark) // parameters and self, before the deferred errors are taken
 		if !ck.nonBorrowErrsSince(errsBefore) {
 			// Borrow and unsafety checking run only on bodies that

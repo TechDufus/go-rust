@@ -193,7 +193,9 @@ certainly captures a local by reference (reported only in bodies that type-check
 
 Use after move (E0382), including receivers of methods taking `self` (user, bound-trait and
 listed std methods), closures that write their captures (not `Copy`), values moved in a branch,
-in a previous loop iteration, by an earlier operand of the same expression (`(x, x)`,
+in a previous loop iteration (also a move followed by `continue`, which also leaves the loop maybe
+moved; reported once, at a use after the loop, else an earlier use in it, else the move), by an
+earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
 reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
 (`{x} + &x`; a borrow of a moved value is reported at the `&`), by a closure written earlier (a

@@ -29,6 +29,11 @@ type breakFrame struct {
 	mark    int
 	assigns []loopAssign
 	conts   []map[int]bool
+	// startMoved holds the locals already moved when the body began;
+	// contMoves the moves of locals declared before a loop that reach one
+	// of its `continue`s: the next iteration uses the moved value (E0382).
+	startMoved map[int]bool
+	contMoves  []moveAt
 }
 
 type loopAssign struct {
@@ -40,10 +45,74 @@ type loopAssign struct {
 // `break` and returns its frame.
 func (ck *checker) breakTarget(label string, loop bool, f func()) *breakFrame {
 	fr := &breakFrame{label: label, loop: loop, mark: len(ck.vars)}
+	if loop && ck.flow.moved != nil {
+		fr.startMoved = make(map[int]bool, len(ck.flow.moved))
+		for k := range ck.flow.moved {
+			fr.startMoved[k] = true
+		}
+	}
 	ck.loop.frames = append(ck.loop.frames, fr)
 	defer func() { ck.loop.frames = ck.loop.frames[:len(ck.loop.frames)-1] }()
 	f()
 	return fr
+}
+
+// contCand is a pending E0382 for a move that reaches a `continue`: the
+// next iteration uses the moved value. rustc reports each move once, at a
+// later use after the loop when there is one (the move also leaves the
+// loop), else at the first use in the loop before the move, else at the
+// move itself.
+type contCand struct {
+	name string
+	pos  syntax.Pos
+}
+
+// contMovesAfter handles the moves reaching a `continue` of loop frame fr,
+// whose repeated parts (body, also a while condition) are nodes: after the
+// loop the local is maybe moved, and the in-loop report waits until the
+// end of the body (dropped if a later use reports the same move).
+func (ck *checker) contMovesAfter(fr *breakFrame, limit int, nodes ...any) {
+	for _, m := range fr.contMoves {
+		if m.idx >= limit || m.idx >= len(ck.vars) {
+			continue // a binding of the loop pattern: fresh each iteration
+		}
+		if ck.flow.loopReported[m.pos] {
+			continue
+		}
+		if ck.flow.loopReported == nil {
+			ck.flow.loopReported = map[syntax.Pos]bool{}
+		}
+		ck.flow.loopReported[m.pos] = true
+		v := ck.vars[m.idx]
+		pos := m.pos
+		for _, n := range nodes {
+			visitSyntax(n, func(n any) bool {
+				pe, ok := n.(*syntax.PathExpr)
+				if !ok || len(pe.Path.Segments) != 1 || pe.Path.Global || pe.Path.QSelf != nil {
+					return true
+				}
+				s := pe.Path.Segments[0]
+				if s.Name == v.name && s.Mark == v.mark && posBefore(pe.Path.Pos, pos) {
+					pos = pe.Path.Pos
+				}
+				return true
+			})
+		}
+		if ck.flow.contPending == nil {
+			ck.flow.contPending = map[syntax.Pos]contCand{}
+		}
+		ck.flow.contPending[m.pos] = contCand{v.name, pos}
+		ck.flow.branchMoves = append(ck.flow.branchMoves, m)
+	}
+}
+
+// flushContMoves reports the pending continue-move errors no later use
+// reported.
+func (ck *checker) flushContMoves() {
+	for _, c := range ck.flow.contPending {
+		ck.errorf(c.pos, "E0382", "use of moved value: `%s`", c.name)
+	}
+	ck.flow.contPending = nil
 }
 
 // noteLoopAssign records an assignment to the immutable `let x;` local i
@@ -63,6 +132,18 @@ func (ck *checker) noteContinue(label string) {
 		fr := ck.loop.frames[k]
 		if fr.loop && (label == "" || fr.label == label) {
 			fr.conts = append(fr.conts, ck.maybeAssigned())
+			if ck.flow.moved != nil && !ck.flow.unreachable {
+				for k, pos := range ck.flow.moved {
+					if k < fr.mark && !fr.startMoved[k] {
+						fr.contMoves = append(fr.contMoves, moveAt{k, pos})
+					}
+				}
+				for _, m := range append(ck.flow.pending, ck.flow.branchMoves...) {
+					if m.idx < fr.mark {
+						fr.contMoves = append(fr.contMoves, m)
+					}
+				}
+			}
 			return
 		}
 	}
