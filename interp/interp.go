@@ -31,6 +31,9 @@ type RustPanic struct {
 	// Explicit is set for a panic raised by `panic!` itself (never by a
 	// limitation of gorust's evaluator).
 	Explicit bool
+	// ConstUB is set for genuine Rust undefined behavior or panic detected
+	// during const evaluation (reported as E0080 by `gorust check`).
+	ConstUB bool
 }
 
 func (p *RustPanic) Error() string { return p.Msg }
@@ -252,6 +255,15 @@ type Interp struct {
 	// method call being looked up (MethodCallExpr.DynArgs), which pick among
 	// impls of Tr with different arguments.
 	dynArgs []*Ty
+	// Const-check evaluation state (active only during `gorust check` CTFE).
+	constCheck    bool
+	constInStatic bool
+	refPlace      bool // true while evaluating operand of `&`/`&mut` (address projection, not read/write)
+	constCallPos  syntax.Pos
+	initStatic    *ConstDef
+	staticCells   map[*Value]*ConstDef
+	externCells   map[*Value]string
+	freedCells    map[*Value]bool
 }
 
 // matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.
@@ -295,6 +307,81 @@ type Frame struct {
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
 	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: in.callerPos(pos)})
+}
+
+func (in *Interp) constUB(pos syntax.Pos, format string, args ...any) {
+	if in.constCheck && in.depth > 0 && in.constCallPos.Line != 0 {
+		pos = in.constCallPos
+	} else if pos.Line == 0 {
+		pos = in.callPos
+	}
+	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: in.callerPos(pos), ConstUB: true})
+}
+
+// constValUB reports a const-value validation error (invalid bool/char/null-ref/
+// vtable/slice), which rustc attributes to the const/static item itself.
+func (in *Interp) constValUB(format string, args ...any) {
+	var pos syntax.Pos
+	if in.constCheck && in.depth > 0 && in.constCallPos.Line != 0 {
+		pos = in.constCallPos
+	}
+	panic(&RustPanic{Msg: fmt.Sprintf(format, args...), Pos: pos, ConstUB: true})
+}
+
+// isUninhabitedTy reports whether t is certainly an uninhabited type (`!`,
+// zero-variant enum, struct/tuple/non-empty array containing one, etc.).
+func (in *Interp) isUninhabitedTy(t *Ty, depth int) bool {
+	if t == nil || depth > 12 {
+		return false
+	}
+	if t.K == TyNever {
+		return true
+	}
+	if !t.known() {
+		return false
+	}
+	d := t.Def
+	switch {
+	case d == tupleDef:
+		for _, a := range t.Args {
+			if in.isUninhabitedTy(a, depth+1) {
+				return true
+			}
+		}
+		return false
+	case d == arrayDef:
+		return t.Len > 0 && in.isUninhabitedTy(t.arg(0), depth+1)
+	case d.Kind == TDEnum:
+		if len(d.Variants) == 0 {
+			return true
+		}
+		for _, v := range d.Variants {
+			vUninhab := false
+			for _, ft := range in.adtFieldTys(d, v.Fields, t) {
+				if in.isUninhabitedTy(ft, depth+1) {
+					vUninhab = true
+					break
+				}
+			}
+			if !vUninhab {
+				return false
+			}
+		}
+		return true
+	case d.Kind == TDStruct:
+		for _, ft := range in.adtFieldTys(d, d.Fields, t) {
+			if in.isUninhabitedTy(ft, depth+1) {
+				return true
+			}
+		}
+		return false
+	case d.Kind == TDNative:
+		switch d.Name {
+		case "ManuallyDrop", "UnsafeCell", "Cell":
+			return in.isUninhabitedTy(t.arg(0), depth+1)
+		}
+	}
+	return false
 }
 
 // callerPos is the location a panic or Location::caller() reports at pos:
@@ -952,6 +1039,16 @@ func (in *Interp) eval(e syntax.Expr, fr *Frame, want *Ty) Value {
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		if in.constCheck {
+			elSize := in.layoutOfValue(elem).size
+			const maxObjSize = uint64(1 << 47)
+			if elSize > 0 && (n.N > maxObjSize || n.N > maxObjSize/elSize) {
+				in.constUB(e.Pos, "values of the type are too big for the target architecture")
+			}
+			if n.N > 1_000_000 {
+				fail(e.Pos, "array repeat length %d exceeds const evaluator limit", n.N)
+			}
+		}
 		return arrayV(in.repeatValue(elem, n.Int(), e.Pos))
 	case *syntax.StructExpr:
 		return in.evalStructLit(e, fr, want)
@@ -1563,58 +1660,60 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			}
 		}
 		// `*byte_ptr = val`: write through a byte-offset / type-punned raw pointer.
-		if u, ok := e.L.(*syntax.UnaryExpr); ok && u.Op == "*" {
-			if pureLHS(u.X) {
-				pv := in.evalPlaceMut(u.X, fr)
-				if in.ctl != ctlNone {
-					return
-				}
-				if pv.T == VPtr {
-					if bp, ok := pv.R.(*BytePtr); ok {
-						v := in.eval(e.R, fr, bp.Elem)
-						if in.ctl != ctlNone {
+		if !in.constCheck {
+			if u, ok := e.L.(*syntax.UnaryExpr); ok && u.Op == "*" {
+				if pureLHS(u.X) {
+					pv := in.evalPlaceMut(u.X, fr)
+					if in.ctl != ctlNone {
+						return
+					}
+					if pv.T == VPtr {
+						if bp, ok := pv.R.(*BytePtr); ok {
+							v := in.eval(e.R, fr, bp.Elem)
+							if in.ctl != ctlNone {
+								return
+							}
+							in.writeBytePtr(bp, v, e.Pos)
 							return
 						}
-						in.writeBytePtr(bp, v, e.Pos)
+					}
+				} else {
+					v := in.eval(e.R, fr, nil)
+					if in.ctl != ctlNone {
 						return
 					}
-				}
-			} else {
-				v := in.eval(e.R, fr, nil)
-				if in.ctl != ctlNone {
-					return
-				}
-				pv := in.evalPlaceMut(u.X, fr)
-				if in.ctl != ctlNone {
-					in.dropTemp(v)
-					return
-				}
-				if pv.T == VPtr {
-					if bp, ok := pv.R.(*BytePtr); ok {
-						in.writeBytePtr(bp, v, e.Pos)
+					pv := in.evalPlaceMut(u.X, fr)
+					if in.ctl != ctlNone {
+						in.dropTemp(v)
 						return
 					}
-				}
-				var p *Value
-				if pv.T == VStruct || pv.T == VEnum {
-					p = in.userDeref(pv, u.Pos)
-				}
-				if p == nil {
-					p = in.derefPlace(*pv, u.Pos)
-				}
-				old := *p
-				in.claimGuards(v)
-				v = coerceLike(v, old)
-				if in.g.anyDrop {
-					if cur := *p; cur.T != VUnit {
-						in.dropValue(cur)
+					if pv.T == VPtr {
+						if bp, ok := pv.R.(*BytePtr); ok {
+							in.writeBytePtr(bp, v, e.Pos)
+							return
+						}
 					}
+					var p *Value
+					if pv.T == VStruct || pv.T == VEnum {
+						p = in.userDeref(pv, u.Pos)
+					}
+					if p == nil {
+						p = in.derefPlace(*pv, u.Pos)
+					}
+					old := *p
+					in.claimGuards(v)
+					v = coerceLike(v, old)
+					if in.g.anyDrop {
+						if cur := *p; cur.T != VUnit {
+							in.dropValue(cur)
+						}
+					}
+					*p = v
+					if len(in.g.mem.views) > 0 {
+						in.onAssignPlace(p)
+					}
+					return
 				}
-				*p = v
-				if len(in.g.mem.views) > 0 {
-					in.onAssignPlace(p)
-				}
-				return
 			}
 		}
 		// A side-effect free place is evaluated first to find the expected
@@ -1651,6 +1750,15 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			// evaluation itself may have moved it out of the place.
 			if cur := *p; cur.T != VUnit {
 				in.dropValue(cur)
+			}
+		}
+		if in.constCheck {
+			in.checkStaticWrite(p, leftmost(e.L).ExprPos())
+			if old.T == VEnum && v.T == VEnum && old.Enum().V != v.Enum().V && len(v.Enum().F) == 0 {
+				oe := old.Enum()
+				for i := range oe.F {
+					in.freedCells[&oe.F[i]] = true
+				}
 			}
 		}
 		*p = v
@@ -1790,6 +1898,18 @@ func coerceLike(v, old Value) Value {
 
 func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	if e.Raw {
+		if u, ok := unparenExpr(e.X).(*syntax.UnaryExpr); ok && u.Op == "*" {
+			p := in.eval(u.X, fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			if p.T == VPtr {
+				return p
+			}
+			if p.T == VRef {
+				return Value{T: VPtr, R: p.R}
+			}
+		}
 		savedTrack := in.trackPlaceLoc
 		in.trackPlaceLoc = true
 		p := in.evalPlace(e.X, fr)
@@ -1823,12 +1943,15 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		savedTrack := in.trackPlaceLoc
 		in.trackPlaceLoc = true
 		var p *Value
+		savedRef := in.refPlace
+		in.refPlace = true
 		if e.Mut {
 			p = in.evalPlaceMut(e.X, fr)
 		} else {
 			p = in.evalPlace(e.X, fr)
 		}
 		in.trackPlaceLoc = savedTrack
+		in.refPlace = savedRef
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -1957,6 +2080,9 @@ func (in *Interp) evalPlace(e syntax.Expr, fr *Frame) *Value {
 func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
 	switch v.T {
 	case VRef, VPtr:
+		if in.constCheck {
+			in.checkPtrAccess(v, pos, in.mutPlace && !in.refPlace, true, !in.refPlace)
+		}
 		if v.Ref() == nil {
 			in.panicf(pos, "null pointer dereference")
 		}
@@ -2033,7 +2159,13 @@ func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame
 			// continues through a user Deref (rustc's field probing).
 			if i, ok := s.Def.FieldIdx[name]; ok && !(s.Def.Fields[i].Private && fr != nil && !fr.mod.within(s.Def.Mod) && in.userTraitMethod(s.Def, "Deref", "deref") != nil) {
 				if s.Def.Kind == TDUnion {
-					return in.unionFieldHint(s, i, in.takeFieldHint(pos))
+					savedCallPos := in.callPos
+					if pos.Line != 0 {
+						in.callPos = pos
+					}
+					fp := in.unionFieldHint(s, i, in.takeFieldHint(pos))
+					in.callPos = savedCallPos
+					return fp
 				}
 				if in.trackPlaceLoc {
 					in.recordFieldLoc(p, &s.F[i], i)

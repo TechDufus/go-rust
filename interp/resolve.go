@@ -1432,7 +1432,19 @@ func (in *Interp) entityValue(ent any, path *syntax.Path, fr *Frame, want *Ty, p
 		return fnV(c)
 	case *ConstDef:
 		if d.Static {
-			return copyVal(*in.staticCell(d))
+			cell := in.staticCell(d)
+			if in.constCheck {
+				if name, ok := in.externCells[cell]; ok {
+					in.constUB(pos, "cannot access extern static `%s`", name)
+				}
+				if d == in.initStatic {
+					in.constUB(pos, "encountered static that tried to access itself during initialization")
+				}
+				if !in.constInStatic && d.Mut {
+					in.constUB(pos, "constant accesses mutable global memory")
+				}
+			}
+			return copyVal(*cell)
 		}
 		return copyVal(in.constValue(d))
 	case *VariantDef:
@@ -1543,10 +1555,29 @@ func (in *Interp) staticPlace(e *syntax.PathExpr, fr *Frame) *Value {
 
 func (in *Interp) staticCell(c *ConstDef) *Value {
 	if cell, ok := in.g.statics[c]; ok {
+		if in.constCheck {
+			in.markStaticCells(cell, c, 0)
+		}
 		return cell
 	}
 	if c.Expr == nil {
+		if in.constCheck {
+			cell := new(Value)
+			if t := in.resolveTyIn(c.Type, c.Mod, nil, nil); t.known() && !in.unsized(t) {
+				*cell = in.zeroValue(t)
+			}
+			in.markExternCells(cell, c.Name, 0)
+			return cell
+		}
 		fail(syntax.Pos{}, "cannot read foreign static `%s`: gorust does not link foreign code", c.Name)
+	}
+	if in.constCheck && c == in.initStatic {
+		cell := new(Value)
+		if t := in.resolveTyIn(c.Type, c.Mod, nil, nil); t.known() && !in.unsized(t) {
+			*cell = in.zeroValue(t)
+		}
+		in.markStaticCells(cell, c, 0)
+		return cell
 	}
 	cell := new(Value)
 	in.g.statics[c] = cell
@@ -1561,9 +1592,76 @@ func (in *Interp) staticCell(c *ConstDef) *Value {
 			delete(in.g.mem.staticCells, cell)
 		}
 	}()
+	savedInit := in.initStatic
+	if in.constCheck {
+		in.initStatic = c
+	}
 	*cell = in.evalConstExpr(c.Expr, c.Mod, in.resolveTyIn(c.Type, c.Mod, nil, nil))
+	in.initStatic = savedInit
 	done = true
+	if in.constCheck {
+		in.markStaticCells(cell, c, 0)
+	}
 	return cell
+}
+
+func (in *Interp) markStaticCells(p *Value, c *ConstDef, depth int) {
+	if p == nil || depth > 8 {
+		return
+	}
+	if in.staticCells[p] == c {
+		return
+	}
+	in.staticCells[p] = c
+	switch p.T {
+	case VStruct:
+		for i := range p.Struct().F {
+			in.markStaticCells(&p.Struct().F[i], c, depth+1)
+		}
+	case VEnum:
+		for i := range p.Enum().F {
+			in.markStaticCells(&p.Enum().F[i], c, depth+1)
+		}
+	case VTuple, VArray:
+		l := p.List()
+		for i := range l.E {
+			in.markStaticCells(&l.E[i], c, depth+1)
+		}
+	case VNative:
+		switch o := p.R.(type) {
+		case *UnsafeCellObj:
+			in.markStaticCells(&o.val, c, depth+1)
+		case *CellObj:
+			in.markStaticCells(&o.val, c, depth+1)
+		case *RefCellObj:
+			in.markStaticCells(&o.val, c, depth+1)
+		case *ManuallyDropObj:
+			in.markStaticCells(&o.val, c, depth+1)
+		case *MaybeUninitObj:
+			in.markStaticCells(&o.val, c, depth+1)
+		}
+	}
+}
+
+func (in *Interp) markExternCells(p *Value, name string, depth int) {
+	if p == nil || depth > 8 {
+		return
+	}
+	if in.externCells[p] == name {
+		return
+	}
+	in.externCells[p] = name
+	switch p.T {
+	case VStruct:
+		for i := range p.Struct().F {
+			in.markExternCells(&p.Struct().F[i], name, depth+1)
+		}
+	case VTuple, VArray:
+		l := p.List()
+		for i := range l.E {
+			in.markExternCells(&l.E[i], name, depth+1)
+		}
+	}
 }
 
 func (in *Interp) constValue(c *ConstDef) Value {

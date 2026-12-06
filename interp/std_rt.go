@@ -300,7 +300,14 @@ func init() {
 	}
 	freeFns["std::hint::black_box"] = func(in *Interp, args []Value, want *Ty) Value { return args[0] }
 	freeFns["std::hint::unreachable_unchecked"] = func(in *Interp, args []Value, want *Ty) Value {
-		panic(&RustPanic{Msg: "entered unreachable code"})
+		in.constUB(syntax.Pos{}, "entering unreachable code")
+		return unitV
+	}
+	freeFns["std::hint::assert_unchecked"] = func(in *Interp, args []Value, want *Ty) Value {
+		if !args[0].Bool() {
+			in.constUB(syntax.Pos{}, "`assume` called with `false`")
+		}
+		return unitV
 	}
 	freeFns["std::ptr::eq"] = func(in *Interp, args []Value, want *Ty) Value {
 		return boolV(samePtr(args[0], args[1]))

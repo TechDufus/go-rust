@@ -73,8 +73,14 @@ func (in *Interp) remember(v Value) uint64 {
 // past the end of its allocation (valid to hold, compare and print).
 func pointeeOrNil(v Value) *Value {
 	if r, ok := v.R.(*ElemPtr); ok {
+		if r.L == nil {
+			if r.I != 0 || r.ByteOff != 0 {
+				return nil
+			}
+			return r.P
+		}
 		full := r.L.E[:cap(r.L.E)]
-		if r.I < 0 || r.I >= len(full) {
+		if r.ByteOff != 0 || r.I < 0 || r.I >= len(full) {
 			return nil
 		}
 		return &full[r.I]
@@ -342,8 +348,14 @@ func placeKey(v Value) any {
 	case *NullPtr:
 		return (*Value)(nil)
 	case *ElemPtr:
+		if r.L == nil {
+			if r.I == 0 && r.ByteOff == 0 {
+				return canonPlace(r.P)
+			}
+			return ptrKey(v)
+		}
 		full := r.L.E[:cap(r.L.E)]
-		if r.I >= 0 && r.I < len(full) {
+		if r.ByteOff == 0 && r.I >= 0 && r.I < len(full) {
 			return canonPlace(&full[r.I])
 		}
 		return ptrKey(v)
@@ -456,12 +468,79 @@ func (in *Interp) srcTy(declared *Ty, v Value, hint uint64) *Ty {
 	return t
 }
 
+const (
+	btUninit byte = 0 // uninitialized / padding byte
+	btInit   byte = 1 // initialized data byte
+	btPtr    byte = 2 // pointer byte (carries provenance)
+	btVtable byte = 3 // vtable pointer byte
+)
+
+func markTag(tags []byte, off, size uint64, k byte) {
+	if tags == nil {
+		return
+	}
+	for i := uint64(0); i < size && off+i < uint64(len(tags)); i++ {
+		tags[off+i] = k
+	}
+}
+
+func (in *Interp) requireInit(tags []byte, off, size uint64) {
+	if tags == nil {
+		return
+	}
+	for i := uint64(0); i < size && off+i < uint64(len(tags)); i++ {
+		if tags[off+i] == btUninit {
+			in.constUB(syntax.Pos{}, "reading uninitialized memory")
+		}
+	}
+}
+
+func (in *Interp) requireNoPtr(tags []byte, off, size uint64) {
+	if tags == nil {
+		return
+	}
+	for i := uint64(0); i < size && off+i < uint64(len(tags)); i++ {
+		if tags[off+i] == btPtr || tags[off+i] == btVtable {
+			in.constUB(syntax.Pos{}, "unable to turn pointer into integer")
+		}
+	}
+}
+
+func (in *Interp) isDanglingRawPtr(v Value) bool {
+	if v.T != VPtr && v.T != VRef {
+		return false
+	}
+	if p, ok := v.R.(*Value); ok {
+		if p == nil {
+			return true
+		}
+		_, dang := in.g.mem.dangAddr[p]
+		return dang
+	}
+	return false
+}
+
 // enc writes v (of type t) into buf at off.
 func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
+	in.encT(v, t, buf, nil, off)
+}
+
+func (in *Interp) encT(v Value, t *Ty, buf, tags []byte, off uint64) {
 	if v.T == VNative {
 		if dur, ok := v.R.(*DurationObj); ok {
 			putUint(buf, off, 8, dur.secs)
 			putUint(buf, off+8, 4, uint64(dur.nanos))
+			return
+		}
+		if m, ok := v.R.(*MaybeUninitObj); ok {
+			if !m.init {
+				return // uninitialized: leave bytes and tags as btUninit
+			}
+			var it *Ty
+			if isWrapperTy(t) {
+				it = t.arg(0)
+			}
+			in.encT(m.val, in.srcTy(it, m.val, 0), buf, tags, off)
 			return
 		}
 		if inner, ok := wrapperInner(v); ok {
@@ -469,12 +548,15 @@ func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
 			if isWrapperTy(t) {
 				it = t.arg(0)
 			}
-			in.enc(inner, in.srcTy(it, inner, 0), buf, off)
+			in.encT(inner, in.srcTy(it, inner, 0), buf, tags, off)
 			return
 		}
 	}
 	t = in.srcTy(t, v, 0)
 	if !t.known() {
+		if tags != nil && v.T != VUnit {
+			markTag(tags, off, uint64(len(tags))-off, btInit)
+		}
 		return
 	}
 	d := t.Def
@@ -484,6 +566,7 @@ func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
 		return
 	case VBool, VChar:
 		putUint(buf, off, l.size, v.N)
+		markTag(tags, off, l.size, btInit)
 		return
 	case VInt:
 		size := l.size
@@ -501,39 +584,46 @@ func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
 					buf[off+uint64(i)] = raw[len(raw)-1-i]
 				}
 			}
+			markTag(tags, off, size, btInit)
 			return
 		}
 		putUint(buf, off, size, v.N)
+		markTag(tags, off, size, btInit)
 		return
 	case VFloat:
 		if d.FloatK == F32 || (d.FloatK == 0 && v.K == F32) {
 			putUint(buf, off, 4, uint64(math.Float32bits(float32(v.Float()))))
+			markTag(tags, off, 4, btInit)
 		} else {
 			putUint(buf, off, 8, v.N)
+			markTag(tags, off, 8, btInit)
 		}
 		return
 	case VRef, VPtr, VBox, VFn, VStr, VSlice:
-		in.encPtr(v, t, buf, off)
+		in.encPtrT(v, t, buf, tags, off)
 		return
 	case VArray:
 		el := t.arg(0)
 		elSize := in.layoutOf(el).size
 		for i, e := range v.List().E {
-			in.enc(e, el, buf, off+uint64(i)*elSize)
+			in.encT(e, el, buf, tags, off+uint64(i)*elSize)
 		}
 		return
 	case VTuple:
 		for i, e := range v.List().E {
 			if i < len(l.offs) && i < len(t.Args) {
-				in.enc(e, t.Args[i], buf, off+l.offs[i])
+				in.encT(e, t.Args[i], buf, tags, off+l.offs[i])
 			}
 		}
 		return
 	case VStruct:
 		s := v.Struct()
 		if s.Def.Kind == TDUnion {
-			b := in.unionBytes(s, t)
+			b, bt := in.unionBytesTags(s, t, tags != nil)
 			copy(buf[off:], b)
+			if tags != nil && bt != nil {
+				copy(tags[off:], bt)
+			}
 			return
 		}
 		if d != s.Def {
@@ -543,17 +633,18 @@ func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
 		ftys := in.adtFieldTys(s.Def, s.Def.Fields, t)
 		for i, f := range s.F {
 			if i < len(l.offs) && i < len(ftys) {
-				in.enc(f, ftys[i], buf, off+l.offs[i])
+				in.encT(f, ftys[i], buf, tags, off+l.offs[i])
 			}
 		}
 		return
 	case VEnum:
-		in.encEnum(v, t, l, buf, off)
+		in.encEnumT(v, t, l, buf, tags, off)
 		return
 	}
 	// opaque heap values (Vec, String, Rc, ...): record and write an id
 	a := in.remember(v)
 	putUint(buf, off, 8, a)
+	markTag(tags, off, max(l.size, 8), btInit)
 }
 
 func (in *Interp) variantOffs(l *layout, vi int) []uint64 {
@@ -563,7 +654,7 @@ func (in *Interp) variantOffs(l *layout, vi int) []uint64 {
 	return l.vl[vi].offs
 }
 
-func (in *Interp) encEnum(v Value, t *Ty, l *layout, buf []byte, off uint64) {
+func (in *Interp) encEnumT(v Value, t *Ty, l *layout, buf, tags []byte, off uint64) {
 	en := v.Enum()
 	def := en.Def
 	if def != t.Def {
@@ -582,40 +673,52 @@ func (in *Interp) encEnum(v Value, t *Ty, l *layout, buf []byte, off uint64) {
 	case lkTagged:
 		offs = l.vl[vi].offs
 		putUint(buf, off+l.tagOff, l.tagSz, uint64(def.Variants[vi].Disc))
+		markTag(tags, off+l.tagOff, l.tagSz, btInit)
 	case lkNiche:
 		offs = l.vl[vi].offs
 		if vi != l.nLarge {
 			x := (l.nStart + uint64(vi-l.nFirst)) & l.n.mask()
 			putUint(buf, off+l.n.off, l.n.size, x)
+			markTag(tags, off+l.n.off, l.n.size, btInit)
 		}
 	default:
 		return
 	}
 	for i, f := range en.F {
 		if i < len(offs) && i < len(ftys) {
-			in.enc(f, ftys[i], buf, off+offs[i])
+			in.encT(f, ftys[i], buf, tags, off+offs[i])
 		}
 	}
 }
 
-func (in *Interp) encPtr(v Value, t *Ty, buf []byte, off uint64) {
+func (in *Interp) encPtrT(v Value, t *Ty, buf, tags []byte, off uint64) {
 	switch v.T {
 	case VStr:
 		a := in.remember(v)
 		putUint(buf, off, 8, a)
 		putUint(buf, off+8, 8, uint64(len(v.Str())))
+		markTag(tags, off, 8, btPtr)
+		markTag(tags, off+8, 8, btInit)
 	case VSlice:
 		a := in.remember(v)
 		putUint(buf, off, 8, a)
 		putUint(buf, off+8, 8, uint64(len(v.List().E)))
+		markTag(tags, off, 8, btPtr)
+		markTag(tags, off+8, 8, btInit)
 	default:
 		var a uint64
 		if !(v.T == VPtr && v.Ref0Nil()) {
 			a = in.remember(v)
 		}
 		putUint(buf, off, 8, a)
+		if a == 0 || in.isDanglingRawPtr(v) {
+			markTag(tags, off, 8, btInit)
+		} else {
+			markTag(tags, off, 8, btPtr)
+		}
 		if t.known() && (t.Def == refDef || t.Def == ptrDef || t.Def == boxDef) && in.unsized(t.arg(0)) {
 			var extra uint64
+			metaTag := btInit
 			if p := v.Ref0(); p != nil {
 				switch p.T {
 				case VArray, VSlice, VVec:
@@ -624,9 +727,11 @@ func (in *Interp) encPtr(v Value, t *Ty, buf []byte, off uint64) {
 					extra = uint64(len(p.Str()))
 				default:
 					extra = ptrAddr(Value{T: VUnit, R: typeDefOf(*p)})
+					metaTag = btVtable
 				}
 			}
 			putUint(buf, off+8, 8, extra)
+			markTag(tags, off+8, 8, metaTag)
 		}
 	}
 }
@@ -644,6 +749,13 @@ func (v Value) Ref0() *Value {
 
 // dec reads a value of type t from buf at off.
 func (in *Interp) dec(t *Ty, buf []byte, off uint64) Value {
+	return in.decT(t, buf, nil, off)
+}
+
+func (in *Interp) decT(t *Ty, buf, tags []byte, off uint64) Value {
+	if in.constCheck && t != nil && in.isUninhabitedTy(t, 0) {
+		in.constUB(syntax.Pos{}, "constructing invalid value of uninhabited type `%s`", t)
+	}
 	if !t.known() {
 		return unitV
 	}
@@ -651,22 +763,40 @@ func (in *Interp) dec(t *Ty, buf []byte, off uint64) Value {
 	l := in.layoutOf(t)
 	switch {
 	case d.IntK != IUnk:
+		in.requireInit(tags, off, l.size)
+		in.requireNoPtr(tags, off, l.size)
 		return in.decInt(d.IntK, l.size, buf, off)
 	case d.FloatK == F32:
+		in.requireInit(tags, off, 4)
+		in.requireNoPtr(tags, off, 4)
 		return floatV(F32, float64(math.Float32frombits(uint32(getUint(buf, off, 4)))))
 	case d.FloatK == F64:
+		in.requireInit(tags, off, 8)
+		in.requireNoPtr(tags, off, 8)
 		return Value{T: VFloat, K: F64, N: getUint(buf, off, 8)}
 	case d == boolDef:
-		return boolV(getUint(buf, off, 1) != 0)
+		in.requireInit(tags, off, 1)
+		in.requireNoPtr(tags, off, 1)
+		b := getUint(buf, off, 1)
+		if tags != nil && b > 1 {
+			in.constValUB("constructing invalid value of type bool: encountered 0x%02x, but expected a boolean", b)
+		}
+		return boolV(b != 0)
 	case d == charDef:
-		return charV(rune(getUint(buf, off, 4)))
+		in.requireInit(tags, off, 4)
+		in.requireNoPtr(tags, off, 4)
+		c := getUint(buf, off, 4)
+		if tags != nil && (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) {
+			in.constValUB("constructing invalid value of type char: encountered 0x%08x", c)
+		}
+		return charV(rune(c))
 	case d == tupleDef:
 		if len(t.Args) == 0 {
 			return unitV
 		}
 		e := make([]Value, len(t.Args))
 		for i, a := range t.Args {
-			e[i] = in.dec(a, buf, off+l.offs[i])
+			e[i] = in.decT(a, buf, tags, off+l.offs[i])
 		}
 		return tupleV(e...)
 	case d == arrayDef:
@@ -674,7 +804,7 @@ func (in *Interp) dec(t *Ty, buf []byte, off uint64) Value {
 		elSize := in.layoutOf(el).size
 		e := make([]Value, t.Len)
 		for i := range e {
-			e[i] = in.dec(el, buf, off+uint64(i)*elSize)
+			e[i] = in.decT(el, buf, tags, off+uint64(i)*elSize)
 		}
 		v := arrayV(e)
 		if isConcrete(el) {
@@ -682,12 +812,12 @@ func (in *Interp) dec(t *Ty, buf []byte, off uint64) Value {
 		}
 		return v
 	case d == refDef || d == ptrDef || d == boxDef || d == fnPtrDef:
-		return in.decPtr(t, buf, off)
+		return in.decPtrT(t, buf, tags, off)
 	case d.Kind == TDStruct:
 		ftys := in.adtFieldTys(d, d.Fields, t)
 		f := make([]Value, len(ftys))
 		for i, ft := range ftys {
-			f[i] = in.dec(ft, buf, off+l.offs[i])
+			f[i] = in.decT(ft, buf, tags, off+l.offs[i])
 		}
 		return Value{T: VStruct, R: &Struct{Def: d, F: f}}
 	case d.Kind == TDUnion:
@@ -697,12 +827,17 @@ func (in *Interp) dec(t *Ty, buf []byte, off uint64) Value {
 			f[i] = unionInactive
 		}
 		end := min(off+l.size, uint64(len(buf)))
-		f[n] = nativeV(&unionState{bytes: string(buf[off:end]), ty: t})
+		var ts string
+		if tags != nil && off < uint64(len(tags)) {
+			tend := min(off+l.size, uint64(len(tags)))
+			ts = string(tags[off:tend])
+		}
+		f[n] = nativeV(&unionState{bytes: string(buf[off:end]), tags: ts, ty: t})
 		return Value{T: VStruct, R: &Struct{Def: d, F: f}}
 	case d.Kind == TDEnum:
-		return in.decEnum(t, l, buf, off)
+		return in.decEnumT(t, l, buf, tags, off)
 	case d.Kind == TDNative:
-		return in.decNative(t, buf, off)
+		return in.decNativeT(t, buf, tags, off)
 	}
 	return unitV
 }
@@ -729,7 +864,7 @@ func (in *Interp) decInt(k IntKind, size uint64, buf []byte, off uint64) Value {
 	return Value{T: VInt, K: uint8(k), N: x}
 }
 
-func (in *Interp) decEnum(t *Ty, l *layout, buf []byte, off uint64) Value {
+func (in *Interp) decEnumT(t *Ty, l *layout, buf, tags []byte, off uint64) Value {
 	def := t.Def
 	if len(def.Variants) == 0 {
 		return unitV
@@ -740,16 +875,24 @@ func (in *Interp) decEnum(t *Ty, l *layout, buf []byte, off uint64) Value {
 	case lkSingle:
 		offs = l.offs
 	case lkTagged:
+		in.requireInit(tags, off+l.tagOff, l.tagSz)
+		in.requireNoPtr(tags, off+l.tagOff, l.tagSz)
 		tag := getUint(buf, off+l.tagOff, l.tagSz)
 		m := wrapMask(l.tagSz)
+		matched := false
 		for i, v := range def.Variants {
 			if uint64(v.Disc)&m == tag {
 				vi = i
+				matched = true
 				break
 			}
 		}
+		if tags != nil && !matched {
+			in.constUB(syntax.Pos{}, "constructing invalid enum tag for `%s`", def.Name)
+		}
 		offs = l.vl[vi].offs
 	case lkNiche:
+		in.requireInit(tags, off+l.n.off, l.n.size)
 		x := getUint(buf, off+l.n.off, l.n.size)
 		vi = l.nLarge
 		rel := (x - l.nStart) & l.n.mask()
@@ -765,24 +908,39 @@ func (in *Interp) decEnum(t *Ty, l *layout, buf []byte, off uint64) Value {
 	}
 	f := make([]Value, len(ftys))
 	for i, ft := range ftys {
-		f[i] = in.dec(ft, buf, off+offs[i])
+		f[i] = in.decT(ft, buf, tags, off+offs[i])
 	}
 	return Value{T: VEnum, R: &Enum{Def: def, V: vi, F: f}}
 }
 
-func (in *Interp) decNative(t *Ty, buf []byte, off uint64) Value {
+func (in *Interp) decNativeT(t *Ty, buf, tags []byte, off uint64) Value {
 	d := t.Def
 	switch d.Name {
 	case "ManuallyDrop":
-		return nativeV(&ManuallyDropObj{val: in.dec(t.arg(0), buf, off)})
+		return nativeV(&ManuallyDropObj{val: in.decT(t.arg(0), buf, tags, off)})
 	case "MaybeUninit":
-		return nativeV(&MaybeUninitObj{val: in.dec(t.arg(0), buf, off), init: true, ty: t.arg(0)})
+		inner := t.arg(0)
+		allInit := true
+		if tags != nil && inner.known() {
+			sz := in.layoutOf(inner).size
+			for i := uint64(0); i < sz && off+i < uint64(len(tags)); i++ {
+				if tags[off+i] == btUninit {
+					allInit = false
+					break
+				}
+			}
+		}
+		return nativeV(&MaybeUninitObj{val: in.decT(inner, buf, nil, off), init: allInit, ty: inner})
 	case "UnsafeCell":
-		return nativeV(&UnsafeCellObj{val: in.dec(t.arg(0), buf, off)})
+		return nativeV(&UnsafeCellObj{val: in.decT(t.arg(0), buf, tags, off)})
 	case "Cell":
-		return nativeV(&CellObj{val: in.dec(t.arg(0), buf, off)})
+		return nativeV(&CellObj{val: in.decT(t.arg(0), buf, tags, off)})
 	case "NonNull":
-		p := in.decPtr(defTy(ptrDef, t.arg(0)), buf, off)
+		in.requireInit(tags, off, 8)
+		if tags != nil && getUint(buf, off, 8) == 0 {
+			in.constUB(syntax.Pos{}, "constructing invalid value: encountered a null NonNull pointer")
+		}
+		p := in.decPtrT(defTy(ptrDef, t.arg(0)), buf, tags, off)
 		return nativeV(&NonNullObj{p: p})
 	case "Duration":
 		return mkDuration(getUint(buf, off, 8), uint32(getUint(buf, off+8, 4)))
@@ -813,11 +971,41 @@ func (in *Interp) opaqueZero(t *Ty) Value {
 	return unitV
 }
 
-// decPtr reconstructs a pointer-like value from its encoded address.
-func (in *Interp) decPtr(t *Ty, buf []byte, off uint64) Value {
+// decPtrT reconstructs a pointer-like value from its encoded address.
+func (in *Interp) decPtrT(t *Ty, buf, tags []byte, off uint64) Value {
 	d := t.Def
+	in.requireInit(tags, off, 8)
 	a := getUint(buf, off, 8)
 	extra := getUint(buf, off+8, 8)
+	pointee := t.arg(0)
+	if tags != nil {
+		if (d == refDef || d == boxDef || d == fnPtrDef) && a == 0 {
+			in.constValUB("constructing invalid value: encountered a null reference")
+		}
+		if (d == refDef || d == boxDef || d == ptrDef) && pointee != nil && in.unsized(pointee) {
+			in.requireInit(tags, off+8, 8)
+			if pointee.K == TyDyn {
+				if d == refDef || d == boxDef {
+					for i := uint64(0); i < 8 && off+8+i < uint64(len(tags)); i++ {
+						if tags[off+8+i] != btVtable {
+							in.constValUB("constructing invalid value: expected a vtable pointer")
+						}
+					}
+				}
+			} else if pointee.known() && (pointee.Def == sliceDef || pointee.Def == strDef) {
+				in.requireNoPtr(tags, off+8, 8)
+				if d == refDef || d == boxDef {
+					var es uint64 = 1
+					if pointee.Def == sliceDef && pointee.arg(0).known() {
+						es = in.layoutOf(pointee.arg(0)).size
+					}
+					if extra > math.MaxInt64 || (es > 0 && extra > math.MaxInt64/es) {
+						in.constValUB("constructing invalid value: slice is bigger than largest supported object")
+					}
+				}
+			}
+		}
+	}
 	orig, found := in.g.mem.reg[a]
 	if a == 0 {
 		switch d {
@@ -827,15 +1015,17 @@ func (in *Interp) decPtr(t *Ty, buf []byte, off uint64) Value {
 		return nullPtrTy(t.arg(0))
 	}
 	if !found {
-		orig = in.danglingPtr(a, t.arg(0))
+		orig = in.danglingPtr(a, pointee)
 	}
-	pointee := t.arg(0)
 	switch d {
 	case refDef:
 		return in.asRefTy(orig, pointee, extra, t.Mut)
 	case ptrDef:
 		switch orig.T {
 		case VRef:
+			if in.constCheck && orig.K == 0 && !in.hasUnsafeCellVal(orig) {
+				return in.immutPtrFrom(orig, pointee)
+			}
 			return Value{T: VPtr, R: orig.R}
 		case VBox:
 			return Value{T: VPtr, R: &orig.R.(*Box).V}
@@ -978,35 +1168,46 @@ func (in *Interp) onAssignPlace(p *Value) {
 	in.g.mem.views = views
 }
 
-// unionBytes returns the union's current bytes: the stored byte image with
-// the live field written over it.
-func (in *Interp) unionBytes(s *Struct, hint *Ty) []byte {
+// unionBytesTags returns the union's current bytes and (when withTags is set)
+// parallel initialization tags.
+func (in *Interp) unionBytesTags(s *Struct, hint *Ty, withTags bool) ([]byte, []byte) {
 	st := unionSt(s)
 	t := in.unionTy(s, st, hint)
-	return in.unionBytesTy(s, st, t)
+	return in.unionBytesTyT(s, st, t, withTags)
 }
 
-func (in *Interp) unionBytesTy(s *Struct, st *unionState, t *Ty) []byte {
+func (in *Interp) unionBytesTyT(s *Struct, st *unionState, t *Ty, withTags bool) ([]byte, []byte) {
 	def := s.Def
 	n := len(def.Fields)
-	b := make([]byte, in.layoutOf(t).size)
+	sz := in.layoutOf(t).size
+	b := make([]byte, sz)
 	copy(b, st.bytes)
+	var tags []byte
+	if withTags {
+		tags = make([]byte, sz)
+		if len(st.tags) > 0 {
+			copy(tags, st.tags)
+		} else if len(st.bytes) > 0 {
+			markTag(tags, 0, uint64(len(st.bytes)), btInit)
+		}
+	}
 	var ftys []*Ty
 	for i := range n {
 		if !isInactive(s.F[i]) {
 			if ftys == nil {
 				ftys = in.adtFieldTys(def, def.Fields, t)
 			}
-			in.enc(s.F[i], ftys[i], b, 0)
+			in.encT(s.F[i], ftys[i], b, tags, 0)
 		}
 	}
-	return b
+	return b, tags
 }
 
 // unionState is the byte image and declared type of a union value. It is
 // immutable: updates install a new one so that copies never alias.
 type unionState struct {
 	bytes string
+	tags  string
 	ty    *Ty
 }
 
@@ -1083,17 +1284,21 @@ func (in *Interp) unionFieldHint(s *Struct, j int, hint *Ty) *Value {
 		return &s.F[j]
 	}
 	t := in.unionTy(s, st, nil)
-	b := in.unionBytesTy(s, st, t)
+	b, tags := in.unionBytesTyT(s, st, t, in.constCheck)
 	ftys := in.adtFieldTys(def, def.Fields, t)
 	jt := ftys[j]
 	if !isConcrete(jt) && isConcrete(hint) {
 		jt = hint
 		if need := in.layoutOf(jt).size; uint64(len(b)) < need {
-			b = append(b, make([]byte, need-uint64(len(b)))...)
+			pad := make([]byte, need-uint64(len(b)))
+			b = append(b, pad...)
+			if tags != nil {
+				tags = append(tags, make([]byte, len(pad))...)
+			}
 		}
 	}
-	s.F[n] = nativeV(&unionState{bytes: string(b), ty: t})
-	s.F[j] = in.dec(jt, b, 0)
+	s.F[n] = nativeV(&unionState{bytes: string(b), tags: string(tags), ty: t})
+	s.F[j] = in.decT(jt, b, tags, 0)
 	if active >= 0 {
 		s.F[active] = unionInactive
 	}

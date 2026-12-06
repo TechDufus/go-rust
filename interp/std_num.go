@@ -1643,7 +1643,7 @@ func init() {
 		"from_str_radix": func(in *Interp, args []Value, want *Ty) Value {
 			radix := uint64(deref(args[1]).Int64())
 			if radix < 2 || radix > 36 {
-				in.panicf(syntax.Pos{}, "from_ascii_radix: radix must lie in the range `[2, 36]`")
+				in.panicf(in.callPos, "from_ascii_radix: radix must lie in the range `[2, 36]`")
 			}
 			return in.parseIntResult(deref(args[0]).Str(), numKindFromWant(want), radix)
 		},

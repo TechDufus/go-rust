@@ -1046,7 +1046,11 @@ func (ck *checker) item(it syntax.Item) {
 			ck.initExpr(it.Value, it.Type) // thread_local! initializers run lazily
 		} else {
 			ck.inConst("statics", func() { ck.initExpr(it.Value, it.Type) })
-			ck.constEval(it.Value, it.Type, true, it.Pos)
+			var cd *ConstDef
+			if c, ok := ck.mod.Values[it.Name].(*ConstDef); ok && c.Expr == it.Value {
+				cd = c
+			}
+			ck.constEvalDef(cd, it.Value, it.Type, true, it.Pos)
 			ck.staticInit(it)
 		}
 	case *syntax.ExternBlockItem:
@@ -1672,6 +1676,15 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 			ck.constOperand(g.Const, true)
 			if g.Const != nil {
 				ck.withOuterVars(true, func() { ck.checkConstOuterVars(g.Const) })
+				if !ck.inTypeAlias && !ck.exprMentionsGeneric(g.Const) {
+					if p := ck.evalPanic(g.Const, nil); p != nil {
+						pos := startPos(g.Const)
+						if p.Pos.Line != 0 {
+							pos = panicSite(g.Const, p.Pos)
+						}
+						ck.errorf(pos, "E0080", "evaluation of constant value failed: %s", p.Msg)
+					}
+				}
 			}
 		}
 	}

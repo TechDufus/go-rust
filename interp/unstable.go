@@ -20,7 +20,6 @@ var unstableStd = map[string]string{
 	"marker::Reborrow":      "reborrow",
 	"marker::CoerceShared":  "reborrow",
 	"mem::TransmuteFrom":    "transmutability",
-	"mem::conjure_zst":      "mem_conjure_zst",
 	"mem::type_info":        "type_info",
 	"clone::UseCloned":      "ergonomic_clones",
 	"clone::Share":          "share_trait",

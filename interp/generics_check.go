@@ -868,7 +868,7 @@ func (ck *checker) constEvalDef(cd *ConstDef, value syntax.Expr, ty syntax.Type,
 			ck.in.constStack = ck.in.constStack[:len(ck.in.constStack)-1]
 		}()
 	}
-	p = ck.evalPanicAt(value, want, pos)
+	p = ck.evalPanicFor(cd, value, want, static, pos)
 	if p == nil {
 		return
 	}
@@ -886,19 +886,45 @@ func (ck *checker) constEvalDef(cd *ConstDef, value syntax.Expr, ty syntax.Type,
 // known) and returns the panic Rust itself would raise evaluating it, or nil
 // (also when gorust's evaluator cannot evaluate it).
 func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
-	return ck.evalPanicAt(value, want, syntax.Pos{})
+	return ck.evalPanicFor(nil, value, want, false, syntax.Pos{})
 }
 
 func (ck *checker) evalPanicAt(value syntax.Expr, want *Ty, fallback syntax.Pos) *RustPanic {
+	return ck.evalPanicFor(nil, value, want, false, fallback)
+}
+
+func (ck *checker) evalPanicFor(cd *ConstDef, value syntax.Expr, want *Ty, static bool, fallback syntax.Pos) *RustPanic {
 	in := ck.in
 	depth := in.depth
 	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
+	savedCheck, savedInStatic, savedInitStatic := in.constCheck, in.constInStatic, in.initStatic
+	savedStaticCells, savedExternCells, savedFreedCells := in.staticCells, in.externCells, in.freedCells
+	savedCallPos, savedConstCallPos := in.callPos, in.constCallPos
+	in.constCheck = true
+	in.constInStatic = static
+	in.callPos = syntax.Pos{}
+	in.constCallPos = syntax.Pos{}
+	if static {
+		in.initStatic = cd
+	} else {
+		in.initStatic = nil
+	}
+	if in.staticCells == nil {
+		in.staticCells = map[*Value]*ConstDef{}
+	}
+	if in.externCells == nil {
+		in.externCells = map[*Value]string{}
+	}
+	in.freedCells = map[*Value]bool{}
 	in.constCycle = nil
 	var p *RustPanic
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				p, _ = r.(*RustPanic)
+				if p != nil && in.depth > 0 && in.constCallPos.Line != 0 {
+					p.Pos = in.constCallPos
+				}
 				if ce, ok := r.(*CompileError); ok && ce.Code == "E0391" {
 					// A layout or constant-evaluation cycle.
 					pos := ce.Pos
@@ -923,6 +949,9 @@ func (ck *checker) evalPanicAt(value syntax.Expr, want *Ty, fallback syntax.Pos)
 				in.depth, in.ctl = depth, ctlNone
 				in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr = tracked, trackLoc, mutPlace, callerMod, callerFr
 			}
+			in.constCheck, in.constInStatic, in.initStatic = savedCheck, savedInStatic, savedInitStatic
+			in.staticCells, in.externCells, in.freedCells = savedStaticCells, savedExternCells, savedFreedCells
+			in.callPos, in.constCallPos = savedCallPos, savedConstCallPos
 		}()
 		in.stepBudget = 2_000_000
 		defer func() { in.stepBudget = 0 }()
@@ -972,6 +1001,14 @@ func panicSite(e syntax.Expr, pos syntax.Pos) syntax.Pos {
 			if x.ExprPos() == pos {
 				op = x
 			}
+		case *syntax.MethodCallExpr:
+			if x.ExprPos() == pos {
+				op = x
+			}
+		case *syntax.FieldExpr:
+			if x.ExprPos() == pos {
+				op = x
+			}
 		}
 		return op == nil
 	})
@@ -994,13 +1031,14 @@ func panicSite(e syntax.Expr, pos syntax.Pos) syntax.Pos {
 // failed assertion, unwrap/expect), as opposed to a limitation of
 // gorust's evaluator.
 func genuinePanic(p *RustPanic) bool {
-	if p.Explicit || p.Payload.T != VUnit || p.Payload.R != nil {
-		return true // panic!/assert!/expect with a payload
+	if p.Explicit || p.ConstUB || p.Payload.T != VUnit || p.Payload.R != nil {
+		return true // panic!/assert!/expect with a payload, or genuine const UB
 	}
 	for _, prefix := range []string{
 		"attempt to ", "index out of bounds", "explicit panic", "assertion",
 		"called `Option::unwrap()`", "called `Result::unwrap()`", "not yet implemented",
-		"not implemented", "internal error: entered unreachable code",
+		"not implemented", "internal error: entered unreachable code", "entered unreachable code",
+		"from_ascii_radix: ", "from_ascii_bytes_radix: ",
 	} {
 		if strings.HasPrefix(p.Msg, prefix) {
 			return true

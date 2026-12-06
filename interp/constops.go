@@ -137,6 +137,35 @@ func (ck *checker) isConstParam(name string) bool {
 	return false
 }
 
+// exprMentionsGeneric reports whether e mentions any generic parameter (or a
+// generic `Self`) currently in scope.
+func (ck *checker) exprMentionsGeneric(e syntax.Expr) bool {
+	if len(ck.generics) == 0 && !ck.selfGeneric {
+		return false
+	}
+	found := false
+	visitSyntax(e, func(n any) bool {
+		if found {
+			return false
+		}
+		var p *syntax.Path
+		switch n := n.(type) {
+		case *syntax.PathExpr:
+			p = n.Path
+		case *syntax.PathType:
+			p = n.Path
+		}
+		if p != nil && !p.Global && p.QSelf == nil && len(p.Segments) > 0 {
+			name := p.Segments[0].Name
+			if ck.isGeneric(name) || (ck.selfGeneric && name == "Self") {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
 // mentionsAnonLifetime reports whether type t names the anonymous lifetime
 // `'_` (an impl over `Foo<'_>` is generic over it).
 func mentionsAnonLifetime(t syntax.Type) bool {

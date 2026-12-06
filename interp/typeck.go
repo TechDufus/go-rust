@@ -747,11 +747,15 @@ func (ck *checker) arrayLenTyped(e syntax.Expr, got *Ty, haveGot bool) {
 		}
 		return !macro
 	})
-	if len(ck.generics) == 0 && !ck.noWF {
+	if !ck.inTypeAlias && !ck.exprMentionsGeneric(e) {
 		// rustc evaluates every array length, also one written by a macro,
 		// except in type alias bodies, which it does not check.
 		if p := ck.evalPanic(e, usizeTy); p != nil {
-			ck.errorf(panicSite(e, p.Pos), "E0080", "evaluation of constant value failed: %s", p.Msg)
+			pos := startPos(e)
+			if p.Pos.Line != 0 {
+				pos = panicSite(e, p.Pos)
+			}
+			ck.errorf(pos, "E0080", "evaluation of constant value failed: %s", p.Msg)
 			return
 		}
 	}
@@ -785,6 +789,14 @@ func (ck *checker) discriminants(it *syntax.EnumItem) {
 		ck.expect(startPos(v.Discriminant), got, want, "E0308")
 		if vd := d.Variants[d.VariantIdx[v.Name]]; vd.discPanic != nil && genuinePanic(vd.discPanic) {
 			ck.errorf(panicSite(v.Discriminant, vd.discPanic.Pos), "E0080", "evaluation of constant value failed: %s", vd.discPanic.Msg)
+		} else if len(ck.generics) == 0 {
+			if p := ck.evalPanic(v.Discriminant, want); p != nil {
+				pos := startPos(v.Discriminant)
+				if p.Pos.Line != 0 {
+					pos = panicSite(v.Discriminant, p.Pos)
+				}
+				ck.errorf(pos, "E0080", "evaluation of constant value failed: %s", p.Msg)
+			}
 		}
 	}
 }
@@ -1027,6 +1039,19 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 	case *syntax.RangePat:
 		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
 			if x != nil {
+				if pe, ok := unparenExpr(x).(*syntax.PathExpr); ok {
+					if len(pe.Path.Segments) == 1 && !pe.Path.Global && pe.Path.QSelf == nil {
+						seg := &pe.Path.Segments[0]
+						if !ck.isConstParam(seg.Name) && ck.lookupVar(seg.Name, seg.Mark) != nil {
+							ck.errorf(pe.Path.Pos, "E0080", "runtime values cannot be referenced in patterns")
+							continue
+						}
+					}
+					if cd := ck.staticItem(pe.Path); cd != nil {
+						ck.errorf(pe.Path.Pos, "E0158", "statics cannot be referenced in patterns")
+						continue
+					}
+				}
 				ck.litPat(&syntax.LitPat{Lit: x}, t)
 			}
 		}

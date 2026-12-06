@@ -11,31 +11,61 @@ import (
 // zeroed, ManuallyDrop, MaybeUninit, NonNull, UnsafeCell, unions and
 // pointer arithmetic over array/slice/Vec storage.
 
-// ElemPtr is a raw pointer to element I of a list's backing storage, so
-// that add/sub/offset work.
+// ElemPtr is a raw pointer to element I of a list's backing storage (or to a
+// single place P when L == nil), carrying optional byte offset, cast pointee
+// type, and provenance metadata for const-eval UB checks.
 type ElemPtr struct {
-	L      *List
-	I      int
-	Stride uint64 // size_of::<T>() (at least 1), for synthetic addresses
+	L          *List
+	P          *Value
+	I          int
+	ByteOff    int64
+	Stride     uint64 // size_of::<T>() (at least 1), for synthetic addresses
+	CastTy     *Ty
+	Immut      bool
+	AllocAlign uint64
+	AllocSize  uint64
 }
 
 func (p *ElemPtr) place() *Value {
+	if p.L == nil {
+		if p.P == nil {
+			panic(&RustPanic{Msg: "null pointer dereference", ConstUB: true})
+		}
+		if p.I != 0 || p.ByteOff != 0 {
+			// Sub-word offset inside a single Value cannot produce a *Value
+			// in gorust's evaluator (real OOB is checked by checkPtrAccess).
+			panic(&RustPanic{Msg: "raw pointer is out of bounds of its allocation"})
+		}
+		return p.P
+	}
 	full := p.L.E[:cap(p.L.E)]
-	if p.I < 0 || p.I >= len(full) {
+	if p.ByteOff != 0 {
 		panic(&RustPanic{Msg: "raw pointer is out of bounds of its allocation"})
+	}
+	if p.I < 0 || p.I >= len(full) {
+		panic(&RustPanic{Msg: "raw pointer is out of bounds of its allocation", ConstUB: true})
 	}
 	return &full[p.I]
 }
 
 func (p *ElemPtr) key() uintptr {
+	if p.L == nil {
+		return uintptr(int64(uintptr(unsafe.Pointer(p.P))) + p.ByteOff)
+	}
 	base := uintptr(unsafe.Pointer(unsafe.SliceData(p.L.E)))
 	if base == 0 {
 		base = uintptr(unsafe.Pointer(p.L))
 	}
-	return uintptr(int(base) + p.I*int(unsafe.Sizeof(Value{})))
+	return uintptr(int64(base) + int64(p.I)*int64(unsafe.Sizeof(Value{})) + p.ByteOff)
 }
 
 func (p *ElemPtr) addr() uint64 {
+	if p.L == nil {
+		if p.P == nil {
+			return uint64(p.ByteOff)
+		}
+		return ptrAddr(Value{T: VPtr, R: p.P}) + uint64(p.ByteOff)
+	}
 	stride := p.Stride
 	if stride == 0 {
 		stride = 1
@@ -50,7 +80,7 @@ func (p *ElemPtr) addr() uint64 {
 		ptrNext += alignUp(uint64(cap(p.L.E)+1)*stride+16, ptrAlign)
 		ptrIDs[key] = base
 	}
-	return base + uint64(int64(p.I)*int64(stride))
+	return base + uint64(int64(p.I)*int64(stride)+p.ByteOff)
 }
 
 var (
@@ -267,6 +297,13 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		if v.T == VPtr && v.Ref0Nil() {
 			return v
 		}
+		immut := false
+		if in.constCheck && v.T == VRef && v.K == 0 && !in.hasUnsafeCellVal(v) {
+			immut = true
+		}
+		if ep, ok := v.R.(*ElemPtr); ok && ep.Immut {
+			immut = true
+		}
 		if p := v.Ref0(); p != nil && elem.known() && elem.Def == sliceDef && (p.T == VArray || p.T == VSlice || p.T == VVec) {
 			// `*const [T] as *const [U]` keeps the length and reinterprets
 			// the bytes as U elements.
@@ -297,7 +334,13 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 						ptrIDs[&l.E[0]] = a
 					}
 				}
-				return in.elemPtr(l, 0)
+				ep := in.elemPtr(l, 0)
+				if in.constCheck {
+					e := ep.R.(*ElemPtr)
+					e.Immut = immut
+					e.CastTy = elem
+				}
+				return ep
 			case VStruct:
 				s := p.Struct()
 				if s.Def != elem.Def && len(s.F) == 1 && (s.F[0].T == VArray || s.F[0].T == VSlice || s.F[0].T == VVec) {
@@ -307,15 +350,34 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 					}
 				}
 			}
-			pt := in.valueTy(*p)
-			if isConcrete(elem) && pt.known() && (isConcrete(pt) || pt.Def == ptrDef || pt.Def == refDef) && !(pt.Def == elem.Def && tyCompatible(pt, elem) && tyCompatible(elem, pt)) {
-				if a, dangling := in.g.mem.dangAddr[p]; dangling {
-					return in.danglingPtr(a, elem)
+			if !in.constCheck {
+				pt := in.valueTy(*p)
+				if isConcrete(elem) && pt.known() && (isConcrete(pt) || pt.Def == ptrDef || pt.Def == refDef) && !(pt.Def == elem.Def && tyCompatible(pt, elem) && tyCompatible(elem, pt)) {
+					if a, dangling := in.g.mem.dangAddr[p]; dangling {
+						return in.danglingPtr(a, elem)
+					}
+					if loc, hasLoc := in.g.mem.placeLoc[p]; hasLoc {
+						return Value{T: VPtr, R: &BytePtr{Root: loc.root, List: loc.list, Off: loc.byteOff, Elem: elem}}
+					}
+					return Value{T: VPtr, R: &BytePtr{Root: p, Off: 0, Elem: elem}}
 				}
-				if loc, hasLoc := in.g.mem.placeLoc[p]; hasLoc {
-					return Value{T: VPtr, R: &BytePtr{Root: loc.root, List: loc.list, Off: loc.byteOff, Elem: elem}}
+			}
+		}
+		if in.constCheck {
+			if ep, ok := v.R.(*ElemPtr); ok {
+				cp := *ep
+				cp.Immut = immut
+				if elem.known() {
+					cp.CastTy = elem
 				}
-				return Value{T: VPtr, R: &BytePtr{Root: p, Off: 0, Elem: elem}}
+				return Value{T: VPtr, R: &cp}
+			}
+			if p, ok := v.R.(*Value); ok && p != nil && (immut || elem.known()) {
+				pl := in.layoutOfValue(*p)
+				return Value{T: VPtr, R: &ElemPtr{
+					P: p, Stride: max(pl.size, 1), CastTy: elem, Immut: immut,
+					AllocAlign: pl.align, AllocSize: pl.size,
+				}}
 			}
 		}
 		if v.T == VRef {
@@ -571,7 +633,14 @@ func (d *Discriminant) debug(in *Interp, sb *strings.Builder, st *fmtState, pos 
 // Helpers
 
 func (in *Interp) ptrPlace(p Value, pos syntax.Pos) *Value {
+	return in.ptrPlaceMode(p, pos, false, true)
+}
+
+func (in *Interp) ptrPlaceMode(p Value, pos syntax.Pos, write, aligned bool) *Value {
 	if p.T == VRef || p.T == VPtr {
+		if in.constCheck {
+			in.checkPtrAccess(p, pos, write, aligned, true)
+		}
 		if p.Ref0Nil() {
 			in.panicf(pos, "null pointer dereference")
 		}
@@ -579,10 +648,223 @@ func (in *Interp) ptrPlace(p Value, pos syntax.Pos) *Value {
 	}
 	if p.T == VNative {
 		if nn, ok := p.R.(*NonNullObj); ok {
-			return in.ptrPlace(nn.p, pos)
+			return in.ptrPlaceMode(nn.p, pos, write, aligned)
 		}
 	}
 	return in.derefPlace(p, pos)
+}
+
+func (in *Interp) hasUnsafeCellVal(v Value) bool {
+	p := pointeeOrNil(v)
+	if p == nil {
+		return false
+	}
+	return containsUnsafeCell(*p, 0)
+}
+
+func containsUnsafeCell(v Value, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch v.T {
+	case VNative:
+		switch v.R.(type) {
+		case *UnsafeCellObj, *CellObj, *RefCellObj, *OnceObj, *LazyObj:
+			return true
+		case *ManuallyDropObj:
+			return containsUnsafeCell(v.R.(*ManuallyDropObj).val, depth+1)
+		case *MaybeUninitObj:
+			return containsUnsafeCell(v.R.(*MaybeUninitObj).val, depth+1)
+		}
+	case VStruct:
+		for _, f := range v.Struct().F {
+			if containsUnsafeCell(f, depth+1) {
+				return true
+			}
+		}
+	case VEnum:
+		for _, f := range v.Enum().F {
+			if containsUnsafeCell(f, depth+1) {
+				return true
+			}
+		}
+	case VTuple, VArray:
+		for _, e := range v.List().E {
+			if containsUnsafeCell(e, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (in *Interp) immutPtrFrom(v Value, pointee *Ty) Value {
+	if ep, ok := v.R.(*ElemPtr); ok {
+		cp := *ep
+		cp.Immut = true
+		if pointee.known() {
+			cp.CastTy = pointee
+		}
+		return Value{T: VPtr, R: &cp}
+	}
+	if p, ok := v.R.(*Value); ok && p != nil {
+		pl := in.layoutOfValue(*p)
+		return Value{T: VPtr, R: &ElemPtr{
+			P: p, Stride: max(pl.size, 1), CastTy: pointee, Immut: true,
+			AllocAlign: pl.align, AllocSize: pl.size,
+		}}
+	}
+	return Value{T: VPtr, R: v.R}
+}
+
+func (in *Interp) elemPtrBounds(ep *ElemPtr) (allocAlign, allocSize uint64, byteOff int64) {
+	if ep.L != nil {
+		var el *layout
+		if ep.L.Elem.known() {
+			el = in.layoutOf(ep.L.Elem)
+		} else if len(ep.L.E) > 0 {
+			el = in.layoutOfValue(ep.L.E[0])
+		} else {
+			el = &layout{size: ep.Stride, align: 1}
+		}
+		allocAlign = max(el.align, 1)
+		allocSize = uint64(cap(ep.L.E)) * el.size
+		if ep.AllocAlign > 0 {
+			allocAlign = ep.AllocAlign
+		}
+		if ep.AllocSize > 0 {
+			allocSize = ep.AllocSize
+		}
+		stride := ep.Stride
+		if stride == 0 {
+			stride = max(el.size, 1)
+		}
+		byteOff = int64(ep.I)*int64(stride) + ep.ByteOff
+		return
+	}
+	if ep.P != nil {
+		pl := in.layoutOfValue(*ep.P)
+		allocAlign = max(pl.align, 1)
+		allocSize = pl.size
+		if ep.AllocAlign > 0 {
+			allocAlign = ep.AllocAlign
+		}
+		if ep.AllocSize > 0 {
+			allocSize = ep.AllocSize
+		}
+		byteOff = int64(ep.I)*int64(ep.Stride) + ep.ByteOff
+		return
+	}
+	return 1, 0, ep.ByteOff
+}
+
+func effectiveAlign(allocAlign uint64, byteOff int64) uint64 {
+	if byteOff == 0 {
+		return max(allocAlign, 1)
+	}
+	u := uint64(byteOff)
+	if byteOff < 0 {
+		u = uint64(-byteOff)
+	}
+	a := u & -u // largest power of 2 dividing byteOff
+	if allocAlign > 0 && allocAlign < a {
+		return allocAlign
+	}
+	return max(a, 1)
+}
+
+func (in *Interp) checkStaticWrite(p *Value, pos syntax.Pos) {
+	if p == nil {
+		return
+	}
+	if sc := in.staticCells[p]; sc != nil {
+		if sc == in.initStatic {
+			in.constUB(pos, "encountered static that tried to access itself during initialization")
+		}
+		in.constUB(pos, "modifying a static's initial value from another static's initializer")
+	}
+}
+
+func (in *Interp) checkPtrAccess(v Value, pos syntax.Pos, write, aligned, accessMem bool) {
+	if v.T == VPtr && v.Ref0Nil() {
+		in.constUB(pos, "memory access failed: null pointer dereference")
+	}
+	ep, isEP := v.R.(*ElemPtr)
+	var allocAlign, allocSize uint64
+	var byteOff int64
+	if isEP {
+		if write && ep.Immut {
+			in.constUB(pos, "writing through a pointer that was derived from a shared (immutable) reference")
+		}
+		allocAlign, allocSize, byteOff = in.elemPtrBounds(ep)
+		if ep.CastTy.known() {
+			req := in.layoutOf(ep.CastTy)
+			if aligned && req.align > 1 && (allocAlign < req.align || byteOff%int64(req.align) != 0) {
+				in.constUB(pos, "accessing memory based on pointer with alignment %d, but alignment %d is required", effectiveAlign(allocAlign, byteOff), req.align)
+			}
+			if req.size > 0 && allocSize > 0 && (byteOff < 0 || uint64(byteOff)+req.size > allocSize) {
+				in.constUB(pos, "memory access failed: out of bounds of allocation")
+			}
+		} else if ep.ByteOff != 0 {
+			reqAlign := allocAlign
+			if ep.L != nil && ep.L.Elem.known() {
+				reqAlign = in.layoutOf(ep.L.Elem).align
+			}
+			if aligned && reqAlign > 1 && byteOff%int64(reqAlign) != 0 {
+				in.constUB(pos, "accessing memory based on pointer with alignment %d, but alignment %d is required", effectiveAlign(allocAlign, byteOff), reqAlign)
+			}
+			if allocSize > 0 && (byteOff < 0 || uint64(byteOff)+ep.Stride > allocSize) {
+				in.constUB(pos, "memory access failed: out of bounds of allocation")
+			}
+		}
+	}
+	p := pointeeOrNil(v)
+	if p == nil {
+		if isEP && (allocSize == 0 || byteOff < 0 || uint64(byteOff) >= allocSize) {
+			in.constUB(pos, "memory access failed: raw pointer is out of bounds of its allocation")
+		}
+		return
+	}
+	if accessMem {
+		if name, ok := in.externCells[p]; ok {
+			in.constUB(pos, "cannot access extern static `%s`", name)
+		}
+		if in.freedCells[p] {
+			in.constUB(pos, "memory access failed: allocation has been freed, so this pointer is dangling")
+		}
+		if addr, dang := in.g.mem.dangAddr[p]; dang {
+			sz := in.layoutOfValue(*p).size
+			if isEP && ep.CastTy.known() {
+				sz = in.layoutOf(ep.CastTy).size
+			}
+			if sz > 0 {
+				in.constUB(pos, "memory access failed: attempting to access %d bytes, but got 0x%x which is a dangling pointer", sz, addr)
+			}
+		}
+		if sc := in.staticCells[p]; sc != nil {
+			if sc == in.initStatic {
+				in.constUB(pos, "encountered static that tried to access itself during initialization")
+			}
+			if write {
+				in.constUB(pos, "modifying a static's initial value from another static's initializer")
+			}
+			if !in.constInStatic && sc.Mut {
+				in.constUB(pos, "constant accesses mutable global memory")
+			}
+		}
+	}
+	if accessMem && !write && isEP && ep.CastTy.known() {
+		switch ep.CastTy.Def {
+		case boolDef:
+			if p.T == VInt && p.N > 1 {
+				in.constUB(pos, "interpreting an invalid 8-bit value as a bool: 0x%02x", p.N)
+			}
+		case charDef:
+			if p.T == VInt && (p.N > 0x10FFFF || (p.N >= 0xD800 && p.N <= 0xDFFF)) {
+				in.constUB(pos, "interpreting an invalid value as a char: 0x%08x", p.N)
+			}
+		}
+	}
 }
 
 // pointee returns the value a reference/pointer argument points to (the
@@ -628,6 +910,12 @@ func (in *Interp) ptrOrigin(p Value) (root *Value, list *List, intAddr uint64, b
 	case *BytePtr:
 		return r.Root, r.List, r.IntAddr, r.Off, r.Elem, true
 	case *ElemPtr:
+		if r.L == nil {
+			if r.P != nil {
+				return r.P, nil, 0, r.ByteOff, r.CastTy, true
+			}
+			return nil, nil, 0, 0, nil, false
+		}
 		rt, off := r.L.root()
 		et := r.L.Elem
 		if !et.known() && len(r.L.E) > 0 {
@@ -656,10 +944,23 @@ func (in *Interp) ptrOrigin(p Value) (root *Value, list *List, intAddr uint64, b
 }
 
 func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
+	return ptrAddMode(in, p, n, pos, false)
+}
+
+func ptrAddMode(in *Interp, p Value, n int64, pos syntax.Pos, wrapping bool) Value {
 	if n == 0 {
 		return p
 	}
 	if r, ok := p.R.(*ElemPtr); ok {
+		if r.L == nil {
+			cp := *r
+			stride := cp.Stride
+			if cp.CastTy.known() {
+				stride = in.layoutOf(cp.CastTy).size
+			}
+			cp.ByteOff += n * int64(stride)
+			return Value{T: VPtr, R: &cp}
+		}
 		stride := r.Stride
 		if stride == 0 {
 			stride = 1
@@ -669,13 +970,45 @@ func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 		}
 		delta := int64(uint64(n) * stride)
 		if delta%int64(stride) == 0 {
-			return Value{T: VPtr, R: &ElemPtr{L: r.L, I: r.I + int(delta/int64(stride)), Stride: r.Stride}}
+			cp := *r
+			cp.I += int(delta / int64(stride))
+			return Value{T: VPtr, R: &cp}
 		}
 	}
-	if r, ok := p.R.(*Value); ok && r != nil && (r.T == VArray || r.T == VVec || r.T == VSlice) {
-		l := r.List()
-		if len(l.E) > 0 {
-			return in.elemPtr(l, int(n))
+	if r, ok := p.R.(*Value); ok {
+		if r == nil {
+			if wrapping {
+				addr := uint64(n)
+				if addr == 0 {
+					return nullPtr()
+				}
+				return in.danglingPtr(addr, nil)
+			}
+			if in.constCheck {
+				in.panicf(pos, "arithmetic on a null pointer")
+			}
+		} else {
+			if r.T == VArray || r.T == VVec || r.T == VSlice {
+				l := r.List()
+				if len(l.E) > 0 {
+					return in.elemPtr(l, int(n))
+				}
+			}
+			if in.constCheck {
+				if addr, dang := in.g.mem.dangAddr[r]; dang {
+					sz := max(in.layoutOfValue(*r).size, 1)
+					na := addr + uint64(n*int64(sz))
+					if na == 0 {
+						return nullPtr()
+					}
+					return in.danglingPtr(na, in.valueTy(*r))
+				}
+				pl := in.layoutOfValue(*r)
+				return Value{T: VPtr, R: &ElemPtr{
+					P: r, ByteOff: n * int64(pl.size), Stride: max(pl.size, 1),
+					AllocAlign: pl.align, AllocSize: pl.size,
+				}}
+			}
 		}
 	}
 	root, list, intAddr, byteOff, elemTy, ok := in.ptrOrigin(p)
@@ -702,7 +1035,7 @@ func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 
 // ptrByteAdd offsets pointer p by n bytes. A pointer to a zero-sized value
 // (or a dangling one) moves to the dangling address n bytes on; one into an
-// array moves by whole elements.
+// array moves by whole elements (or records a sub-element ByteOff in constCheck).
 func ptrByteAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 	if n == 0 {
 		return p
@@ -718,28 +1051,95 @@ func ptrByteAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 		}
 		return Value{T: VPtr, R: &BytePtr{Root: bp.Root, List: bp.List, Off: int64(uint64(bp.Off) + uint64(n)), Elem: bp.Elem}}
 	}
-	if r, ok := p.R.(*Value); ok && r != nil {
+	if r, ok := p.R.(*Value); ok {
+		if r == nil {
+			if n == 0 {
+				return nullPtr()
+			}
+			return in.danglingPtr(uint64(n), nil)
+		}
 		_, dangling := in.g.mem.dangAddr[r]
 		if _, zst := in.zstAddr(p); zst || dangling {
-			return in.danglingPtr(in.addrOf(p)+uint64(n), in.valueTy(*r))
+			na := in.addrOf(p) + uint64(n)
+			if na == 0 {
+				return nullPtr()
+			}
+			return in.danglingPtr(na, in.valueTy(*r))
+		}
+		if in.constCheck {
+			pl := in.layoutOfValue(*r)
+			return Value{T: VPtr, R: &ElemPtr{
+				P: r, ByteOff: n, Stride: max(pl.size, 1),
+				AllocAlign: pl.align, AllocSize: pl.size,
+			}}
 		}
 	}
-	if r, ok := p.R.(*ElemPtr); ok && r.Stride > 1 {
-		if n%int64(r.Stride) != 0 {
+	if r, ok := p.R.(*ElemPtr); ok {
+		if r.L == nil {
+			cp := *r
+			cp.ByteOff += n
+			return Value{T: VPtr, R: &cp}
+		}
+		if r.Stride > 1 && n%int64(r.Stride) != 0 {
+			if in.constCheck {
+				cp := *r
+				cp.ByteOff += n
+				return Value{T: VPtr, R: &cp}
+			}
 			in.panicf(pos, "byte offset %d is not a multiple of the element size %d", n, r.Stride)
 		}
-		n /= int64(r.Stride)
+		if r.Stride > 1 {
+			n /= int64(r.Stride)
+		}
+		return ptrAdd(in, p, n, pos)
 	}
 	return ptrAdd(in, p, n, pos)
 }
 
 // ptrSlice returns the n elements starting at pointer p.
 func (in *Interp) ptrSlice(p Value, n int, pos syntax.Pos) []Value {
+	return in.ptrSliceMode(p, n, pos, false)
+}
+
+func (in *Interp) ptrSliceMode(p Value, n int, pos syntax.Pos, write bool) []Value {
+	if in.constCheck {
+		if ep, ok := p.R.(*ElemPtr); ok {
+			if write && ep.Immut {
+				in.constUB(pos, "writing through a pointer that was derived from a shared (immutable) reference")
+			}
+			if ep.CastTy.known() {
+				req := in.layoutOf(ep.CastTy)
+				allocAlign, _, byteOff := in.elemPtrBounds(ep)
+				if req.align > 1 && (allocAlign < req.align || byteOff%int64(req.align) != 0) {
+					in.constUB(pos, "accessing memory with alignment %d, but alignment %d is required", effectiveAlign(allocAlign, byteOff), req.align)
+				}
+			}
+		}
+		if q := pointeeOrNil(p); q != nil {
+			if sc := in.staticCells[q]; sc != nil {
+				if sc == in.initStatic {
+					in.constUB(pos, "encountered static that tried to access itself during initialization")
+				}
+				if write {
+					in.constUB(pos, "modifying a static's initial value from another static's initializer")
+				}
+				if !in.constInStatic && sc.Mut {
+					in.constUB(pos, "constant accesses mutable global memory")
+				}
+			}
+		}
+	}
 	if n == 0 && p.T == VPtr && p.Ref0Nil() {
 		return nil
 	}
 	switch r := p.R.(type) {
 	case *ElemPtr:
+		if r.L == nil {
+			if r.P != nil && r.I == 0 && r.ByteOff == 0 && n <= 1 {
+				return unsafe.Slice(r.P, 1)[:n]
+			}
+			in.panicf(pos, "slice out of bounds of its allocation")
+		}
 		full := r.L.E[:cap(r.L.E)]
 		if r.I < 0 || r.I+n > len(full) {
 			in.panicf(pos, "slice out of bounds of its allocation")
@@ -841,6 +1241,9 @@ func (in *Interp) tyNeedsDrop(t *Ty, depth int) bool {
 }
 
 func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
+	if in.constCheck && dst != nil && in.isUninhabitedTy(dst, 0) {
+		in.constUB(syntax.Pos{}, "constructing invalid value of uninhabited type `%s`", dst)
+	}
 	if !dst.known() {
 		return v
 	}
@@ -877,6 +1280,11 @@ func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
 		sl = in.layoutOf(src).size
 	}
 	buf := make([]byte, max(sl, dl))
+	if in.constCheck {
+		tags := make([]byte, len(buf))
+		in.encT(v, src, buf, tags, 0)
+		return in.decT(dst, buf, tags, 0)
+	}
 	in.enc(v, src, buf, 0)
 	return in.dec(dst, buf, 0)
 }
@@ -926,6 +1334,16 @@ func init() {
 	}
 	freeFns["std::mem::zeroed"] = zeroed
 	freeFns["std::mem::uninitialized"] = zeroed
+	freeFns["std::mem::conjure_zst"] = func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, want, "conjure_zst")
+		if t != nil && in.isUninhabitedTy(t, 0) {
+			in.constUB(syntax.Pos{}, "aborted execution: attempted to instantiate uninhabited type `%s`", t)
+		}
+		if !t.known() {
+			return unitV
+		}
+		return in.zeroValue(t)
+	}
 	freeFns["std::mem::transmute"] = func(in *Interp, args []Value, want *Ty) Value {
 		tt := in.takeTurbo()
 		var src, dst *Ty
@@ -962,10 +1380,13 @@ func init() {
 		if bp, ok := p.R.(*BytePtr); ok {
 			return in.readBytePtr(bp, syntax.Pos{})
 		}
-		return copyVal(*in.ptrPlace(p, syntax.Pos{}))
+		return copyVal(*in.ptrPlaceMode(p, syntax.Pos{}, false, true))
 	}
 	freeFns["std::ptr::read_volatile"] = freeFns["std::ptr::read"]
-	freeFns["std::ptr::read_unaligned"] = freeFns["std::ptr::read"]
+	freeFns["std::ptr::read_unaligned"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		return copyVal(*in.ptrPlaceMode(unwrapNonNull(args[0]), syntax.Pos{}, false, false))
+	}
 	freeFns["std::ptr::write"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
 		pv := unwrapNonNull(args[0])
@@ -973,31 +1394,36 @@ func init() {
 			in.writeBytePtr(bp, args[1], syntax.Pos{})
 			return unitV
 		}
-		p := in.ptrPlace(pv, syntax.Pos{})
+		p := in.ptrPlaceMode(pv, syntax.Pos{}, true, true)
 		*p = coerceLike(args[1], *p)
 		return unitV
 	}
 	freeFns["std::ptr::write_volatile"] = freeFns["std::ptr::write"]
-	freeFns["std::ptr::write_unaligned"] = freeFns["std::ptr::write"]
+	freeFns["std::ptr::write_unaligned"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		p := in.ptrPlaceMode(unwrapNonNull(args[0]), syntax.Pos{}, true, false)
+		*p = coerceLike(args[1], *p)
+		return unitV
+	}
 	freeFns["std::ptr::replace"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
-		p := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
+		p := in.ptrPlaceMode(unwrapNonNull(args[0]), syntax.Pos{}, true, true)
 		old := *p
 		*p = coerceLike(args[1], old)
 		return old
 	}
 	freeFns["std::ptr::swap"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
-		a := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
-		b := in.ptrPlace(unwrapNonNull(args[1]), syntax.Pos{})
+		a := in.ptrPlaceMode(unwrapNonNull(args[0]), syntax.Pos{}, true, true)
+		b := in.ptrPlaceMode(unwrapNonNull(args[1]), syntax.Pos{}, true, true)
 		*a, *b = *b, *a
 		return unitV
 	}
 	copyFn := func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
 		n := args[2].Int()
-		src := in.ptrSlice(unwrapNonNull(args[0]), n, syntax.Pos{})
-		dst := in.ptrSlice(unwrapNonNull(args[1]), n, syntax.Pos{})
+		src := in.ptrSliceMode(unwrapNonNull(args[0]), n, syntax.Pos{}, false)
+		dst := in.ptrSliceMode(unwrapNonNull(args[1]), n, syntax.Pos{}, true)
 		tmp := make([]Value, n)
 		for i, v := range src {
 			tmp[i] = copyVal(v)
@@ -1026,9 +1452,14 @@ func init() {
 		return unitV
 	}
 	freeFns["std::ptr::from_ref"] = func(in *Interp, args []Value, want *Ty) Value {
+		if in.constCheck && args[0].T == VRef && args[0].K == 0 && !in.hasUnsafeCellVal(args[0]) {
+			return in.immutPtrFrom(args[0], nil)
+		}
 		return Value{T: VPtr, R: args[0].Ref()}
 	}
-	freeFns["std::ptr::from_mut"] = freeFns["std::ptr::from_ref"]
+	freeFns["std::ptr::from_mut"] = func(in *Interp, args []Value, want *Ty) Value {
+		return Value{T: VPtr, R: args[0].Ref()}
+	}
 	freeFns["std::ptr::dangling"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
 		return Value{T: VPtr, R: new(Value)}
@@ -1064,6 +1495,13 @@ func init() {
 		}
 		if p.T == VPtr && p.Ref0Nil() {
 			*cell = Value{T: VSlice, K: 1, R: &List{Elem: elem, RawLen: uint64(args[1].Int64())}}
+		} else if in.constCheck {
+			n64 := args[1].N
+			if n64 > (1<<62) || !in.ptrSliceFits(p, int(n64)) {
+				*cell = nativeV(&rawSliceObj{ptr: p, length: n64})
+				return Value{T: VPtr, R: cell}
+			}
+			*cell = sliceV(in.ptrSlice(p, int(n64), syntax.Pos{}), true)
 		} else {
 			l := &List{E: in.ptrSlice(p, args[1].Int(), syntax.Pos{}), Elem: elem}
 			*cell = Value{T: VSlice, K: 1, R: l}
@@ -1076,13 +1514,43 @@ func init() {
 	// --- raw pointer methods ---
 	methods("ptr", map[string]NativeMethod{
 		"is_null": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return boolV(recv.Ref0Nil())
+			if recv.Ref0Nil() {
+				return boolV(true)
+			}
+			if in.constCheck {
+				if ep, ok := recv.R.(*ElemPtr); ok {
+					allocAlign, allocSize, byteOff := in.elemPtrBounds(ep)
+					inBounds := (byteOff == 0 && allocSize == 0) || (byteOff >= 0 && uint64(byteOff) < allocSize)
+					if !inBounds {
+						if allocAlign == 0 {
+							allocAlign = 1
+						}
+						if byteOff%int64(allocAlign) == 0 {
+							pos := c.exprPos
+							if pos.Line == 0 {
+								pos = c.pos
+							}
+							in.constUB(pos, "null-ness of this pointer cannot be determined in const context")
+						}
+					}
+				}
+			}
+			return boolV(false)
 		},
 		"add": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return ptrAdd(in, *recv, args[0].Int64(), c.pos)
 		},
 		"sub": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return ptrAdd(in, *recv, -args[0].Int64(), c.pos)
+		},
+		"wrapping_add": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAddMode(in, *recv, args[0].Int64(), c.pos, true)
+		},
+		"wrapping_sub": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAddMode(in, *recv, -args[0].Int64(), c.pos, true)
+		},
+		"wrapping_offset": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrAddMode(in, *recv, args[0].Int64(), c.pos, true)
 		},
 		"offset": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return ptrAdd(in, *recv, args[0].Int64(), c.pos)
@@ -1100,25 +1568,40 @@ func init() {
 			if bp, ok := recv.R.(*BytePtr); ok {
 				return in.readBytePtr(bp, c.pos)
 			}
-			return copyVal(*in.ptrPlace(*recv, c.pos))
+			return copyVal(*in.ptrPlaceMode(*recv, c.pos, false, true))
+		},
+		"read_unaligned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if bp, ok := recv.R.(*BytePtr); ok {
+				return in.readBytePtr(bp, c.pos)
+			}
+			return copyVal(*in.ptrPlaceMode(*recv, c.pos, false, false))
 		},
 		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			if bp, ok := recv.R.(*BytePtr); ok {
 				in.writeBytePtr(bp, args[0], c.pos)
 				return unitV
 			}
-			p := in.ptrPlace(*recv, c.pos)
+			p := in.ptrPlaceMode(*recv, c.pos, true, true)
+			*p = coerceLike(args[0], *p)
+			return unitV
+		},
+		"write_unaligned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if bp, ok := recv.R.(*BytePtr); ok {
+				in.writeBytePtr(bp, args[0], c.pos)
+				return unitV
+			}
+			p := in.ptrPlaceMode(*recv, c.pos, true, false)
 			*p = coerceLike(args[0], *p)
 			return unitV
 		},
 		"replace": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			p := in.ptrPlace(*recv, c.pos)
+			p := in.ptrPlaceMode(*recv, c.pos, true, true)
 			old := *p
 			*p = coerceLike(args[0], old)
 			return old
 		},
 		"swap": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			a, b := in.ptrPlace(*recv, c.pos), in.ptrPlace(args[0], c.pos)
+			a, b := in.ptrPlaceMode(*recv, c.pos, true, true), in.ptrPlaceMode(args[0], c.pos, true, true)
 			*a, *b = *b, *a
 			return unitV
 		},
@@ -1135,9 +1618,28 @@ func init() {
 			return someV(refOfPlace(in.ptrPlace(*recv, c.pos), true))
 		},
 		"cast": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			var target *Ty
 			if c != nil && c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil {
-				elem := in.resolveTy(c.turbo.Args[0].Type, c.fr)
-				return in.castPtr(*recv, defTy(ptrDef, elem))
+				target = in.resolveTy(c.turbo.Args[0].Type, c.fr)
+			} else if c != nil && c.want.known() && c.want.Def == ptrDef {
+				target = c.want.arg(0)
+			}
+			if in.constCheck && target.known() {
+				if ep, ok := recv.R.(*ElemPtr); ok {
+					cp := *ep
+					cp.CastTy = target
+					return Value{T: VPtr, R: &cp}
+				}
+				if p, ok := recv.R.(*Value); ok && p != nil {
+					pl := in.layoutOfValue(*p)
+					return Value{T: VPtr, R: &ElemPtr{
+						P: p, Stride: max(pl.size, 1), CastTy: target,
+						AllocAlign: pl.align, AllocSize: pl.size,
+					}}
+				}
+			}
+			if c != nil && c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil && target.known() {
+				return in.castPtr(*recv, defTy(ptrDef, target))
 			}
 			return *recv
 		},
@@ -1173,8 +1675,8 @@ func init() {
 		},
 		"copy_from": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			n := args[1].Int()
-			src := in.ptrSlice(args[0], n, c.pos)
-			dst := in.ptrSlice(*recv, n, c.pos)
+			src := in.ptrSliceMode(args[0], n, c.pos, false)
+			dst := in.ptrSliceMode(*recv, n, c.pos, true)
 			tmp := make([]Value, n)
 			for i, v := range src {
 				tmp[i] = copyVal(v)
@@ -1184,8 +1686,8 @@ func init() {
 		},
 		"copy_to": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			n := args[1].Int()
-			src := in.ptrSlice(*recv, n, c.pos)
-			dst := in.ptrSlice(args[0], n, c.pos)
+			src := in.ptrSliceMode(*recv, n, c.pos, false)
+			dst := in.ptrSliceMode(args[0], n, c.pos, true)
 			tmp := make([]Value, n)
 			for i, v := range src {
 				tmp[i] = copyVal(v)
@@ -1201,13 +1703,6 @@ func init() {
 	ptrAlias := func(dst, src string) {
 		methodTables["ptr"][dst] = methodTables["ptr"][src]
 	}
-	for _, n := range []string{"wrapping_add"} {
-		ptrAlias(n, "add")
-	}
-	for _, n := range []string{"wrapping_sub"} {
-		ptrAlias(n, "sub")
-	}
-	ptrAlias("wrapping_offset", "offset")
 	byteAdd := func(sign int64) NativeMethod {
 		return func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return ptrByteAdd(in, *recv, sign*args[0].Int64(), c.pos)
@@ -1220,9 +1715,7 @@ func init() {
 		methodTables["ptr"][n] = byteAdd(-1)
 	}
 	ptrAlias("read_volatile", "read")
-	ptrAlias("read_unaligned", "read")
 	ptrAlias("write_volatile", "write")
-	ptrAlias("write_unaligned", "write")
 	ptrAlias("copy_from_nonoverlapping", "copy_from")
 	ptrAlias("copy_to_nonoverlapping", "copy_to")
 	ptrAlias("expose_provenance", "addr")
@@ -1600,4 +2093,58 @@ func init() {
 			return refOfPlace(&recv.R.(*Box).V, true)
 		},
 	})
+}
+
+func (in *Interp) ptrSliceFits(p Value, n int) bool {
+	if n < 0 {
+		return false
+	}
+	switch r := p.R.(type) {
+	case *ElemPtr:
+		if r.L == nil {
+			return r.P != nil && r.I == 0 && r.ByteOff == 0 && n <= 1
+		}
+		full := r.L.E[:cap(r.L.E)]
+		return r.ByteOff == 0 && r.I >= 0 && r.I+n <= len(full)
+	case *Value:
+		if r == nil {
+			return n == 0
+		}
+		if r.T == VArray || r.T == VVec || r.T == VSlice {
+			return n <= len(r.List().E)
+		}
+		return n <= 1
+	}
+	return false
+}
+
+// rawSliceObj represents a `*const [T]` / `*mut [T]` created by
+// `ptr::slice_from_raw_parts` whose length exceeds its backing allocation;
+// constructing it is safe, while indexing it in const-eval detects overflow
+// or out-of-bounds access.
+type rawSliceObj struct {
+	ptr    Value
+	length uint64
+}
+
+func (*rawSliceObj) TypeName() string { return "RawSlice" }
+
+func (rs *rawSliceObj) index(in *Interp, idx Value, pos syntax.Pos) *Value {
+	i := deref(idx)
+	if i.T != VInt {
+		fail(pos, "the type `[T]` cannot be indexed by `%s`", in.typeName(i))
+	}
+	if i.N >= rs.length {
+		in.panicf(pos, "index out of bounds: the len is %d but the index is %s", rs.length, in.displayString(i))
+	}
+	var stride uint64 = 1
+	if ep, ok := rs.ptr.R.(*ElemPtr); ok && ep.Stride > 0 {
+		stride = ep.Stride
+	}
+	const maxIsize = uint64(1<<63 - 1)
+	if i.N > maxIsize || (stride > 0 && i.N > maxIsize/stride) {
+		in.constUB(pos, "overflowing pointer arithmetic: the total offset in bytes does not fit in an `isize`")
+	}
+	in.constUB(pos, "memory access failed: out of bounds of allocation")
+	return nil
 }

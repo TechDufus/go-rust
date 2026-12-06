@@ -119,9 +119,13 @@ leave associated types unspecified (E0191, including inside `type` aliases, std 
 generic supertrait instantiations, and supertrait bindings mentioning `Self`), unboxed `dyn Trait` return types on functions with a
 body and closures (E0746), calls of functions not declared `const` in
 constants, statics, const blocks and `const fn` bodies (E0015), constants, statics, enum
-discriminants and array lengths whose evaluation panics or recurses without end (E0080),
-static initializers that write a static, read themselves by value or read an extern static
-(E0080), array lengths that need the layout of the type they are in
+discriminants and array lengths whose evaluation panics, recurses without end, or hits const-eval
+UB (E0080: `assert_unchecked`/`unreachable_unchecked`, out-of-range integer/char radices,
+uninhabited values, dangling/out-of-bounds/freed/unaligned/immutable-provenance pointer accesses,
+reading uninitialized `MaybeUninit`/union bytes, invalid `bool`/`char`/null-ref/vtable/oversized-slice
+values, pointer-to-int transmutes, oversized layouts, const-block/pattern evaluation failures,
+writing a static's initial value or reading a `static mut`/self/extern static), recursive
+un-indirected type definitions (E0072), array lengths that need the layout of the type they are in
 (`struct Foo { b: [u8; size_of::<Foo>()] }`), cyclic constants and associated constants,
 supertrait and implied-bounds cycles (`trait A: A {}`, `trait B: A<T: B> {}`), trait default
 type-parameter cycles (`trait Foo<X = Box<dyn Foo>> {}`), supertrait and generic-bound

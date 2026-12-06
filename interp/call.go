@@ -11,11 +11,12 @@ import (
 type NativeMethod func(in *Interp, recv *Value, args []Value, c *callCtx) Value
 
 type callCtx struct {
-	want  *Ty
-	pos   syntax.Pos
-	turbo *syntax.GenericArgs
-	fr    *Frame
-	name  string
+	want    *Ty
+	pos     syntax.Pos
+	exprPos syntax.Pos
+	turbo   *syntax.GenericArgs
+	fr      *Frame
+	name    string
 }
 
 // methodRef is a resolved method: a user function or a native.
@@ -150,6 +151,10 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 	// Call-scoped interpreter state, restored on return (panics reset it
 	// at the recover sites, see resetCallState).
 	prevT, prevL, prevMut := in.tracked, in.trackLoc, in.mutPlace
+	prevConstCall := in.constCallPos
+	if in.constCheck && in.depth == 1 && pos.Line != 0 {
+		in.constCallPos = pos
+	}
 	in.mutPlace = false
 	if fn.trackCaller() {
 		if !prevT {
@@ -253,8 +258,14 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 	if len(fr.drops) > 0 {
 		in.runDrops(fr, 0)
 	}
+	if in.constCheck {
+		for _, b := range fr.vars {
+			in.freedCells[b.cell] = true
+		}
+	}
 	in.depth--
 	in.tracked, in.trackLoc, in.mutPlace = prevT, prevL, prevMut
+	in.constCallPos = prevConstCall
 	if needsCoerce(v) {
 		v = in.coerce(v, fr.retTy)
 	}
@@ -1913,6 +1924,19 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	if in.ctl != ctlNone {
 		return unitV
 	}
+	if in.constCheck && recvPlace != nil {
+		if name, ok := in.externCells[recvPlace]; ok {
+			in.constUB(e.Pos, "cannot access extern static `%s`", name)
+		}
+		if sc := in.staticCells[recvPlace]; sc != nil {
+			if sc == in.initStatic {
+				in.constUB(e.Pos, "encountered static that tried to access itself during initialization")
+			}
+			if !in.constInStatic && sc.Mut {
+				in.constUB(e.Pos, "constant accesses mutable global memory")
+			}
+		}
+	}
 	savedMut := in.mutPlace
 	in.mutPlace = in.methodWantsMut(e.Method)
 	savedMod := in.callerMod
@@ -1930,7 +1954,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, turbo: e.Turbo, fr: fr, name: e.Method})
+		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, exprPos: leftmost(e).ExprPos(), turbo: e.Turbo, fr: fr, name: e.Method})
 		if in.g.anyDrop && recvPlace.T != VRef && consumesSelf[e.Method] {
 			in.markMoved(selfPlace) // the by-value receiver now belongs to the result
 		}

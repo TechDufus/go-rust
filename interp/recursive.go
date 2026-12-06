@@ -15,7 +15,8 @@ import (
 // inlineStd are std generic types that store their type arguments inline.
 var inlineStd = map[string]bool{
 	"Option": true, "Result": true, "Cell": true, "RefCell": true, "UnsafeCell": true,
-	"ManuallyDrop": true, "MaybeUninit": true, "Mutex": true, "RwLock": true, "OnceCell": true,
+	"ManuallyDrop": true, "MaybeUninit": true, "Mutex": true, "RwLock": true,
+	"OnceCell": true, "OnceLock": true, "LazyCell": true, "LazyLock": true,
 }
 
 // sizedTy is a written type with the module and generic bindings it is read in.
@@ -150,6 +151,13 @@ func (ck *checker) inlinePath(p *syntax.Path, st sizedTy, target *TypeDef, path 
 	}
 	last := p.Segments[len(p.Segments)-1]
 	if len(p.Segments) == 1 && !p.Global && last.Args == nil {
+		if last.Name == "Self" && len(path) > 0 {
+			cur := path[len(path)-1]
+			if cur == target {
+				return path
+			}
+			return nil
+		}
 		if b, ok := st.env[last.Name]; ok {
 			return ck.inlineCycle(b, target, path, depth+1)
 		}
