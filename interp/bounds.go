@@ -135,6 +135,8 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 	}
 	kindArg := map[string]kindRef{}
 	litArg := map[string]*syntax.ClosureExpr{} // a closure written as the argument
+	letArg := map[string]*syntax.ClosureExpr{} // one bound by an unannotated `let`
+	generalReported := false
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -180,8 +182,11 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				x, viaRef = r.X, true
 			}
 			if _, local := x.(*syntax.PathExpr); local {
-				if cl, _ := ck.closureOf(x); cl != nil {
+				if cl, i := ck.closureOf(x); cl != nil {
 					kindArg[name] = kindRef{cl, viaRef}
+					if !viaRef && i < len(ck.vars) && ck.vars[i].closureLet {
+						letArg[name] = cl
+					}
 				}
 			}
 		}
@@ -248,6 +253,10 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] {
 				ck.argClosureEscape(cl, b.Trait.Segments[len(b.Trait.Segments)-1].Args, &sig.Generics)
+			}
+			if cl := letArg[name]; cl != nil && !generalReported && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] && inferredRefParam(cl, b.Trait.Segments[len(b.Trait.Segments)-1].Args) {
+				generalReported = true
+				ck.errorf(startPos(site), "", "implementation of `%s` is not general enough", tr.Name)
 			}
 			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && (tr.Name == "Fn" || tr.Name == "FnMut") {
 				// A closure written where Fn/FnMut is required takes that

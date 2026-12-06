@@ -1440,6 +1440,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if cl := closureArg(s.Init); cl != nil && len(ck.vars) == mark+1 {
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
 					ck.vars[mark].closure = cl
+					ck.vars[mark].closureLet = s.Type == nil && unparenExpr(s.Init) == syntax.Expr(cl)
 				}
 			}
 			if pe, ok := unparenExpr(s.Init).(*syntax.PathExpr); ok && len(ck.vars) == mark+1 {

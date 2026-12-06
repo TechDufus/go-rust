@@ -83,6 +83,9 @@ type checkVar struct {
 	pending *syntax.LetStmt
 	// closure is the closure expression this local was bound to, if any.
 	closure *syntax.ClosureExpr
+	// closureLet is set when closure is the whole initializer of an
+	// unannotated `let`: its signature is inferred, not higher-ranked.
+	closureLet bool
 	// callPath is the path a local was bound to (`let f = S::<&'static
 	// u32>;`), whose calls through the local are judged like direct ones.
 	callPath *syntax.Path

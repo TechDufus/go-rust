@@ -133,3 +133,24 @@ func borrowsParam(e syntax.Expr, refs map[string]bool) bool {
 	}
 	return false
 }
+
+// inferredRefParam reports whether closure cl, bound by an unannotated `let`,
+// leaves a parameter's type to inference where the bound ga (`Fn(&u32)`)
+// takes a reference with an elided lifetime: the closure's inferred
+// signature uses one lifetime, not every one (rustc: "implementation of `Fn`
+// is not general enough", at the call).
+func inferredRefParam(cl *syntax.ClosureExpr, ga *syntax.GenericArgs) bool {
+	if cl.Binder || ga == nil || !ga.Paren || len(ga.Inputs) != len(cl.Params) {
+		return false
+	}
+	for i, p := range cl.Params {
+		rt, ok := ga.Inputs[i].(*syntax.RefType)
+		if !ok || rt.Lifetime != "" {
+			continue
+		}
+		if _, infer := p.Type.(*syntax.InferType); p.Type == nil || infer {
+			return true
+		}
+	}
+	return false
+}
