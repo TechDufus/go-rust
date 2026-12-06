@@ -1780,6 +1780,41 @@ func (ck *checker) forcedFields(generics []string, ga *syntax.GenericArgs, field
 	}
 }
 
+// forcedCall checks the arguments of a call of ent (resolved from path p)
+// against parameters or tuple fields of a type parameter forced to an
+// outer-lifetime reference by p's generic arguments (E0597).
+func (ck *checker) forcedCall(ent any, p *syntax.Path, e *syntax.CallExpr) {
+	if len(p.Segments) == 0 {
+		return
+	}
+	ga := p.Segments[len(p.Segments)-1].Args
+	switch d := ent.(type) {
+	case *FnDef:
+		if d.Item == nil || d.Item.Sig.SelfParam != nil {
+			return
+		}
+		if forced := ck.forcedOuterRefs(typeParamNames(&d.Item.Sig.Generics), ga); forced != nil {
+			for i, prm := range d.Item.Sig.Params {
+				if i < len(e.Args) {
+					ck.forcedBorrow(forced, prm.Type, e.Args[i])
+				}
+			}
+		}
+	case *VariantDef:
+		if d.Kind != syntax.TupleFields {
+			return
+		}
+		if ga == nil && len(p.Segments) >= 2 {
+			ga = p.Segments[len(p.Segments)-2].Args // SomeEnum::<T>::Variant
+		}
+		ck.forcedFields(d.Def.Generics, ga, d.Fields, e.Args)
+	case *TypeDef:
+		if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
+			ck.forcedFields(d.Generics, ga, d.Fields, e.Args)
+		}
+	}
+}
+
 // selfCtorForced checks `Self(..)` in an impl of a tuple struct written with
 // reference arguments (`impl A<&'static u8>`, `impl<'a> A<&'a u8>`,
 // `impl A<&u8>`): every such lifetime outlives the method body, so a field

@@ -1381,6 +1381,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.vars[mark].closure = cl
 				}
 			}
+			if pe, ok := unparenExpr(s.Init).(*syntax.PathExpr); ok && len(ck.vars) == mark+1 {
+				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && !ip.Mut && ip.Sub == nil {
+					ck.vars[mark].callPath = pe.Path
+				}
+			}
 			if s.Init == nil {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
@@ -2138,6 +2143,16 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	p := pe.Path
 	if p.QSelf != nil {
 		ck.qselfForced(p, e)
+	} else if i := ck.varIdx(pe); i >= 0 && ck.vars[i].callPath != nil {
+		// `let f = SomeStruct::<&'static u32>; f(&c)`
+		cp := ck.vars[i].callPath
+		if cp.QSelf != nil {
+			ck.qselfForced(cp, e)
+		} else {
+			var ent any
+			ck.quiet(func() { ent = ck.in.resolvePathIn(cp, nsValue, ck.mod, nil) })
+			ck.forcedCall(ent, cp, e)
+		}
 	}
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
 		if p.QSelf == nil && !ck.blockItemNamed(p.Segments[0].Name) {
@@ -2162,21 +2177,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		}
 	}
 	ck.stdUnsafeAssoc(e)
+	ck.forcedCall(ent, p, e)
 	switch d := ent.(type) {
 	case *FnDef:
 		if d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe {
 			ck.unsafeOp(e.Pos, "call to unsafe function `"+d.Name+"`")
 		}
 		ck.constCall(d, startPos(e.Fn))
-		if d.Item.Sig.SelfParam == nil {
-			if forced := ck.forcedOuterRefs(typeParamNames(&d.Item.Sig.Generics), p.Segments[len(p.Segments)-1].Args); forced != nil {
-				for i, prm := range d.Item.Sig.Params {
-					if i < len(e.Args) {
-						ck.forcedBorrow(forced, prm.Type, e.Args[i])
-					}
-				}
-			}
-		}
 		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
 			return nil
@@ -2213,11 +2220,6 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d.Def, d.Fields, args)
-		ga := p.Segments[len(p.Segments)-1].Args
-		if ga == nil && len(p.Segments) >= 2 {
-			ga = p.Segments[len(p.Segments)-2].Args // SomeEnum::<T>::Variant
-		}
-		ck.forcedFields(d.Def.Generics, ga, d.Fields, e.Args)
 		return ctorTy(d.Def, d.Fields, args)
 	case *TypeDef:
 		if d.Kind == TDStruct && d.SKind == syntax.UnitStruct && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
@@ -2228,7 +2230,6 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
-		ck.forcedFields(d.Generics, p.Segments[len(p.Segments)-1].Args, d.Fields, e.Args)
 		return ctorTy(d, d.Fields, args)
 	case *ConstDef:
 		ck.notCallableErr(e.Fn, ft)

@@ -83,6 +83,9 @@ type checkVar struct {
 	pending *syntax.LetStmt
 	// closure is the closure expression this local was bound to, if any.
 	closure *syntax.ClosureExpr
+	// callPath is the path a local was bound to (`let f = S::<&'static
+	// u32>;`), whose calls through the local are judged like direct ones.
+	callPath *syntax.Path
 	// mutPos is the position of the `mut` that declared this local (zero
 	// for other bindings); mutUsed is set once a mutation needs that `mut`
 	// (see unused_mut, noteMutUse).

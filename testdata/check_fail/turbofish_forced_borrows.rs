@@ -2,7 +2,8 @@
 // turbofish (`a.method::<&'static u32>(b, &c)`), or a qualified call whose
 // self type or trait argument is one (`<&'a u32 as Tr<_>>::method(&a, ..)`,
 // `<_ as Tr<&'a u32>>::method(a, &b, ..)`), cannot take a borrow of a
-// local; inside a closure rustc points at the captured local.
+// local; inside a closure rustc points at the captured local. Calls through
+// a local bound to such a path (`let f = S::<&'static u32>; f(&c)`) too.
 #![allow(dead_code, unused_variables)]
 trait Bazoom<T>: Sized {
     fn method<U>(self, arg: T, arg2: U) {}
@@ -36,6 +37,14 @@ fn f<'a>(_d: &'a u32) {
         22.method::<&'a u32>(44, &c);
     };
 }
+struct S<T>(T);
+fn f2() {
+    let c = 66;
+    let f = S::<&'static u32>;
+    f(&c);
+    let x = <&'static u32 as Bazoom<_>>::method;
+    x(&c, 44, 66);
+}
 // fine
 fn g() {
     let (x, y, c) = (22, 44, 66);
@@ -45,5 +54,10 @@ fn g() {
 fn h<'a>(x: &'a u32, c: &'a u32) {
     22.method::<&'a u32>(44, c);
     <&'a u32 as Bazoom<_>>::method(x, 44, 66);
+}
+fn h2() {
+    let c = 66;
+    let f = S::<&u32>;
+    f(&c);
 }
 fn main() {}

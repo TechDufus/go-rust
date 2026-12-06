@@ -273,7 +273,8 @@ holding a borrow of another local matched by a pattern written with `'static`
 and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
 t: &c }`, `a.method::<&'a u32>(b, &c)`, `<&'a u32 as Tr<_>>::method(&a, ..)`, `<_ as Tr<&'a
-u32>>::method(a, &b, ..)`, also for locals of an enclosing function inside a closure) and
+u32>>::method(a, &b, ..)`, also called through a local bound to the path, `let f =
+S::<&'static u32>; f(&c)`, and for locals of an enclosing function inside a closure) and
 `Self(&c)` in an impl of `A<&'static u8>`, `A<&'a u8>` or `A<&u8>`), block tail expressions
 whose temporaries outlive the block's locals before edition 2024 (a `RefCell` guard
 `c.borrow().len()`, or a `Drop` value `D(&t).end()`), and holders
