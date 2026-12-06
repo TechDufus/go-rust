@@ -255,6 +255,7 @@ type Module struct {
 	// pendingEnums have discriminants that wait until every item exists.
 	pendingEnums []*TypeDef
 	isBlock      bool // scope of items declared inside a block
+	fromMacro    bool // module declared by macro expansion
 	// private holds, per name, a bit (1<<ns) for each namespace in which
 	// the user crate declares or imports the name without `pub`.
 	private map[string]uint8

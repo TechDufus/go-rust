@@ -61,14 +61,18 @@ or block captured by a nested `fn` or `impl` method (E0434) or used in a `const`
 on raw pointers, `str`, arrays and slices (E0609, or E0615 for a std method name),
 `break`/`continue` outside a loop or inside a closure (E0268, E0267), tuple struct constructors
 with private fields used outside their module (E0603, E0423, E0532), names that two glob imports
-provide with different items of the crate, used in a path, pattern, struct literal or import
+provide with different items of the crate (including type aliases, edition 2015 crate-root `use *;`,
+first/intermediate import segments, and edition 2018+ uniform-path conflicts with macro-expanded
+modules or glob imports), used in a path, pattern, struct literal or import
 (E0659), associated types named through a concrete type without a trait (`S::Ty`, `<S>::Ty`,
 `Self::Ty` in an inherent impl, `f32::consts::PI`: E0223).
 
 ## Items
 
 Generic arguments in the wrong order (`G<u8, 'a>`: E0747), `'_` and `&` without a lifetime in
-bounds and where clauses (E0637), methods two traits in scope provide for a primitive (E0034),
+bounds and where clauses (E0637), ambiguous methods and associated items across in-scope traits,
+supertraits, blanket impls, autoderef steps, `dyn Trait` inherent/trait impls, generic type
+parameters, and `Type::item` / `<Type>::item` paths (E0034),
 generic arguments where none are allowed (on a module, builtin type, type parameter, `Self` or a
 local variable: E0109), associated item constraints on a type that is not a trait (`Vec<u8, Item
 = u8>`: E0229), `impl Trait` outside function signatures (in fields, consts, statics, `fn`
@@ -166,7 +170,10 @@ E0317, E0369, E0277 for operators), a bare `return;` in a function that returns 
 (E0069), `sum`/`product` into a number from items that are not that
 number or a reference to it, `?` on an `Option` in a function returning `Result` (or the reverse),
 `{}` and `Display` bounds on types without `Display` (`()`, `Vec`, `Option`, maps, `RefCell`, ...),
-and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types without the trait
+and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types, generic type
+parameters, references, and containers without the required operator trait impl or bound (including
+unsatisfied generic impl bounds, `assert_eq!`/`assert_ne!`, const-eval binary ops, `Rc`/`Arc` and
+`dyn` derive checks, and `bool`/`char` non-logical ops)
 (E0369, also on std types std gives no operator: arithmetic on `Vec`, `Box`, `()`, `Option`,
 `&str`, `&&{integer}`, `String` except `+`; `==` on fn items, closures and containers of types
 without `PartialEq`), `!` and unary `-` on a user type with no `Not`/`Neg` impl (E0600),

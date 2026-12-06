@@ -576,7 +576,7 @@ func (in *Interp) binaryOp(op string, l, r Value, pos syntax.Pos, fr *Frame) Val
 	if v, ok := in.nativeOperator(op, dl, dr, pos); ok {
 		return v
 	}
-	fail(pos, "cannot apply binary operator `%s` to `%s` and `%s`", op, in.typeName(l), in.typeName(r))
+	failCode(pos, "E0369", "cannot apply binary operator `%s` to `%s` and `%s`", op, in.typeName(l), in.typeName(r))
 	return unitV
 }
 

@@ -1061,12 +1061,8 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 				switch tr {
 				case "Copy":
 					ck.errorf(pos, "E0204", "the trait `Copy` cannot be implemented for this type")
-				case "PartialEq", "PartialOrd":
-					op := "=="
-					if tr == "PartialOrd" {
-						op = "<"
-					}
-					ck.errorf(at, "E0369", "binary operation `%s` cannot be applied to type `%s`", op, ft)
+				case "PartialEq":
+					ck.errorf(at, "E0369", "binary operation `==` cannot be applied to type `%s`", ft)
 				case "Debug":
 					ck.errorf(at, "E0277", "`%s` doesn't implement `Debug`", ft)
 				default:
@@ -1087,6 +1083,18 @@ func (ck *checker) userImplements(def *TypeDef, tr string) bool {
 // fieldLacks reports whether field type t certainly does not implement the
 // derivable trait tr.
 func (ck *checker) fieldLacks(t *Ty, tr string) bool {
+	if t != nil && t.K == TyDyn && (tr == "PartialEq" || tr == "PartialOrd") && len(t.Traits) > 0 {
+		allForeign := true
+		for _, td := range t.Traits {
+			if td.Mod != nil && td.Mod.Crate == ck.in.g.main {
+				allForeign = false
+				break
+			}
+		}
+		if allForeign {
+			return true
+		}
+	}
 	if !t.known() {
 		return false
 	}
@@ -1114,6 +1122,8 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 		structural = tr != "Default"
 	case d == vecDef || d == boxDef:
 		structural = tr != "Default" && tr != "Copy"
+	case d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc"):
+		structural = tr == "PartialEq" || tr == "Eq" || tr == "PartialOrd" || tr == "Ord" || tr == "Hash"
 	}
 	if structural {
 		for _, a := range t.Args {

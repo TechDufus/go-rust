@@ -121,11 +121,12 @@ type Global struct {
 	// module).
 	emptyUses []useRecord
 	// deferring delays item macros not yet defined during crate collection.
-	deferring bool
-	deferred  []deferredMacro
-	std       *Crate
-	main      *Crate
-	file      string
+	deferring     bool
+	deferred      []deferredMacro
+	inMacroExpand int
+	std           *Crate
+	main          *Crate
+	file          string
 	// modBase holds the directory of the file an `include!` read, for the
 	// out-of-line modules it declares (resolved next to that file).
 	modBase map[*syntax.ModItem]string

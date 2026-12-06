@@ -1915,6 +1915,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					ck.errorf(path.Segments[0].Pos, "E0599", "no %s named `%s` found for %s in the current scope", kind, path.Segments[0].Name, assocTypeWord(qt))
 				}
 			}
+			if qt.known() {
+				ck.ambiguousAssocItem(path, &assocItem{Ty: qt, Name: path.Segments[0].Name})
+			}
 		}
 		return nil
 	}
@@ -2050,14 +2053,19 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if tr, ok := ent.(*traitItemRef); ok && path.QSelf == nil {
 		ck.bareTraitValuePath(path, tr)
 	}
-	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil && path.QSelf == nil {
-		if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
-			at := path.Segments[len(path.Segments)-1].Pos // rustc points at the name
-			if at.Line == 0 {
-				at = path.Pos
+	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil {
+		if path.QSelf == nil {
+			if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
+				at := path.Segments[len(path.Segments)-1].Pos // rustc points at the name
+				if at.Line == 0 {
+					at = path.Pos
+				}
+				ck.errorf(at, "E0599", "no %s named `%s` found for %s in the current scope", kind, ai.Name, assocTypeWord(ai.Ty))
+				return nil
 			}
-			ck.errorf(at, "E0599", "no %s named `%s` found for %s in the current scope", kind, ai.Name, assocTypeWord(ai.Ty))
-			return nil
+		}
+		if path.QTrait == nil {
+			ck.ambiguousAssocItem(path, ai)
 		}
 	}
 	var t *Ty
@@ -2079,6 +2087,14 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 				t = defTy(d)
 			} else if d.Kind == TDStruct && d.SKind == syntax.TupleFields {
 				t = defTy(fnItemDef)
+			}
+		case *assocItem:
+			if d.Trait == nil {
+				if ck.inherentFn(d) != nil {
+					t = defTy(fnItemDef)
+				} else if d.Ty.known() && realStdMethods[stdMethodKey(d.Ty.Def)][d.Name] && !hasUserAssocConst(d.Ty.Def, d.Name) {
+					t = defTy(fnItemDef)
+				}
 			}
 		}
 	})
@@ -2977,7 +2993,7 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 	}
 	if scalarTy(l) && (l.Def == charDef || l.Def == boolDef && e.Op != "&" && e.Op != "|" && e.Op != "^") {
 		// char has no arithmetic, bool only the logical bit operators.
-		if scalarTy(r) {
+		if scalarTy(r) || r.known() && !ck.localHead(r) {
 			ck.errorf(e.Pos, "E0369", "cannot apply binary operator `%s` to type `%s`", e.Op, l)
 		}
 		return nil
@@ -3025,14 +3041,16 @@ var cmpTraits = map[string]string{
 	"<": "PartialOrd", ">": "PartialOrd", "<=": "PartialOrd", ">=": "PartialOrd",
 }
 
-// opWithoutImpl returns the name of the left operand's type when it is a
-// user struct, enum or union with no impl (direct, derived or blanket) of
-// the operator's trait, so `a op b` cannot compile; else "". Comparisons
-// see through matching references (`&A == &A` needs `A: PartialEq`).
+// opWithoutImpl returns the name of the left operand's type when it has no
+// impl, derive, bound, or blanket impl of the operator's trait, so `a op b`
+// cannot compile; else "". Comparisons see through matching references
+// (`&A == &A` needs `A: PartialEq`).
 func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
 	mod, name := "ops", opTraits[op][0]
+	cmp := false
 	if c, ok := cmpTraits[op]; ok {
 		mod, name = "cmp", c
+		cmp = true
 		for l.known() && l.Def == refDef && r.known() && r.Def == refDef {
 			l, r = l.arg(0), r.arg(0)
 		}
@@ -3040,25 +3058,39 @@ func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
 	if name == "" {
 		return ""
 	}
-	if cmp := cmpTraits[op] != ""; cmp && l.known() && r.known() {
-		switch d := l.Def; {
-		case d == fnItemDef || d == closureDef:
-			return diagTypeName(l) // fn items and closures are never comparable
-		case (d == arrayDef || d == sliceDef || d == vecDef || d == tupleDef || d == optionDef) && r.Def == d && ck.fieldLacks(l, name):
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.stdModule(mod).Types[name].(*TraitDef) })
+	if tr != nil && l != nil {
+		// Type parameter `T` (or `&T`/`&mut T` for arithmetic/bit ops) without
+		// a matching trait bound or blanket impl.
+		if l.K == TyParam && l.Name != "Self" && !ck.paramMayHaveOp(l.Name, tr) {
+			return l.Name
+		}
+		if !cmp && l.known() && l.Def == refDef && l.arg(0) != nil && l.arg(0).K == TyParam && l.arg(0).Name != "Self" && !ck.paramMayHaveOp(l.arg(0).Name, tr) {
 			return diagTypeName(l)
 		}
 	}
-	if !l.known() || l.Def.Mod == nil || l.Def.Mod.Crate != ck.in.g.main {
+	if cmp && l.known() && r.known() {
+		switch d := l.Def; {
+		case d == fnItemDef || d == closureDef:
+			return diagTypeName(l) // fn items and closures are never comparable
+		case (d == arrayDef || d == sliceDef || d == vecDef || d == tupleDef || d == optionDef) && r.Def == d && (ck.fieldLacks(l, name) || tr != nil && ck.containerParamLacks(l, tr)):
+			return diagTypeName(l)
+		}
+	}
+	base, refDepth, refMut := l, 0, false
+	if !cmp && l.known() && l.Def == refDef {
+		refDepth, refMut, base = 1, l.Mut, l.arg(0)
+	}
+	if !base.known() || base.Def.Mod == nil || base.Def.Mod.Crate != ck.in.g.main {
 		return ""
 	}
-	switch l.Def.Kind {
+	switch base.Def.Kind {
 	case TDStruct, TDEnum, TDUnion:
 	default:
 		return ""
 	}
-	var tr *TraitDef
-	ck.quiet(func() { tr, _ = ck.in.stdModule(mod).Types[name].(*TraitDef) })
-	if tr == nil || ck.in.typeImplementsDirect(l.Def, tr) || l.Def.Derives[name] {
+	if tr == nil || (refDepth == 0 && base.Def.Derives[name]) {
 		return ""
 	}
 	for _, i := range ck.in.g.blanketImpls {
@@ -3066,7 +3098,179 @@ func (ck *checker) opWithoutImpl(op string, l, r *Ty) string {
 			return ""
 		}
 	}
+	for _, im := range base.Def.Impls {
+		if im.Trait != tr || im.Item != nil && im.Item.Negative {
+			continue
+		}
+		imDepth, imMut, ok := ck.implRefShape(im)
+		if !ok {
+			return "" // type alias SelfAST: leave alone
+		}
+		if imDepth != refDepth || (refDepth > 0 && imMut != refMut) {
+			continue
+		}
+		if ck.implBoundsUnsatisfied(im, base) {
+			continue
+		}
+		return ""
+	}
 	return diagTypeName(l)
+}
+
+// containerParamLacks reports whether a std container type contains a generic
+// type parameter in scope that lacks tr (used for `==`/`<` comparisons, not
+// `#[derive]` which adds bounds on type parameters).
+func (ck *checker) containerParamLacks(t *Ty, tr *TraitDef) bool {
+	if t == nil {
+		return false
+	}
+	for t.known() && t.Def == refDef {
+		t = t.arg(0)
+	}
+	if t == nil {
+		return false
+	}
+	if t.K == TyParam {
+		return t.Name != "Self" && !ck.paramMayHaveOp(t.Name, tr)
+	}
+	if !t.known() {
+		return false
+	}
+	switch t.Def {
+	case arrayDef, sliceDef, vecDef, tupleDef, optionDef:
+		for _, a := range t.Args {
+			if ck.containerParamLacks(a, tr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// implBoundsUnsatisfied reports whether im's generic bounds require a trait on
+// one of selfTy's type-parameter arguments that the argument does not have.
+func (ck *checker) implBoundsUnsatisfied(im *Impl, selfTy *Ty) bool {
+	if im.Item == nil || len(selfTy.Args) == 0 {
+		return false
+	}
+	st := im.SelfAST
+	for {
+		rt, ok := st.(*syntax.RefType)
+		if !ok {
+			break
+		}
+		st = rt.Elem
+	}
+	pt, ok := st.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 {
+		return false
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	if ga == nil {
+		return false
+	}
+	var typeArgs []syntax.Type
+	for _, a := range ga.Args {
+		if a.Type != nil && a.AssocName == "" {
+			typeArgs = append(typeArgs, a.Type)
+		}
+	}
+	if len(typeArgs) != len(selfTy.Args) {
+		return false
+	}
+	for i, ta := range typeArgs {
+		arg := selfTy.Args[i]
+		if arg == nil || arg.K != TyParam || arg.Name == "Self" {
+			continue
+		}
+		apt, ok := ta.(*syntax.PathType)
+		if !ok {
+			continue
+		}
+		pname := bareParam(apt)
+		if pname == "" {
+			continue
+		}
+		for _, b := range paramBounds(&im.Item.Generics, pname) {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var reqTr *TraitDef
+			ck.quiet(func() { reqTr, _ = ck.in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef) })
+			if reqTr != nil && !ck.paramMayHaveOp(arg.Name, reqTr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// paramMayHaveOp is like paramMayHave but checks transitive supertraits
+// (e.g. `FloatExt: NumExt: PartialOrd`), so operator bounds inherited
+// through multi-level trait hierarchies are recognized.
+func (ck *checker) paramMayHaveOp(name string, tr *TraitDef) bool {
+	if ck.paramMayHave(name, tr) {
+		return true
+	}
+	hasTrans := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait == nil || b.Maybe {
+				continue
+			}
+			var bt *TraitDef
+			ck.quiet(func() { bt, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if bt == nil {
+				return true
+			}
+			for _, s := range ck.allSupertraits(bt) {
+				if s == tr {
+					return true
+				}
+				if s.Item != nil {
+					for _, sb := range s.Item.Supertraits {
+						if sb.Trait == nil || sb.Maybe {
+							continue
+						}
+						var st *TraitDef
+						ck.quiet(func() { st, _ = ck.in.resolvePathIn(sb.Trait, nsType, s.Mod, nil).(*TraitDef) })
+						if st == nil {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+	for _, g := range ck.genericDecls {
+		for _, p := range g.Params {
+			if p.Kind == syntax.TypeParam && p.Name == name && hasTrans(p.Bounds) {
+				return true
+			}
+		}
+		for _, w := range g.Where {
+			pt, simple := w.Type.(*syntax.PathType)
+			simple = simple && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Args == nil
+			if (!simple || pt.Path.Segments[0].Name == name) && hasTrans(w.Bounds) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasUserAssocConst(d *TypeDef, name string) bool {
+	for _, im := range d.Impls {
+		if _, ok := im.Consts[name]; ok {
+			return true
+		}
+		if im.Trait != nil {
+			if _, ok := im.Trait.Consts[name]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // stdOpLacks reports whether the arithmetic or bit operator op certainly
@@ -3261,6 +3465,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for `%s` in the current scope", e.Method, rustTypeName(recv))
 		return nil
 	}
+	ck.ambiguousMethod(e, recv)
 	if !b.known() {
 		return nil
 	}
@@ -3322,7 +3527,6 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kind, name)
 		return nil
 	}
-	ck.ambiguousMethod(e, recv)
 	if ck.constCtx != "" && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
 		for _, im := range d.Impls {
 			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil && !f.Item.Sig.Const {
@@ -3976,8 +4180,13 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 		}
 		return unitTy
 	case "assert_cmp":
-		if len(args) == 2 && scalarTy(args[0]) && scalarTy(args[1]) && ck.strictMismatch(args[0], args[1]) {
-			ck.errorf(e.Args[1].ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", args[0], args[1])
+		if len(args) == 2 {
+			if scalarTy(args[0]) && scalarTy(args[1]) && ck.strictMismatch(args[0], args[1]) {
+				ck.errorf(e.Args[1].ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", args[0], args[1])
+			}
+			if t := ck.opWithoutImpl("==", args[0], args[1]); t != "" {
+				ck.errorf(e.Pos, "E0369", "binary operation `==` cannot be applied to type `%s`", t)
+			}
 		}
 		for i, a := range args {
 			if !ck.implsFmt(a, "Debug", 0) {

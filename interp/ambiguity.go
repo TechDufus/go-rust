@@ -1,6 +1,10 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"slices"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Ambiguous names (E0659): a name a module neither declares nor imports
 // by name, but that two of its glob imports provide with different
@@ -70,9 +74,69 @@ func (ck *checker) globAmbiguity(path *syntax.Path, ns int) {
 	}
 }
 
-// useAmbiguity reports E0659 at the last segment of an import that names
-// a glob-ambiguous item.
+// useAmbiguity reports E0659 for an import whose first, intermediate, or
+// last segment is ambiguous (via glob imports or uniform-paths conflict
+// with the extern prelude).
 func (ck *checker) useAmbiguity(u useRecord) {
+	if len(u.path) == 0 {
+		return
+	}
+	first := u.path[0]
+	// Uniform paths (edition 2018+): `use std::...` / `use core;` is
+	// ambiguous when a macro-expanded local module or a glob-imported
+	// user item also defines that extern-prelude crate name.
+	if (ck.in.g.edition == 0 || ck.in.g.edition >= syntax.Edition2018) &&
+		(first == "std" || first == "core" || first == "alloc") {
+		if m, ok := u.mod.Types[first].(*Module); ok && m.fromMacro {
+			if pos := u.segAt(0); pos.Line > 0 {
+				ck.errorf(pos, "E0659", "`%s` is ambiguous", first)
+				return
+			}
+		}
+		if isOwnImportOrAbsent(u.mod, first, nsType, u.path) {
+			for _, d := range ck.globDefs(u.mod, first, nsType, u.mod, map[*Module]bool{}) {
+				if definedIn(d, ck.in.g.main) {
+					if pos := u.segAt(0); pos.Line > 0 {
+						ck.errorf(pos, "E0659", "`%s` is ambiguous", first)
+						return
+					}
+				}
+			}
+		}
+	}
+	// First segment glob ambiguity (`use V;`, `use bar::bar;`).
+	switch first {
+	case "", "self", "super", "crate", "std", "core", "alloc":
+	default:
+		nss := []int{nsType}
+		if len(u.path) == 1 {
+			nss = []int{nsType, nsValue}
+		}
+		for _, ns := range nss {
+			if !isOwnImportOrAbsent(u.mod, first, ns, u.path) {
+				continue
+			}
+			if defs := ck.globDefs(u.mod, first, ns, u.mod, map[*Module]bool{}); ambiguousDefs(defs, ck.in.g.main) {
+				if pos := u.segAt(0); pos.Line > 0 {
+					ck.errorf(pos, "E0659", "`%s` is ambiguous", first)
+					return
+				}
+			}
+		}
+	}
+	// Intermediate segments of `use a::b::c;`.
+	for k := 1; k < len(u.path)-1; k++ {
+		if u.path[k-1] == "" {
+			continue
+		}
+		if ck.importAmbiguous(&importRef{Path: u.path[:k+1], From: u.mod}, nsType) {
+			if pos := u.segAt(k); pos.Line > 0 {
+				ck.errorf(pos, "E0659", "`%s` is ambiguous", u.path[k])
+				return
+			}
+		}
+	}
+	// Last segment.
 	last := u.segAt(len(u.path) - 1)
 	if last.Line == 0 {
 		return
@@ -84,6 +148,22 @@ func (ck *checker) useAmbiguity(u useRecord) {
 			return
 		}
 	}
+}
+
+// isOwnImportOrAbsent reports whether m has no entry for name in ns, or its
+// entry is the single-import record created for uPath itself (so resolving
+// uPath's first segment must look past itself to glob imports).
+func isOwnImportOrAbsent(m *Module, name string, ns int, uPath []string) bool {
+	table := m.Values
+	if ns == nsType {
+		table = m.Types
+	}
+	e, ok := table[name]
+	if !ok {
+		return true
+	}
+	ir, isIR := e.(*importRef)
+	return isIR && slices.Equal(ir.Path, uPath)
 }
 
 // entryAmbiguous reports whether the entry of name in m (namespace ns) is
@@ -141,7 +221,11 @@ func (ck *checker) globDefs(m *Module, name string, ns int, from *Module, seen m
 			continue // a private glob import re-exports nothing
 		}
 		var target any
-		ck.quiet(func() { target = ck.in.resolveImport(g, nsType) })
+		if len(g.Path) == 0 {
+			target = g.From.Crate.Root // edition 2015 `use *;`
+		} else {
+			ck.quiet(func() { target = ck.in.resolveImport(g, nsType) })
+		}
 		switch t := target.(type) {
 		case *Module:
 			out = append(out, ck.visibleDefs(t, name, ns, from, seen)...)
@@ -211,6 +295,8 @@ func definedIn(d any, c *Crate) bool {
 	case *Module:
 		return d.Crate == c
 	case *TypeDef:
+		m = d.Mod
+	case *TypeAlias:
 		m = d.Mod
 	case *FnDef:
 		m = d.Mod

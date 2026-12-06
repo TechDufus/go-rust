@@ -201,6 +201,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		m.Values[it.Name] = &ConstDef{Name: it.Name, Pos: it.Pos, Type: it.Type, Expr: it.Value, Mod: m, Static: true, Mut: it.Mut}
 	case *syntax.ModItem:
 		child := newModule(it.Name, m, m.Crate)
+		child.fromMacro = in.g.inMacroExpand > 0
 		m.Types[it.Name] = child
 		if it.Inline {
 			child.inline = true
@@ -268,9 +269,13 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 			in.g.deferred = append(in.g.deferred, deferredMacro{m, it})
 			return
 		}
-		for _, sub := range in.expandItemMacro(it.Mac, m) {
-			in.collectItem(m, sub)
-		}
+		func() {
+			in.g.inMacroExpand++
+			defer func() { in.g.inMacroExpand-- }()
+			for _, sub := range in.expandItemMacro(it.Mac, m) {
+				in.collectItem(m, sub)
+			}
+		}()
 	}
 }
 
