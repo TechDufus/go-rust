@@ -588,6 +588,16 @@ func (ck *checker) placePath(e syntax.Expr) (int, []string) {
 		case *syntax.ParenExpr:
 			e = x.X
 		case *syntax.FieldExpr:
+			if bt := derefBase(ck.exprTys[x.X]); bt.known() && bt.Def.Kind == TDStruct && bt.Def.Mod != nil && bt.Def.Mod.Crate == ck.in.g.main {
+				if _, own := bt.Def.FieldIdx[x.Name]; !own {
+					// A field of the Deref target: `deref(&self)` borrows
+					// the whole base, like an overloaded index.
+					rev = rev[:0]
+					projected = true
+					e = x.X
+					continue
+				}
+			}
 			rev = append(rev, x.Name)
 			projected = true
 			e = x.X
