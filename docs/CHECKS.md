@@ -11,7 +11,10 @@ Missing methods on std receivers count as certain only for names that Rust's std
 
 Like rustc, `gorust check` recovers from syntax errors in items and block statements and lexes
 past unknown characters (reading Unicode lookalikes of ASCII punctuation as ASCII): it reports
-them and checks the rest of the file.
+them and checks the rest of the file. Among the syntax it rejects: fn qualifiers out of order
+(`unsafe async fn`, `extern "C" unsafe fn`; a keyword other than `fn` after `extern "C"` ends
+parsing, as in rustc), parameters without a type outside edition 2015 trait methods
+(`fn f(x)`), and chained ranges (`1..2..3`).
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay

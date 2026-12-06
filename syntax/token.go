@@ -164,6 +164,8 @@ type Error struct {
 	Pos  Pos
 	Msg  string
 	Code string // rustc's error code, when it has one
+	// Fatal marks an error rustc does not recover from: parsing stops.
+	Fatal bool
 }
 
 func (e *Error) Error() string {

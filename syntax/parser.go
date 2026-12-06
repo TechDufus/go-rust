@@ -31,6 +31,11 @@ type Parser struct {
 	// it, as rustc does.
 	recovering bool
 	errs       []*Error
+	// strictParams forbids anonymous fn parameters (`fn f(i32);`), which
+	// only edition 2015 trait methods may have; inTrait is set while
+	// parsing the items of a trait and anonOK for the parameters of a
+	// trait method there. Parsers of macro fragments stay permissive.
+	strictParams, inTrait, anonOK bool
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -89,6 +94,7 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 		return nil, err
 	}
 	p := NewParser(name, toks)
+	p.strictParams = ed != Edition2015
 	defer p.recover(&err)
 	f = &File{Name: name}
 	f.Attrs = p.parseInnerAttrs()
@@ -110,6 +116,7 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 		return nil, lexErrs, err
 	}
 	p := NewParser(name, toks)
+	p.strictParams = ed != Edition2015
 	p.errs = lexErrs
 	p.recovering = true
 	defer p.recover(&err)
@@ -120,6 +127,9 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 		var it Item
 		if e := p.Try(func() { it = p.parseItem() }); e != nil {
 			p.noteErr(e.(*Error))
+			if e.(*Error).Fatal {
+				break
+			}
 			p.syncItem(start)
 			continue
 		}
@@ -1051,19 +1061,29 @@ func interpPath(n any) *Path {
 
 func (p *Parser) parseFn(base ItemBase) *FnItem {
 	f := &FnItem{ItemBase: base}
+	// rustc requires `default? const? async? (unsafe|safe)? extern? fn`.
+	rank := 0
 	for !p.isKw("fn") {
+		r := 0
 		switch {
 		case p.isKw("const"):
-			f.Sig.Const = true
+			f.Sig.Const, r = true, 2
 		case p.isKw("async"):
-			f.Sig.Async = true
+			f.Sig.Async, r = true, 3
 		case p.isKw("unsafe"):
-			f.Sig.Unsafe = true
+			f.Sig.Unsafe, r = true, 4
 		case p.is("default"):
-			f.Default = true
+			f.Default, r = true, 1
 		case p.is("safe"):
-			f.Sig.Safe = true
+			f.Sig.Safe, r = true, 4
 		case p.isKw("extern"):
+			r = 5
+		}
+		if r != 0 && r <= rank {
+			p.qualifierOrderErr(rank)
+		}
+		rank = r
+		if p.isKw("extern") {
 			f.Sig.Extern = true
 			if isABI(p.peek(1)) {
 				p.next()
@@ -1075,6 +1095,8 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 		p.next()
 	}
 	p.next()
+	p.anonOK = p.inTrait && !p.strictParams
+	p.inTrait = false // items in the body are not trait items
 	f.Name = p.expectIdent()
 	f.Sig.GenPos = p.tok().Pos
 	f.Sig.Generics = p.parseGenericParams()
@@ -1090,7 +1112,29 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 	return f
 }
 
+// qualifierOrderErr fails at a fn qualifier that comes too late after one
+// of the given rank (see parseFn), with rustc's message.
+func (p *Parser) qualifierOrderErr(rank int) {
+	t := p.tok()
+	switch {
+	case rank == 5 && (t.Is("unsafe") || t.Is("safe")):
+		p.fail("expected `fn`, found keyword `%s`", t.Text)
+	case rank == 5:
+		// `extern "C"` then not `fn`: rustc takes an extern block and gives
+		// up parsing the file.
+		panic(&Error{File: p.file, Pos: t.Pos, Msg: fmt.Sprintf("expected `{`, found keyword `%s`", t.Text), Fatal: true})
+	case rank == 4:
+		p.fail("expected one of `extern` or `fn`, found keyword `%s`", t.Text)
+	case rank == 3:
+		p.fail("expected one of `extern`, `fn`, `safe`, or `unsafe`, found keyword `%s`", t.Text)
+	default:
+		p.fail("expected one of `async`, `extern`, `fn`, `safe`, or `unsafe`, found keyword `%s`", t.Text)
+	}
+}
+
 func (p *Parser) parseFnParams(sig *FnSig) {
+	anonOK := p.anonOK
+	p.anonOK = false
 	p.expect("(")
 	first := true
 	for !p.is(")") {
@@ -1129,6 +1173,9 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 			prm.Type = p.parseType()
 		} else {
 			// Anonymous parameter (2015 trait methods): the "pattern" was a type.
+			if !anonOK {
+				p.fail("expected one of `:`, `@`, or `|`, found `%s`", p.tok().Text)
+			}
 			prm.Type = &InferType{}
 		}
 		sig.Params = append(sig.Params, prm)
@@ -1342,7 +1389,10 @@ func (p *Parser) parseTrait(base ItemBase, unsafe, auto bool) *TraitItem {
 	p.expect("{")
 	t.Attrs = append(t.Attrs, p.parseInnerAttrs()...)
 	for !p.is("}") {
+		saved := p.inTrait
+		p.inTrait = true
 		t.Items = append(t.Items, p.parseAssocItem())
+		p.inTrait = saved
 	}
 	p.expect("}")
 	return t
@@ -2415,6 +2465,9 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 			start := p.pos
 			saved, savedGuard := p.noStruct, p.guard
 			if e := p.Try(func() { s = p.parseStmt(kind, closer) }); e != nil {
+				if e.(*Error).Fatal {
+					panic(e)
+				}
 				p.noteErr(e.(*Error))
 				p.noStruct, p.guard = saved, savedGuard
 				p.syncStmt(start)
@@ -2712,9 +2765,18 @@ func (p *Parser) parseExprPrec(min int) Expr {
 		if p.canStartExpr() {
 			r.Hi = p.parseExprPrec(precRange + 1)
 		}
+		p.noRangeChain()
 		return p.parseBinaryRest(r, min)
 	}
 	return p.parseBinaryRest(p.parseUnary(), min)
+}
+
+// noRangeChain fails at a range operator right after a range: ranges are
+// non-associative (`1..2..3`).
+func (p *Parser) noRangeChain() {
+	if p.is("..") || p.is("..=") || p.is("...") {
+		p.fail("expected one of `.`, `;`, `?`, `else`, or an operator, found `%s`", p.tok().Text)
+	}
 }
 
 // canStartExpr reports whether the current token can begin an expression
@@ -2766,6 +2828,7 @@ func (p *Parser) parseBinaryRest(lhs Expr, min int) Expr {
 			if p.canStartExpr() {
 				r.Hi = p.parseExprPrec(precRange + 1)
 			}
+			p.noRangeChain()
 			lhs = r
 			if min > precRange {
 				return lhs
