@@ -140,18 +140,25 @@ func (ck *checker) blanketProvides(name string) bool {
 	return false
 }
 
-// importsName reports whether a use of the user crate binds name to an
-// item outside std (`use derive_more::From;` shadows std's derive).
+// importsName reports whether a use of the user crate binds, or may bind
+// through a glob, name to an item outside std (`use derive_more::From;`
+// and `use derive_more::*;` shadow std's derive).
 func (ck *checker) importsName(name string) bool {
 	for _, u := range ck.in.g.uses {
-		if u.mod == nil || u.mod.Crate != ck.in.g.main || u.glob || len(u.path) == 0 {
+		if u.mod == nil || u.mod.Crate != ck.in.g.main || len(u.path) == 0 {
 			continue
+		}
+		if u.path[0] == "std" || u.path[0] == "core" || u.path[0] == "alloc" {
+			continue
+		}
+		if u.glob {
+			return true
 		}
 		bound := u.rename
 		if bound == "" {
 			bound = u.path[len(u.path)-1]
 		}
-		if bound == name && u.path[0] != "std" && u.path[0] != "core" && u.path[0] != "alloc" {
+		if bound == name {
 			return true
 		}
 	}
