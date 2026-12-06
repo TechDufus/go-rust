@@ -1229,7 +1229,15 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 		return t
 	}
 	var ent any
-	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	rp := p
+	if len(p.Segments) >= 2 && !p.Global && p.Segments[0].Name == "Self" && p.Segments[0].Args == nil && ck.scopeTrait == nil {
+		// `Self::f` in an inherent impl: the impl's self type as written.
+		if pt, ok := ck.implSelf.(*syntax.PathType); ok && pt.Path.QSelf == nil {
+			segs := append(append([]syntax.PathSegment{}, pt.Path.Segments...), p.Segments[1:]...)
+			rp = &syntax.Path{Pos: p.Pos, Global: pt.Path.Global, Segments: segs}
+		}
+	}
+	ck.quiet(func() { ent = ck.in.resolvePathIn(rp, nsValue, ck.mod, nil) })
 	last := p.Segments[len(p.Segments)-1]
 	switch d := ent.(type) {
 	case *FnDef:
@@ -1292,6 +1300,10 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			return errT
 		}
 		in.try(in.implSelf(fd, sub), in.fromTy(d.Ty, nil))
+		if len(rp.Segments) >= 2 && rp.Segments[len(rp.Segments)-2].Args == nil {
+			in.unconstrainedImplParams(fd, startPos(e), sub)
+		}
+		in.unconstrainedParams(fd, last, startPos(e), sub)
 		t := &term{k: tFn, args: append(params, ret), id: fd}
 		if obls := in.boundObligations(fd, sub); len(obls) > 0 {
 			if in.fnObls == nil {

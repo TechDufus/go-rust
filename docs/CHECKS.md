@@ -186,8 +186,11 @@ x;` or a bare `[];`, also behind `&`, in a tuple pattern, an annotation with `_`
 = Vec::new();`) or a `for` loop, calls and struct literals whose inputs are generic unit values
 (`B(PhantomData)`, `S { o: &None }`), a `Default::default()` binding whose first use is a field
 access, index or method call (`x.0`), and calls of a function whose type parameter no parameter,
-return type or bound mentions, without a turbofish (`foo()` with `fn foo<X>()`) (E0282, or
-E0283 when the type parameter has a trait bound).
+return type or other parameter's bound mentions, without a turbofish (`foo()` with
+`fn foo<X>()`, also an associated function's own parameter, through `Self::` too), or of an
+associated function taking no `self` whose signature mentions neither `Self` nor an unbounded
+impl parameter, called through the type without arguments (`Ty::new()`, also through a type
+alias) (E0282, or E0283 when the type parameter has a trait bound).
 
 ## Threads
 

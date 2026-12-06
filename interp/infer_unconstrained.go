@@ -27,7 +27,7 @@ func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos s
 		return // a turbofish names them all (or is wrong: reported elsewhere)
 	}
 	for _, gp := range sig.Generics.Params {
-		if gp.Kind != syntax.TypeParam || len(gp.Bounds) > 0 || gp.Default != nil {
+		if gp.Kind != syntax.TypeParam || gp.Default != nil {
 			continue
 		}
 		if sigMentions(sig, gp.Name) {
@@ -39,6 +39,33 @@ func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos s
 		}
 		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v})
 		return // rustc names the first one
+	}
+}
+
+// unconstrainedImplParams records an ambiguity for a type parameter of
+// fd's impl (`impl<T> Ty<T>`) that a call through a path without type
+// arguments (`Ty::new()`, also through a type alias) leaves unfixed: fd
+// takes no `self`, and neither its signature nor `Self` mentions it. Only
+// unbounded parameters of impls without where clauses are judged.
+func (in *inferer) unconstrainedImplParams(fd *FnDef, pos syntax.Pos, sub map[string]*term) {
+	if fd.Impl == nil || fd.Impl.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+		return
+	}
+	sig := &fd.Item.Sig
+	g := &fd.Impl.Item.Generics
+	if sig.SelfParam != nil || len(g.Where) > 0 || sigMentions(sig, "Self") {
+		return
+	}
+	for _, gp := range g.Params {
+		if gp.Kind != syntax.TypeParam || len(gp.Bounds) > 0 || gp.Default != nil || sigMentions(sig, gp.Name) {
+			continue
+		}
+		v, ok := sub[gp.Name]
+		if !ok || !unresolved(v, 0) {
+			continue
+		}
+		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v})
+		return
 	}
 }
 
