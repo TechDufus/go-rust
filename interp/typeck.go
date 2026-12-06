@@ -2136,6 +2136,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		ck.noteMove(e.Fn)
 	}
 	p := pe.Path
+	if p.QSelf != nil {
+		ck.qselfForced(p, e)
+	}
 	if p.QSelf != nil || len(p.Segments) == 1 && !p.Global && ck.hasVar(p.Segments[0].Name) {
 		if p.QSelf == nil && !ck.blockItemNamed(p.Segments[0].Name) {
 			ck.notCallableErr(e.Fn, ft)
@@ -3012,6 +3015,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.noteMove(a)
 	})
 	ck.patternArgs(e, recv)
+	ck.turboForced(e)
 	ck.elemBounds(e, recv)
 	ck.stdClosureArgs(e, recv)
 	ck.stdUnsafeMethod(e, recv)

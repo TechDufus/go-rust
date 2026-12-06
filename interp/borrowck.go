@@ -20,14 +20,16 @@ func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 		e = p.X
 	}
 	re, ok := e.(*syntax.RefExpr)
-	if !ok || re.Raw || ck.flow.closure > 0 {
+	if !ok || re.Raw {
 		return nil
 	}
 	i := ck.rootVar(re.X)
 	if i < 0 {
 		i = ck.ownedBoxRoot(re.X)
 	}
-	if i < 0 {
+	// Inside a closure only the closure's own locals are judged: a capture
+	// may be borrowed from anywhere.
+	if i < 0 || ck.flow.closure > 0 && (len(ck.closureMarks) == 0 || i < ck.closureMarks[len(ck.closureMarks)-1].mark) {
 		return nil
 	}
 	v := &ck.vars[i]
@@ -1747,12 +1749,12 @@ func (ck *checker) forcedBorrow(forced map[string]bool, declared syntax.Type, va
 	} else if pt, ok := declared.(*syntax.PathType); !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || pt.Path.QSelf != nil || !forced[pt.Path.Segments[0].Name] {
 		return
 	}
-	v := ck.escapingLocal(value)
+	v := ck.outlivedLocal(value)
 	if v == nil {
 		v = ck.borrowedOwnedVar(value)
 	}
 	if v != nil {
-		ck.errorf(startPos(value), "E0597", "`%s` does not live long enough", v.name)
+		ck.errorf(ck.outlivedPos(value), "E0597", "`%s` does not live long enough", v.name)
 	}
 }
 
@@ -1820,6 +1822,113 @@ func (ck *checker) selfCtorForced(e *syntax.CallExpr) {
 	for i, f := range t.Def.Fields {
 		if i < len(e.Args) {
 			ck.forcedBorrow(forced, f.Type, e.Args[i])
+		}
+	}
+}
+
+// outlivedLocal is escapingLocal for a borrow that must outlive the whole
+// function ('static or a lifetime parameter of an enclosing item): inside a
+// closure, the enclosing function's locals fail it too.
+func (ck *checker) outlivedLocal(e syntax.Expr) *checkVar {
+	saved := ck.flow.closure
+	ck.flow.closure = 0
+	defer func() { ck.flow.closure = saved }()
+	return ck.escapingLocal(e)
+}
+
+// qselfForced checks a trait method called through a qualified path
+// (`<&'a u32 as Tr<_>>::method(&a, ..)`): a by-value self whose written type
+// is a reference with 'static or an enclosing item's lifetime, or a method
+// type parameter forced by a turbofish, cannot borrow a local (E0597).
+func (ck *checker) qselfForced(p *syntax.Path, e *syntax.CallExpr) {
+	if p.QTrait == nil || len(p.Segments) == 0 || len(e.Args) == 0 {
+		return
+	}
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(p.QTrait, nsType, ck.mod, nil).(*TraitDef) })
+	if tr == nil || tr.Mod == nil || tr.Mod.Crate != ck.in.g.main {
+		return
+	}
+	last := p.Segments[len(p.Segments)-1]
+	fd := tr.Fns[last.Name]
+	if fd == nil || fd.Item.Sig.SelfParam == nil {
+		return
+	}
+	sp := fd.Item.Sig.SelfParam
+	if rt, ok := p.QSelf.(*syntax.RefType); ok && !sp.Ref && sp.Type == nil &&
+		(rt.Lifetime == "'static" || rt.Lifetime != "" && rt.Lifetime != "'_" && slices.Contains(ck.ltScope, rt.Lifetime)) {
+		if v := ck.outlivedLocal(e.Args[0]); v != nil {
+			ck.errorf(ck.outlivedPos(e.Args[0]), "E0597", "`%s` does not live long enough", v.name)
+		}
+	}
+	forced := ck.forcedOuterRefs(typeParamNames(&fd.Item.Sig.Generics), last.Args)
+	if q := p.QTrait.Segments; len(q) > 0 {
+		for k, b := range ck.forcedOuterRefs(tr.Params, q[len(q)-1].Args) {
+			if forced == nil {
+				forced = map[string]bool{}
+			}
+			forced[k] = b
+		}
+	}
+	if forced != nil {
+		for i, prm := range fd.Item.Sig.Params {
+			if i+1 < len(e.Args) {
+				ck.forcedBorrow(forced, prm.Type, e.Args[i+1])
+			}
+		}
+	}
+}
+
+// outlivedPos is where rustc reports an outlivedLocal borrow e: at the `&`,
+// or, for a capture inside a closure, at the captured place.
+func (ck *checker) outlivedPos(e syntax.Expr) syntax.Pos {
+	if re, ok := unparenExpr(e).(*syntax.RefExpr); ok && ck.flow.closure > 0 && len(ck.closureMarks) > 0 {
+		if i := ck.rootVar(re.X); i >= 0 && i < ck.closureMarks[len(ck.closureMarks)-1].mark {
+			return startPos(re.X)
+		}
+	}
+	return startPos(e)
+}
+
+// turboForced checks a method call whose turbofish forces a method type
+// parameter to an outer-lifetime reference (`a.method::<&'static u32>(b,
+// &c)`): an argument declared with that parameter cannot borrow a local
+// (E0597). The method is judged only when the user crate declares exactly
+// one method of that name.
+func (ck *checker) turboForced(e *syntax.MethodCallExpr) {
+	if e.Turbo == nil || !ck.in.g.userMethods[e.Method] {
+		return
+	}
+	var fd *FnDef
+	n := 0
+	note := func(f *FnDef) {
+		if f != nil && f != fd {
+			fd = f
+			n++
+		}
+	}
+	seenTrait := map[*TraitDef]bool{}
+	for _, ims := range [][]*Impl{ck.in.g.userImpls, ck.in.g.blanketImpls} {
+		for _, im := range ims {
+			note(im.Fns[e.Method])
+			if im.Trait != nil && !seenTrait[im.Trait] {
+				seenTrait[im.Trait] = true
+				if f := im.Trait.Fns[e.Method]; f != nil && f.Item.Body != nil && im.Fns[e.Method] == nil {
+					note(f)
+				}
+			}
+		}
+	}
+	if n != 1 || fd.Item.Sig.SelfParam == nil {
+		return
+	}
+	forced := ck.forcedOuterRefs(typeParamNames(&fd.Item.Sig.Generics), e.Turbo)
+	if forced == nil {
+		return
+	}
+	for i, prm := range fd.Item.Sig.Params {
+		if i < len(e.Args) {
+			ck.forcedBorrow(forced, prm.Type, e.Args[i])
 		}
 	}
 }
