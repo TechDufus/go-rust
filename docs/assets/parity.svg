@@ -24,7 +24,7 @@
     </g>
     <g transform="translate(30 234)">
       <text y="0" font-size="14" fill="#d7dbe4">compile-fail tests rejected with rustc's error code</text>
-      <text x="840" y="0" font-size="14" text-anchor="end" fill="#e6e9ef">3,911 / 7,180 · 54.5%</text>
+      <text x="840" y="0" font-size="14" text-anchor="end" fill="#e6e9ef">3,915 / 7,180 · 54.5%</text>
       <rect y="10" width="840" height="14" rx="7" fill="#262b38"/>
       <rect y="10" width="458" height="14" rx="7" fill="#f74c00"/>
     </g>

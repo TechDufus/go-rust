@@ -179,6 +179,13 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 					}
 				}
 				continue
+			case tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name]:
+				// `F: Fn(..)` / `impl FnMut(..)`: a value that is certainly not
+				// callable (E0277 "expected an `Fn()` closure, found `T`").
+				if ck.certainlyNotCallable(a, 0) {
+					ck.errorf(at[name], "E0277", "expected an `%s` closure, found `%s`", tr.Name, diagTypeName(a))
+				}
+				continue
 			default:
 				// Derivable std traits by derives and field types; user traits by
 				// their impls; type parameters by their declared bounds.

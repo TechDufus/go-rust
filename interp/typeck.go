@@ -2887,6 +2887,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	})
 	ck.patternArgs(e, recv)
 	ck.elemBounds(e, recv)
+	ck.stdClosureArgs(e, recv)
 	ck.stdUnsafeMethod(e, recv)
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)

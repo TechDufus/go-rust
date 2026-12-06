@@ -131,7 +131,9 @@ impls written for those shapes (`&S` needs `impl Tr for &S`, not `for S` or `for
 `impl Tr for &S` does not cover `S`; explicit type arguments the argument coerces to take its
 place), `Option`/`Result`/tuples/arrays by their contents), of the `Pattern` argument of str
 methods (an owned `String`, a number, a bool or a `&char`: `s.contains(owned)`,
-`s.strip_suffix(b'\n')`), of conversions into user types none of whose `From` impls (nor a
+`s.strip_suffix(b'\n')`), of values that are certainly not callable where an `Fn`-trait bound
+asks for a closure (`call(4)` with `F: FnOnce()`, `x.or_else(4)`, `opt.map(Bar)`), of
+conversions into user types none of whose `From` impls (nor a
 user `Into`) takes the source (`let b: Bar = foo.into();`, `Target::from(1u8)`, an `impl
 Into<Tuple>` argument), of std methods whose element type needs a comparison trait
 (`v.sort()` and `binary_search` need `Ord`, `contains` `PartialEq`, `iter().max()`/`min()`
