@@ -1886,7 +1886,17 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {
 			ck.typePath(path.QTrait, true)
+			ck.checkTypeArgCount(path.QTrait)
 			ck.projectionBound(path, true)
+			if len(path.Segments) == 1 && path.Segments[0].Args != nil {
+				var td *TraitDef
+				ck.quiet(func() { td, _ = ck.in.resolvePathIn(path.QTrait, nsType, ck.mod, nil).(*TraitDef) })
+				if td != nil {
+					if fd := td.Fns[path.Segments[0].Name]; fd != nil {
+						ck.checkFnTurbofish(path, fd)
+					}
+				}
+			}
 		} else if len(path.Segments) == 1 {
 			// `<i32>::ID`
 			var qt *Ty
@@ -2057,9 +2067,22 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	})
 	if fd, ok := ent.(*FnDef); ok && (fd.Trait == nil || fd.Impl != nil) {
 		ck.checkFnTurbofish(path, fd)
+	} else if tr, ok := ent.(*traitItemRef); ok && tr.Trait != nil {
+		if fd := tr.Trait.Fns[tr.Name]; fd != nil {
+			ck.checkFnTurbofish(path, fd)
+		}
 	} else if ai, ok := ent.(*assocItem); ok && path.QSelf == nil {
 		if fd := ck.inherentFn(ai); fd != nil {
 			ck.checkFnTurbofish(path, fd)
+		} else if ai.Ty.known() && isIntDef(ai.Ty.Def) && realStdMethods["int"][ai.Name] {
+			last := path.Segments[len(path.Segments)-1]
+			if got := suppliedArgs(last.Args); got > 0 {
+				pos := last.Pos
+				if pos.Line == 0 {
+					pos = path.Pos
+				}
+				ck.errorf(pos, "E0107", "method takes 0 generic arguments but %s supplied", suppliedWord(got))
+			}
 		}
 	}
 	ck.valuePathTypeArgs(path, ent)
@@ -2676,6 +2699,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		}
 	} else {
 		ck.typePath(p, false)
+		ck.checkStructAssocArgs(p)
 	}
 	vals := make([]*Ty, len(e.Fields))
 	for i, f := range e.Fields {

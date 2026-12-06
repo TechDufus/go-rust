@@ -134,6 +134,7 @@ var stdGenericCounts = map[string]stdGenerics{
 	"trait:PartialEq": {"trait", 1, 0, 0}, "trait:PartialOrd": {"trait", 1, 0, 0},
 	"trait:From": {"trait", 1, 1, 0}, "trait:Into": {"trait", 1, 1, 0},
 	"trait:AsRef": {"trait", 1, 1, 0}, "trait:AsMut": {"trait", 1, 1, 0},
+	"trait:Fn": {"trait", 1, 1, 0}, "trait:FnMut": {"trait", 1, 1, 0}, "trait:FnOnce": {"trait", 1, 1, 0},
 }
 
 // stdDecl resolves a type or trait path to a std declaration listed in
@@ -167,9 +168,18 @@ func (ck *checker) stdDecl(path *syntax.Path) (name string, sg stdGenerics, ok b
 }
 
 // checkTypeArgCount reports E0107 for a type or trait path naming a user
-// declaration, or a std one listed in stdGenericCounts, with the wrong
-// number of generic or lifetime arguments.
+// declaration, a GAT projection, a trait associated-type binding, or a std
+// declaration listed in stdGenericCounts, with the wrong number of generic
+// or lifetime arguments.
 func (ck *checker) checkTypeArgCount(path *syntax.Path) {
+	if path == nil || len(path.Segments) == 0 {
+		return
+	}
+	// Check GAT argument counts on projections (`<T as Tr>::Assoc<...>`,
+	// `Self::Assoc`, `<Self>::Assoc<...>`).
+	if ck.checkGATProjectionArgs(path) {
+		return
+	}
 	var params, required, lifetimes int
 	if path.QSelf == nil && !path.Global && len(path.Segments) == 1 && ck.deadImport(path.Segments[0].Name) {
 		return // `use missing::Result;`: rustc reports only the import
@@ -184,7 +194,13 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 		return
 	}
 	args := path.Segments[len(path.Segments)-1].Args
-	if args != nil && args.Paren {
+	if kind == "trait" {
+		ck.checkGATAssocBindings(path, args)
+		if args != nil && args.Paren {
+			return
+		}
+	} else if args != nil && args.Paren {
+		ck.errorf(path.Pos, "E0214", "parenthesized type parameters may only be used with a `Fn` trait")
 		return
 	}
 	got := suppliedArgs(args)
@@ -197,7 +213,7 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 		atMost = "at most "
 	}
 	switch {
-	case got == 0 && required > 0:
+	case got == 0 && required > 0 && (args == nil || !args.Paren):
 		ck.errorf(path.Pos, "E0107", "missing generics for %s `%s`", kind, name)
 	case got > params:
 		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atMost, plural(params, "generic argument"), suppliedWord(got))
@@ -207,6 +223,171 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 			atLeast = "at least "
 		}
 		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atLeast, plural(required, "generic argument"), suppliedWord(got))
+	}
+}
+
+// findTraitAssocType looks up associated type `name` in user trait td or its
+// user supertraits.
+func (ck *checker) findTraitAssocType(td *TraitDef, name string, seen map[*TraitDef]bool) (*TraitDef, *syntax.TypeAliasItem) {
+	if td == nil || seen[td] || td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+		return nil, nil
+	}
+	seen[td] = true
+	for _, sub := range td.Item.Items {
+		if ta, ok := sub.(*syntax.TypeAliasItem); ok && ta.Name == name {
+			return td, ta
+		}
+	}
+	for _, b := range directSuperBounds(td.Item) {
+		var st *TraitDef
+		ck.quiet(func() { st, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
+		if owner, ta := ck.findTraitAssocType(st, name, seen); ta != nil {
+			return owner, ta
+		}
+	}
+	return nil, nil
+}
+
+// checkGATArgs checks generic and lifetime argument counts for a GAT reference.
+// Unlike regular ADTs, GAT lifetime arguments cannot be implicitly elided (an
+// explicit `'_` is required).
+func (ck *checker) checkGATArgs(owner *TraitDef, ta *syntax.TypeAliasItem, args *syntax.GenericArgs, pos syntax.Pos, requireAll bool) {
+	if ta == nil || pos.Line == 0 {
+		return
+	}
+	if args != nil && args.Paren {
+		return
+	}
+	params, required, lifetimes := genericCounts(&ta.Generics)
+	got := suppliedArgs(args)
+	lts := suppliedLifetimes(args)
+	if lts > lifetimes || (lts > 0 && lts < lifetimes) || (requireAll && lts == 0 && lifetimes > 0) {
+		if lts == 0 && got == 0 && (args == nil || len(args.Args) == 0) {
+			ck.errorf(pos, "E0107", "missing generics for associated type `%s::%s`", owner.Name, ta.Name)
+		} else {
+			ck.errorf(pos, "E0107", "associated type takes %s but %s supplied", plural(lifetimes, "lifetime argument"), strings.Replace(suppliedWord(lts), "generic", "lifetime", 1))
+		}
+		return
+	}
+	atMost := ""
+	if params > required {
+		atMost = "at most "
+	}
+	switch {
+	case requireAll && got == 0 && required > 0 && lts == 0:
+		ck.errorf(pos, "E0107", "missing generics for associated type `%s::%s`", owner.Name, ta.Name)
+	case got > params:
+		ck.errorf(pos, "E0107", "associated type takes %s%s but %s supplied", atMost, plural(params, "generic argument"), suppliedWord(got))
+	case requireAll && got < required:
+		atLeast := ""
+		if params > required {
+			atLeast = "at least "
+		}
+		ck.errorf(pos, "E0107", "associated type takes %s%s but %s supplied", atLeast, plural(required, "generic argument"), suppliedWord(got))
+	}
+}
+
+// checkGATAssocBindings checks GAT argument counts in trait associated-type
+// bindings such as `W: SomeTrait<Wrapped = W>` or `impl TestMut<Output = ...>`.
+func (ck *checker) checkGATAssocBindings(path *syntax.Path, args *syntax.GenericArgs) {
+	if args == nil || args.Paren {
+		return
+	}
+	var tr *TraitDef
+	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(path, nsType, ck.mod, nil).(*TraitDef) })
+	if tr == nil || tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil {
+		return
+	}
+	for _, g := range args.Args {
+		if g.AssocName == "" || (g.Type == nil && len(g.AssocBound) == 0) {
+			continue
+		}
+		owner, ta := ck.findTraitAssocType(tr, g.AssocName, map[*TraitDef]bool{})
+		if ta == nil {
+			continue
+		}
+		pos := g.AssocPos
+		if pos.Line == 0 {
+			pos = path.Pos
+		}
+		ck.checkGATArgs(owner, ta, g.AssocArgs, pos, true)
+	}
+}
+
+// checkGATProjectionArgs checks GAT argument counts on `<T as Tr>::Assoc<...>`,
+// `Self::Assoc`, and `<Self>::Assoc<...>` in type positions.
+func (ck *checker) checkGATProjectionArgs(path *syntax.Path) bool {
+	if path.QSelf != nil {
+		if len(path.Segments) != 1 {
+			return false
+		}
+		seg := path.Segments[0]
+		pos := seg.Pos
+		if pos.Line == 0 {
+			pos = path.Pos
+		}
+		if path.QTrait != nil {
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(path.QTrait, nsType, ck.mod, nil).(*TraitDef) })
+			if owner, ta := ck.findTraitAssocType(tr, seg.Name, map[*TraitDef]bool{}); ta != nil {
+				ck.checkGATArgs(owner, ta, seg.Args, pos, true)
+			}
+			return true
+		}
+		if isBareSelfType(path.QSelf) && ck.scopeTrait != nil {
+			if owner, ta := ck.findTraitAssocType(ck.scopeTrait, seg.Name, map[*TraitDef]bool{}); ta != nil {
+				ck.checkGATArgs(owner, ta, seg.Args, pos, true)
+			}
+			return true
+		}
+		return false
+	}
+	if !path.Global && len(path.Segments) == 2 && path.Segments[0].Name == "Self" && ck.scopeTrait != nil {
+		seg := path.Segments[1]
+		if owner, ta := ck.findTraitAssocType(ck.scopeTrait, seg.Name, map[*TraitDef]bool{}); ta != nil {
+			pos := seg.Pos
+			if pos.Line == 0 {
+				pos = path.Pos
+			}
+			ck.checkGATArgs(owner, ta, seg.Args, pos, true)
+			return true
+		}
+	}
+	return false
+}
+
+// checkStructAssocArgs checks explicit generic arguments on a struct-literal
+// path naming a type parameter's associated type (e.g. `T::A::<u8> {}`).
+func (ck *checker) checkStructAssocArgs(path *syntax.Path) {
+	if path == nil || path.QSelf != nil || path.Global || len(path.Segments) != 2 {
+		return
+	}
+	seg0, seg1 := path.Segments[0], path.Segments[1]
+	if seg1.Args == nil || seg1.Args.Paren {
+		return
+	}
+	if !ck.isGeneric(seg0.Name) {
+		return
+	}
+	for _, g := range ck.genericDecls {
+		if !isTypeParam(g, seg0.Name) {
+			continue
+		}
+		for _, b := range paramBounds(g, seg0.Name) {
+			if b.Trait == nil || b.Maybe {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if owner, ta := ck.findTraitAssocType(tr, seg1.Name, map[*TraitDef]bool{}); ta != nil {
+				pos := seg1.Pos
+				if pos.Line == 0 {
+					pos = path.Pos
+				}
+				ck.checkGATArgs(owner, ta, seg1.Args, pos, false)
+				return
+			}
+		}
 	}
 }
 
@@ -302,17 +483,63 @@ func (ck *checker) valuePathTypeArgs(path *syntax.Path, ent any) {
 	}
 }
 
-// turbofishCount reports E0107 at pos when the explicit generic arguments
-// args of a call of fd are not as many as its type and const parameters.
+// turbofishCount reports E0107 at pos when the explicit generic or lifetime
+// arguments of a call of fd do not match its declared parameters.
 func (ck *checker) turbofishCount(args *syntax.GenericArgs, fd *FnDef, kind string, pos syntax.Pos) {
-	got := suppliedArgs(args)
-	if got == 0 || pos.Line == 0 {
+	if pos.Line == 0 || args == nil || args.Paren {
 		return
 	}
-	params, _, _ := genericCounts(&fd.Item.Sig.Generics)
+	params, _, totalLts := genericCounts(&fd.Item.Sig.Generics)
+	if lts := suppliedLifetimes(args); lts > 0 {
+		earlyLts := earlyBoundLifetimeCount(&fd.Item.Sig)
+		if lts > totalLts || lts < earlyLts {
+			want := earlyLts
+			if lts > totalLts {
+				want = totalLts
+			}
+			ck.errorf(pos, "E0107", "%s takes %s but %s supplied", kind, plural(want, "lifetime argument"), strings.Replace(suppliedWord(lts), "generic", "lifetime", 1))
+			return
+		}
+	}
+	got := suppliedArgs(args)
+	if got == 0 {
+		return
+	}
 	if got != params {
 		ck.errorf(pos, "E0107", "%s takes %s but %s supplied", kind, plural(params, "generic argument"), suppliedWord(got))
 	}
+}
+
+// earlyBoundLifetimeCount counts lifetime parameters of sig that are
+// certainly early-bound: bounded (`'a: 'b`), mentioned in a `where` clause,
+// or not appearing in any input parameter type (e.g. only in the return type).
+func earlyBoundLifetimeCount(sig *syntax.FnSig) int {
+	early := 0
+	for _, p := range sig.Generics.Params {
+		if p.Kind != syntax.LifetimeParam {
+			continue
+		}
+		if len(p.Bounds) > 0 || mentionsLifetime(sig.Generics.Where, p.Name) {
+			early++
+			continue
+		}
+		inInput := false
+		if sig.SelfParam != nil {
+			if sig.SelfParam.Lifetime == p.Name || mentionsLifetime(sig.SelfParam.Type, p.Name) {
+				inInput = true
+			}
+		}
+		for _, param := range sig.Params {
+			if mentionsLifetime(param.Type, p.Name) {
+				inInput = true
+				break
+			}
+		}
+		if !inInput {
+			early++
+		}
+	}
+	return early
 }
 
 // methodTurbofish reports E0107 for `x.m::<..>()` when the method m of x's
@@ -338,8 +565,13 @@ func (ck *checker) turboMethod(recv *Ty, name string) *FnDef {
 		return nil
 	}
 	d := t.Def
+	intLit := d == litIntDef
 	switch {
 	case d.Mod != nil && d.Mod.Crate == ck.in.g.main:
+	case intLit:
+		if realStdMethods["int"][name] {
+			return nil
+		}
 	case d == tupleDef && len(t.Args) == 0:
 		switch name {
 		case "extend", "report", "hash", "default", "fmt", "type_id":
@@ -349,6 +581,16 @@ func (ck *checker) turboMethod(recv *Ty, name string) *FnDef {
 		key := stdMethodKey(d)
 		if key == "" || realStdMethods[key][name] {
 			return nil
+		}
+	}
+	if d.Mod != nil && d.Mod.Crate == ck.in.g.main {
+		for _, im := range d.Impls {
+			if im.Trait != nil {
+				continue
+			}
+			if f := im.Fns[name]; f != nil && f.Item != nil {
+				return f
+			}
 		}
 	}
 	var found *FnDef
@@ -361,7 +603,14 @@ func (ck *checker) turboMethod(recv *Ty, name string) *FnDef {
 		if f == nil {
 			continue
 		}
-		if im.SelfDef != d {
+		if intLit {
+			if im.SelfDef == nil || im.SelfDef == refDef || im.SelfDef == ptrDef || im.SelfDef == boxDef {
+				return nil
+			}
+			if !isIntDef(im.SelfDef) {
+				continue
+			}
+		} else if im.SelfDef != d {
 			if im.SelfDef == nil || im.SelfDef == refDef || im.SelfDef == ptrDef || im.SelfDef == boxDef {
 				return nil
 			}

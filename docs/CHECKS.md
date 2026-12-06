@@ -67,10 +67,15 @@ generic arguments where none are allowed (on a module, builtin type, type parame
 local variable: E0109), associated item constraints on a type that is not a trait (`Vec<u8, Item
 = u8>`: E0229), `impl Trait` outside function signatures (in fields, consts, statics, `fn`
 pointers, `Fn` bounds, closure parameters, casts, paths and `let` types: E0562), generic and
-lifetime argument counts (E0107) of user items and of common std types and traits (as std
-declares them, allocator parameters included), also written on the type segment of a value path
-(`Foo::<A, B, C>::new()`, `L::<'a>(..)`) and as turbofish on user functions, associated
-functions and methods of a typed receiver (`S::f::<u8>()`, `().m::<()>()`), but not of a name
+lifetime argument counts (E0107) of user items, generic associated types (in projections
+`Self::A`/`<T as Tr>::A`, associated-type bindings `T: Tr<A = ...>`, and struct paths
+`T::A::<u8> {}`), and common std types and traits (`Fn`/`FnMut`/`FnOnce` included, allocator
+parameters included), parenthesized type arguments on non-traits (`Box<Bar()>`: E0214), also
+written on UFCS trait paths (`<T as Tr>::m`), on the type segment of a value path
+(`Foo::<A, B, C>::new()`, `L::<'a>(..)`) and as turbofish on user functions, trait/inherent
+associated functions, methods of a typed or untyped-integer receiver (`S::f::<u8>()`,
+`A::foo::<S>()`, `().m::<()>()`, `1.bar::<i32>()`, early-bound lifetime turbofish, and inherent
+integer methods like `i8::checked_sub::<true>`), but not of a name
 bound by an import that fails to resolve (only its E0432 is reported), missing lifetime
 specifiers (E0106), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
