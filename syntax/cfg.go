@@ -170,22 +170,7 @@ func expandCfgAttr(a Attr) []Attr {
 		if len(at) > 0 {
 			na.NamePos = at[0].Pos
 		}
-		i := 0
-		path := ""
-		for i < len(at) && at[i].Kind == Ident {
-			if path != "" {
-				path += "::"
-			}
-			path += at[i].Text
-			i++
-			if i < len(at) && at[i].Is("::") {
-				i++
-				continue
-			}
-			break
-		}
-		na.Path = path
-		na.Tokens = at[i:]
+		setAttrPath(&na, at)
 		if na.Path == "cfg_attr" {
 			out = append(out, expandCfgAttr(na)...)
 			continue

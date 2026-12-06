@@ -570,7 +570,7 @@ func (p *Parser) parseOuterAttrs() []Attr {
 
 // appendAttr appends a, expanding cfg_attr.
 func appendAttr(attrs []Attr, a Attr) []Attr {
-	if a.Path == "cfg_attr" {
+	if a.Path == "cfg_attr" && a.UnsafePos.Line == 0 { // `unsafe(cfg_attr(..))` is kept for the checker to report
 		return append(attrs, expandCfgAttr(a)...)
 	}
 	return append(attrs, a)
@@ -585,14 +585,20 @@ func (p *Parser) cfgOff() bool {
 func (p *Parser) parseAttrBody(pos Pos, inner bool) Attr {
 	_, toks := p.tokenTree()
 	a := Attr{Pos: pos, Inner: inner}
-	// path is the leading identifiers joined by ::
+	setAttrPath(&a, toks)
+	return a
+}
+
+// setAttrPath sets the path (the leading identifiers joined by ::) and the
+// tokens after it of a from the attribute's tokens, unwrapping
+// `unsafe(..)` (recorded in UnsafePos).
+func setAttrPath(a *Attr, toks []Token) {
+	if len(toks) > 2 && toks[0].Is("unsafe") && !toks[0].Raw && toks[1].Is("(") && toks[len(toks)-1].Is(")") {
+		a.UnsafePos, a.NamePos = toks[0].Pos, toks[2].Pos
+		toks = toks[2 : len(toks)-1]
+	}
 	i := 0
 	var parts []string
-	if i < len(toks) && toks[i].Is("unsafe") && i+1 < len(toks) && toks[i+1].Is("(") {
-		// #[unsafe(no_mangle)]
-		inner := toks[i+2 : len(toks)-1]
-		toks = inner
-	}
 	for i < len(toks) && toks[i].Kind == Ident {
 		parts = append(parts, toks[i].Text)
 		i++
@@ -604,7 +610,6 @@ func (p *Parser) parseAttrBody(pos Pos, inner bool) Attr {
 	}
 	a.Path = strings.Join(parts, "::")
 	a.Tokens = toks[i:]
-	return a
 }
 
 func (p *Parser) parseMeta() {

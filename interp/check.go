@@ -420,6 +420,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.duplicateImports()
 	ck.duplicateDefs(f)
 	ck.attrShapes(f)
+	ck.unsafeAttrLint(f.Items)
 	ck.macrosBeforeDefinition(f)
 	ck.coherence(f.Attrs)
 	ck.featureGates(f)

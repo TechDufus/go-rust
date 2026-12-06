@@ -66,7 +66,7 @@ func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.
 			for _, n := range lintNames(a) {
 				// The `warnings` group covers lints at warn level, not the
 				// deny-by-default ones.
-				if n != lint && (n != "warnings" || byDefault) && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) {
+				if n != lint && (n != "warnings" || byDefault) && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) && !(n == "rust_2024_compatibility" && lint == "unsafe_attr_outside_unsafe") {
 					continue
 				}
 				switch {

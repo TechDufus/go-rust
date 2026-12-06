@@ -12,6 +12,9 @@ type Attr struct {
 	// NamePos is the position of the path of an attribute produced by
 	// cfg_attr (zero otherwise: it follows `#[` there).
 	NamePos Pos
+	// UnsafePos is the position of `unsafe` in `#[unsafe(no_mangle)]` (zero
+	// when the attribute is not written unsafe).
+	UnsafePos Pos
 }
 
 // Visibility of an item.

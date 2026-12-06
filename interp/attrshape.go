@@ -32,6 +32,7 @@ func (ck *checker) attrShapes(f *syntax.File) {
 			for _, a := range attrs {
 				if kept || a.Path == "cfg" || a.Path == "cfg_attr" {
 					ck.attrShape(a)
+					ck.attrSafety(a)
 				}
 				if kept {
 					ck.attrTargetCheck(a, attrs, target, fn)
@@ -54,6 +55,7 @@ func (ck *checker) attrShapes(f *syntax.File) {
 			for _, vr := range e.Variants {
 				if ck.in.cfgAttrs(vr.Attrs) {
 					for _, a := range vr.Attrs {
+						ck.attrSafety(a)
 						ck.attrTargetCheck(a, vr.Attrs, "enum variants", false)
 					}
 				}
@@ -61,6 +63,60 @@ func (ck *checker) attrShapes(f *syntax.File) {
 		}
 		return true
 	})
+}
+
+// unsafeAttrs are the attributes that must be written `#[unsafe(..)]` in
+// edition 2024 (and may be in earlier ones).
+var unsafeAttrs = map[string]bool{"no_mangle": true, "export_name": true, "link_section": true, "naked": true, "ffi_pure": true, "ffi_const": true}
+
+// attrSafety checks how an attribute is written against its safety: only
+// unsafe attributes may be wrapped in `unsafe(..)`, and in edition 2024 they
+// must be (before, under the unsafe_attr_outside_unsafe lint).
+func (ck *checker) attrSafety(a syntax.Attr) {
+	if a.UnsafePos.Line > 0 {
+		if !unsafeAttrs[a.Path] && a.Path != "" && !(strings.HasPrefix(a.Path, "diagnostic::") && a.Path != "diagnostic::on_unimplemented" && a.Path != "diagnostic::do_not_recommend") {
+			ck.errorf(a.UnsafePos, "", "`%s` is not an unsafe attribute", a.Path)
+		}
+		return
+	}
+	if !unsafeAttrs[a.Path] {
+		return
+	}
+	if ck.in.g.edition >= syntax.Edition2024 {
+		ck.errorf(attrNamePos(a), "", "unsafe attribute used without unsafe")
+	}
+}
+
+// unsafeAttrLint reports unsafe attributes written without `unsafe` before
+// edition 2024 where unsafe_attr_outside_unsafe is denied, at the lint
+// levels of the enclosing items.
+func (ck *checker) unsafeAttrLint(items []syntax.Item) {
+	if ck.in.g.edition >= syntax.Edition2024 {
+		return
+	}
+	for _, it := range items {
+		attrs := itemAttrs(it)
+		if !ck.in.cfgAttrs(attrs) {
+			continue
+		}
+		ck.withLintAttrs(attrs, func() {
+			for _, a := range attrs {
+				if unsafeAttrs[a.Path] && a.UnsafePos.Line == 0 && ck.lintDenied("unsafe_attr_outside_unsafe") {
+					ck.errorf(attrNamePos(a), "", "unsafe attribute used without unsafe")
+				}
+			}
+			switch it := it.(type) {
+			case *syntax.ModItem:
+				ck.unsafeAttrLint(it.Items)
+			case *syntax.ImplItem:
+				ck.unsafeAttrLint(it.Items)
+			case *syntax.TraitItem:
+				ck.unsafeAttrLint(it.Items)
+			case *syntax.ExternBlockItem:
+				ck.unsafeAttrLint(it.Items)
+			}
+		})
+	}
 }
 
 // Malformed built-in attribute input (E0539, E0565): attributes whose
