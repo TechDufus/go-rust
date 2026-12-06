@@ -292,6 +292,32 @@ func (ck *checker) requireSized(t syntax.Type, pos syntax.Pos) {
 	}
 }
 
+// requireSizedRet is requireSized for a function return type: a syntactic
+// unboxed trait object (`-> dyn Trait`, or bare trait in edition < 2021)
+// gets E0746 instead of E0277.
+func (ck *checker) requireSizedRet(t syntax.Type, pos syntax.Pos) {
+	if ck.checkUnboxedDynRet(t) {
+		return
+	}
+	ck.requireSized(t, pos)
+}
+
+func (ck *checker) checkUnboxedDynRet(t syntax.Type) bool {
+	inner := t
+	for {
+		p, ok := inner.(*syntax.ParenType)
+		if !ok {
+			break
+		}
+		inner = p.Elem
+	}
+	if dt, ok := inner.(*syntax.DynTraitType); ok && dt.Pos.Line > 0 {
+		ck.errorf(dt.Pos, "E0746", "return type cannot be a trait object without pointer indirection")
+		return true
+	}
+	return false
+}
+
 // requireSizedValue is requireSized for a function parameter or let
 // annotation, which also must not be a type parameter declared ?Sized.
 func (ck *checker) requireSizedValue(t syntax.Type, pos syntax.Pos) {

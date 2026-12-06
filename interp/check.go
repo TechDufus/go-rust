@@ -1097,7 +1097,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		for _, p := range sig.Params {
 			ck.requireSizedValue(p.Type, body.Pos)
 		}
-		ck.requireSized(sig.Ret, body.Pos)
+		ck.requireSizedRet(sig.Ret, body.Pos)
 		if sp := sig.SelfParam; sp != nil && !sp.Ref && sp.Type == nil && ck.selfTy != nil {
 			if st := ck.selfTy; st.K == TyDyn || st.known() && (st.Def == strDef || st.Def == sliceDef) {
 				ck.unsizedErr(st, nil, body.Pos)

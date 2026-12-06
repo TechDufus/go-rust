@@ -4370,6 +4370,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 			ck.paramNames(pats)
 			ck.ty(e.Ret)
+			ck.checkUnboxedDynRet(e.Ret)
 		})
 		savedRet := ck.retTy
 		ck.retTy = ck.resolve(e.Ret)
