@@ -1593,9 +1593,14 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			}
 		}
 	})
-	if fd, ok := ent.(*FnDef); ok && fd.Impl == nil && fd.Trait == nil {
+	if fd, ok := ent.(*FnDef); ok && (fd.Trait == nil || fd.Impl != nil) {
 		ck.checkFnTurbofish(path, fd)
+	} else if ai, ok := ent.(*assocItem); ok && path.QSelf == nil {
+		if fd := ck.inherentFn(ai); fd != nil {
+			ck.checkFnTurbofish(path, fd)
+		}
 	}
+	ck.valuePathTypeArgs(path, ent)
 	if cd, ok := ent.(*ConstDef); ok && cd.Static && cd.Mut && !ck.rawBorrow {
 		ck.unsafeOp(path.Pos, "use of mutable static")
 	}
@@ -1623,6 +1628,11 @@ func (ck *checker) sigTypesAs(fd *FnDef, turbo *syntax.GenericArgs, selfAs *Ty) 
 				t = ck.resolve(a.Type)
 			}
 			bound = append(bound, t)
+		}
+	}
+	if fd.Item != nil {
+		if params, _, _ := genericCounts(&fd.Item.Sig.Generics); len(bound) != params {
+			bound = nil // a wrong count is E0107 (see checkFnTurbofish); rustc binds nothing then
 		}
 	}
 	ck.quiet(func() {
@@ -2693,6 +2703,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 		}
 	}
+	ck.methodTurbofish(e, recv)
 	if e.Turbo != nil && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
 		for _, im := range d.Impls {
 			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil {

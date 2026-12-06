@@ -185,7 +185,7 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 		return
 	}
 	got := suppliedArgs(args)
-	if lts := suppliedLifetimes(args); lts > lifetimes {
+	if lts := suppliedLifetimes(args); lts > lifetimes || lts > 0 && lts < lifetimes {
 		ck.errorf(path.Pos, "E0107", "%s takes %s but %s supplied", kind, plural(lifetimes, "lifetime argument"), strings.Replace(suppliedWord(lts), "generic", "lifetime", 1))
 		return
 	}
@@ -228,27 +228,126 @@ func suppliedWord(n int) string {
 	return fmt.Sprintf("%d generic arguments were", n)
 }
 
-// checkFnTurbofish reports E0107 for a turbofish on a user function with
-// the wrong number of generic arguments (`foo::<i32>()` on a non-generic
-// fn). Functions with `impl Trait` parameters are left alone.
+// checkFnTurbofish reports E0107 for a turbofish on a user function or
+// associated function with the wrong number of generic arguments
+// (`foo::<i32>()` on a non-generic fn, `S::f::<u8>()`). `impl Trait`
+// parameters are not counted: explicit arguments bind the declared ones.
 func (ck *checker) checkFnTurbofish(path *syntax.Path, fd *FnDef) {
 	if fd == nil || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main || fd.Item == nil {
 		return
 	}
-	args := path.Segments[len(path.Segments)-1].Args
-	got := suppliedArgs(args)
-	if got == 0 {
+	kind := "function"
+	if fd.Impl != nil || fd.Trait != nil {
+		kind = "associated function"
+		if fd.Item.Sig.SelfParam != nil {
+			kind = "method"
+		}
+	}
+	last := path.Segments[len(path.Segments)-1]
+	pos := last.Pos // rustc points at the function's own segment
+	if pos.Line == 0 {
+		pos = path.Pos
+	}
+	ck.turbofishCount(last.Args, fd, kind, pos)
+}
+
+// valuePathTypeArgs checks the generic arguments written on the type
+// segment of a value path (`Foo::<isize, u8, bool>::new()`,
+// `L::<'static>(..)`) like those of a type path. A type segment without
+// arguments is left to inference.
+func (ck *checker) valuePathTypeArgs(path *syntax.Path, ent any) {
+	if path == nil || path.QSelf != nil || len(path.Segments) == 0 {
 		return
 	}
-	for _, p := range fd.Item.Sig.Params {
-		if hasImplTrait(p.Type) {
-			return
+	segs := path.Segments
+	n := len(segs)
+	if n >= 2 && segs[n-2].Args != nil && !segs[n-2].Args.Paren {
+		ck.checkTypeArgCount(&syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:n-1]})
+		return
+	}
+	// A tuple struct constructor is itself the type: `L::<'static>(..)`.
+	if a := segs[n-1].Args; a != nil && !a.Paren && suppliedLifetimes(a) > 0 {
+		if d, ok := ent.(*TypeDef); ok && d.Kind == TDStruct {
+			ck.checkTypeArgCount(path)
 		}
+	}
+}
+
+// turbofishCount reports E0107 at pos when the explicit generic arguments
+// args of a call of fd are not as many as its type and const parameters.
+func (ck *checker) turbofishCount(args *syntax.GenericArgs, fd *FnDef, kind string, pos syntax.Pos) {
+	got := suppliedArgs(args)
+	if got == 0 || pos.Line == 0 {
+		return
 	}
 	params, _, _ := genericCounts(&fd.Item.Sig.Generics)
 	if got != params {
-		ck.errorf(path.Pos, "E0107", "function takes %s but %s supplied", plural(params, "generic argument"), suppliedWord(got))
+		ck.errorf(pos, "E0107", "%s takes %s but %s supplied", kind, plural(params, "generic argument"), suppliedWord(got))
 	}
+}
+
+// methodTurbofish reports E0107 for `x.m::<..>()` when the method m of x's
+// type is certainly one function of the user crate (see turboMethod).
+func (ck *checker) methodTurbofish(e *syntax.MethodCallExpr, recv *Ty) {
+	if e.Turbo == nil || e.Turbo.Paren {
+		return
+	}
+	if fd := ck.turboMethod(recv, e.Method); fd != nil {
+		ck.turbofishCount(e.Turbo, fd, "method", e.Pos)
+	}
+}
+
+// turboMethod returns the user function a method call of name on a value
+// of type recv certainly resolves to, or nil: the impls written for recv's
+// type (after references) provide it, all with the same generic
+// parameter count; std provides no method of that name for the type (no
+// universal, blanket or derived one either); and no blanket or
+// reference/pointer impl of the user crate provides it.
+func (ck *checker) turboMethod(recv *Ty, name string) *FnDef {
+	t := stripRefs(recv)
+	if !t.known() || universalTable[name] != nil || universalExtra[name] != nil || derivedMethodTraits[name] != "" {
+		return nil
+	}
+	d := t.Def
+	switch {
+	case d.Mod != nil && d.Mod.Crate == ck.in.g.main:
+	case d == tupleDef && len(t.Args) == 0:
+		switch name {
+		case "extend", "report", "hash", "default", "fmt", "type_id":
+			return nil
+		}
+	default:
+		key := stdMethodKey(d)
+		if key == "" || realStdMethods[key][name] {
+			return nil
+		}
+	}
+	var found *FnDef
+	params := -1
+	for _, im := range ck.in.g.userImpls {
+		f := im.Fns[name]
+		if f == nil && im.Trait != nil {
+			f = im.Trait.Fns[name] // a default method of the trait
+		}
+		if f == nil {
+			continue
+		}
+		if im.SelfDef != d {
+			if im.SelfDef == nil || im.SelfDef == refDef || im.SelfDef == ptrDef || im.SelfDef == boxDef {
+				return nil
+			}
+			continue
+		}
+		if f.Item == nil {
+			return nil
+		}
+		n, _, _ := genericCounts(&f.Item.Sig.Generics)
+		if params >= 0 && n != params {
+			return nil
+		}
+		params, found = n, f
+	}
+	return found
 }
 
 func hasImplTrait(t syntax.Type) bool {

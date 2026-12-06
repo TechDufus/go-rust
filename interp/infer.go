@@ -693,7 +693,7 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 		}
 	}
 	sub = fresh(append(names, own...))
-	if turbo != nil && !turbo.Paren {
+	if turbo != nil && !turbo.Paren && suppliedArgs(turbo) == len(own) { // a wrong count is E0107; rustc binds nothing then
 		k := 0
 		for _, a := range turbo.Args {
 			if a.Lifetime != "" || a.AssocName != "" {

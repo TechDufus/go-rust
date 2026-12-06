@@ -44,7 +44,10 @@ local variable: E0109), associated item constraints on a type that is not a trai
 = u8>`: E0229), `impl Trait` outside function signatures (in fields, consts, statics, `fn`
 pointers, `Fn` bounds, closure parameters, casts, paths and `let` types: E0562), generic and
 lifetime argument counts (E0107) of user items and of common std types and traits (as std
-declares them, allocator parameters included), missing lifetime specifiers (E0106), missing
+declares them, allocator parameters included), also written on the type segment of a value path
+(`Foo::<A, B, C>::new()`, `L::<'a>(..)`) and as turbofish on user functions, associated
+functions and methods of a typed receiver (`S::f::<u8>()`, `().m::<()>()`), missing lifetime
+specifiers (E0106), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
 E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter count, receiver
 mutability, safety (`unsafe fn`), or concrete parameter and return types differ from the trait's
