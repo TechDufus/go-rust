@@ -1345,6 +1345,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.patT(s.Pat, bt)
 			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
+			ck.staticPatLoans(s.Init, s.Pat)
 			if !ck.patMoveOutOfRef(s.Init, s.Pat, mark) && s.Init != nil {
 				ck.mutUnderImplicitRef(s.Init, ck.exprTys[s.Init], s.Pat, mark)
 			}
@@ -3601,6 +3602,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patT(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
+		ck.staticPatLoans(e.X, arm.Pat)
 		if !reportedRefMove {
 			reportedRefMove = ck.patMoveOutOfRef(e.X, arm.Pat, mark)
 		}
