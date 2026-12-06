@@ -88,6 +88,9 @@ fixed by later uses or iterator chains), with mismatches in annotations, argumen
 returns, operators, conditions and patterns, array lengths that are not `usize`, enum
 discriminants of another type than the repr, arguments fixed by a turbofish or by the only impl
 of a bound trait (`T: Convert<U>`), or by an earlier argument of the same type parameter,
+`r.clone()` on `&X` where X has no Clone (a user type without a Clone derive or impl, a type
+parameter without a Clone bound, a slice, a derived Clone whose type argument lacks it): the
+value is `&X`, also expected as the function's own type parameter (`fn f<T>(t: &T) -> T`),
 distinct closure types, distinct fn item types (`eq(foo, bar)`, `f = bar` after `let mut f =
 foo`; branches and array elements meet as a fn pointer), trait functions called through a type
 parameter (`T::identity(())` with Self the rigid T), closures and fn items where a type parameter

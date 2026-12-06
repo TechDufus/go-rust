@@ -1039,11 +1039,18 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if n := len(body.Stmts); n > 0 {
 			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
 				at = es.Expr.ExprPos() // rustc points at the tail expression
+				if _, ok := es.Expr.(*syntax.MethodCallExpr); ok {
+					at = startPos(es.Expr) // the whole call, from its receiver
+				}
 				ck.closureSiteKind(sig.Ret, es.Expr)
 			}
 		}
 		errsAtRet := len(ck.errs)
-		ck.expect(at, got, ck.retTy, "E0308")
+		if ck.refIntoOwnParam(got, ck.retTy) {
+			ck.errorf(at, "E0308", "mismatched types: expected `%s`, found `%s`", ck.retTy, got)
+		} else {
+			ck.expect(at, got, ck.retTy, "E0308")
+		}
 		if len(ck.errs) == errsAtRet && !ck.retTy.known() && got.known() && got.K == TyDef && !isNever(got) && !mentionsParam(got, 0) && !endsInMacro(body) {
 			if rigid, self := ck.rigidProjection(sig, sig.Ret); rigid {
 				pos := at

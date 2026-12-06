@@ -170,6 +170,13 @@ func (ck *checker) paramMayHave(name string, tr *TraitDef) bool {
 			return true
 		}
 	}
+	return ck.paramBoundsMay(name, tr)
+}
+
+// paramBoundsMay is paramMayHave without blanket impls: whether the
+// bounds of type parameter name in scope (or, for `Self` in a trait, the
+// trait itself) may provide tr.
+func (ck *checker) paramBoundsMay(name string, tr *TraitDef) bool {
 	if name == "Self" {
 		// `Self` inside a trait definition has the trait and its supertraits.
 		st := ck.scopeTrait

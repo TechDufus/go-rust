@@ -819,6 +819,16 @@ func (ck *checker) mismatch(got, want *Ty) bool {
 	return false
 }
 
+// refIntoOwnParam reports whether a value of type got, a reference, is
+// expected as want, a type parameter of the current scope (a `let`
+// annotation or the function's return type, never a callee's
+// unsubstituted parameter): a rigid parameter is never a reference type
+// (`fn f<T>(t: &T) -> T { t.clone() }` without `T: Clone`).
+func (ck *checker) refIntoOwnParam(got, want *Ty) bool {
+	return want != nil && want.K == TyParam && !strings.HasPrefix(want.Name, "impl ") && want.Name != "Self" &&
+		ck.isGeneric(want.Name) && got.known() && got.Def == refDef
+}
+
 // argMismatch compares generic arguments; an array may unsize to a slice.
 func (ck *checker) argMismatch(got, want *Ty) bool {
 	if got.known() && want.known() && got.Def == arrayDef && want.Def == sliceDef {
@@ -3900,7 +3910,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return t
 	case *syntax.MethodCallExpr:
-		return ck.method(e)
+		t := ck.method(e)
+		if r := ck.cloneOfRef(e); r != nil {
+			return r
+		}
+		return t
 	case *syntax.FieldExpr:
 		return ck.field(e)
 	case *syntax.IndexExpr:
@@ -4802,6 +4816,10 @@ func (ck *checker) expectValue(e syntax.Expr, got, want *Ty) {
 		for i, el := range te.Elems {
 			ck.expectValue(el, got.Args[i], want.Args[i])
 		}
+		return
+	}
+	if ck.refIntoOwnParam(got, want) {
+		ck.errorf(startPos(e), "E0308", "mismatched types: expected `%s`, found `%s`", want, got)
 		return
 	}
 	ck.expect(startPos(e), got, want, "E0308")
