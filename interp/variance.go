@@ -259,3 +259,26 @@ func unparenType(t syntax.Type) syntax.Type {
 		t = p.Elem
 	}
 }
+
+// plainField returns the type of field name of t when t is a user struct
+// without generic parameters (its field types are fixed), else nil.
+func (rc *regionCk) plainField(t *rty, name string) *rty {
+	if t.ref || t.def == nil || len(t.lts) > 0 || len(t.args) > 0 {
+		return nil
+	}
+	st, ok := t.def.Item.(*syntax.StructItem)
+	if !ok || len(st.Generics.Params) > 0 {
+		return nil
+	}
+	for _, f := range st.Fields {
+		if f.Name == name {
+			sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+			ft := sub.typ(f.Type, nil, 0)
+			if sub.bad {
+				return nil
+			}
+			return ft
+		}
+	}
+	return nil
+}

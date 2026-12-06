@@ -63,6 +63,7 @@ type regionCk struct {
 	noE0621 bool
 	// variances caches the variance of user ADTs' generic parameters.
 	variances map[varKey]variance
+	selfTy    *rty // the impl's self type with its regions, or Self
 }
 
 // noLifetimeStd are std types known to have no lifetime parameters.
@@ -307,6 +308,7 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		selfTy = rc.typ(ck.implSelf, nil, 0)
 		rc.implied(selfTy)
 	}
+	rc.selfTy = selfTy
 	var self *rty
 	if sp := sig.SelfParam; sp != nil {
 		switch {
@@ -451,9 +453,36 @@ func (rc *regionCk) walk(body *syntax.BlockExpr, ret *rty) {
 			if n.Op == "=" {
 				rc.assign(n)
 			}
+		case *syntax.LetStmt:
+			rc.annotation(n)
 		}
 		return true
 	})
+}
+
+// annotation checks the initializer of `let p: T = init` against T when
+// every region of T is a lifetime of the signature (named or 'static): an
+// elided one is the local's own, inferred.
+func (rc *regionCk) annotation(s *syntax.LetStmt) {
+	if s.Type == nil || s.Init == nil || s.Else != nil || !rc.ck.in.cfgAttrs(s.Attrs) {
+		return
+	}
+	saved, fresh := rc.bad, rc.fresh
+	t := rc.typ(s.Type, rc.selfTy, 0)
+	bad := rc.bad
+	rc.bad = saved
+	if bad || len(t.regions()) == 0 {
+		return
+	}
+	for _, r := range t.regions() {
+		if n, err := strconv.Atoi(strings.TrimPrefix(r, "'")); err == nil && n > fresh || rc.anon[r] {
+			return
+		}
+	}
+	savedE := rc.noE0621
+	rc.noE0621 = true
+	rc.flow(s.Init, t, "type annotation", typePos(s.Type))
+	rc.noE0621 = savedE
 }
 
 var syntaxPkg = reflect.TypeOf(syntax.Pos{}).PkgPath()
@@ -628,7 +657,11 @@ func (rc *regionCk) place(e syntax.Expr) (regs []string, t *rty, shared, ok bool
 				return nil, nil, false, false
 			}
 		}
-		if ft := rc.fieldRty(t, e.Name); ft != nil {
+		ft := rc.fieldRty(t, e.Name)
+		if ft == nil {
+			ft = rc.plainField(t, e.Name)
+		}
+		if ft != nil {
 			return regs, ft, shared, true
 		}
 	}
