@@ -333,6 +333,8 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		switch {
 		case p.ByRef:
 			bt = refT(t, p.Mut)
+		case p.Mut:
+			// `mut x` binds by value, also under default binding modes.
 		case mode == ibRef:
 			bt = refT(t, false)
 		case mode == ibRefMut:

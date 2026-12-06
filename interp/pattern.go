@@ -71,6 +71,10 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 		switch {
 		case p.ByRef:
 			v = refV(place, p.Mut)
+		case p.Mut:
+			// `mut x` binds by value, also under default binding modes:
+			// the default branch below copies the referent.
+			v = copyVal(*place)
 		case mode == bindRef:
 			v = refV(place, false)
 		case mode == bindRefMut:
