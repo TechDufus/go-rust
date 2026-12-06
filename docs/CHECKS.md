@@ -214,9 +214,11 @@ mutability (E0384, also an immutable `let x;` assigned where an earlier assignme
 on one path or in a loop body that runs again; E0596, E0594
 including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
-self` methods through a `&` reference and calls of `FnMut` closures or parameters through a
-binding not declared `mut`, `ref mut` bindings in a pattern matching a local not declared `mut`,
-and data in an `Rc`/`Arc`), uninitialized use (E0381: a `let x;` local used where some path
+self` methods through a `&` reference (also to a trait object, or to a `&mut` field reached
+through `&`, which stays shared), on a `Box` bound without `mut`, and calls of `FnMut` closures
+or parameters through a binding not declared `mut`, `ref mut` bindings in a pattern matching a
+local not declared `mut`, and data in an `Rc`/`Arc`), uninitialized use (E0381: a `let x;`
+local used where some path
 leaves it unassigned, through `if`/`else` and `match` branches, the right side of `&&`/`||`,
 `for` bodies and the `break`s leaving a `loop` or labeled block; a local named in a macro call
 the checker cannot expand, such as `asm!`, counts as assigned), and borrow conflicts within

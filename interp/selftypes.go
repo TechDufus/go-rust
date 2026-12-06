@@ -115,3 +115,43 @@ func (ck *checker) dynLacksMethod(t *Ty, name string) bool {
 	}
 	return true
 }
+
+// dynNeedsMutSelf reports whether calling method name on a trait object of
+// type t certainly borrows it mutably: every method of that name its traits
+// (with their supertraits, all of the user crate) declare takes `&mut self`,
+// at least one does, and no `impl dyn Trait` block, universal or
+// trait-provided std method has that name.
+func (ck *checker) dynNeedsMutSelf(t *Ty, name string) bool {
+	if len(t.Traits) == 0 || traitProvidedUniversal[name] || universalTable[name] != nil || universalExtra[name] != nil {
+		return false
+	}
+	found := false
+	for _, tr := range t.Traits {
+		if tr == nil {
+			return false
+		}
+		for _, s := range append([]*TraitDef{tr}, ck.in.supertraits(tr)...) {
+			if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+				if s.Name == "Send" || s.Name == "Sync" || s.Name == "Unpin" {
+					continue
+				}
+				return false
+			}
+			for _, im := range s.dynImpls {
+				if _, ok := im.Fns[name]; ok {
+					return false
+				}
+			}
+			f, ok := s.Fns[name]
+			if !ok {
+				continue
+			}
+			sp := f.Item.Sig.SelfParam
+			if sp == nil || !sp.Ref || !sp.Mut || sp.Type != nil {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}

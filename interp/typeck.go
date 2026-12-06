@@ -2828,18 +2828,26 @@ func opMismatchMsg(op string, l, r *Ty) string {
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.noteStoreCall(e)
-	if rt, m := ck.placeMut(e.Recv); m >= 0 {
+	if rt, m, why := ck.placeMutWhy(e.Recv); m >= 0 {
 		owned := rt.known() && rt.Def != refDef
 		viaRef := false
-		// Autoderef through references: the last one decides.
+		// Autoderef through references (the last one decides, but a `&mut`
+		// reached through a `&` reference stays shared) and boxes.
 		for range 8 {
-			if !rt.known() || rt.Def != refDef {
+			if !rt.known() {
 				break
 			}
-			if rt.Mut {
-				m = 1
+			if rt.Def == boxDef && len(rt.Args) == 1 && !ck.needsMutSelf(rt, e.Method) {
+				rt = rt.arg(0)
+				continue
+			}
+			if rt.Def != refDef {
+				break
+			}
+			if rt.Mut && !(m == 0 && why == mutBehindRef) {
+				m, why = 1, mutBinding
 			} else {
-				m = 0
+				m, why = 0, mutBehindRef
 			}
 			viaRef = true
 			rt = rt.arg(0)
@@ -4446,6 +4454,9 @@ var mutatingNatives = map[string]bool{
 // needsMutSelf reports whether calling method name on a value of type t
 // certainly takes `&mut self`.
 func (ck *checker) needsMutSelf(t *Ty, name string) bool {
+	if t != nil && t.K == TyDyn {
+		return ck.dynNeedsMutSelf(t, name)
+	}
 	if !t.known() {
 		return false
 	}
