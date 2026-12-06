@@ -1487,6 +1487,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			})
 			if !ok {
 				ck.macroInits(s.Mac)
+				if last && !s.Semi {
+					// A tail macro the checker cannot expand (from another
+					// file or crate) has a value of unknown type.
+					tail, hasTail = nil, true
+				}
 				break
 			}
 			tl := isThreadLocal(s.Mac)
