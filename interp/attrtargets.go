@@ -15,7 +15,8 @@ import (
 // attrParents records which items sit in a trait, an impl or an extern
 // block (their target names differ), and what may supply derive macros:
 // the names `use` imports, and deriveOff when an `extern crate` of another
-// crate or a glob import from std may (derives then are not judged).
+// crate or a glob import (whose names are not known here) may (derives
+// then are not judged).
 type attrParents struct {
 	trait, impl, foreign map[syntax.Item]bool
 	imported             map[string]bool
@@ -47,12 +48,7 @@ func collectAttrParents(f *syntax.File) attrParents {
 		case *syntax.UseTree:
 			switch {
 			case x.Glob:
-				if len(x.Path) > 0 {
-					switch x.Path[0] {
-					case "std", "core", "alloc", "":
-						ps.deriveOff = true
-					}
-				}
+				ps.deriveOff = true
 			case len(x.Children) == 0 && x.Rename != "":
 				ps.imported[x.Rename] = true
 			case len(x.Children) == 0 && len(x.Path) > 0:
