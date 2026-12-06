@@ -14,6 +14,7 @@ import (
 // callBounds checks the user-trait bounds of fd's type parameters against
 // the argument types.
 func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
+	ck.reborrowConflicts(fd, e)
 	if fd.Impl != nil || fd.Trait != nil {
 		return
 	}

@@ -221,7 +221,9 @@ local not declared `mut`, and data in an `Rc`/`Arc`), uninitialized use (E0381: 
 local used where some path leaves it unassigned, through `if`/`else` and `match` branches, the
 right side of `&&`/`||`, `for` bodies and the `break`s leaving a `loop` or labeled block; a local
 named in a macro call the checker cannot expand, such as `asm!`, counts as assigned), and borrow
-conflicts within straight-line code and with the loans a `for` loop's iterator holds for its body
+conflicts within straight-line code (also a `&mut self` call whose argument borrows its receiver,
+`self.foo(self.bar())`, and one `&mut` local passed as both `&mut` and `&`) and with the loans a
+`for` loop's iterator holds for its body
 (`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `break` or
 `return` is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515 for
 references returned to locals, by-value parameters and temporaries rustc does not promote:

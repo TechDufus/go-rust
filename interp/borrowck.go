@@ -1644,6 +1644,17 @@ func (ck *checker) recvConflicts(e *syntax.MethodCallExpr, recvMut, recvShared b
 	if viaRef && len(rp) == 0 {
 		name = "*" + name
 	}
+	if recvMut {
+		// An argument that is a shared borrow of the receiver's place (a
+		// borrowing method called on it) lives into the call, which then
+		// borrows the receiver mutably: `self.foo(self.bar())`.
+		for _, a := range e.Args {
+			if mc, ok := unparenExpr(a).(*syntax.MethodCallExpr); ok && ck.sharedBorrowCall(mc, ri, rp) {
+				ck.errorf(startPos(e.Recv), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
+				return
+			}
+		}
+	}
 	for _, a := range e.Args {
 		visitSyntax(a, func(n any) bool {
 			switch x := n.(type) {
@@ -1681,6 +1692,71 @@ func (ck *checker) recvConflicts(e *syntax.MethodCallExpr, recvMut, recvShared b
 			}
 			return true
 		})
+	}
+}
+
+// sharedBorrowCall reports whether method call mc, on a place overlapping
+// local ri's path rp, returns a value that keeps a shared borrow of that
+// place: a std borrowing method (stdBorrowMethods) of a std collection, or a
+// user `&self` method returning a reference with an elided lifetime.
+func (ck *checker) sharedBorrowCall(mc *syntax.MethodCallExpr, ri int, rp []string) bool {
+	i, p := ck.placePath(mc.Recv)
+	if i != ri || !overlaps(p, rp) {
+		return false
+	}
+	b := derefBase(ck.exprTys[mc.Recv])
+	if !b.known() {
+		return false
+	}
+	d := b.Def
+	switch {
+	case d == vecDef || d == stringDef || d == strDef || d == sliceDef || d == arrayDef ||
+		d.Kind == TDNative && stdCollections[d.Name]:
+		mut, ok := stdBorrowMethods[mc.Method]
+		return ok && !mut && !ck.in.g.userMethods[mc.Method]
+	case (d.Kind == TDStruct || d.Kind == TDEnum) && d.Mod != nil && d.Mod.Crate == ck.in.g.main:
+		var m *methodRef
+		ck.quiet(func() { m = ck.in.staticMethodOf(d, mc.Method) })
+		if m == nil || m.fn == nil || len(m.alts) > 0 || m.fn.Item == nil {
+			return false
+		}
+		sig := &m.fn.Item.Sig
+		sp := sig.SelfParam
+		if sp == nil || !sp.Ref || sp.Mut || sp.Type != nil {
+			return false
+		}
+		rt, ok := sig.Ret.(*syntax.RefType)
+		return ok && rt.Lifetime == ""
+	}
+	return false
+}
+
+// reborrowConflicts reports E0502 for a call of the user function fd that
+// passes the same `&mut` local both to a `&mut` parameter (an implicit
+// reborrow) and to a `&` parameter: `borrow2(x, x)`.
+func (ck *checker) reborrowConflicts(fd *FnDef, e *syntax.CallExpr) {
+	if ck.flow.moved == nil || fd.Item == nil || fd.Item.Sig.SelfParam != nil || len(fd.Item.Sig.Params) != len(e.Args) {
+		return
+	}
+	ps := fd.Item.Sig.Params
+	for i, a := range e.Args {
+		pt, ok := ps[i].Type.(*syntax.RefType)
+		if !ok || !pt.Mut {
+			continue
+		}
+		idx := ck.varIdx(unparenExpr(a))
+		if idx < 0 || !ck.vars[idx].ty.known() || ck.vars[idx].ty.Def != refDef || !ck.vars[idx].ty.Mut {
+			continue
+		}
+		for j, b := range e.Args {
+			if j == i || ck.varIdx(unparenExpr(b)) != idx {
+				continue
+			}
+			if qt, ok := ps[j].Type.(*syntax.RefType); ok && !qt.Mut {
+				ck.errorf(startPos(e), "E0502", "cannot borrow `*%s` as mutable because it is also borrowed as immutable", ck.vars[idx].name)
+				return
+			}
+		}
 	}
 }
 
