@@ -65,6 +65,9 @@ type checkVar struct {
 	// uninit marks a `let x;` not yet assigned anywhere; param a function
 	// parameter (its data outlives the body).
 	uninit, param bool
+	// uninitReported is set once E0381 was reported for this local: it is
+	// treated as initialized from then on (one report per local, as rustc).
+	uninitReported bool
 	// shortLived is set once E0597 was reported for this local: rustc
 	// reports a local that does not live long enough once.
 	shortLived bool
@@ -111,6 +114,10 @@ type checker struct {
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
+	// boolInits holds, for a `&&`/`||` expression, the `let x;` locals
+	// (by index) it definitely assigns when it evaluates to true ([0]) and
+	// to false ([1]).
+	boolInits map[syntax.Expr][2]map[int]bool
 	// badUses holds the use trees (by position) of imports reported as
 	// unresolved because a segment that must be a module is not one; they
 	// define nothing (so no E0252 for them).

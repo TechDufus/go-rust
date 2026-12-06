@@ -201,6 +201,69 @@ func (ck *checker) cut(f func()) []moveAt {
 	return moves
 }
 
+// branchInits runs f as a branch (see cut) and returns the locals declared
+// as `let x;` before it that f assigns (all = f diverges: it initializes
+// everything vacuously). Their initialization does not outlive the branch:
+// the caller marks a local initialized only when every branch of an
+// if/else or match assigns it (rustc E0381 otherwise).
+func (ck *checker) branchInits(f func()) (moves []moveAt, inits map[int]bool, all bool) {
+	var unset []int
+	for i := range ck.vars {
+		if ck.vars[i].lateInit && ck.vars[i].uninit {
+			unset = append(unset, i)
+		}
+	}
+	moves = ck.cut(func() {
+		f()
+		all = ck.div
+	})
+	inits = map[int]bool{}
+	for _, i := range unset {
+		if i < len(ck.vars) && !ck.vars[i].uninit && !ck.vars[i].uninitReported {
+			inits[i] = true
+			ck.vars[i].uninit = true
+		}
+	}
+	return moves, inits, all
+}
+
+// branchJoin accumulates the locals every branch so far initializes.
+type branchJoin struct {
+	set  map[int]bool
+	seen bool // a non-diverging branch has been joined
+}
+
+func (j *branchJoin) add(inits map[int]bool, all bool) {
+	if all {
+		return // a diverging branch constrains nothing
+	}
+	if !j.seen {
+		j.set, j.seen = inits, true
+		return
+	}
+	for i := range j.set {
+		if !inits[i] {
+			delete(j.set, i)
+		}
+	}
+}
+
+// apply marks the locals initialized on every path; with only diverging
+// branches, the code after is unreachable and nothing is judged.
+func (ck *checker) applyInits(j *branchJoin, all []map[int]bool) {
+	if !j.seen {
+		for _, m := range all {
+			for i := range m {
+				ck.vars[i].uninit = false
+			}
+		}
+		return
+	}
+	for i := range j.set {
+		ck.vars[i].uninit = false
+	}
+}
+
 // loopMoves reports E0382 for moves of locals declared outside a loop
 // body that survive one iteration: the next iteration uses the moved
 // value (rustc: "value moved here, in previous iteration of loop").
@@ -1262,6 +1325,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ok = true
 			})
 			if !ok {
+				ck.macroInits(s.Mac)
 				break
 			}
 			tl := isThreadLocal(s.Mac)
@@ -1650,7 +1714,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 				}
 				if v := &ck.vars[i]; v.uninit && !ck.flow.unreachable && !ck.flow.placeOnly {
 					ck.errorf(at, "E0381", "used binding `%s` isn't initialized", first.Name)
-					v.uninit = false
+					v.uninit, v.uninitReported = false, true // rustc reports a local once
 				}
 				if mv, ok := ck.flow.moved[i]; ok && !ck.flow.unreachable && !ck.flow.placeOnly {
 					if ck.flow.scrutRead && ck.flow.scrutAt.Line > 0 {
@@ -2498,7 +2562,42 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 	}
 	var r *Ty
 	if e.Op == "&&" || e.Op == "||" {
-		ck.cut(func() { r = ck.expr(e.R) })
+		// The right side runs only when the left side is true (`&&`) or
+		// false (`||`): the locals the left side definitely assigns on that
+		// outcome are initialized there, and none of the right side's
+		// assignments outlive the expression, except as facts about its
+		// outcome for an enclosing chain (`true && { z = 3; true } && z == 3`).
+		lf := ck.boolInits[unparenExpr(e.L)]
+		pre := lf[0]
+		if e.Op == "||" {
+			pre = lf[1]
+		}
+		var tmp []int
+		for i := range pre {
+			if i < len(ck.vars) && ck.vars[i].uninit {
+				ck.vars[i].uninit = false
+				tmp = append(tmp, i)
+			}
+		}
+		_, rInits, _ := ck.branchInits(func() { r = ck.expr(e.R) })
+		for _, i := range tmp {
+			ck.vars[i].uninit = true
+		}
+		rf := ck.boolInits[unparenExpr(e.R)]
+		var facts [2]map[int]bool
+		if e.Op == "&&" {
+			facts[0] = unionInits(lf[0], rInits, rf[0])
+			facts[1] = intersectInits(lf[1], unionInits(lf[0], rInits, rf[1]))
+		} else {
+			facts[0] = intersectInits(lf[0], unionInits(lf[1], rInits, rf[0]))
+			facts[1] = unionInits(lf[1], rInits, rf[1])
+		}
+		if len(facts[0]) > 0 || len(facts[1]) > 0 {
+			if ck.boolInits == nil {
+				ck.boolInits = map[syntax.Expr][2]map[int]bool{}
+			}
+			ck.boolInits[e] = facts
+		}
 	} else {
 		r = ck.expr(e.R)
 	}
@@ -3170,12 +3269,29 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	mark := len(ck.vars)
 	moves := ck.cond(e.Cond)
 	var th, el *Ty
-	ck.cut(func() {
+	var join2 branchJoin
+	facts := ck.boolInits[unparenExpr(e.Cond)]
+	assume := func(set map[int]bool) {
+		for i := range set {
+			if i < len(ck.vars) {
+				ck.vars[i].uninit = false
+			}
+		}
+	}
+	_, thInits, thAll := ck.branchInits(func() {
 		ck.flow.pending = append(ck.flow.pending, moves...)
+		assume(facts[0]) // the condition held: its true-outcome assignments ran
 		th = ck.block(e.Then)
 	})
 	ck.popVars(mark)
 	if e.Else == nil {
+		join2.add(thInits, thAll)
+		join2.add(facts[1], false) // the implicit `else`
+		if join2.seen {
+			for i := range join2.set {
+				ck.vars[i].uninit = false
+			}
+		}
 		unit, judged := ck.ifCtx[e]
 		if judged && th.known() && th.K != TyNever && !isUnitTy(th) {
 			if unit {
@@ -3187,7 +3303,13 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 		}
 		return unitTy
 	}
-	ck.cut(func() { el = ck.expr(e.Else) })
+	_, elInits, elAll := ck.branchInits(func() {
+		assume(facts[1])
+		el = ck.expr(e.Else)
+	})
+	join2.add(thInits, thAll)
+	join2.add(elInits, elAll)
+	ck.applyInits(&join2, []map[int]bool{thInits, elInits})
 	if ck.strictMismatch(th, el) {
 		ck.errorf(tailPos(e.Else), "E0308", "`if` and `else` have incompatible types: `%s` and `%s`", th, el)
 		return nil
@@ -3230,6 +3352,8 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	res := neverTy
 	errs := len(ck.errs)
 	reportedRefMove := false
+	var armJoin branchJoin
+	var armInits []map[int]bool
 	for _, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {
 			continue
@@ -3246,7 +3370,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
-		ck.cut(func() {
+		_, inits, all := ck.branchInits(func() {
 			ck.flow.pending = append(ck.flow.pending, moves...)
 			if arm.Guard != nil {
 				// A guard may not move the arm's bindings or the scrutinee.
@@ -3258,6 +3382,8 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			}
 			t = ck.expr(arm.Body)
 		})
+		armJoin.add(inits, all)
+		armInits = append(armInits, inits)
 		ck.popVars(mark)
 		if res != nil && ck.strictMismatch(t, res) {
 			ck.errorf(arm.Body.ExprPos(), "E0308", "`match` arms have incompatible types: `%s` and `%s`", res, t)
@@ -3268,6 +3394,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			res = join(res, t)
 		}
 	}
+	ck.applyInits(&armJoin, armInits)
 	if len(ck.errs) == errs { // ill-typed arms are not judged for coverage
 		ck.exhaustive(e, x)
 		ck.unreachableAlts(e, x)
@@ -3596,6 +3723,19 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.Label != "" {
 			ck.loop.labeled++
 			defer func() { ck.loop.labeled-- }()
+			mark := len(ck.vars)
+			var t *Ty
+			var end map[int]bool
+			fr := ck.breakTarget(e.Label, false, func() {
+				ck.restoreInits(func() {
+					t = ck.block(e)
+					if !ck.div {
+						end = ck.initializedLate()
+					}
+				})
+			})
+			ck.applyBreakInits(fr, mark, end)
+			return t
 		}
 		return ck.block(e)
 	case *syntax.IfExpr:
@@ -3606,15 +3746,23 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.patNames(e.Pat)
 		return boolTy
 	case *syntax.WhileExpr:
-		ck.loopMoves(ck.cut(func() {
-			mark := len(ck.vars)
-			ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
-			ck.inLoop(func() { ck.loopBody(e.Body) })
-			ck.popVars(mark)
-		}))
+		ck.breakTarget(e.Label, true, func() {
+			ck.loopMoves(ck.cut(func() {
+				mark := len(ck.vars)
+				ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
+				ck.inLoop(func() { ck.loopBody(e.Body) })
+				ck.popVars(mark)
+			}))
+		})
 		return unitTy
 	case *syntax.LoopExpr:
-		ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.loopBody(e.Body) }) }))
+		mark := len(ck.vars)
+		fr := ck.breakTarget(e.Label, true, func() {
+			ck.restoreInits(func() {
+				ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.loopBody(e.Body) }) }))
+			})
+		})
+		ck.applyBreakInits(fr, mark, nil)
 		if !breaksOut(e.Body, e.Label, false) {
 			ck.div = true // nothing leaves the loop but return, panic or exit
 		}
@@ -3638,7 +3786,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 		}
 		id := ck.holdLoans(ck.iterLoans(e.Iter))
-		ck.loopMoves(ck.cut(func() {
+		moves, _, _ := ck.branchInits(func() { // the body may not run
 			mark := len(ck.vars)
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
 			ck.patT(e.Pat, item)
@@ -3646,9 +3794,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
-			ck.inLoop(func() { ck.loopBody(e.Body) })
+			ck.breakTarget(e.Label, true, func() { ck.inLoop(func() { ck.loopBody(e.Body) }) })
 			ck.popVars(mark)
-		}))
+		})
+		ck.loopMoves(moves)
 		ck.releaseLoans(id)
 		return unitTy
 	case *syntax.MatchExpr:
@@ -3737,6 +3886,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BreakExpr:
 		ck.jumpOutside(e.Pos, "break", e.Label)
 		ck.expr(e.X)
+		ck.noteBreak(e.Label)
 		return neverTy
 	case *syntax.YeetExpr:
 		ck.expr(e.X) // `do yeet x` returns the residual of x: diverges
@@ -3749,6 +3899,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.MacroExpr:
 		var x syntax.Expr
 		ck.guard(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
+		if x == nil {
+			ck.macroInits(e.Mac)
+		}
 		return ck.expr(x)
 	case *syntax.BuiltinExpr:
 		return ck.builtin(e)

@@ -201,7 +201,10 @@ including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
 self` methods through a `&` reference and calls of `FnMut` closures or parameters through a
 binding not declared `mut`, `ref mut` bindings in a pattern matching a local not declared `mut`,
-and data in an `Rc`/`Arc`), uninitialized use (E0381), and borrow conflicts within
+and data in an `Rc`/`Arc`), uninitialized use (E0381: a `let x;` local used where some path
+leaves it unassigned, through `if`/`else` and `match` branches, the right side of `&&`/`||`,
+`for` bodies and the `break`s leaving a `loop` or labeled block; a local named in a macro call
+the checker cannot expand, such as `asm!`, counts as assigned), and borrow conflicts within
 straight-line code and with the loans a `for` loop's iterator holds for its body (`for x in
 v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed by `break` or `return`
 is accepted, as the iterator is not used again) (E0499, E0502, E0505, E0506, E0515 for references
