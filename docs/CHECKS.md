@@ -392,7 +392,10 @@ named by their own module's code; lint levels of enclosing modules apply; traits
 `dangling_pointers_from_temporaries` (`.as_ptr()`/`.as_mut_ptr()` on a temporary `String`, `Vec`,
 `CString`, `Cell`, ... outside a call argument of the same statement), and `dropping_copy_types`,
 `forgetting_copy_types`, `dropping_references`, `forgetting_references` (`std::mem::drop`/`forget`
-of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference).
+of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference). `unknown_lints`:
+lint names in lint-level attributes of the crate, items and inline modules that rustc does not
+know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
+whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
 
 ## Feature gates
 
