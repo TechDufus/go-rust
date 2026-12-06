@@ -377,7 +377,9 @@ with bounds or used in generic bounds), `while_true`, `unsafe_op_in_unsafe_fn`, 
 one, a block where the lint is allowed counting as used), `unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
 of the main file's modules named nowhere else, or, in a crate whose modules are all inline, not
-named by their own module's code; lint levels of enclosing modules apply; traits excepted).
+named by their own module's code; lint levels of enclosing modules apply; traits excepted),
+`dangling_pointers_from_temporaries` (`.as_ptr()`/`.as_mut_ptr()` on a temporary `String`, `Vec`,
+`CString`, `Cell`, ... outside a call argument of the same statement).
 
 ## Feature gates
 

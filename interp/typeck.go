@@ -1319,9 +1319,18 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	mark := len(ck.vars) // the block's own locals are declared from here
 	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts})
 	defer func() { ck.flow.frames = ck.flow.frames[:len(ck.flow.frames)-1] }()
+	// A call argument's temporaries live to the end of the enclosing
+	// statement: a statement of the block ends them, the block's tail
+	// does not.
+	outerArg := ck.argDepth
+	defer func() { ck.argDepth = outerArg }()
 	for i, s := range stmts {
 		ck.flow.frames[len(ck.flow.frames)-1].i = i
 		last := i == len(stmts)-1
+		ck.argDepth = 0
+		if es, ok := s.(*syntax.ExprStmt); ok && last && !es.Semi {
+			ck.argDepth = outerArg
+		}
 		if diverges && !reportedUnreachable {
 			reportedUnreachable = ck.unreachableLint(s, last)
 		}
@@ -3076,6 +3085,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.flow.borrowRead = borrowUnlessScalar // autoref; Copy scalars are used by value
 	}
 	recv := ck.expr(e.Recv)
+	ck.danglingTemp(e, recv, ck.argDepth > 0)
 	ck.flow.borrowRead = borrowNone
 	if isNever(recv) && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.in.g.userMethods[e.Method] {
 		// `break.push(1)`: `!` has only the methods of the traits it implements.

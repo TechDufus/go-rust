@@ -142,6 +142,9 @@ type checker struct {
 	// whose `Self` depends on generic parameters (anonymous constants may
 	// not name it).
 	selfGeneric bool
+	// argDepth counts the call arguments being evaluated since the last
+	// statement boundary (dangling pointer lint).
+	argDepth int
 	// closed caches closedCrate (0 unknown, 1 yes, -1 no).
 	closed int8
 	// sigStatic is set while checking a function body whose signature

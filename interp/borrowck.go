@@ -1377,7 +1377,9 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 func (ck *checker) callArgs(args []syntax.Expr, evalArg func(int, syntax.Expr)) {
 	eval := func(i int, a syntax.Expr) {
 		ck.markValueBlock(a)
+		ck.argDepth++
 		evalArg(i, a)
+		ck.argDepth--
 		ck.unsizedArg(a)
 	}
 	if ck.flow.moved == nil || len(args) < 2 {
