@@ -112,7 +112,8 @@ bodies whose tail has a value, literal const generic arguments of the wrong type
 (`generic::<{ true }>()` for a `u32` parameter), tuple patterns against a scalar or a tuple of
 another length, or-pattern alternatives binding a name at different types, and an `if` without
 `else` whose block has a value (E0317 or E0308 by position, as rustc decides) (E0308,
-E0317, E0369, E0277 for operators), `sum`/`product` into a number from items that are not that
+E0317, E0369, E0277 for operators), a bare `return;` in a function that returns a value
+(E0069), `sum`/`product` into a number from items that are not that
 number or a reference to it, `?` on an `Option` in a function returning `Result` (or the reverse),
 `{}` and `Display` bounds on types without `Display` (`()`, `Vec`, `Option`, maps, `RefCell`, ...),
 and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types without the trait
@@ -124,7 +125,8 @@ index is rustc's "negative integers cannot be used to index", which has no code)
 methods and associated items (also on trait objects whose traits do not declare the method, on
 `()`, on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), associated functions
-without `self` called as methods (`a.new(1)`), methods whose explicit self type (`self:
+without `self` called as methods (`a.new(1)`), methods on a value of type `!` (`break.push(1)`)
+other than those of the traits `!` implements, methods whose explicit self type (`self:
 Box<Self>`, `self: &&A`) the receiver cannot reach, trait methods whose trait is not in scope,
 methods none of a type
 parameter's crate-trait bounds provide, and derived or inherent methods whose derive or impl

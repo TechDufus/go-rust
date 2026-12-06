@@ -2985,6 +2985,12 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	recv := ck.expr(e.Recv)
 	ck.flow.borrowRead = borrowNone
+	if isNever(recv) && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.in.g.userMethods[e.Method] {
+		// `break.push(1)`: `!` has only the methods of the traits it implements.
+		ck.errorf(e.Pos, "E0599", "no method named `%s` found for type `!` in the current scope", e.Method)
+		ck.callArgs(e.Args, func(_ int, a syntax.Expr) { ck.expr(a) })
+		return nil
+	}
 	if ck.consumesSelf(recv, e.Method) {
 		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
 	} else if recv.known() && recv.Def == refDef && ck.flow.moved != nil {
@@ -4248,10 +4254,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.X != nil {
 			at = startPos(e.X) // rustc points at the returned value
 		}
-		if isNever(ck.retTy) && e.X != nil && t.known() && !isNever(t) && !isUnitTy(t) {
+		switch {
+		case e.X == nil && ck.mismatch(unitTy, ck.retTy):
+			ck.errorf(at, "E0069", "`return;` in a function whose return type is not `()`")
+		case isNever(ck.retTy) && e.X != nil && t.known() && !isNever(t) && !isUnitTy(t):
 			// Nothing but `!` coerces to `!` (`fn f() -> ! { return "x"; }`).
 			ck.errorf(at, "E0308", "mismatched types: expected `!`, found `%s`", t)
-		} else {
+		default:
 			ck.expect(at, t, ck.retTy, "E0308")
 		}
 		return neverTy
