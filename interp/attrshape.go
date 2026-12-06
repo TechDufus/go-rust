@@ -35,6 +35,9 @@ func (ck *checker) attrShapes(f *syntax.File) {
 				}
 				if kept {
 					ck.attrTargetCheck(a, attrs, target, fn)
+					if a.Path == "derive" && !a.Inner {
+						ck.unknownDerives(a, parents)
+					}
 				}
 			}
 			if !kept {

@@ -13,13 +13,17 @@ import (
 // required trait method), at the attribute's name.
 
 // attrParents records which items sit in a trait, an impl or an extern
-// block (their target names differ).
+// block (their target names differ), and what may supply derive macros:
+// the names `use` imports, and deriveOff when an `extern crate` of another
+// crate or a glob import from std may (derives then are not judged).
 type attrParents struct {
 	trait, impl, foreign map[syntax.Item]bool
+	imported             map[string]bool
+	deriveOff            bool
 }
 
 func collectAttrParents(f *syntax.File) attrParents {
-	ps := attrParents{trait: map[syntax.Item]bool{}, impl: map[syntax.Item]bool{}, foreign: map[syntax.Item]bool{}}
+	ps := attrParents{trait: map[syntax.Item]bool{}, impl: map[syntax.Item]bool{}, foreign: map[syntax.Item]bool{}, imported: map[string]bool{}}
 	visitSyntax(f, func(n any) bool {
 		switch x := n.(type) {
 		case *syntax.TraitItem:
@@ -34,10 +38,54 @@ func collectAttrParents(f *syntax.File) attrParents {
 			for _, it := range x.Items {
 				ps.foreign[it] = true
 			}
+		case *syntax.ExternCrateItem:
+			switch x.Name {
+			case "std", "core", "alloc", "test":
+			default:
+				ps.deriveOff = true
+			}
+		case *syntax.UseTree:
+			switch {
+			case x.Glob:
+				if len(x.Path) > 0 {
+					switch x.Path[0] {
+					case "std", "core", "alloc", "":
+						ps.deriveOff = true
+					}
+				}
+			case len(x.Children) == 0 && x.Rename != "":
+				ps.imported[x.Rename] = true
+			case len(x.Children) == 0 && len(x.Path) > 0:
+				ps.imported[x.Path[len(x.Path)-1]] = true
+			}
 		}
 		return true
 	})
 	return ps
+}
+
+// stdDerives are the derive macros of std's prelude.
+var stdDerives = words("Clone Copy Debug Default Eq Hash Ord PartialEq PartialOrd")
+
+// unknownDerives reports each single-name derive of a that names no derive
+// macro in scope ("cannot find derive macro `X` in this scope", at the
+// name).
+func (ck *checker) unknownDerives(a syntax.Attr, ps attrParents) {
+	if ps.deriveOff {
+		return
+	}
+	_, list, isList, _, _ := attrForm(a.Tokens)
+	if !isList {
+		return
+	}
+	for _, h := range list {
+		if len(h) != 1 || h[0].Kind != syntax.Ident || h[0].Raw {
+			continue
+		}
+		if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && h[0].Pos.Line > 0 {
+			ck.errorf(h[0].Pos, "", "cannot find derive macro `%s` in this scope", name)
+		}
+	}
 }
 
 // attrTarget names the kind of node n as rustc's messages do, with fn set

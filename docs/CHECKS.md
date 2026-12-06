@@ -29,8 +29,10 @@ only its own expansion's locals), types, traits, modules and imports (E0425, E04
 E0432, E0422), including a missing middle segment of a path into a crate module
 (`m::missing::f`) or into the root of std, core or alloc (`std::hahmap::HashMap`, checked against
 the modules rustdoc lists), `Self::X` outside an impl, trait or type definition, a variant
-followed by more segments, and attribute paths whose head is not a
-tool (`#[stable::skip]`), types used as values (E0423), private items (E0603), generic
+followed by more segments, attribute paths whose head is not a tool (`#[stable::skip]`), derive
+macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a `use` imports count, and a file
+with another `extern crate` is not judged), types used as values (E0423), private items (E0603),
+generic
 parameters of an enclosing item used in a nested one (E0401), traits written as types without
 `dyn` since edition 2021 (E0782), private fields read outside their module (E0616), fields named
 on raw pointers, `str`, arrays and slices (E0609, or E0615 for a std method name),
