@@ -1555,6 +1555,13 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 	if !t.known() && want.known() && !(want.Def == fnPtrDef) {
 		t = want
 	}
+	// Inherent items come before trait items: in `impl Float for f32`,
+	// `Self::MANTISSA_DIGITS` is f32's own constant, not the impl's.
+	if a.Trait == nil && t.known() && t.Def.Kind == TDPrim {
+		if v, ok := nativeAssocConst(t.Def, a.Name); ok {
+			return v
+		}
+	}
 	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
 	switch {
 	case fn != nil:
