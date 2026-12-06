@@ -242,7 +242,10 @@ input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `
 inference gives them (`let _: u8 = 256;`, `-129` as `i8`, `1e40_f32`).
 
 Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`): `dead_code` for
-private items named only at their declaration, `unused_variables`, `unreachable_code`,
+private items named only at their declaration, `unused_variables`, `unused_mut` (`mut`
+bindings, parameters and `mut self` never mutated through their own mutability; mutations
+through a reference do not count, and anything the checker cannot see through counts as a
+mutation), `unreachable_code`,
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them),
 `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens`, `unused_must_use` (Result,

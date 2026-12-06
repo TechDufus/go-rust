@@ -73,6 +73,11 @@ type checkVar struct {
 	pending *syntax.LetStmt
 	// closure is the closure expression this local was bound to, if any.
 	closure *syntax.ClosureExpr
+	// mutPos is the position of the `mut` that declared this local (zero
+	// for other bindings); mutUsed is set once a mutation needs that `mut`
+	// (see unused_mut, noteMutUse).
+	mutPos  syntax.Pos
+	mutUsed bool
 }
 
 // closureOf returns the closure expression e is, directly or through a
@@ -165,6 +170,12 @@ type checker struct {
 	// pattern being checked matches by value: `ref mut` bindings in it are
 	// E0596.
 	immutScrut string
+	// scrutVar is 1 + the index of the local a `match`/`let` scrutinee is
+	// rooted in (0: none), which its `ref mut` bindings borrow mutably.
+	scrutVar int
+	// macroNames are the names mentioned in calls of macros other than the
+	// read-only std ones in the current function (unused_mut skips them).
+	macroNames map[string]bool
 	// refPatOn is set while checking the pattern of a let, a for loop or a
 	// fn parameter, where `&x` binding a non-Copy referent by value is
 	// E0507, reported at refPatSite (the matched expression; zero for a
@@ -318,6 +329,7 @@ type flowState struct {
 
 // popVars ends the scope of the locals from index mark on.
 func (ck *checker) popVars(mark int) {
+	ck.unusedMut(mark)
 	ck.endScope(mark)
 	for i := range ck.flow.partMoved {
 		if i >= mark {
@@ -757,6 +769,11 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	savedUnreach := ck.fnUnreachable
 	ck.fnUnreachable = false
 	defer func() { ck.fnUnreachable = savedUnreach }()
+	savedMacroNames := ck.macroNames
+	if body != nil {
+		ck.macroNames = macroMentions(body)
+	}
+	defer func() { ck.macroNames = savedMacroNames }()
 	ck.withGenerics(&sig.Generics, func() {
 		ck.genericsDecl(&sig.Generics)
 		if sig.SelfParam != nil {
@@ -808,6 +825,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				st = ck.selfTy
 			}
 			ck.bindVar("self", 0, st, sp.Ref || !sp.Mut)
+			if sp.Mut && !sp.Ref && sp.Pos.Line > 0 {
+				ck.vars[len(ck.vars)-1].mutPos = sp.Pos
+			}
 		}
 		pats := make([]syntax.Pat, 0, len(sig.Params))
 		for _, p := range sig.Params {
@@ -865,6 +885,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.expect(at, got, ck.retTy, "E0308")
 		ck.boxedTail(sig.Ret, body)
 		ck.finishInfer(inf, body, errsBefore)
+		ck.unusedMut(mark) // parameters and self, before the deferred errors are taken
 		if len(ck.errs) == errsBefore {
 			// Borrow and unsafety checking run only on bodies that type-check.
 			ck.errs = append(ck.errs, ck.deferred...)

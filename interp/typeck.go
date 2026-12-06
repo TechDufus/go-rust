@@ -797,6 +797,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		if p.ByRef && p.Mut && ck.immutScrut != "" && ck.in.identIsBinding(p, ck.frame()) {
 			ck.errorf(p.Pos, "E0596", "cannot borrow `%s` as mutable, as `%s` is not declared as mutable", ck.immutScrut, ck.immutScrut)
 		}
+		if p.ByRef && p.Mut && ck.scrutVar > 0 && ck.scrutVar <= len(ck.vars) {
+			ck.vars[ck.scrutVar-1].mutUsed = true
+		}
 		if ck.in.identIsBinding(p, ck.frame()) {
 			bt := t
 			if p.ByRef || p.Sub != nil {
@@ -808,6 +811,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 				}
 			}
 			ck.bindVar(p.Name, p.Mark, bt, !p.Mut)
+			if p.Mut && !p.ByRef && p.Mark == 0 && p.Pos.Line > 0 {
+				ck.vars[len(ck.vars)-1].mutPos = p.Pos
+			}
 		}
 		if p.Sub != nil {
 			ck.patT(p.Sub, nil)
@@ -837,10 +843,10 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 				ck.errorf(at, "E0507", "cannot move out of a shared reference")
 			}
 		}
-		saved := ck.immutScrut
-		ck.immutScrut = "" // a `&mut` reached through the pattern may be borrowed mutably
+		saved, savedVar := ck.immutScrut, ck.scrutVar
+		ck.immutScrut, ck.scrutVar = "", 0 // a `&mut` reached through the pattern may be borrowed mutably
 		ck.patT(p.Elem, inner)
-		ck.immutScrut = saved
+		ck.immutScrut, ck.scrutVar = saved, savedVar
 	case *syntax.RangePat:
 		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
 			if x != nil {
@@ -1176,9 +1182,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Init != nil {
 				ck.refPatOn, ck.refPatSite = true, startPos(s.Init)
 			}
-			ck.immutScrut = ck.immutPlaceName(s.Init)
+			ck.immutScrut, ck.scrutVar = ck.immutPlaceName(s.Init), ck.mutRoot(s.Init)+1
 			ck.patT(s.Pat, bt)
-			ck.immutScrut = ""
+			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patSource = ""
@@ -1300,7 +1306,9 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		ck.flow.scrutRead = false
 		ck.flow.placeOnly = false
 		mark := len(ck.vars)
+		ck.scrutVar = ck.mutRoot(c.X) + 1
 		ck.patT(c.Pat, x)
+		ck.scrutVar = 0
 		ck.patNames(c.Pat)
 		return ck.patternMove(c.X, x, c.Pat, mark)
 	case *syntax.BinaryExpr:
@@ -2569,6 +2577,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			viaRef = true
 			rt = rt.arg(0)
 		}
+		if !viaRef && !ck.certainlySharedSelf(rt, e.Method) {
+			ck.noteMutUse(e.Recv)
+		}
 		if ck.needsMutSelf(rt, e.Method) {
 			if m == 0 {
 				if viaRef {
@@ -3088,9 +3099,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			continue
 		}
 		mark := len(ck.vars)
-		ck.immutScrut = ck.immutPlaceName(e.X)
+		ck.immutScrut, ck.scrutVar = ck.immutPlaceName(e.X), ck.mutRoot(e.X)+1
 		ck.patT(arm.Pat, x)
-		ck.immutScrut = ""
+		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
@@ -3251,6 +3262,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.unary(e)
 	case *syntax.RefExpr:
 		if e.Mut {
+			ck.noteMutUse(e.X)
 			if _, m, why := ck.placeMutWhy(e.X); m == 0 && !e.Raw {
 				if why == mutMapIndex {
 					ck.errorf(e.Pos, "E0596", "cannot borrow data in an index of a map as mutable (`HashMap`/`BTreeMap` have no `IndexMut`)")
@@ -3911,6 +3923,14 @@ func (ck *checker) staticItem(p *syntax.Path) *ConstDef {
 // E0384 for a second assignment to an immutable local, E0594 for a field
 // or element of an immutable place.
 func (ck *checker) assignTarget(e syntax.Expr, op string) {
+	if pe, ok := e.(*syntax.PathExpr); ok && op == "=" {
+		// The first assignment of a `let x;` initializes it: no `mut` needed.
+		if i := ck.varIdx(pe); i >= 0 && !(ck.vars[i].lateInit && ck.vars[i].uninit) {
+			ck.vars[i].mutUsed = true
+		}
+	} else {
+		ck.noteMutUse(e)
+	}
 	switch x := e.(type) {
 	case *syntax.ParenExpr:
 		ck.assignTarget(x.X, op)

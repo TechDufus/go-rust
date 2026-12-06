@@ -1589,6 +1589,7 @@ func (ck *checker) fnMutCall(callee *syntax.PathExpr) {
 		return
 	}
 	v := &ck.vars[i]
+	v.mutUsed = true // calling a closure local may need `mut` (FnMut)
 	if !ck.mutClosures[v.ty] && !ck.fnMutParam(v.ty) {
 		return
 	}
