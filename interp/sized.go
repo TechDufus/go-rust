@@ -89,17 +89,19 @@ func (ck *checker) userMayProvide(chain []*TypeDef, name string) bool {
 		return true // an import the checker cannot follow may bring the trait
 	}
 	has := func(im *Impl) bool {
-		if _, ok := im.Fns[name]; ok {
+		// A method call cannot reach an associated function (no `self`).
+		fnOK := func(f *FnDef) bool { return !ck.methodProbe || f == nil || f.HasSelf() }
+		if f, ok := im.Fns[name]; ok && fnOK(f) {
 			return true
 		}
-		if _, ok := im.Consts[name]; ok {
+		if _, ok := im.Consts[name]; ok && !ck.methodProbe {
 			return true
 		}
 		if im.Trait != nil {
-			if _, ok := im.Trait.Fns[name]; ok {
+			if f, ok := im.Trait.Fns[name]; ok && fnOK(f) {
 				return true
 			}
-			if _, ok := im.Trait.Consts[name]; ok {
+			if _, ok := im.Trait.Consts[name]; ok && !ck.methodProbe {
 				return true
 			}
 		}

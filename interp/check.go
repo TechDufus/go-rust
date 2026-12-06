@@ -142,6 +142,9 @@ type checker struct {
 	// whose `Self` depends on generic parameters (anonymous constants may
 	// not name it).
 	selfGeneric bool
+	// methodProbe is set while judging a method call's name: associated
+	// functions without `self` and constants do not count as methods.
+	methodProbe bool
 	// argDepth counts the call arguments being evaluated since the last
 	// statement boundary (dangling pointer lint).
 	argDepth int

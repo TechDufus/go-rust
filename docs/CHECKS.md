@@ -141,7 +141,8 @@ methods and associated items (also on trait objects whose traits do not declare 
 `()`, on primitives, `u32::XXX`, `<i32>::ID`, `Vec::<Q>::mew()` and `Option::Nothing` on
 Vec, String, Option and Result, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), associated functions
-without `self` called as methods (`a.new(1)`), methods on a value of type `!` (`break.push(1)`)
+without `self` or constants called as methods (`a.new(1)`, also a user trait's on `i32`),
+`as_ref`/`as_mut` on a scalar, methods on a value of type `!` (`break.push(1)`)
 other than those of the traits `!` implements, `.clone()` on a std container whose contents are
 not Clone (`Vec<R>`, `Option<R>`, `(R, u8)`) or on a `Box<dyn Trait>`, methods whose explicit
 self type (`self: Box<Self>`, `self: &&A`) the receiver cannot reach, trait methods whose trait
