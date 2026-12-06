@@ -28,7 +28,7 @@ fn g() { S::own(); }
 fn h() { Ty::<u8>::new(); Ty::<u8>::own::<i8>(); S::own::<u8>(); let _: Option<u8> = ret(); }
 fn i() { let _ = Ty::mk(1); let _: Ty<u8> = Ty::c(); let _ = bar::<u8>(); }
 type Fixed = Ty<u8>;
-fn j() { Fixed::new(); }
+fn j() { Fixed::new(); Alias::<u8>::new(); }
 struct W<T>(T);
 impl<T> W<T> { fn k() { Self::m(); W::<T>::m(); Ty::<T>::new(); } fn m() {} }
 fn main() {}
