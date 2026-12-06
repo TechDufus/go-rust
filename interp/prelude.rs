@@ -1455,6 +1455,8 @@ pub mod env {
     impl crate::error::Error for VarError {}
 }
 pub mod panic {
+    pub trait UnwindSafe {}
+    pub trait RefUnwindSafe {}
     pub struct AssertUnwindSafe<T>(pub T);
 }
 pub mod fs {}

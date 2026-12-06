@@ -226,6 +226,9 @@ type checker struct {
 	// scrutVar is 1 + the index of the local a `match`/`let` scrutinee is
 	// rooted in (0: none), which its `ref mut` bindings borrow mutably.
 	scrutVar int
+	// derivedDefs are the main-crate ADTs with #[derive(...)] attributes,
+	// checked for duplicate/conflicting derived impls in coherence.
+	derivedDefs []*TypeDef
 	// macroNames are the names mentioned in calls of macros other than the
 	// read-only std ones in the current function (unused_mut skips them).
 	macroNames map[string]bool

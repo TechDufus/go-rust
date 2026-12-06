@@ -1026,6 +1026,7 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 	if !ok || len(def.Derives) == 0 {
 		return
 	}
+	ck.derivedDefs = append(ck.derivedDefs, def)
 	env := map[string]*Ty{}
 	for _, p := range g.Params {
 		if p.Kind != syntax.LifetimeParam {

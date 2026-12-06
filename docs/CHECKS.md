@@ -91,9 +91,10 @@ declares (E0276), impl well-formedness cycles (`where Self::A: ...` on an associ
 trait being implemented), directly recursive associated types (`type A = <S as Tr>::A;`), empty
 self-referential struct/enum `where` predicates (`where Self: ;`), inductive blanket-impl cycles,
 and inference occurs-check cycles (`f = Box::new(f)`) (E0275), unconstrained impl type parameters (E0207), conflicting
-impls (E0119, including bounded and blanket impls whose bounds may both hold, and impls
-overlapping core's `From<T> for T` or `Into<U> for T`: `impl<I> From<I> for S`,
-`impl<U> Into<U> for S`), names defined
+impls (E0119, including duplicate std `#[derive(...)]` and derive-vs-impl conflicts, bounded and
+blanket impls whose bounds may both hold via downstream fundamental types (`&`, `&mut`, `Box`, `Pin`),
+upstream foreign traits, std auto traits, associated-type projections and equalities, or recursive
+bound cycles, and impls overlapping core's `From<T> for T`, `Into<U> for T`, or `DerefMut for Pin<P>`), names defined
 twice in one scope's namespace or enum (E0428), imported twice into it (E0252) or both imported
 and declared (E0255), generic parameters (E0403), fields (E0124) and impl items (E0592, E0201)
 declared twice, a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
