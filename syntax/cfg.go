@@ -160,6 +160,9 @@ func expandCfgAttr(a Attr) []Attr {
 	var out []Attr
 	for _, at := range args[1:] {
 		na := Attr{Pos: a.Pos, Inner: a.Inner}
+		if len(at) > 0 {
+			na.NamePos = at[0].Pos
+		}
 		i := 0
 		path := ""
 		for i < len(at) && at[i].Kind == Ident {

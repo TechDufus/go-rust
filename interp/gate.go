@@ -352,6 +352,9 @@ func (g *gateWalker) attr(a syntax.Attr) {
 // attrNamePos is the position of an attribute's name, after `#[` (`#![`),
 // where rustc points for most attribute errors.
 func attrNamePos(a syntax.Attr) syntax.Pos {
+	if a.NamePos.Line > 0 {
+		return a.NamePos
+	}
 	pos := a.Pos
 	pos.Col += 2
 	if a.Inner {
@@ -413,7 +416,7 @@ var builtinAttrs = map[string]bool{
 	"proc_macro": true, "proc_macro_derive": true, "proc_macro_attribute": true,
 	"debugger_visualizer": true, "collapse_debuginfo": true, "naked": true,
 	"default": true, "pointee": true, "unsafe": true, "start": true, "plugin": true,
-	"plugin_registrar": true, "main": true, "test_case": true, "test_runner": true,
+	"plugin_registrar": true, "test_case": true, "test_runner": true,
 	"reexport_test_harness_main": true, "no_sanitize": true, "sanitize": true,
 	"cfg_eval": true, "derive_const": true, "alloc_error_handler": true,
 	"define_opaque": true, "align": true, "loop_match": true, "const_continue": true,

@@ -9,6 +9,9 @@ type Attr struct {
 	Inner  bool
 	Path   string // e.g. "derive", "cfg", "doc", "allow"
 	Tokens []Token
+	// NamePos is the position of the path of an attribute produced by
+	// cfg_attr (zero otherwise: it follows `#[` there).
+	NamePos Pos
 }
 
 // Visibility of an item.

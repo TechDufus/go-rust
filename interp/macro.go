@@ -721,13 +721,31 @@ func (in *Interp) macroFor(mac *syntax.MacroCall, m *Module) *MacroDef {
 		name := pathText(mac.Path)
 		switch {
 		case len(mac.Path.Segments) > 1:
-			failCode(mac.Pos, "E0433", "cannot find macro `%s` in this scope", name)
+			failCode(in.unresolvedMacroSeg(mac.Path, m), "E0433", "cannot find macro `%s` in this scope", name)
 		case unstableStdMacros[name]:
 			failCode(mac.Pos, "E0658", "use of unstable library feature: macro `%s`", name)
 		}
-		fail(mac.Pos, "cannot find macro `%s` in this scope", name)
+		failNoCode(mac.Pos, "cannot find macro `%s` in this scope", name)
 	}
 	return md
+}
+
+// unresolvedMacroSeg is where rustc reports a qualified macro path that
+// resolves to nothing: at the macro's name when its module path resolves
+// to a module, else at the path's start.
+func (in *Interp) unresolvedMacroSeg(path *syntax.Path, m *Module) (pos syntax.Pos) {
+	segs := path.Segments
+	pos = path.Pos
+	defer func() {
+		if recover() != nil {
+			pos = path.Pos
+		}
+	}()
+	mpath := &syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:len(segs)-1]}
+	if _, ok := in.resolvePathIn(mpath, nsType, m, nil).(*Module); ok && segs[len(segs)-1].Pos.Line > 0 {
+		pos = segs[len(segs)-1].Pos
+	}
+	return pos
 }
 
 // unstableStdMacros are std macros that exist only behind a #![feature]
