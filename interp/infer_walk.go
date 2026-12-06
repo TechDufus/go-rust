@@ -340,6 +340,54 @@ func (in *inferer) lookup(name string, mark uint32) *term {
 	return nil
 }
 
+// inertBase returns the ambiguity of the local an expression reads when it
+// is the local itself or a chain of argument-less std method calls on it
+// (`v`, `v.iter()`), which cannot fix the local's type; nil otherwise.
+func (in *inferer) inertBase(e syntax.Expr) *ambig {
+	for {
+		m, ok := unparenExpr(e).(*syntax.MethodCallExpr)
+		if !ok {
+			break
+		}
+		if len(m.Args) > 0 || m.Turbo != nil || in.ck.in.g.userMethods[m.Method] {
+			return nil
+		}
+		e = m.Recv
+	}
+	pe, ok := unparenExpr(e).(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Args != nil {
+		return nil
+	}
+	seg := pe.Path.Segments[0]
+	for i := len(in.locals) - 1; i >= 0; i-- {
+		if l := in.locals[i]; l.name == seg.Name && l.mark == seg.Mark {
+			return l.amb
+		}
+	}
+	return nil
+}
+
+// inertPat reports whether a let pattern binds nothing the statements
+// after it name: `_`, or a single binding never mentioned again.
+func inertPat(p syntax.Pat, rest []syntax.Stmt) bool {
+	switch p := p.(type) {
+	case *syntax.WildPat:
+		return true
+	case *syntax.IdentPat:
+		if p.Sub != nil || p.ByRef {
+			return false
+		}
+		scoped, unscoped := mentionedNames(rest)
+		for _, n := range append(scoped, unscoped...) {
+			if n == p.Name {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // eagerUse marks an ambiguous `Default::default()` binding (see ambig)
 // whose first use is as the base of a method call, field access or index
 // while its type is still unknown (`let x = Default::default(); x.0;`):
@@ -616,8 +664,19 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 				t = in.resolve(s.Type)
 			}
 			ambInit := s.Init != nil && in.ambigInit(s.Init)
+			// `let _ = v;` / `let it = v.iter();` (it never used again) on
+			// an ambiguous binding v leaves its type as unknown as before.
+			var inert *ambig
+			if s.Type == nil && s.Else == nil && s.Init != nil && inertPat(s.Pat, stmts[i+1:]) {
+				if a := in.inertBase(s.Init); a != nil && !a.used {
+					inert = a
+				}
+			}
 			if s.Init != nil {
 				it := in.exprExp(s.Init, t)
+				if inert != nil {
+					inert.used = false
+				}
 				if find(it).k == tNever {
 					diverges = true
 				}

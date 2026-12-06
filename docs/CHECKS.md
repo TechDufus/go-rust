@@ -192,8 +192,10 @@ static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, 
 E0054), calls of values that are not functions (E0618), and values whose type nothing can fix,
 such as an unused `let v = Vec::new();`, `let x = [];`, `let x = vec![];`, a never-assigned `let
 x;` or a bare `[];`, also behind `&`, in a tuple pattern, an annotation with `_` (`let x: Vec<_>
-= Vec::new();`) or a `for` loop, calls and struct literals whose inputs are generic unit values
-(`B(PhantomData)`, `S { o: &None }`), a `Default::default()` binding whose first use is a field
+= Vec::new();`) or a `for` loop, also when its only use is `let _ = v;` or argument-less std
+methods bound to a name never used again (`let v = &[]; let it = v.iter();`), calls and struct
+literals whose inputs are generic unit values (`B(PhantomData)`, `S { o: &None }`), a
+`Default::default()` binding whose first use is a field
 access, index or method call (`x.0`), and calls of a function whose type parameter no parameter,
 return type or other parameter's bound mentions, without a turbofish (`foo()` with
 `fn foo<X>()`, also an associated function's own parameter, through `Self::` too), or of an
