@@ -31,11 +31,17 @@ type Parser struct {
 	// it, as rustc does.
 	recovering bool
 	errs       []*Error
+	// lets records the `let` expressions parsed, okLets those in a
+	// condition position (see misplacedLets).
+	lets   []*LetExpr
+	okLets map[*LetExpr]letUse
 	// strictParams forbids anonymous fn parameters (`fn f(i32);`), which
 	// only edition 2015 trait methods may have; inTrait is set while
 	// parsing the items of a trait and anonOK for the parameters of a
 	// trait method there. Parsers of macro fragments stay permissive.
 	strictParams, inTrait, anonOK bool
+	// edition is the source's edition (zero for macro fragments).
+	edition Edition
 }
 
 // NewParser creates a parser over toks. The slice is not modified: it is
@@ -94,7 +100,7 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 		return nil, err
 	}
 	p := NewParser(name, toks)
-	p.strictParams = ed != Edition2015
+	p.strictParams, p.edition = ed != Edition2015, ed
 	defer p.recover(&err)
 	f = &File{Name: name}
 	f.Attrs = p.parseInnerAttrs()
@@ -103,6 +109,9 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 	}
 	f.ExprAttrs = p.exprAttrs
 	f.Gates = p.gates
+	if errs := p.misplacedLets(); len(errs) > 0 {
+		return f, errs[0]
+	}
 	return f, nil
 }
 
@@ -116,16 +125,17 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 		return nil, lexErrs, err
 	}
 	p := NewParser(name, toks)
-	p.strictParams = ed != Edition2015
+	p.strictParams, p.edition = ed != Edition2015, ed
 	p.errs = lexErrs
 	p.recovering = true
 	defer p.recover(&err)
 	f = &File{Name: name}
 	f.Attrs = p.parseInnerAttrs()
 	for !p.atEOF() {
-		start := p.pos
+		start, nlets := p.pos, len(p.lets)
 		var it Item
 		if e := p.Try(func() { it = p.parseItem() }); e != nil {
+			p.lets = p.lets[:nlets] // conditions of a failed parse are not judged
 			p.noteErr(e.(*Error))
 			if e.(*Error).Fatal {
 				break
@@ -137,6 +147,7 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 	}
 	f.ExprAttrs = p.exprAttrs
 	f.Gates = p.gates
+	p.errs = append(p.errs, p.misplacedLets()...)
 	return f, p.errs, nil
 }
 
@@ -2462,12 +2473,13 @@ func (p *Parser) parseStmtsUntil(kind Kind, closer string) []Stmt {
 		}
 		var s Stmt
 		if p.recovering && kind == Punct {
-			start := p.pos
+			start, nlets := p.pos, len(p.lets)
 			saved, savedGuard := p.noStruct, p.guard
 			if e := p.Try(func() { s = p.parseStmt(kind, closer) }); e != nil {
 				if e.(*Error).Fatal {
 					panic(e)
 				}
+				p.lets = p.lets[:nlets]
 				p.noteErr(e.(*Error))
 				p.noStruct, p.guard = saved, savedGuard
 				p.syncStmt(start)
@@ -3288,6 +3300,7 @@ func (p *Parser) parsePrimary() Expr {
 		case "let":
 			p.next()
 			l := &LetExpr{ExprBase: ExprBase{pos}}
+			p.lets = append(p.lets, l)
 			l.Pat = p.parsePat()
 			p.expect("=")
 			saved := p.noStruct
@@ -3433,7 +3446,57 @@ func (p *Parser) parseCond() Expr {
 	p.noStruct = true
 	e := p.parseExpr()
 	p.noStruct = saved
+	b, chain := e.(*BinaryExpr)
+	chain = chain && b.Op == "&&" && p.edition != 0 && p.edition < Edition2024
+	p.allowLets(e, chain)
 	return e
+}
+
+// allowLets marks the `let` expressions of condition e that rustc accepts:
+// e itself, or the operands of a chain of `&&` from it. chain marks them as
+// a let chain of an edition before 2024.
+func (p *Parser) allowLets(e Expr, chain bool) {
+	switch x := e.(type) {
+	case *LetExpr:
+		if p.okLets == nil {
+			p.okLets = map[*LetExpr]letUse{}
+		}
+		p.okLets[x] = letInCond
+		if chain {
+			p.okLets[x] = letInChain
+		}
+	case *BinaryExpr:
+		if x.Op == "&&" {
+			p.allowLets(x.L, chain)
+			p.allowLets(x.R, chain)
+		}
+	}
+}
+
+// letUse classifies a `let` expression: outside a condition (an error),
+// in one, or in a let chain before edition 2024 (an error).
+type letUse uint8
+
+const (
+	letMisplaced letUse = iota
+	letInCond
+	letInChain
+)
+
+// misplacedLets returns an error for each `let` expression outside the
+// conditions of `if`, `while` and match guards. rustc reports these while
+// parsing and goes on.
+func (p *Parser) misplacedLets() []*Error {
+	var out []*Error
+	for _, l := range p.lets {
+		switch p.okLets[l] {
+		case letMisplaced:
+			out = append(out, &Error{File: p.file, Pos: l.Pos, Msg: "expected expression, found `let` statement"})
+		case letInChain:
+			out = append(out, &Error{File: p.file, Pos: l.Pos, Msg: "let chains are only allowed in Rust 2024 or later"})
+		}
+	}
+	return out
 }
 
 func (p *Parser) parseIf() Expr {
@@ -3472,6 +3535,7 @@ func (p *Parser) parseMatchArms(m *MatchExpr) {
 			saved, savedGuard := p.noStruct, p.guard
 			p.noStruct, p.guard = false, true // `=>` ends a guard, so struct literals are fine
 			arm.Guard = p.parseExpr()
+			p.allowLets(arm.Guard, false)
 			p.noStruct, p.guard = saved, savedGuard
 		}
 		p.expect("=>")

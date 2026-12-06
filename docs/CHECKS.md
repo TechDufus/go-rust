@@ -14,7 +14,9 @@ past unknown characters (reading Unicode lookalikes of ASCII punctuation as ASCI
 them and checks the rest of the file. Among the syntax it rejects: fn qualifiers out of order
 (`unsafe async fn`, `extern "C" unsafe fn`; a keyword other than `fn` after `extern "C"` ends
 parsing, as in rustc), parameters without a type outside edition 2015 trait methods
-(`fn f(x)`), and chained ranges (`1..2..3`).
+(`fn f(x)`), chained ranges (`1..2..3`), `let` outside `if`/`while` conditions and match guards
+(`!let x = 1`, `if (let ..)`), and let chains (`if let .. && ..`) before edition 2024; the last
+two, like in rustc, without dropping the item.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
