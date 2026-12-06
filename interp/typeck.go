@@ -236,11 +236,25 @@ func (ck *checker) branchInits(f func()) (moves []moveAt, inits, maybe map[int]b
 			fresh = append(fresh, i)
 		}
 	}
+	movedBefore := make([]int, 0, len(ck.flow.moved))
+	for k := range ck.flow.moved {
+		movedBefore = append(movedBefore, k)
+	}
+	var reinit []int
 	moves = ck.cut(func() {
 		f()
 		all = ck.div
+		// Moved locals the branch assigns again (`t = task.t;`).
+		for _, k := range movedBefore {
+			if _, still := ck.flow.moved[k]; !still {
+				reinit = append(reinit, k)
+			}
+		}
 	})
 	inits = map[int]bool{}
+	for _, k := range reinit {
+		inits[-k-1] = true // a reinitialized moved local (see applyInits)
+	}
 	for _, i := range unset {
 		if i < len(ck.vars) && !ck.vars[i].uninit && !ck.vars[i].uninitReported {
 			inits[i] = true
@@ -295,12 +309,19 @@ func (ck *checker) applyInits(j *branchJoin, all []map[int]bool) {
 	if !j.seen {
 		for _, m := range all {
 			for i := range m {
-				ck.vars[i].uninit = false
+				if i >= 0 {
+					ck.vars[i].uninit = false
+				}
 			}
 		}
 		return
 	}
 	for i := range j.set {
+		if i < 0 {
+			// moved before the branches, assigned again in each one
+			delete(ck.flow.moved, -i-1)
+			continue
+		}
 		ck.vars[i].uninit = false
 	}
 }
@@ -2782,6 +2803,11 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 			}
 		}
 		_, rInits, rMaybe, _ := ck.branchInits(func() { r = ck.expr(e.R) })
+		for i := range rInits {
+			if i < 0 {
+				delete(rInits, i) // reinitialized moves: joined by if/match only
+			}
+		}
 		ck.setMaybe(rMaybe)
 		for _, i := range tmp {
 			ck.vars[i].uninit = true

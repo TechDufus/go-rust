@@ -171,6 +171,9 @@ func (ck *checker) stdDecl(path *syntax.Path) (name string, sg stdGenerics, ok b
 // number of generic or lifetime arguments.
 func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 	var params, required, lifetimes int
+	if path.QSelf == nil && !path.Global && len(path.Segments) == 1 && ck.deadImport(path.Segments[0].Name) {
+		return // `use missing::Result;`: rustc reports only the import
+	}
 	kind, name, g := ck.userDecl(path)
 	if g != nil {
 		params, required, lifetimes = genericCounts(g)
@@ -205,6 +208,32 @@ func (ck *checker) checkTypeArgCount(path *syntax.Path) {
 		}
 		ck.errorf(path.Pos, "E0107", "%s takes %s%s but %s supplied", kind, atLeast, plural(required, "generic argument"), suppliedWord(got))
 	}
+}
+
+// deadImport reports whether name, looked up as a type in the current
+// scope, is bound by a `use` whose path resolves to nothing (E0432): rustc
+// treats such a name as an error type, not as the prelude's of that name.
+func (ck *checker) deadImport(name string) bool {
+	for scope := ck.mod; scope != nil; scope = scope.Parent {
+		if e, ok := scope.Types[name]; ok {
+			ir, isImport := e.(*importRef)
+			if !isImport {
+				return false
+			}
+			for _, ns := range []int{nsType, nsValue, nsMacro} {
+				var r any
+				ck.quiet(func() { r = ck.in.resolveImport(ir, ns) })
+				if r != nil {
+					return false
+				}
+			}
+			return true
+		}
+		if !scope.isBlock {
+			break
+		}
+	}
+	return false
 }
 
 // suppliedLifetimes counts the lifetime arguments of a generic argument list.

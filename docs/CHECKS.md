@@ -62,7 +62,8 @@ pointers, `Fn` bounds, closure parameters, casts, paths and `let` types: E0562),
 lifetime argument counts (E0107) of user items and of common std types and traits (as std
 declares them, allocator parameters included), also written on the type segment of a value path
 (`Foo::<A, B, C>::new()`, `L::<'a>(..)`) and as turbofish on user functions, associated
-functions and methods of a typed receiver (`S::f::<u8>()`, `().m::<()>()`), missing lifetime
+functions and methods of a typed receiver (`S::f::<u8>()`, `().m::<()>()`), but not of a name
+bound by an import that fails to resolve (only its E0432 is reported), missing lifetime
 specifiers (E0106), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
 E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter count, receiver
