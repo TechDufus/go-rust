@@ -1460,17 +1460,37 @@ func (ck *checker) noteRefBindings(p syntax.Pat, scrut syntax.Expr, mark int) {
 }
 
 // dropHolder reports whether the local i, still unmoved, has a user type
-// implementing Drop: its value is used when its scope ends.
+// implementing Drop, or a user struct with such a field (drop glue): its
+// value is used when its scope ends.
 func (ck *checker) dropHolder(i int) bool {
 	if i < 0 || i >= len(ck.vars) {
 		return false
 	}
-	t := ck.vars[i].ty
-	if !t.known() || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main || !ck.implementsDrop(t.Def) {
+	if _, moved := ck.flow.moved[i]; moved {
 		return false
 	}
-	_, moved := ck.flow.moved[i]
-	return !moved
+	return ck.userDropGlue(ck.vars[i].ty, 0)
+}
+
+// userDropGlue reports whether t is a user type implementing Drop, or a
+// user struct one of whose fields (recursively) is.
+func (ck *checker) userDropGlue(t *Ty, depth int) bool {
+	if !t.known() || depth > 8 || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main {
+		return false
+	}
+	d := t.Def
+	if ck.implementsDrop(d) {
+		return true
+	}
+	if d.Kind != TDStruct {
+		return false
+	}
+	for k := range d.Fields {
+		if ck.userDropGlue(ck.fieldTy(d, &d.Fields[k], t.Args), depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // iterLoanLive reports whether a for loop's iterator, holding loan b, may

@@ -242,18 +242,19 @@ Foo(&x);` with `Foo: Drop`, also inside `Rc`/`Arc`/`Box`/`Option`/`Vec`, a holde
 block, or a user `Drop` collection's `push(&x)`)), following loans
 through references, constructors and struct literals (`Some(&y)`,
 `Wrap { p: &mut x }`), non-`move` closures (which hold loans of the locals they capture by
-reference and borrow them where written), `ref`/`ref mut` bindings of a whole matched place, holders whose type
-implements `Drop` (live until their scope ends), calls of functions returning references, and
-borrowing methods, precise per field and through dereferences, with call arguments (including
-arguments that mutably borrow a method's receiver place: two-phase `&mut self` receivers allow
-only shared reads, and `IndexMut` indexes reading the indexed place), raw borrows and moves of
-non-`Copy` generic values (built-in indexing projects, `Vec` indexing borrows the whole); type
-parameters that must outlive `'static` (`&'static T` in a field or annotation,
-`TypeId::of::<T>()`, a `'static`-bounded call, `Box::new(v)` returned as `Box<dyn Trait>`)
-(E0310); temporaries a later-used binding (or one whose type implements `Drop`), assignment or
-pushed element still borrows through a call argument (of a function or user method whose result
-carries the argument's lifetime: `&'a T`, `Holder<'a>`) or an autoref'd receiver
-(`let p = id(&String::new());`, `String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
+reference and borrow them where written), `ref`/`ref mut` bindings of a whole matched place,
+holders whose type implements `Drop` or is a struct with such a field (live until their scope
+ends), calls of functions returning references, and borrowing methods, precise per field and
+through dereferences, with call arguments (including arguments that mutably borrow a method's
+receiver place: two-phase `&mut self` receivers allow only shared reads, and `IndexMut` indexes
+reading the indexed place), raw borrows and moves of non-`Copy` generic values (built-in indexing
+projects, `Vec` indexing borrows the whole); type parameters that must outlive `'static`
+(`&'static T` in a field or annotation, `TypeId::of::<T>()`, a `'static`-bounded call,
+`Box::new(v)` returned as `Box<dyn Trait>`) (E0310); temporaries a later-used binding (or one
+whose type implements `Drop`), assignment or pushed element still borrows through a call
+argument (of a function or user method whose result carries the argument's lifetime: `&'a T`,
+`Holder<'a>`) or an autoref'd receiver (`let p = id(&String::new());`,
+`String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
 them (`let x: &'static u8 = &id(3);`, `&vec![..]`, `&(5_i32.wrapping_add(3))`) (E0716).
 
 ## Unsafe code
