@@ -3,6 +3,7 @@ package syntax
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Parser parses a token stream into an AST. It panics internally with
@@ -856,6 +857,7 @@ func (p *Parser) parseItemKind(base ItemBase) Item {
 		}
 		p.next()
 		if isABI(*p.tok()) {
+			eb.ABIPos = p.tok().Pos
 			eb.ABI = abiVal(p.next())
 		}
 		p.expect("{")
@@ -1099,6 +1101,7 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 			if isABI(p.peek(1)) {
 				p.next()
 				f.Sig.ABI = abiVal(*p.tok())
+				f.Sig.ABIPos = p.tok().Pos
 			} else {
 				f.Sig.ABI = "C"
 			}
@@ -1274,6 +1277,9 @@ func (p *Parser) parseTupleFields() []Field {
 		f.Start = p.tok().Pos
 		f.Vis = p.parseVis()
 		f.Type = p.parseType()
+		if p.is("=") {
+			p.fieldDefault(&f)
+		}
 		if CfgTrue(f.Attrs) {
 			fs = append(fs, f)
 		}
@@ -1297,8 +1303,8 @@ func (p *Parser) parseNamedFields() []Field {
 		f.Name = p.expectAnyIdent()
 		p.expect(":")
 		f.Type = p.parseType()
-		if p.eat("=") {
-			f.Default = p.parseExpr()
+		if p.is("=") {
+			p.fieldDefault(&f)
 		}
 		if CfgTrue(f.Attrs) {
 			fs = append(fs, f)
@@ -1475,7 +1481,7 @@ func (p *Parser) parseImpl(it *ImplItem) *ImplItem {
 	}
 	p.eat("const")
 	if p.is("!") && !p.isAt(1, "{") && !p.isKwAt(1, "where") {
-		p.next()
+		it.NegPos = p.next().Pos
 		it.Negative = true
 	}
 	ty := p.parseTypeNoBoundsPlus()
@@ -2102,6 +2108,7 @@ func (p *Parser) parseFnPtrType() Type {
 	if p.eat("extern") {
 		ft.ABI = "C"
 		if isABI(*p.tok()) {
+			ft.ABIPos = p.tok().Pos
 			ft.ABI = abiVal(p.next())
 		}
 	}
@@ -3567,6 +3574,17 @@ func (p *Parser) gate(msg string) { p.gateAt(p.tok().Pos, msg) }
 
 func (p *Parser) gateAt(pos Pos, msg string) {
 	p.gates = append(p.gates, Gate{Pos: pos, Msg: msg})
+}
+
+// fieldDefault parses a field's default value (`x: u8 = 3`, `(u8 = 3)`),
+// gated pre-expansion; rustc points from the end of the field's type.
+func (p *Parser) fieldDefault(f *Field) {
+	prev := p.toks[p.pos-1]
+	end := prev.Pos
+	end.Col += int32(utf8.RuneCountInString(prev.String()))
+	p.next()
+	p.gateAt(end, "default values on fields are experimental")
+	f.Default = p.parseExpr()
 }
 
 const pinGate = "pinned reference syntax is experimental"

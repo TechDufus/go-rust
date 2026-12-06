@@ -140,8 +140,26 @@ func (ck *checker) attrTargetCheck(a syntax.Attr, attrs []syntax.Attr, target st
 	if target == "" || a.Pos.Line == 0 || a.Inner && target != "crates" && target != "modules" {
 		return
 	}
+	name := a.Path
+	if i := strings.LastIndex(name, "::"); i >= 0 && preludePath(name[:i]) {
+		name = name[i+2:]
+	}
+	if a.Inner && (name == "derive" || name == "test" || name == "bench") && (target == "modules" || name != a.Path) && !hasAttr(ck.crateAttrs, "feature") {
+		ck.errorf(attrNamePos(a), "E0658", "inner macro attributes are unstable")
+	}
 	if target == "crates" && (a.Path == "derive" || a.Path == "test") {
 		ck.errorf(a.Pos, "", "`%s` attribute cannot be used at crate level", a.Path)
+		return
+	}
+	switch {
+	case (name == "derive" || name == "test") && attrMacroOn(attrs):
+		// An attribute macro (`#[wasm_bindgen]`) expands first and may turn
+		// the item into one the derive or test applies to.
+	case name == "derive" && target != "structs" && target != "enums" && target != "unions":
+		ck.errorf(a.Pos, "E0774", "`derive` may only be applied to `struct`s, `enum`s and `union`s")
+		return
+	case name == "test" && !fn:
+		ck.errorf(a.Pos, "", "the `test` attribute may only be used on a free function")
 		return
 	}
 	pos := attrNamePos(a)
@@ -214,4 +232,35 @@ func reprOn(name, target string) bool {
 		return target == "enums"
 	}
 	return true
+}
+
+// preludePath reports whether p is a path to std's prelude module, where
+// the built-in attribute macros live (`core::prelude::v1`).
+func preludePath(p string) bool {
+	p = strings.TrimPrefix(p, "::")
+	for _, root := range []string{"core", "std"} {
+		if p == root+"::prelude::v1" || strings.HasPrefix(p, root+"::prelude::rust_") {
+			return true
+		}
+	}
+	return false
+}
+
+// attrMacroOn reports whether attrs hold an attribute that is not a
+// built-in one (a path, or a name rustc does not know): an attribute macro
+// gorust does not expand.
+func attrMacroOn(attrs []syntax.Attr) bool {
+	for _, a := range attrs {
+		name := a.Path
+		if i := strings.LastIndex(name, "::"); i >= 0 && preludePath(name[:i]) {
+			name = name[i+2:]
+		}
+		if first, _, _ := strings.Cut(name, "::"); toolAttrs[first] {
+			continue
+		}
+		if name != "" && (strings.Contains(name, "::") || !builtinAttrs[name]) {
+			return true
+		}
+	}
+	return false
 }

@@ -130,6 +130,7 @@ type FnSig struct {
 	Safe      bool // `safe fn` in an `unsafe extern` block
 	Extern    bool
 	ABI       string
+	ABIPos    Pos // the ABI string literal, when written
 	Generics  Generics
 	GenPos    Pos // the `<` of the generics, or the `(` when there are none
 	SelfParam *SelfParam
@@ -215,6 +216,7 @@ type ImplItem struct {
 	Const    bool
 	Generics Generics
 	Negative bool
+	NegPos   Pos // the `!` of a negative impl
 	Trait    *Path
 	SelfTy   Type
 	Items    []Item
@@ -292,6 +294,7 @@ type ExternBlockItem struct {
 	ItemBase
 	Unsafe bool
 	ABI    string
+	ABIPos Pos // the ABI string literal, when written
 	Items  []Item
 }
 
@@ -421,6 +424,7 @@ type FnPtrType struct {
 	ForTyPos     Pos // the first non-lifetime parameter of the for<..> binder
 	Unsafe       bool
 	ABI          string
+	ABIPos       Pos // the ABI string literal, when written
 	Params       []Type
 	Variadic     bool
 	Ret          Type

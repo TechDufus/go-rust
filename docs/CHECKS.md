@@ -337,13 +337,19 @@ unstable cfg predicates (also the compact `cfg(target(..))` and on the items or 
 and ABIs, the `!` type outside return types, auto traits, trait aliases, extern types, inherent
 associated types, `impl Trait` in type aliases, generic consts, const trait impls, `macro` items,
 specialization's `default` items and impls, extern fns linked to LLVM intrinsics,
-`#[repr(simd)]`, `try` blocks, `yield`, box patterns, and, even inside `#[cfg(false)]` code as
+`#[repr(simd)]`, `try` blocks, `yield`, box patterns, negative impls, associated type defaults,
+transparent unions, `#[used(linker)]`, `#[link(.., cfg(..))]`, gated `#[doc(..)]` items
+(`cfg`, `notable_trait`, `masked`, internal ones), raw pointer `self` types, `X..` in slice
+patterns, inner macro attributes (`#![derive(..)]` in a module), meta-variable expressions
+(`${count($x)}`, `$$`) in `macro_rules!`, and, even inside `#[cfg(false)]` code as
 rustc does, coroutine syntax (`static ||`), `do yeet`, `super let`, postfix `.match`, `final` trait
 functions, `const { }` items, `reuse` delegation, pinned references (`&pin mut T`, `&pin const
 self`, `ref pin mut x`), named `Fn(msg: T)` parameters, guard patterns (`(x if c)`), `unsafe<>`
 binder types, `move(expr)` and `try bikeshed T { }`, plus unstable std items (`std::intrinsics`,
 `mem::DropGuard`, ...), attributes (`#[bench]`, `#[test_case]`), macros (`trace_macros!`) and
-calling closures by `Fn::call` (a crate that enables any feature is not judged).
+calling closures by `Fn::call` (a crate that enables any feature is not judged). Default field
+values (`x: u8 = 3`) are gated even in `#[cfg(false)]` code; `#[derive]` on items other than
+structs, enums and unions is E0774, and `#[test]` on anything but a function is rejected.
 
 ## Macros
 

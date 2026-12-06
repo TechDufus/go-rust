@@ -80,6 +80,8 @@ type gateWalker struct {
 	pos  syntax.Pos // nearest enclosing node position
 	// exprAttrs are the attributes written in gated expression positions.
 	exprAttrs map[syntax.Expr]syntax.Pos
+	// implSelf is the self type of the impl whose items are being walked.
+	implSelf syntax.Type
 }
 
 func (g *gateWalker) report(pos syntax.Pos, format string, args ...any) {
@@ -150,6 +152,8 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 				if x.Trait != nil && fnFamilyAngle(x.Trait) {
 					g.report(x.Trait.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
 				}
+			case syntax.FnSig:
+				g.fnSig(&x)
 			}
 			if f := v.FieldByName("ForTyPos"); f.IsValid() && f.Type() == reflect.TypeOf(syntax.Pos{}) {
 				if pos := f.Interface().(syntax.Pos); pos.Line > 0 {
@@ -217,12 +221,10 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		*ctx = gateNone // items in a body are not impl or extern items
 	case *syntax.Macro2Item:
 		g.report(n.Pos, "`macro` is experimental")
-	case *syntax.FnSig:
-		g.abi(n.ABI)
 	case *syntax.FnPtrType:
-		g.abi(n.ABI)
+		g.abi(n.ABI, n.ABIPos)
 	case *syntax.ExternBlockItem:
-		g.abi(n.ABI)
+		g.abi(n.ABI, n.ABIPos)
 		g.walk(reflect.ValueOf(n.Attrs), false, *ctx)
 		for _, it := range n.Items {
 			if f, ok := it.(*syntax.FnItem); ok && strings.HasPrefix(attrString(f.Attrs, "link_name"), "llvm.") {
@@ -238,12 +240,35 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		if n.Alias {
 			g.report(n.Pos, "trait aliases are experimental")
 		}
+		for _, it := range n.Items {
+			if ta, ok := it.(*syntax.TypeAliasItem); ok && ta.Type != nil {
+				g.report(ta.Pos, "associated type defaults are unstable")
+			}
+		}
+	case *syntax.StructItem:
+		if n.Union && reprHas(n.Attrs, "transparent") {
+			g.report(n.Pos, "transparent unions are unstable")
+		}
+	case *syntax.SlicePat:
+		for _, el := range n.Elems {
+			if pos, ok := halfOpenRangePat(el); ok {
+				g.report(pos, "`X..` patterns in slices are experimental")
+			}
+		}
+	case *syntax.MacroRulesItem:
+		for _, r := range n.Rules {
+			g.metavarExprs(r.Matcher)
+			g.metavarExprs(r.Body)
+		}
 	case *syntax.ImplItem:
 		if n.Const {
 			g.report(n.Pos, "const trait impls are experimental")
 		}
 		if n.Default {
 			g.report(n.Pos, "specialization is experimental")
+		}
+		if n.Negative {
+			g.report(n.NegPos, "negative impls are experimental")
 		}
 		inner := gateInherentImpl
 		if n.Trait != nil {
@@ -255,9 +280,12 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		if n.Trait != nil {
 			g.walk(reflect.ValueOf(n.Trait), false, *ctx)
 		}
+		saved := g.implSelf
+		g.implSelf = n.SelfTy
 		for _, it := range n.Items {
 			g.walk(reflect.ValueOf(&it).Elem(), false, inner)
 		}
+		g.implSelf = saved
 		return true
 	case *syntax.TypeAliasItem:
 		switch {
@@ -319,9 +347,9 @@ func fnFamilyAngle(p *syntax.Path) bool {
 	return false
 }
 
-func (g *gateWalker) abi(abi string) {
+func (g *gateWalker) abi(abi string, pos syntax.Pos) {
 	if gatedABIs[abi] {
-		g.report(syntax.Pos{}, "the extern %q ABI is experimental and subject to change", abi)
+		g.report(pos, "the extern %q ABI is experimental and subject to change", abi)
 	}
 }
 
@@ -342,6 +370,8 @@ func (g *gateWalker) attr(a syntax.Attr) {
 		}
 	case a.Path == "cfg" || a.Path == "cfg_attr":
 		g.cfgTokens(a.Pos, a.Tokens)
+	case a.Path == "used" || a.Path == "link" || a.Path == "doc":
+		g.attrListGates(a)
 	case !strings.Contains(a.Path, "::") && a.Path != "" && !builtinAttrs[a.Path]:
 		g.ck.errorf(attrNamePos(a), "", "cannot find attribute `%s` in this scope", a.Path)
 	case strings.Contains(a.Path, "::"):

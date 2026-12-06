@@ -43,6 +43,11 @@ func (ck *checker) attrShapes(f *syntax.File) {
 			if !kept {
 				return false
 			}
+			if attrMacroOn(attrs) {
+				// An attribute macro gorust does not expand rewrites the
+				// node: what is inside is not judged.
+				return false
+			}
 		}
 		// Variants are values, not nodes of the walk.
 		if e, ok := n.(*syntax.EnumItem); ok {
