@@ -1301,6 +1301,14 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 		ck.enterUnsafe(b)
 	}
 	t := ck.stmts(b.Stmts)
+	if !b.Async && !b.Try && len(b.Stmts) > 0 {
+		if es, ok := b.Stmts[len(b.Stmts)-1].(*syntax.ExprStmt); ok && !es.Semi {
+			if b == ck.closureBody && ck.flow.moved != nil {
+				ck.checkEscape(es.Expr)
+			}
+			ck.recordExprLoans(b, es.Expr, mark)
+		}
+	}
 	if b.Unsafe {
 		ck.unsafeCtx--
 		ck.unsafeBlocks--
@@ -1380,7 +1388,13 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				parts := ck.scrutParts(s.Init, s.Pat)
 				ck.flow.partsRead = parts >= 0
 				ck.markValueBlock(s.Init)
+				savedNoCoerce, savedRetRaw := ck.closureNoCoerce, ck.closureRetRaw
+				if _, isCl := unparenExpr(s.Init).(*syntax.ClosureExpr); isCl {
+					ck.closureNoCoerce = s.Type == nil
+					ck.closureRetRaw = syntaxTyHasRawPtr(s.Type)
+				}
 				got = ck.expr(s.Init)
+				ck.closureNoCoerce, ck.closureRetRaw = savedNoCoerce, savedRetRaw
 				ck.flow.partsRead = false
 				ck.flow.scrutRead = false
 				if parts >= 0 {
@@ -1443,6 +1457,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.patT(s.Pat, bt)
 			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
+			ck.noteMatchRefLoans(s.Pat, s.Init, mark)
 			ck.staticPatLoans(s.Init, s.Pat)
 			if !ck.patMoveOutOfRef(s.Init, s.Pat, mark) && s.Init != nil {
 				ck.mutUnderImplicitRef(s.Init, ck.exprTys[s.Init], s.Pat, mark)
@@ -1461,6 +1476,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.vars[mark].tempAt = startPos(re.X)
 				}
 			}
+			ck.noteLetEscapeInfo(s, mark)
 			if cl := closureArg(s.Init); cl != nil && len(ck.vars) == mark+1 {
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
 					ck.vars[mark].closure = cl
@@ -1634,13 +1650,17 @@ func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) 
 	ck.vars = ck.vars[:min(mark, len(ck.vars))]
 	i := ck.varIdx(x)
 	ck.vars = saved
-	if i < 0 || ck.flow.moved == nil || !xt.known() || xt.Def.Kind != TDEnum {
+	if ck.flow.moved == nil || !xt.known() || xt.Def.Kind != TDEnum {
 		return nil
 	}
 	for j := mark; j < len(ck.vars); j++ {
 		v := ck.vars[j]
 		if !ck.movesTy(v.ty) {
 			continue
+		}
+		if i < 0 {
+			ck.notePartMove(x)
+			return nil
 		}
 		pos := x.ExprPos()
 		visitSyntax(pat, func(n any) bool {
@@ -3339,6 +3359,7 @@ func opMismatchMsg(op string, l, r *Ty) string {
 
 func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.noteStoreCall(e)
+	ck.noteMapStoreTemp(e)
 	if rt, m, why := ck.placeMutWhy(e.Recv); m >= 0 {
 		owned := rt.known() && rt.Def != refDef
 		viaRef := false
@@ -3422,7 +3443,19 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	ck.genericArgs(e.Turbo)
 	ck.reachOperands(e.Pos, "unreachable call", e.Args, func(_ int, a syntax.Expr) {
+		savedNoCoerce, savedHint := ck.closureNoCoerce, ck.closureParamHint
+		if (e.Method == "map" || e.Method == "filter_map") && len(e.Args) == 1 {
+			if cl, ok := unparenExpr(a).(*syntax.ClosureExpr); ok {
+				if cl.Ret == nil {
+					ck.closureNoCoerce = true
+				}
+				if len(cl.Params) == 1 && cl.Params[0].Type == nil {
+					ck.closureParamHint = ck.intoIterElemTy(e.Recv)
+				}
+			}
+		}
 		ck.expr(a)
+		ck.closureNoCoerce, ck.closureParamHint = savedNoCoerce, savedHint
 		ck.noteMove(a)
 	})
 	ck.patternArgs(e, recv)
@@ -4059,6 +4092,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patT(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
+		ck.noteMatchRefLoans(arm.Pat, e.X, mark)
 		ck.staticPatLoans(e.X, arm.Pat)
 		if !reportedRefMove {
 			reportedRefMove = ck.patMoveOutOfRef(e.X, arm.Pat, mark)
@@ -4109,6 +4143,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		if !all {
 			armMaybe = append(armMaybe, maybe)
 		}
+		ck.recordExprLoans(e, arm.Body, mark)
 		ck.popVars(mark)
 		if res != nil && ck.strictMismatch(t, res) {
 			ck.errorf(arm.Body.ExprPos(), "E0308", "`match` arms have incompatible types: `%s` and `%s`", res, t)
@@ -4363,6 +4398,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return nil
 	case *syntax.CallExpr:
 		t := ck.call(e)
+		ck.noteMonoClosureCall(e)
 		if ck.neverCall(e, false) {
 			ck.div = true
 		}
@@ -4384,6 +4420,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.index(e)
 	case *syntax.TryExpr:
 		x := ck.expr(e.X)
+		ck.checkTryEscape(e)
 		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
 			if r := ck.retTy; r.known() && (scalarTy(r) || r.Def == tupleDef || r.Def == stringDef) {
 				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used in a function that returns `Result` or `Option`")
@@ -4579,6 +4616,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			mark := len(ck.vars)
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
 			ck.patT(e.Pat, item)
+			ck.noteForRefTemp(e.Pat, item, e.Iter, mark)
 			ck.mutUnderImplicitRef(e.Iter, ck.forItemTy(it, e.Iter), e.Pat, mark)
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patNames(e.Pat)
@@ -4610,23 +4648,42 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		savedLoop := ck.loop
 		ck.loop = loopState{ctx: "closure"}
 		defer func() { ck.loop = savedLoop }()
+		paramHint := ck.closureParamHint
+		ck.closureParamHint = nil
 		ck.withBinder(e.BinderNames, func() {
 			pats := make([]syntax.Pat, 0, len(e.Params))
-			for _, p := range e.Params {
+			for idx, p := range e.Params {
+				pMark := len(ck.vars)
 				ck.noImplTrait(p.Type, "closure parameters")
 				ck.ty(p.Type)
-				ck.patT(p.Pat, ck.resolve(p.Type))
+				pTy := ck.resolve(p.Type)
+				if pTy == nil && idx == 0 && len(e.Params) == 1 {
+					pTy = paramHint
+				}
+				ck.patT(p.Pat, pTy)
+				ck.noteParamRefs(p.Pat, pTy, pMark)
 				pats = append(pats, p.Pat)
 			}
 			ck.paramNames(pats)
 			ck.ty(e.Ret)
 			ck.checkUnboxedDynRet(e.Ret)
 		})
-		savedRet := ck.retTy
+		for i := mark; i < len(ck.vars); i++ {
+			ck.vars[i].param = true
+		}
+		savedRet, savedRetSyntax := ck.retTy, ck.retSyntax
+		savedClBody := ck.closureBody
 		ck.retTy = ck.resolve(e.Ret)
+		ck.retSyntax = e.Ret
 		if e.Async {
 			ck.retTy = nil
+			ck.retSyntax = nil
 		}
+		var bodyBlock *syntax.BlockExpr
+		if b, ok := unparenExpr(e.Body).(*syntax.BlockExpr); ok && !b.Async && !b.Try && !b.Const && b.Label == "" {
+			bodyBlock = b
+		}
+		ck.closureBody = bodyBlock
 		var t *Ty
 		ck.flow.closure++
 		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move, pos: e.Pos})
@@ -4634,6 +4691,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.constCtx = "" // a closure's body runs when called, not here
 		ck.cut(func() {
 			t = ck.expr(e.Body)
+			if bodyBlock == nil && ck.flow.moved != nil {
+				ck.checkEscape(e.Body)
+			}
 			// The closure's value moves a captured local it names: `move || x`.
 			tail := unparenExpr(e.Body)
 			if b, ok := tail.(*syntax.BlockExpr); ok && !b.Unsafe && !b.Async && !b.Const && b.Label == "" {
@@ -4655,7 +4715,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
 		ck.flow.closure--
 		ck.expect(e.Body.ExprPos(), t, ck.retTy, "E0308")
-		ck.retTy = savedRet
+		ck.retTy, ck.retSyntax = savedRet, savedRetSyntax
+		ck.closureBody = savedClBody
 		ck.popVars(mark)
 		if e.Async {
 			return nil

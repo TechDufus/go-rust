@@ -33,11 +33,18 @@ func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 		return nil
 	}
 	v := &ck.vars[i]
-	if v.param && len(params) == 0 || !v.ty.known() || v.ty.Def == refDef || v.ty.Def == ptrDef {
+	_, bare := unparenExpr(re.X).(*syntax.PathExpr)
+	if v.param && len(params) == 0 {
+		return nil
+	}
+	if bare && len(params) > 0 && v.ty != nil && v.ty.K == TyParam {
+		return v
+	}
+	if !v.ty.known() || v.ty.Def == refDef || v.ty.Def == ptrDef {
 		return nil
 	}
 	// `&x.f` where a field step derefs a reference is not local data.
-	if _, bare := re.X.(*syntax.PathExpr); !bare {
+	if !bare {
 		if t, _ := ck.placeMut(re.X); t == nil && !ck.ownedDerefPlace(re.X) {
 			return nil
 		}
@@ -130,26 +137,6 @@ func (ck *checker) ownedBoxRoot(e syntax.Expr) int {
 		default:
 			return -1
 		}
-	}
-}
-
-// checkEscape reports E0515 when a function returns a reference to one of
-// its own locals or by-value parameters, or to a temporary rustc does not
-// promote to a static.
-func (ck *checker) checkEscape(e syntax.Expr) {
-	if r := ck.retTy; !ck.retRef && (!r.known() || r.Def != refDef) {
-		return // e.g. a coercion to a raw pointer
-	}
-	if v := ck.escapingLocal(e, true); v != nil {
-		if v.param {
-			ck.errorf(e.ExprPos(), "E0515", "cannot return reference to function parameter `%s`", v.name)
-		} else {
-			ck.errorf(e.ExprPos(), "E0515", "cannot return reference to local variable `%s`", v.name)
-		}
-		return
-	}
-	if ck.returnedTemp(e) {
-		ck.errorf(e.ExprPos(), "E0515", "cannot return reference to temporary value")
 	}
 }
 
@@ -903,6 +890,8 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			}
 		}
 		return out
+	case *syntax.MatchExpr, *syntax.IfExpr, *syntax.BlockExpr:
+		return ck.exprLoans[x]
 	}
 	return nil
 }
@@ -1131,6 +1120,9 @@ func (ck *checker) callLoans(e *syntax.CallExpr, depth int) []loan {
 	pe, ok := e.Fn.(*syntax.PathExpr)
 	if !ok || pe.Path.QSelf != nil || len(pe.Path.Segments) == 1 && !pe.Path.Global && ck.hasVar(pe.Path.Segments[0].Name) {
 		return nil
+	}
+	if len(e.Args) == 1 && isLoanPreservingStdCtor(pe.Path) {
+		return ck.loansOf(e.Args[0], depth+1)
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })

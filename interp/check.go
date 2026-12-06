@@ -95,6 +95,18 @@ type checkVar struct {
 	// (see unused_mut, noteMutUse).
 	mutPos  syntax.Pos
 	mutUsed bool
+	// paramRef marks a `ref`/`ref mut` binding of a function or closure
+	// parameter whose underlying parameter type is owned (not `&T`/`Box<&T>`).
+	paramRef bool
+	// monoClosure is an unannotated identity closure (`let f = &|y| y;`)
+	// whose single lifetime is constrained if called with a local borrow.
+	monoClosure  *syntax.ClosureExpr
+	monoRetParam int
+	monoEscaped  *checkVar
+	// closureTuple holds the element closures of `let p = &(|y| y, |y| y);`.
+	closureTuple []*syntax.ClosureExpr
+	// isCow marks a local bound to `Cow::from(..)` / `Cow::Borrowed(..)`.
+	isCow bool
 }
 
 // closureOf returns the closure expression e is, directly or through a
@@ -262,6 +274,21 @@ type checker struct {
 	// retRef is set when the innermost function's written return type is
 	// a reference (`&'a T`), also when its referent does not resolve.
 	retRef bool
+	// retSyntax is the written return type of the innermost function or
+	// closure (with `Self::Assoc` resolved against curImpl).
+	retSyntax syntax.Type
+	// exprLoans holds loans returned from control-flow expressions (match,
+	// if, block) recorded before their inner scopes pop.
+	exprLoans map[syntax.Expr][]loan
+	// closureBody is the BlockExpr body of the innermost closure (if any),
+	// whose tail expression is checked by checkEscape before locals pop.
+	closureBody *syntax.BlockExpr
+	// closureNoCoerce is set when checking an unannotated closure in a
+	// context that does not coerce its return value (e.g. `.map`, unannotated
+	// `let`); closureRetRaw when the context expects a raw pointer return.
+	closureNoCoerce  bool
+	closureRetRaw    bool
+	closureParamHint *Ty
 	// valueBlocks are blocks whose value is used, marked just before they
 	// are checked; escTail holds the statements of the one being checked
 	// while its tail is pending (see blockTailEscape).
@@ -433,6 +460,33 @@ func (ck *checker) popVars(mark int) {
 		if i >= mark {
 			delete(ck.flow.moved, i)
 		}
+	}
+	if len(ck.flow.pending) > 0 {
+		var kept []moveAt
+		for _, m := range ck.flow.pending {
+			if m.idx < mark {
+				kept = append(kept, m)
+			}
+		}
+		ck.flow.pending = kept
+	}
+	if len(ck.flow.branchMoves) > 0 {
+		var kept []moveAt
+		for _, m := range ck.flow.branchMoves {
+			if m.idx < mark {
+				kept = append(kept, m)
+			}
+		}
+		ck.flow.branchMoves = kept
+	}
+	if len(ck.flow.pendingParts) > 0 {
+		var kept []partMove
+		for _, m := range ck.flow.pendingParts {
+			if m.idx < mark {
+				kept = append(kept, m)
+			}
+		}
+		ck.flow.pendingParts = kept
 	}
 	kept := ck.flow.borrows[:0]
 	for _, b := range ck.flow.borrows {
@@ -1215,12 +1269,15 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		pats := make([]syntax.Pat, 0, len(sig.Params))
 		for _, p := range sig.Params {
+			pMark := len(ck.vars)
+			pTy := ck.resolve(p.Type)
 			ck.patSource = "function parameters"
 			ck.refPatOn = true
-			ck.patT(p.Pat, ck.resolve(p.Type))
+			ck.patT(p.Pat, pTy)
 			ck.refPatOn = false
 			ck.patSource = ""
-			ck.refutable(p.Pat, ck.resolve(p.Type), "function argument")
+			ck.noteParamRefs(p.Pat, pTy, pMark)
+			ck.refutable(p.Pat, pTy, "function argument")
 			pats = append(pats, p.Pat)
 		}
 		ck.paramNames(pats)
@@ -1230,11 +1287,18 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		for i := mark; i < len(ck.vars); i++ {
 			ck.vars[i].param = true
 		}
-		savedRet, savedRetRef := ck.retTy, ck.retRef
+		savedRet, savedRetRef, savedRetSyntax := ck.retTy, ck.retRef, ck.retSyntax
+		savedExprLoans := ck.exprLoans
+		ck.exprLoans = nil
 		ck.retTy = unitTy
-		_, ck.retRef = sig.Ret.(*syntax.RefType)
+		resolvedRet := ck.resolveSelfAssoc(sig.Ret)
+		ck.retSyntax = resolvedRet
+		_, ck.retRef = unparenType(resolvedRet).(*syntax.RefType)
 		if sig.Ret != nil {
 			ck.retTy = ck.resolve(sig.Ret)
+			if !ck.retTy.known() && resolvedRet != sig.Ret {
+				ck.retTy = ck.resolve(resolvedRet)
+			}
 		}
 		if sig.Unsafe {
 			ck.unsafeCtx++
@@ -1308,7 +1372,8 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			// type-check; borrow errors themselves are reported together.
 			ck.errs = append(ck.errs, ck.deferred...)
 		}
-		ck.retTy, ck.retRef = savedRet, savedRetRef
+		ck.retTy, ck.retRef, ck.retSyntax = savedRet, savedRetRef, savedRetSyntax
+		ck.exprLoans = savedExprLoans
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)
 		ck.rpitCaptureCheck(sig, body)
@@ -1322,7 +1387,7 @@ var borrowCodes = map[string]bool{
 	"E0381": true, "E0382": true, "E0384": true, "E0499": true, "E0502": true,
 	"E0503": true, "E0505": true, "E0506": true, "E0507": true, "E0508": true,
 	"E0509": true, "E0515": true, "E0521": true, "E0594": true, "E0596": true,
-	"E0597": true, "E0716": true, "E0373": true, "E0501": true, "E0500": true,
+	"E0597": true, "E0713": true, "E0716": true, "E0373": true, "E0501": true, "E0500": true,
 }
 
 // nonBorrowErrsSince reports whether an error other than a borrow-check

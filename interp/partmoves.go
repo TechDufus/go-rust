@@ -40,6 +40,9 @@ func (ck *checker) notePartMove(e syntax.Expr) {
 		}
 	}
 	t := ck.vars[i].ty
+	if t.known() && t.Def == boxDef && len(t.Args) == 1 {
+		t = t.Args[0]
+	}
 	if !t.known() || t.Def == refDef || t.Def == boxDef || t.Def == ptrDef || !ck.movesTy(ck.exprTys[e]) {
 		return
 	}
