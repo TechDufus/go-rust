@@ -368,6 +368,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 			return
 		}
 		ck.closureUnique(i, false)
+		ck.noteClosureMove(i, e.ExprPos())
 		if ck.flow.cond == 0 {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
@@ -599,6 +600,18 @@ func (ck *checker) setClosureKind(e *syntax.ClosureExpr, kind string) {
 		ck.closureKinds = map[*syntax.ClosureExpr]string{}
 	}
 	ck.closureKinds[e] = kind
+}
+
+// noteClosureMove records the move at pos of local idx as the first move
+// of a captured local in every closure being checked that idx was
+// declared outside of.
+func (ck *checker) noteClosureMove(idx int, pos syntax.Pos) {
+	for k := range ck.closureMarks {
+		s := &ck.closureMarks[k]
+		if idx < s.mark && s.moveAt.Line == 0 {
+			s.moveAt, s.moveVar = pos, ck.vars[idx].name
+		}
+	}
 }
 
 func (ck *checker) movesTy(t *Ty) bool {
@@ -1249,6 +1262,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.accessParts(parts, s.Pat)
 				}
 				ck.checkStaticBorrow(s.Type, s.Init)
+				ck.closureSiteKind(s.Type, s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
 					// A destructuring pattern moves only the fields it binds.
@@ -1467,6 +1481,7 @@ func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) 
 			return true
 		})
 		ck.closureUnique(i, false)
+		ck.noteClosureMove(i, pos)
 		return []moveAt{{i, pos}}
 	}
 	return nil
@@ -3983,7 +3998,24 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move, pos: e.Pos})
 		savedConst := ck.constCtx
 		ck.constCtx = "" // a closure's body runs when called, not here
-		ck.cut(func() { t = ck.expr(e.Body) })
+		ck.cut(func() {
+			t = ck.expr(e.Body)
+			// The closure's value moves a captured local it names: `move || x`.
+			tail := unparenExpr(e.Body)
+			if b, ok := tail.(*syntax.BlockExpr); ok && !b.Unsafe && !b.Async && !b.Const && b.Label == "" {
+				tail = nil
+				if n := len(b.Stmts); n > 0 {
+					if es, ok := b.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+						tail = unparenExpr(es.Expr)
+					}
+				}
+			}
+			if pe, ok := tail.(*syntax.PathExpr); ok {
+				if i := ck.varIdx(pe); i >= 0 && i < mark {
+					ck.noteMove(pe)
+				}
+			}
+		})
 		ck.constCtx = savedConst
 		scope := ck.closureMarks[len(ck.closureMarks)-1]
 		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
@@ -4010,6 +4042,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		switch {
 		case scope.moves:
 			ck.setClosureKind(e, "FnOnce")
+			if scope.moveAt.Line > 0 {
+				if ck.closureMoves == nil {
+					ck.closureMoves = map[*syntax.ClosureExpr]closureScope{}
+				}
+				ck.closureMoves[e] = scope
+			}
 			if ck.onceClosures == nil {
 				ck.onceClosures = map[*Ty]bool{}
 			}

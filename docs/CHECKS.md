@@ -208,10 +208,11 @@ out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
 a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy`
 part out of a place behind a reference (`match *s { S(v) => v }`, `let X(t) = *s;`), a `mut`
 binding under default binding modes (`let (a, mut b) = p;` with `p: &(String, String)`; from
-edition 2024 any such `mut` is an error) or a match guard's bindings
-(`A(v) if { drop(v); false }`) (E0507), moving a field out of a type implementing `Drop` (E0509),
-mutability (E0384, also an immutable `let x;` assigned where an earlier assignment may have run,
-on one path or in a loop body that runs again; E0596, E0594
+edition 2024 any such `mut` is an error), a match guard's bindings (`A(v) if { drop(v); false }`)
+or a captured local in a closure written where `Fn`/`FnMut` is required (a bounded argument,
+`impl Fn`, `Box<dyn FnMut>`; also its value, `move || x`) (E0507), moving a field out of a type
+implementing `Drop` (E0509), mutability (E0384, also an immutable `let x;` assigned where an
+earlier assignment may have run, on one path or in a loop body that runs again; E0596, E0594
 including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
 through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
 self` methods through a `&` reference (also to a trait object, or to a `&mut` field reached

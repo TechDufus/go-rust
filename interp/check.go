@@ -209,6 +209,9 @@ type checker struct {
 	// closureKinds holds the closures whose body makes them only FnMut or
 	// FnOnce (E0525).
 	closureKinds map[*syntax.ClosureExpr]string
+	// closureMoves holds the first move of a captured local in the body of
+	// each closure that moves one (see closureScope.moveAt).
+	closureMoves map[*syntax.ClosureExpr]closureScope
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -287,6 +290,10 @@ type closureScope struct {
 	// moves is set when the body moves a captured local: the closure is
 	// FnOnce, whose call needs no `mut` binding.
 	moves bool
+	// moveAt and moveVar are the first move of a captured local in the
+	// body (E0507 when the closure must be Fn or FnMut).
+	moveAt  syntax.Pos
+	moveVar string
 }
 
 // flowState is the move-tracking state of one function body.
@@ -1013,6 +1020,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if n := len(body.Stmts); n > 0 {
 			if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
 				at = es.Expr.ExprPos() // rustc points at the tail expression
+				ck.closureSiteKind(sig.Ret, es.Expr)
 			}
 		}
 		errsAtRet := len(ck.errs)

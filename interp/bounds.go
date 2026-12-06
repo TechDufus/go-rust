@@ -60,6 +60,7 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		viaRef bool
 	}
 	kindArg := map[string]kindRef{}
+	litArg := map[string]*syntax.ClosureExpr{} // a closure written as the argument
 	for i, p := range sig.Params {
 		if i >= len(args) {
 			break
@@ -95,6 +96,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if t == p.Type {
 				if cl, limit := ck.closureOf(argExprs[i]); cl != nil {
 					clArg[name] = closureRef{cl, limit}
+				}
+				if cl, ok := unparenExpr(argExprs[i]).(*syntax.ClosureExpr); ok {
+					litArg[name] = cl
 				}
 			}
 			x, viaRef := argExprs[i], false
@@ -154,6 +158,13 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			if k, ok := kindArg[name]; ok && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std {
 				ck.closureKindErr(k.cl, tr.Name, k.viaRef)
+			}
+			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && (tr.Name == "Fn" || tr.Name == "FnMut") {
+				// A closure written where Fn/FnMut is required takes that
+				// kind: moving a captured local in it is E0507 at the move.
+				if mv, ok := ck.closureMoves[cl]; ok {
+					ck.errorf(mv.moveAt, "E0507", "cannot move out of `%s`, a captured variable in an `%s` closure", mv.moveVar, tr.Name)
+				}
 			}
 			lacks := false
 			switch {
@@ -216,6 +227,55 @@ func (ck *checker) closureKindErr(cl *syntax.ClosureExpr, want string, viaRef bo
 		return
 	}
 	ck.errorf(cl.Pos, "E0525", "expected a closure that implements the `%s` trait, but this closure only implements `%s`", want, kind)
+}
+
+// closureSiteKind reports E0507 for a closure literal e (also inside
+// `Box::new(..)`) whose value must have the written type t: `impl Fn..`,
+// `Box<dyn FnMut..>`. Written there, the closure takes that kind, so a
+// move of a captured local in its body is an error at the move.
+func (ck *checker) closureSiteKind(t syntax.Type, e syntax.Expr) {
+	if t == nil || e == nil {
+		return
+	}
+	var bounds []syntax.Bound
+	cl, _ := unparenExpr(e).(*syntax.ClosureExpr)
+	switch x := t.(type) {
+	case *syntax.ImplTraitType:
+		bounds = x.Bounds
+	case *syntax.PathType:
+		segs := x.Path.Segments
+		if len(segs) == 0 || segs[len(segs)-1].Name != "Box" || segs[len(segs)-1].Args == nil || len(segs[len(segs)-1].Args.Args) != 1 {
+			return
+		}
+		dt, ok := segs[len(segs)-1].Args.Args[0].Type.(*syntax.DynTraitType)
+		if !ok {
+			return
+		}
+		bounds = dt.Bounds
+		cl = nil
+		if c, ok := unparenExpr(e).(*syntax.CallExpr); ok && len(c.Args) == 1 {
+			if pe, ok := c.Fn.(*syntax.PathExpr); ok && pathText(pe.Path) == "Box::new" {
+				cl, _ = unparenExpr(c.Args[0]).(*syntax.ClosureExpr)
+			}
+		}
+	}
+	if cl == nil {
+		return
+	}
+	mv, ok := ck.closureMoves[cl]
+	if !ok {
+		return
+	}
+	for _, b := range bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		switch name := b.Trait.Segments[len(b.Trait.Segments)-1].Name; name {
+		case "Fn", "FnMut":
+			ck.errorf(mv.moveAt, "E0507", "cannot move out of `%s`, a captured variable in an `%s` closure", mv.moveVar, name)
+			return
+		}
+	}
 }
 
 func isTypeParam(g *syntax.Generics, name string) bool {
