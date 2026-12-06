@@ -1537,7 +1537,12 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 // Enum payloads are only reachable by matching, so any later use of the
 // local conflicts. The move is placed at the binding, as rustc reports it.
 func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) []moveAt {
+	// The scrutinee is a local declared before the pattern's bindings
+	// (`match base { Some(base) => .. }` shadows it inside the arm).
+	saved := ck.vars
+	ck.vars = ck.vars[:min(mark, len(ck.vars))]
 	i := ck.varIdx(x)
+	ck.vars = saved
 	if i < 0 || ck.flow.moved == nil || !xt.known() || xt.Def.Kind != TDEnum {
 		return nil
 	}
