@@ -94,7 +94,9 @@ union never uses (E0392), trait objects of traits that are not dyn compatible (E
 associated-type bounds or non-supertrait trait `where` clauses mentioning `Self`, supertrait
 arguments or defaults mentioning `Self`, non-supertrait `<Self as Tr>::Assoc` projections, `dyn`
 types in `where` clauses, and bare trait objects in editions 2015/2018) or that
-leave associated types unspecified (E0191), unboxed `dyn Trait` return types on functions with a
+leave associated types unspecified (E0191, including inside `type` aliases, std traits such as
+`Iterator`/`Deref`/operator traits, shadowed or ambiguous supertrait associated types, distinct
+generic supertrait instantiations, and supertrait bindings mentioning `Self`), unboxed `dyn Trait` return types on functions with a
 body and closures (E0746), calls of functions not declared `const` in
 constants, statics, const blocks and `const fn` bodies (E0015), constants, statics, enum
 discriminants and array lengths whose evaluation panics or recurses without end (E0080),

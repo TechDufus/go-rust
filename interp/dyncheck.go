@@ -33,7 +33,7 @@ var nonDynStdNoArgs = map[string]bool{
 
 // dynCheck checks the principal trait of a trait object type.
 func (ck *checker) dynCheck(t *syntax.DynTraitType) {
-	if ck.inTypeAlias || t.Pos.Line == 0 {
+	if t.Pos.Line == 0 {
 		return
 	}
 	for _, b := range t.Bounds {
@@ -43,7 +43,7 @@ func (ck *checker) dynCheck(t *syntax.DynTraitType) {
 		var td *TraitDef
 		ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
 		if td == nil {
-			if isStdAsyncFnTrait(b.Trait) {
+			if !ck.inTypeAlias && isStdAsyncFnTrait(b.Trait) {
 				ck.errorf(b.Trait.Pos, "E0038", "the trait `AsyncFnMut` is not dyn compatible")
 				return
 			}
@@ -74,40 +74,41 @@ func isStdAsyncFnTrait(p *syntax.Path) bool {
 	return len(p.Segments) == 3 && (p.Segments[0].Name == "std" || p.Segments[0].Name == "core") && p.Segments[1].Name == "ops"
 }
 
-// dynCheckTrait checks dyn-compatibility (E0038) and, outside noWF,
-// required associated types (E0191) for a trait object rooted at td.
+// dynCheckTrait checks dyn-compatibility (E0038, outside type aliases) and
+// required associated types (E0191, including in type aliases) for a trait
+// object rooted at td.
 func (ck *checker) dynCheckTrait(td *TraitDef, path *syntax.Path, pos syntax.Pos) {
-	if ck.inTypeAlias || pos.Line == 0 || td == nil || ck.isMarker(td) || td.Item != nil && td.Item.Auto {
+	if pos.Line == 0 || td == nil || ck.isMarker(td) || td.Item != nil && td.Item.Auto {
 		return
 	}
 	args := path.Segments[len(path.Segments)-1].Args
-	if ok, atPath := ck.dynCompatible(td, args, map[*TraitDef]bool{}); !ok {
-		if atPath && path.Pos.Line > 0 {
-			pos = path.Pos // generic associated types & supertrait Self: rustc points at the trait
-		} else if ck.whereTypePos.Line > 0 {
-			pos = ck.whereTypePos
+	if !ck.inTypeAlias {
+		if ok, atPath := ck.dynCompatible(td, args, map[*TraitDef]bool{}); !ok {
+			if atPath && path.Pos.Line > 0 {
+				pos = path.Pos // generic associated types & supertrait Self: rustc points at the trait
+			} else if ck.whereTypePos.Line > 0 {
+				pos = ck.whereTypePos
+			}
+			ck.errorf(pos, "E0038", "the trait `%s` is not dyn compatible", td.Name)
+			return
 		}
-		ck.errorf(pos, "E0038", "the trait `%s` is not dyn compatible", td.Name)
-		return
 	}
-	if !ck.noWF {
-		ck.dynAssocSpecified(path, td, args)
-	}
+	ck.dynAssocSpecified(path, td, args)
 }
 
-// bareTraitValuePath handles edition < 2021 `Trait::missing`: when a
-// trait-qualified value path names an item that a user trait certainly does
-// not have, rustc falls back to treating the prefix as a bare trait object
-// and checks dyn compatibility.
+// bareTraitValuePath handles edition < 2021 `Trait::item`: when a
+// trait-qualified value path names an item that the trait does not directly
+// declare, rustc falls back to treating the prefix as a bare trait object
+// and checks dyn compatibility (E0038) and associated types (E0191).
 func (ck *checker) bareTraitValuePath(path *syntax.Path, tr *traitItemRef) {
 	if ed := ck.in.g.edition; ed == 0 || ed >= syntax.Edition2021 || path.Pos.Line == 0 || len(path.Segments) < 2 {
 		return
 	}
 	td := tr.Trait
-	if td == nil || td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+	if td == nil {
 		return
 	}
-	if ck.traitMayHaveValueItem(td, tr.Name, map[*TraitDef]bool{}) {
+	if ck.traitDirectMayHaveValueItem(td, tr.Name) {
 		return
 	}
 	prefix := &syntax.Path{
@@ -118,13 +119,23 @@ func (ck *checker) bareTraitValuePath(path *syntax.Path, tr *traitItemRef) {
 	ck.dynCheckTrait(td, prefix, path.Pos)
 }
 
-func (ck *checker) traitMayHaveValueItem(td *TraitDef, name string, seen map[*TraitDef]bool) bool {
-	if seen[td] {
-		return false
+// stdCompleteMethodTraits lists std traits whose full method list is present
+// in prelude.rs (each has a single operator method), so edition < 2021
+// `Trait::unknown` can safely fall back to bare-trait-object checking.
+var stdCompleteMethodTraits = map[string]bool{
+	"Add": true, "Sub": true, "Mul": true, "Div": true, "Rem": true,
+	"Neg": true, "Not": true, "BitAnd": true, "BitOr": true, "BitXor": true,
+	"Shl": true, "Shr": true, "Deref": true, "DerefMut": true, "Index": true, "IndexMut": true,
+}
+
+func (ck *checker) traitDirectMayHaveValueItem(td *TraitDef, name string) bool {
+	if td.Item == nil || td.Mod == nil {
+		return true
 	}
-	seen[td] = true
-	if td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
-		return true // std / external supertrait: conservative
+	if td.Mod.Crate != ck.in.g.main {
+		if td.Mod.Crate != ck.in.g.std || !stdCompleteMethodTraits[td.Name] {
+			return true
+		}
 	}
 	for _, sub := range td.Item.Items {
 		switch s := sub.(type) {
@@ -137,16 +148,6 @@ func (ck *checker) traitMayHaveValueItem(td *TraitDef, name string, seen map[*Tr
 				return true
 			}
 		case *syntax.MacroItem:
-			return true
-		}
-	}
-	for _, b := range td.Item.Supertraits {
-		if b.Trait == nil || b.Maybe {
-			continue
-		}
-		var st *TraitDef
-		ck.quiet(func() { st, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
-		if st == nil || ck.traitMayHaveValueItem(st, name, seen) {
 			return true
 		}
 	}
@@ -671,74 +672,192 @@ func (ck *checker) selfSized(ws []syntax.WherePredicate, m *Module, unknown bool
 	return false
 }
 
-// dynAssocSpecified reports E0191 when a trait object of user trait td
-// leaves associated types of td or its user supertraits unspecified.
+// dynStdAssocTypes lists std traits whose associated types must be specified
+// in a `dyn Trait` object (excluding Fn/FnMut/FnOnce, whose paren sugar
+// defaults Output to ()).
+var dynStdAssocTypes = map[string][]string{
+	"Iterator":            {"Item"},
+	"DoubleEndedIterator": {"Item"},
+	"ExactSizeIterator":   {"Item"},
+	"FusedIterator":       {"Item"},
+	"IntoIterator":        {"Item", "IntoIter"},
+	"Deref":               {"Target"},
+	"DerefMut":            {"Target"},
+	"Future":              {"Output"},
+	"IntoFuture":          {"IntoFuture"},
+	"Index":               {"Output"},
+	"IndexMut":            {"Output"},
+	"FromStr":             {"Err"},
+	"TryFrom":             {"Error"},
+	"TryInto":             {"Error"},
+	"Add":                 {"Output"},
+	"Sub":                 {"Output"},
+	"Mul":                 {"Output"},
+	"Div":                 {"Output"},
+	"Rem":                 {"Output"},
+	"Neg":                 {"Output"},
+	"Not":                 {"Output"},
+	"BitAnd":              {"Output"},
+	"BitOr":               {"Output"},
+	"BitXor":              {"Output"},
+	"Shl":                 {"Output"},
+	"Shr":                 {"Output"},
+}
+
+// stdAssocCanonicalOwner maps std subtraits that inherit an associated type
+// to the defining supertrait's name so `Iterator<Item = T> + DoubleEndedIterator`
+// recognizes both as referring to `Iterator::Item`.
+var stdAssocCanonicalOwner = map[string]string{
+	"DoubleEndedIterator": "Iterator",
+	"ExactSizeIterator":   "Iterator",
+	"FusedIterator":       "Iterator",
+	"DerefMut":            "Deref",
+	"IndexMut":            "Index",
+}
+
+// dynAssocSpecified reports E0191 when a trait object of td leaves required
+// associated types of td or its supertraits unspecified.
 func (ck *checker) dynAssocSpecified(path *syntax.Path, td *TraitDef, args *syntax.GenericArgs) {
-	given := map[string]bool{}
-	bindings := func(a *syntax.GenericArgs) {
-		if a == nil {
-			return
-		}
-		for _, g := range a.Args {
+	topGiven := map[string]bool{}
+	if args != nil {
+		for _, g := range args.Args {
 			if g.AssocName != "" && g.Type != nil {
-				given[g.AssocName] = true
+				topGiven[g.AssocName] = true
 			}
 		}
 	}
-	bindings(args)
-	type need struct{ name, trait string }
+	type needKey struct {
+		owner     *TraitDef
+		stdOwner  string // non-empty for std traits, canonicalized across subtraits
+		argsShape string
+		name      string
+	}
+	type need struct {
+		key      needKey
+		direct   bool // declared directly on td itself
+		traitStr string
+	}
 	var needs []need
-	sure := true
-	seen := map[*TraitDef]bool{}
-	var collect func(t *TraitDef)
-	collect = func(t *TraitDef) {
-		if seen[t] || !sure {
+	seenNeed := map[needKey]bool{}
+	boundBySuper := map[needKey]bool{}
+	addNeed := func(owner *TraitDef, stdOwner, argsShape, name string, direct bool) {
+		k := needKey{owner, stdOwner, argsShape, name}
+		if seenNeed[k] {
 			return
 		}
-		seen[t] = true
-		if t.Mod == nil || t.Mod.Crate != ck.in.g.main || t.Item == nil {
-			if t.Mod != nil && t.Mod.Crate == ck.in.g.std {
-				return // std supertraits: not judged
+		seenNeed[k] = true
+		tname := stdOwner
+		if tname == "" && owner != nil {
+			tname = owner.Name
+		}
+		needs = append(needs, need{key: k, direct: direct, traitStr: tname})
+	}
+
+	sure := true
+	onStack := map[*TraitDef]bool{}
+	var collect func(t *TraitDef, argsShape string, superBound map[string]bool, direct bool, depth int)
+	collect = func(t *TraitDef, argsShape string, superBound map[string]bool, direct bool, depth int) {
+		if !sure || depth > 16 || onStack[t] {
+			return
+		}
+		if t.Mod != nil && t.Mod.Crate == ck.in.g.std {
+			canon := t.Name
+			if c := stdAssocCanonicalOwner[t.Name]; c != "" {
+				canon = c
 			}
+			for _, an := range dynStdAssocTypes[t.Name] {
+				if superBound[an] {
+					boundBySuper[needKey{nil, canon, argsShape, an}] = true
+				} else {
+					addNeed(nil, canon, argsShape, an, direct)
+				}
+			}
+			return
+		}
+		if t.Mod == nil || t.Mod.Crate != ck.in.g.main || t.Item == nil {
 			sure = false
 			return
 		}
+		onStack[t] = true
+		defer delete(onStack, t)
 		for _, sub := range t.Item.Items {
 			switch s := sub.(type) {
 			case *syntax.TypeAliasItem:
 				if len(s.Generics.Params) == 0 && !ck.selfSized(s.Generics.Where, t.Mod, true) && s.Type == nil {
-					needs = append(needs, need{s.Name, t.Name})
+					if superBound[s.Name] {
+						boundBySuper[needKey{t, "", argsShape, s.Name}] = true
+					} else {
+						addNeed(t, "", argsShape, s.Name, direct)
+					}
 				}
 			case *syntax.MacroItem:
 				sure = false
 			}
 		}
-		for _, b := range t.Item.Supertraits {
-			if b.Trait == nil || b.Maybe {
-				continue
-			}
-			bindings(b.Trait.Segments[len(b.Trait.Segments)-1].Args)
+		for _, b := range directSuperBounds(t.Item) {
 			var st *TraitDef
 			ck.quiet(func() { st, _ = ck.in.resolvePathIn(b.Trait, nsType, t.Mod, nil).(*TraitDef) })
 			if st == nil {
 				sure = false
 				return
 			}
-			collect(st)
+			childBound := map[string]bool{}
+			for k, v := range superBound {
+				childBound[k] = v
+			}
+			stArgs := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+			if stArgs != nil {
+				for _, g := range stArgs.Args {
+					// A supertrait binding whose RHS mentions `Self` (e.g.
+					// `Base<Output = <Self as Helper>::Target>`) cannot be
+					// normalized on `dyn Trait`, so the user must specify it.
+					if g.AssocName != "" && g.Type != nil && !typeMentionsSelf(g.Type) {
+						childBound[g.AssocName] = true
+					}
+				}
+			}
+			collect(st, dynArgsKey(stArgs), childBound, false, depth+1)
 		}
 	}
-	collect(td)
+	collect(td, "", nil, true, 0)
 	if !sure {
 		return
 	}
+	// Filter out any need satisfied by another supertrait path to the same
+	// `(owner, argsShape)` instantiation.
+	var unbound []need
+	for _, n := range needs {
+		if !boundBySuper[n.key] {
+			unbound = append(unbound, n)
+		}
+	}
+	// Count how many distinct unbound needs exist per associated type name and
+	// whether td itself directly declares an associated type of that name
+	// (which shadows supertrait associated types of the same name).
+	countByName := map[string]int{}
+	directName := map[string]bool{}
+	for _, n := range unbound {
+		countByName[n.key.name]++
+		if n.direct {
+			directName[n.key.name] = true
+		}
+	}
 	var missing []string
 	trait := ""
-	for _, n := range needs {
-		if !given[n.name] {
-			if trait == "" {
-				trait = n.trait
+	for _, n := range unbound {
+		satisfied := false
+		if topGiven[n.key.name] {
+			if n.direct {
+				satisfied = true // `dyn Sub<X = T>` satisfies Sub's own X
+			} else if !directName[n.key.name] && countByName[n.key.name] == 1 {
+				satisfied = true // unique unambiguous supertrait assoc type
 			}
-			missing = append(missing, "`"+n.name+"`")
+		}
+		if !satisfied {
+			if trait == "" {
+				trait = n.traitStr
+			}
+			missing = append(missing, "`"+n.key.name+"`")
 		}
 	}
 	switch len(missing) {
@@ -749,4 +868,43 @@ func (ck *checker) dynAssocSpecified(path *syntax.Path, td *TraitDef, args *synt
 		ck.errorf(path.Pos, "E0191", "the value of the associated types %s and %s in `%s` must be specified",
 			strings.Join(missing[:len(missing)-1], ", "), missing[len(missing)-1], trait)
 	}
+}
+
+func dynArgsKey(a *syntax.GenericArgs) string {
+	if a == nil {
+		return ""
+	}
+	var parts []string
+	for _, g := range a.Args {
+		if g.Lifetime == "" && g.AssocName == "" && g.Type != nil {
+			parts = append(parts, typeKey(g.Type))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func typeKey(t syntax.Type) string {
+	switch t := t.(type) {
+	case *syntax.PathType:
+		if t.Path == nil {
+			return ""
+		}
+		s := pathText(t.Path)
+		if len(t.Path.Segments) > 0 && t.Path.Segments[len(t.Path.Segments)-1].Args != nil {
+			s += "<" + dynArgsKey(t.Path.Segments[len(t.Path.Segments)-1].Args) + ">"
+		}
+		return s
+	case *syntax.RefType:
+		if t.Mut {
+			return "&mut " + typeKey(t.Elem)
+		}
+		return "&" + typeKey(t.Elem)
+	case *syntax.TupleType:
+		var ps []string
+		for _, e := range t.Elems {
+			ps = append(ps, typeKey(e))
+		}
+		return "(" + strings.Join(ps, ",") + ")"
+	}
+	return "?"
 }
