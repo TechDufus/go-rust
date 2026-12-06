@@ -34,4 +34,10 @@ impl<'a, T> Mut<'a, T> {
     fn read(self) -> u8 { 0 }
 }
 fn sub<'a>(strs: &Foo<'a>) -> u8 { 0 }
+// the `for` of a trait impl is not a `for<..>` binder
+struct W<'w>(&'w u8);
+impl<'w> std::fmt::Debug for W<'w> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { Ok(()) }
+}
+fn hr(_: &dyn for<'x> Fn(&'x u8)) {}
 fn main() {}

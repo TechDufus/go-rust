@@ -230,8 +230,17 @@ func elidableUse(toks []syntax.Token, match []int, u, gEnd int, isFn bool) bool 
 		}
 	}
 	for k := start; k < u; k++ {
-		if t := toks[k]; t.Kind == syntax.Ident && (t.Text == "dyn" || t.Text == "impl" || t.Text == "Fn" || t.Text == "FnMut" || t.Text == "FnOnce" || t.Text == "fn" || t.Text == "for") {
+		t := toks[k]
+		if t.Kind != syntax.Ident {
+			continue
+		}
+		switch t.Text {
+		case "dyn", "impl", "Fn", "FnMut", "FnOnce", "fn":
 			return false
+		case "for": // a `for<..>` binder, not the `for` of `impl Tr for T`
+			if toks[k+1].Is("<") {
+				return false
+			}
 		}
 	}
 	return true
