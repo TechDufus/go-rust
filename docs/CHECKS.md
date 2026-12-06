@@ -74,7 +74,9 @@ specifiers (E0106), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
 E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter count, receiver
 mutability, safety (`unsafe fn`), or concrete parameter and return types differ from the trait's
-(E0185, E0186, E0050, E0049, E0053), unconstrained impl type parameters (E0207), conflicting
+(E0185, E0186, E0050, E0049, E0053), impl methods and generic associated types with stricter trait,
+`Sized`, lifetime-outlives, type-outlives, or projection-outlives requirements than the trait
+declares (E0276), unconstrained impl type parameters (E0207), conflicting
 impls (E0119, including bounded and blanket impls whose bounds may both hold, and impls
 overlapping core's `From<T> for T` or `Into<U> for T`: `impl<I> From<I> for S`,
 `impl<U> Into<U> for S`), names defined

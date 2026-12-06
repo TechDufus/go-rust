@@ -24,6 +24,7 @@ func (ck *checker) implConformance(it *syntax.ImplItem) {
 	// a type and a method or const may share a name (different namespaces).
 	kinds := map[string]map[string]bool{}
 	fns := map[string]*syntax.FnItem{}
+	types := map[string]*syntax.TypeAliasItem{}
 	add := func(name, kind string) {
 		if kinds[name] == nil {
 			kinds[name] = map[string]bool{}
@@ -42,6 +43,7 @@ func (ck *checker) implConformance(it *syntax.ImplItem) {
 			add(s.Name, "const")
 		case *syntax.TypeAliasItem:
 			add(s.Name, "type")
+			types[s.Name] = s
 		case *syntax.MacroItem:
 			return // the trait's items are not all visible
 		}
@@ -69,7 +71,9 @@ func (ck *checker) implConformance(it *syntax.ImplItem) {
 		case !ks[kind]:
 			ck.errorf(pos, wrongKindCode[kind], "item `%s` is an associated %s, which doesn't match its trait `%s`", name, word.assoc, tr.Name)
 		case kind == "fn":
-			ck.methodConformance(sub.(*syntax.FnItem), fns[name], tr)
+			ck.methodConformance(it, sub.(*syntax.FnItem), fns[name], tr)
+		case kind == "type":
+			ck.typeBoundsConformance(it, tr, sub.(*syntax.TypeAliasItem), types[name])
 		}
 	}
 }
@@ -85,7 +89,7 @@ var (
 )
 
 // methodConformance compares an impl method with the trait's declaration.
-func (ck *checker) methodConformance(im, tm *syntax.FnItem, tr *TraitDef) {
+func (ck *checker) methodConformance(it *syntax.ImplItem, im, tm *syntax.FnItem, tr *TraitDef) {
 	is, ts := &im.Sig, &tm.Sig
 	switch {
 	case is.SelfParam != nil && ts.SelfParam == nil:
@@ -129,6 +133,7 @@ func (ck *checker) methodConformance(im, tm *syntax.FnItem, tr *TraitDef) {
 		isp.Ref && tsp.Ref && isp.Mut != tsp.Mut && isp.Pos.Line > 0 {
 		ck.errorf(isp.Pos, "E0053", "method `%s` has an incompatible type for trait: types differ in mutability", im.Name)
 	}
+	ck.fnBoundsConformance(it, tr, im, tm)
 	if len(is.Generics.Params) > 0 || len(ts.Generics.Params) > 0 {
 		return // parameter types may name the generics
 	}
