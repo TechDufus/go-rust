@@ -805,6 +805,16 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 	}
 	if structural {
 		for _, a := range t.Args {
+			// `Box<str>` has every derivable trait but Copy and Default, and
+			// `Box<[T]>` those of T.
+			if d == boxDef && a.known() {
+				if a.Def == strDef {
+					continue
+				}
+				if a.Def == sliceDef {
+					a = a.arg(0)
+				}
+			}
 			if ck.fieldLacks(a, tr) {
 				return true
 			}
