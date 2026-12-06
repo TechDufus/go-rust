@@ -241,7 +241,10 @@ not structural-match (a type without derived `PartialEq`, also nested in a deriv
 `Vec`/`String` built in it) or whose type has no `PartialEq` at all (`const N: Option<Bare> =
 None`), lifetime parameters declared after type parameters, unknown attributes, malformed
 input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `deprecated`,
-`link`, word-only attributes, ...) (E0539, E0565).
+`link`, word-only attributes, ...) (E0539, E0565), and built-in attributes on items they do not
+apply to (`#[inline] struct`, `#[used] fn`, `#[repr(u8)] struct`, `#[repr(packed)] enum`,
+`#![derive(..)]` at crate level, ...; `cold`, `must_use` on modules and `inline` on required
+trait methods under `unused_attributes`).
 
 ## Lints
 

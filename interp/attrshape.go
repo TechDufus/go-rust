@@ -12,6 +12,7 @@ import (
 // stripping), the others only where the node is kept.
 func (ck *checker) attrShapes(f *syntax.File) {
 	attrType := reflect.TypeOf([]syntax.Attr(nil))
+	parents := collectAttrParents(f)
 	visitSyntax(f, func(n any) bool {
 		v := reflect.ValueOf(n)
 		for v.Kind() == reflect.Pointer {
@@ -20,6 +21,7 @@ func (ck *checker) attrShapes(f *syntax.File) {
 		if v.Kind() != reflect.Struct {
 			return true
 		}
+		target, fn := parents.attrTarget(n)
 		for _, name := range []string{"Attrs", "InnerAttrs"} {
 			fv := v.FieldByName(name)
 			if !fv.IsValid() || fv.Type() != attrType {
@@ -31,9 +33,22 @@ func (ck *checker) attrShapes(f *syntax.File) {
 				if kept || a.Path == "cfg" || a.Path == "cfg_attr" {
 					ck.attrShape(a)
 				}
+				if kept {
+					ck.attrTargetCheck(a, attrs, target, fn)
+				}
 			}
 			if !kept {
 				return false
+			}
+		}
+		// Variants are values, not nodes of the walk.
+		if e, ok := n.(*syntax.EnumItem); ok {
+			for _, vr := range e.Variants {
+				if ck.in.cfgAttrs(vr.Attrs) {
+					for _, a := range vr.Attrs {
+						ck.attrTargetCheck(a, vr.Attrs, "enum variants", false)
+					}
+				}
 			}
 		}
 		return true
