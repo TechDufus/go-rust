@@ -456,6 +456,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 		return
 	}
 	ck.keywordIdents(toks)
+	ck.lifetimeLints(toks)
 	count := map[string]int{}
 	pos := map[string]syntax.Pos{}
 	var strs []string
