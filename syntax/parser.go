@@ -160,6 +160,16 @@ func (p *Parser) noteErr(e *Error) {
 	}
 }
 
+// softErr reports a syntax error rustc recovers from without dropping
+// anything: recorded when recovering, fatal otherwise.
+func (p *Parser) softErr(pos Pos, msg string) {
+	e := &Error{File: p.file, Pos: pos, Msg: msg}
+	if !p.recovering {
+		panic(e)
+	}
+	p.noteErr(e)
+}
+
 // syncItem moves past the item that began at token start: through its
 // first `;` or brace-delimited body at bracket depth 0.
 func (p *Parser) syncItem(start int) {
@@ -3128,6 +3138,7 @@ func (p *Parser) parsePrimary() Expr {
 	case Lifetime:
 		if p.isAt(1, ":") {
 			label := labelText(*t)
+			p.checkLabel(*t)
 			p.pos += 2
 			switch {
 			case p.isKw("loop"):
@@ -3352,6 +3363,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			b := &BreakExpr{ExprBase: ExprBase{pos}}
 			if p.tok().Kind == Lifetime {
+				p.checkLabel(*p.tok())
 				b.Label = labelText(p.next())
 			}
 			if p.canStartExpr() && !(p.noStruct && p.is("{")) {
@@ -3362,6 +3374,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			c := &ContinueExpr{ExprBase: ExprBase{pos}}
 			if p.tok().Kind == Lifetime {
+				p.checkLabel(*p.tok())
 				c.Label = labelText(p.next())
 			}
 			return c

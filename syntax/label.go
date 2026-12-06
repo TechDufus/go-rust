@@ -1,6 +1,9 @@
 package syntax
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // labelText returns a loop label's name. Labels introduced by a macro
 // expansion carry their hygiene mark so they cannot capture (or be
@@ -10,4 +13,24 @@ func labelText(t Token) string {
 		return t.Text
 	}
 	return t.Text + "#" + strconv.FormatUint(uint64(t.Mark), 10)
+}
+
+// checkLabel reports a label named by a keyword of the edition (`'break:`,
+// `'static`, `'_`), which rustc rejects at the definition and at each
+// `break`/`continue` naming it. Raw labels (`'r#break`) are fine.
+func (p *Parser) checkLabel(t Token) {
+	if t.Raw {
+		return
+	}
+	name := strings.TrimPrefix(t.Text, "'")
+	kw := name == "_" || strictKeywords[name]
+	switch name {
+	case "async", "await", "dyn", "try":
+		kw = p.edition != Edition2015
+	case "gen":
+		kw = p.edition >= Edition2024
+	}
+	if kw {
+		p.softErr(t.Pos, "labels cannot use keyword names")
+	}
 }

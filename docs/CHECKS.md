@@ -25,7 +25,9 @@ two, like in rustc, without dropping the item. A `?` bound on a trait other than
 (`T: ?Send`) is rejected at the `?`, and a reserved keyword as a field name, field pattern or
 `ref`/`mut` binding (`struct S { let: i32 }`; a failed last statement leaves the block's value
 unknown). Foreign functions cannot have a body, `const`, `async`, or a safety qualifier outside
-`unsafe extern`, and only associated functions take `self`.
+`unsafe extern`, and only associated functions take `self`. Labels cannot be keywords (`'break`,
+`'static`, `'_`, at the label and at each `break`/`continue`), and literals are checked as they
+are lexed: each digit invalid for a binary or octal literal (`0o18`), and integers past 128 bits.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
