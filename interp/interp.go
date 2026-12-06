@@ -226,6 +226,9 @@ type Interp struct {
 	trackLoc syntax.Pos
 	// callPos is the call site of the native function being called.
 	callPos syntax.Pos
+	// constStack tracks constants currently under evaluation for E0391 cycle detection.
+	constStack []any
+	constCycle []any
 	// turbo holds the resolved turbofish arguments of the native free
 	// function being called (see takeTurbo).
 	turbo []*Ty

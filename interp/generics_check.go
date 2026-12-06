@@ -598,12 +598,28 @@ func (ck *checker) missingTraitItems(it *syntax.ImplItem) {
 // evaluation (overflow, out-of-bounds index, failed assert, ...) as E0080.
 // Failures of gorust's own evaluator are not reported.
 func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos syntax.Pos) {
+	ck.constEvalDef(nil, value, ty, static, pos)
+}
+
+func (ck *checker) constEvalDef(cd *ConstDef, value syntax.Expr, ty syntax.Type, static bool, pos syntax.Pos) {
 	if value == nil || len(ck.generics) > 0 {
+		return
+	}
+	if cd != nil && ck.reportedConstCycle[cd] {
 		return
 	}
 	var want *Ty
 	ck.quiet(func() { want = ck.in.resolveTyIn(ty, ck.mod, nil, nil) })
-	p := ck.evalPanic(value, want)
+	var p *RustPanic
+	if cd != nil && !static {
+		cd.evaluating = true
+		ck.in.constStack = append(ck.in.constStack, cd)
+		defer func() {
+			cd.evaluating = false
+			ck.in.constStack = ck.in.constStack[:len(ck.in.constStack)-1]
+		}()
+	}
+	p = ck.evalPanicAt(value, want, pos)
 	if p == nil {
 		return
 	}
@@ -621,17 +637,34 @@ func (ck *checker) constEval(value syntax.Expr, ty syntax.Type, static bool, pos
 // known) and returns the panic Rust itself would raise evaluating it, or nil
 // (also when gorust's evaluator cannot evaluate it).
 func (ck *checker) evalPanic(value syntax.Expr, want *Ty) *RustPanic {
+	return ck.evalPanicAt(value, want, syntax.Pos{})
+}
+
+func (ck *checker) evalPanicAt(value syntax.Expr, want *Ty, fallback syntax.Pos) *RustPanic {
 	in := ck.in
 	depth := in.depth
 	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
+	in.constCycle = nil
 	var p *RustPanic
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				p, _ = r.(*RustPanic)
 				if ce, ok := r.(*CompileError); ok && ce.Code == "E0391" {
-					// A layout cycle (`[u8; size_of::<Self>()]` in a field).
-					ck.errorf(ce.Pos, ce.Code, "%s", ce.Msg)
+					// A layout or constant-evaluation cycle.
+					pos := ce.Pos
+					if pos.Line == 0 {
+						pos = fallback
+					}
+					ck.errorf(pos, ce.Code, "%s", ce.Msg)
+					if len(in.constCycle) > 0 {
+						if ck.reportedConstCycle == nil {
+							ck.reportedConstCycle = map[any]bool{}
+						}
+						for _, k := range in.constCycle {
+							ck.reportedConstCycle[k] = true
+						}
+					}
 				}
 				if x, ok := r.(*ExitError); ok && x.Code == 134 {
 					// gorust's call depth limit: rustc's evaluator stops at

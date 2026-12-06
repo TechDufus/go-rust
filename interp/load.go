@@ -196,9 +196,9 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		if it.Name == "_" {
 			return
 		}
-		m.Values[it.Name] = &ConstDef{Name: it.Name, Type: it.Type, Expr: it.Value, Mod: m}
+		m.Values[it.Name] = &ConstDef{Name: it.Name, Pos: it.Pos, Type: it.Type, Expr: it.Value, Mod: m}
 	case *syntax.StaticItem:
-		m.Values[it.Name] = &ConstDef{Name: it.Name, Type: it.Type, Expr: it.Value, Mod: m, Static: true, Mut: it.Mut}
+		m.Values[it.Name] = &ConstDef{Name: it.Name, Pos: it.Pos, Type: it.Type, Expr: it.Value, Mod: m, Static: true, Mut: it.Mut}
 	case *syntax.ModItem:
 		child := newModule(it.Name, m, m.Crate)
 		m.Types[it.Name] = child

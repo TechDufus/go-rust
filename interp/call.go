@@ -1521,11 +1521,31 @@ func (in *Interp) selfTyFor(im *Impl, t *Ty) *Ty {
 	return nil
 }
 
+type assocConstKey struct {
+	im   *Impl
+	name string
+}
+
 func (in *Interp) assocConst(im *Impl, c *syntax.ConstItem, t *Ty) Value {
-	if len(im.Params) == 0 && im.constVals != nil {
-		if v, ok := im.constVals[c.Name]; ok {
-			return *v
+	if len(im.Params) == 0 {
+		if im.constVals != nil {
+			if v, ok := im.constVals[c.Name]; ok {
+				return *v
+			}
 		}
+		if im.constEvaling[c.Name] {
+			in.constCycle = append([]any(nil), in.constStack...)
+			failCode(c.Pos, "E0391", "cycle detected when evaluating constant `%s`", c.Name)
+		}
+		if im.constEvaling == nil {
+			im.constEvaling = map[string]bool{}
+		}
+		im.constEvaling[c.Name] = true
+		in.constStack = append(in.constStack, assocConstKey{im, c.Name})
+		defer func() {
+			delete(im.constEvaling, c.Name)
+			in.constStack = in.constStack[:len(in.constStack)-1]
+		}()
 	}
 	fr := &Frame{mod: im.Mod, impl: im, selfTy: t}
 	if len(im.Params) > 0 {

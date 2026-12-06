@@ -1524,10 +1524,15 @@ func (in *Interp) constValue(c *ConstDef) Value {
 		return *c.val
 	}
 	if c.evaluating {
-		fail(syntax.Pos{}, "cycle detected when evaluating constant `%s`", c.Name)
+		in.constCycle = append([]any(nil), in.constStack...)
+		failCode(c.Pos, "E0391", "cycle detected when evaluating constant `%s`", c.Name)
 	}
 	c.evaluating = true
-	defer func() { c.evaluating = false }() // also when the evaluation is abandoned
+	in.constStack = append(in.constStack, c)
+	defer func() {
+		c.evaluating = false
+		in.constStack = in.constStack[:len(in.constStack)-1]
+	}() // also when the evaluation is abandoned
 	var t *Ty
 	if c.Type != nil {
 		t = in.resolveTyIn(c.Type, c.Mod, nil, nil)

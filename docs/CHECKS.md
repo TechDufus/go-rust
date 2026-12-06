@@ -97,7 +97,12 @@ constants, statics, const blocks and `const fn` bodies (E0015), constants, stati
 discriminants and array lengths whose evaluation panics or recurses without end (E0080),
 static initializers that write a static, read themselves by value or read an extern static
 (E0080), array lengths that need the layout of the type they are in
-(`struct Foo { b: [u8; size_of::<Foo>()] }`: E0391), derives over fields that lack the trait
+(`struct Foo { b: [u8; size_of::<Foo>()] }`), cyclic constants and associated constants,
+supertrait and implied-bounds cycles (`trait A: A {}`, `trait B: A<T: B> {}`), trait default
+type-parameter cycles (`trait Foo<X = Box<dyn Foo>> {}`), supertrait and generic-bound
+associated-type self-reference cycles (`trait T: Iterator<Item = Self::Item> {}`,
+`fn f<T: Tr<A = T::B>>() {}`), and enum discriminant struct-literal cycles (`V3 = Self::V1 {} as u8`)
+(E0391), derives over fields that lack the trait
 (E0277, E0369, E0204).
 
 ## Types

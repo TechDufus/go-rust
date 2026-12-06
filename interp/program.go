@@ -101,17 +101,18 @@ func (d *TypeDef) plain() *Ty {
 
 // Impl is an `impl` block.
 type Impl struct {
-	Item      *syntax.ImplItem
-	Mod       *Module
-	Params    []string
-	Trait     *TraitDef
-	TraitPath *syntax.Path
-	SelfAST   syntax.Type
-	SelfDef   *TypeDef // nil when the self type is a generic parameter (blanket impl)
-	Fns       map[string]*FnDef
-	Consts    map[string]*syntax.ConstItem
-	Types     map[string]syntax.Type
-	constVals map[string]*Value
+	Item         *syntax.ImplItem
+	Mod          *Module
+	Params       []string
+	Trait        *TraitDef
+	TraitPath    *syntax.Path
+	SelfAST      syntax.Type
+	SelfDef      *TypeDef // nil when the self type is a generic parameter (blanket impl)
+	Fns          map[string]*FnDef
+	Consts       map[string]*syntax.ConstItem
+	Types        map[string]syntax.Type
+	constVals    map[string]*Value
+	constEvaling map[string]bool
 }
 
 // TraitDef is a trait declaration.
@@ -186,6 +187,7 @@ func hasTrackCaller(attrs []syntax.Attr) bool {
 // ConstDef is a const or static item.
 type ConstDef struct {
 	Name       string
+	Pos        syntax.Pos
 	Type       syntax.Type
 	Expr       syntax.Expr
 	Mod        *Module

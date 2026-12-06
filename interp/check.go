@@ -297,6 +297,12 @@ type checker struct {
 	noWF         bool
 	inTypeAlias  bool
 	whereTypePos syntax.Pos
+
+	// Deduplication maps for E0391 cycle checks (rustc reports once per cycle).
+	reportedConstCycle   map[any]bool
+	reportedSuperCycle   map[*TraitDef]bool
+	reportedImpliedCycle map[*TraitDef]bool
+	reportedDefaultCycle map[traitParamKey]bool
 	// inVec is set while checking the arguments of vec!: its repeat form
 	// clones the element, so the element need not be Copy.
 	inVec bool
@@ -779,6 +785,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.recursiveItem(it.Name, it, it.Pos)
 			ck.unusedParams(&it.Generics, lists)
 			ck.discriminants(it)
+			ck.enumDiscStructCycle(it)
 		})
 	case *syntax.TypeAliasItem:
 		ck.noWF = true
@@ -837,6 +844,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.selfTy = &Ty{K: TyParam, Name: "Self"}
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Supertraits)
+			ck.traitCycles(ck.scopeTrait)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
@@ -847,7 +855,13 @@ func (ck *checker) item(it syntax.Item) {
 			ck.noImplTrait(it.Type, "const types")
 			ck.requireSized(it.Type, it.Pos)
 			ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
-			ck.constEval(it.Value, it.Type, false, it.Pos)
+			var cd *ConstDef
+			if it.Name != "_" {
+				if c, ok := ck.mod.Values[it.Name].(*ConstDef); ok && c.Expr == it.Value {
+					cd = c
+				}
+			}
+			ck.constEvalDef(cd, it.Value, it.Type, false, it.Pos)
 		})
 	case *syntax.StaticItem:
 		ck.ty(it.Type)
@@ -949,6 +963,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 		ck.ty(it.Type)
 		ck.requireSized(it.Type, it.Pos)
 		ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
+		ck.assocConstCycle(it)
 	case *syntax.TypeAliasItem:
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
@@ -1269,6 +1284,7 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		})
 	}
 	ck.defaultBounds(g)
+	ck.genericBoundAssocCycles(g)
 }
 
 func (ck *checker) bounds(bs []syntax.Bound) {
