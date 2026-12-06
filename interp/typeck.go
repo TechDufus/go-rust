@@ -46,6 +46,23 @@ func scalarTy(t *Ty) bool {
 	return isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef
 }
 
+// nonTupleShape reports whether t is a known type a tuple pattern can never
+// match: String, Vec, Option, Result, arrays and slices, and the user
+// crate's structs, enums and unions (references are left to match
+// ergonomics).
+func nonTupleShape(t *Ty, main *Crate) bool {
+	if !t.known() {
+		return false
+	}
+	switch d := t.Def; {
+	case d == stringDef || d == vecDef || d == optionDef || d == resultDef || d == arrayDef || d == sliceDef:
+		return true
+	case d.Mod != nil && d.Mod.Crate == main:
+		return d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion
+	}
+	return false
+}
+
 // quiet runs f, ignoring any failure: typing is best effort.
 func (ck *checker) quiet(f func()) {
 	defer func() { recover() }()
@@ -1002,7 +1019,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		case !t.known() || p.Pos.Line == 0:
 		case t.Def == tupleDef && !rest && len(t.Args) != len(p.Elems):
 			ck.errorf(p.Pos, "E0308", "mismatched types: expected a tuple with %d %s, found one with %d %s", len(t.Args), plural1(len(t.Args), "element"), len(p.Elems), plural1(len(p.Elems), "element"))
-		case scalarTy(t) && (!rest || len(p.Elems) == 1):
+		case (scalarTy(t) || nonTupleShape(t, ck.in.g.main)) && (!rest || len(p.Elems) == 1):
 			// `(..)` alone is matched as `()`.
 			found := "()"
 			if !rest {
@@ -1021,8 +1038,20 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			}
 		}
 	case *syntax.SlicePat:
+		// Elements of an array or slice matched directly have its element
+		// type (a rest binding `r @ ..` is a subslice: left untyped).
+		var elem *Ty
+		if t.known() && (t.Def == arrayDef || t.Def == sliceDef) {
+			elem = t.arg(0)
+		}
 		for _, e := range p.Elems {
-			ck.patT(e, nil)
+			if ip, ok := e.(*syntax.IdentPat); ok && ip.Sub != nil {
+				if _, r := ip.Sub.(*syntax.RestPat); r {
+					ck.patT(e, nil)
+					continue
+				}
+			}
+			ck.patT(e, elem)
 		}
 	case *syntax.TupleStructPat:
 		ck.pathPrefixIfQualified(p.Path)
@@ -1066,9 +1095,19 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		if ent == nil {
 			ck.patAssocMissing(p.Path, true)
 		}
-		ck.patEntity(p.Path.Pos, ent, t)
+		def, fields := ck.patEntity(p.Path.Pos, ent, t)
+		typed := def != nil && t.known() && t.Def == def
 		for _, f := range p.Fields {
-			ck.patT(f.Pat, nil)
+			var ft *Ty
+			if typed {
+				for i := range fields {
+					if fields[i].Name == f.Name {
+						ft = ck.fieldTy(def, &fields[i], t.Args)
+						break
+					}
+				}
+			}
+			ck.patT(f.Pat, ft)
 			if d, ok := ent.(*TypeDef); ok && d.Kind == TDUnion && !wildOnly(f.Pat) {
 				ck.unionAccess(patStart(f.Pat)) // matching reads the field
 			}
