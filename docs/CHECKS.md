@@ -263,9 +263,11 @@ E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r =
 `f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
 `s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and
 used after the block, `&local` given to a field declared `&'static T` (`Foo { x: &a }`, `T(&s)`),
-a used block (`let` initializer, call argument, assignment) ending in a borrow of its own local
-(`let r = { let v = 1; &v };`, `&v[0]`, `v.as_str()`), `&local` given to a parameter that only
-accepts 'static values (`&'static T`, `&'a T` with `'a: 'static`, `T: 'static`), a local
+a used block (`let` initializer, call argument, assignment, `match` scrutinee, also each branch
+of a used `if`/`match` and a nested tail block) ending in a borrow of its own local
+(`let r = { let v = 1; &v };`, `&v[0]`, `v.as_str()`, `&a..&b`, `(&a, &b)`), `&local` given to a
+parameter that only accepts 'static values (`&'static T`, `&'a T` with `'a: 'static`,
+`T: 'static`), a local
 holding a borrow of another local matched by a pattern written with `'static`
 (`let Foo::<'static>(z) = foo;`, also in match arms),
 and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,

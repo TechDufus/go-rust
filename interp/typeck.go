@@ -1215,10 +1215,10 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 		ck.retTy = nil // `return`/`?` leave the block, not the function
 	}
 	mark := len(ck.vars)
-	if ck.valueBlock == b && !b.Async && !b.Try && !b.Const && b.Label == "" && len(b.Stmts) > 0 {
+	if ck.valueBlocks[b] && !b.Async && !b.Try && !b.Const && b.Label == "" && len(b.Stmts) > 0 {
 		ck.escTail = b.Stmts
 	}
-	ck.valueBlock = nil
+	delete(ck.valueBlocks, b)
 	savedUnreachable := ck.flow.unreachable
 	if b.Unsafe {
 		ck.unsafeCtx++
@@ -1405,6 +1405,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.markUnit(s.Expr) // a block-like statement is `()`
 			case len(ck.flow.frames) == 1 && ck.retTy.known() && isUnitTy(ck.retTy):
 				ck.markUnit(s.Expr) // a unit function's tail
+			}
+			if last && !s.Semi && esc {
+				ck.markValueBlock(s.Expr) // a used block's tail block is used too
 			}
 			t := ck.expr(s.Expr)
 			ck.stmtTemps(s.Expr)
@@ -3588,6 +3591,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	}
 	parts := ck.scrutParts(e.X, pats...)
 	ck.flow.partsRead = parts >= 0
+	ck.markValueBlock(e.X) // the scrutinee's value is used
 	x := ck.expr(e.X)
 	ck.flow.partsRead = false
 	if parts >= 0 {

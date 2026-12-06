@@ -8,18 +8,32 @@ import "github.com/TechDufus/go-rust/syntax"
 // that drops it (E0597). A block used as a statement (`{ let v = 1; &v };`)
 // is fine, as in rustc.
 
-// markValueBlock records e, when it is a plain block, as one whose value is
-// used; the next ck.block of it checks its tail (blockTailEscape).
+// markValueBlock records e, when it is a plain block (or an `if`/`match`
+// whose branches are blocks), as one whose value is used; ck.block of such
+// a block checks its tail (blockTailEscape).
 func (ck *checker) markValueBlock(e syntax.Expr) {
-	if b, ok := unparenExpr(e).(*syntax.BlockExpr); ok {
-		ck.valueBlock = b
+	switch x := unparenExpr(e).(type) {
+	case *syntax.BlockExpr:
+		if ck.valueBlocks == nil {
+			ck.valueBlocks = map[*syntax.BlockExpr]bool{}
+		}
+		ck.valueBlocks[x] = true
+	case *syntax.IfExpr:
+		ck.markValueBlock(x.Then)
+		if x.Else != nil {
+			ck.markValueBlock(x.Else)
+		}
+	case *syntax.MatchExpr:
+		for _, a := range x.Arms {
+			ck.markValueBlock(a.Body)
+		}
 	}
 }
 
 // blockTailEscape reports E0597 when the tail e of a used block borrows a
 // local declared in that block (vars from mark on): `&v`, `&v.0`, `&v[i]`,
-// or a method of an owned collection or String returning a borrow of it
-// (`v.as_str()`).
+// a method of an owned collection or String returning a borrow of it
+// (`v.as_str()`), also inside a range, tuple or array (`&a..&b`).
 func (ck *checker) blockTailEscape(e syntax.Expr, mark int) {
 	own := func(v *checkVar) int {
 		for i := mark; i < len(ck.vars); i++ {
@@ -63,5 +77,19 @@ func (ck *checker) blockTailEscape(e syntax.Expr, mark int) {
 			return
 		}
 		report(startPos(x.Recv), i)
+	case *syntax.RangeExpr:
+		for _, y := range []syntax.Expr{x.Lo, x.Hi} {
+			if y != nil {
+				ck.blockTailEscape(y, mark)
+			}
+		}
+	case *syntax.TupleExpr:
+		for _, y := range x.Elems {
+			ck.blockTailEscape(y, mark)
+		}
+	case *syntax.ArrayExpr:
+		for _, y := range x.Elems {
+			ck.blockTailEscape(y, mark)
+		}
 	}
 }
