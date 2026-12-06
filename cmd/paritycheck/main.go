@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ func main() {
 	list := flag.String("list", "", "write failing program names to this file")
 	verbose := flag.Bool("v", false, "print every failure")
 	checkMode := flag.String("check", "", "static-check mode instead of running: accept (gorust check must succeed) or reject (it must report an error)")
+	exclude := flag.String("exclude", "scripts/runpass-exclude.txt", "run mode: file listing test names (one per line, # comments) whose recorded rustc output cannot be a target")
 	flag.Parse()
 	if *dir == "" {
 		flag.Usage()
@@ -45,7 +47,25 @@ func main() {
 	if abs, err := filepath.Abs(*bin); err == nil {
 		*bin = abs
 	}
+	// A test that needs other files (out-of-line modules, include!) is a
+	// directory NAME.rs/ holding the test as main.rs and the files at their
+	// original relative paths.
 	files, _ := filepath.Glob(filepath.Join(*dir, "*.rs"))
+	var tests []string
+	for _, f := range files {
+		if st, err := os.Stat(f); err == nil && st.IsDir() {
+			f = filepath.Join(f, "main.rs")
+		}
+		tests = append(tests, f)
+	}
+	files = tests
+	if *checkMode == "" {
+		skip := excluded(*exclude)
+		files = slices.DeleteFunc(files, func(f string) bool { return skip[testName(f)] })
+		if n := len(tests) - len(files); n > 0 {
+			fmt.Printf("excluded %d (see %s)\n", n, *exclude)
+		}
+	}
 	sort.Strings(files)
 	work := make(chan string)
 	results := make(chan result)
@@ -114,10 +134,28 @@ func main() {
 		100*float64(counts["pass"])/float64(max(total, 1)), counts["fail"], counts["timeout"])
 }
 
+// excluded reads the test names listed in path (a missing file lists none).
+func excluded(path string) map[string]bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
+		}
+		if name := strings.TrimSpace(line); name != "" {
+			out[name] = true
+		}
+	}
+	return out
+}
+
 // checkStatic runs `gorust check` on file. In accept mode it must succeed;
 // in reject mode (rustc compile-fail tests) it must report an error.
 func checkStatic(bin, file, mode string, timeout time.Duration) result {
-	name := filepath.Base(file)
+	name := testName(file)
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	args := []string{"check"}
@@ -164,9 +202,18 @@ func checkStatic(bin, file, mode string, timeout time.Duration) result {
 	return result{name: name, status: "fail", reason: "rustc: " + strings.TrimSpace(string(codes))}
 }
 
+// testName is the corpus name of a test file: its base name, or for a
+// directory test (NAME.rs/main.rs) the directory's.
+func testName(file string) string {
+	if filepath.Base(file) == "main.rs" {
+		return filepath.Base(filepath.Dir(file))
+	}
+	return filepath.Base(file)
+}
+
 func check(bin, file string, timeout time.Duration) result {
 	base := strings.TrimSuffix(file, ".rs")
-	name := filepath.Base(file)
+	name := testName(file)
 	want, err := os.ReadFile(base + ".stdout")
 	if err != nil {
 		return result{name: name, status: "fail", reason: "no recorded output"}

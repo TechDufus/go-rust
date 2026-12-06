@@ -242,6 +242,8 @@ type Module struct {
 	Parent *Module
 	Crate  *Crate
 	Dir    string // directory for out-of-line child modules
+	File   string // source file the module's items are written in
+	inline bool   // declared with a body (`mod m { .. }`)
 	Types  map[string]any
 	Values map[string]any
 	Macros map[string]*MacroDef
@@ -317,6 +319,7 @@ func newModule(name string, parent *Module, crate *Crate) *Module {
 	if parent != nil {
 		m.Path = parent.Path + "::" + name
 		m.Dir = parent.Dir
+		m.File = parent.File
 	} else {
 		m.Path = name
 	}

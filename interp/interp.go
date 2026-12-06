@@ -126,14 +126,23 @@ type Global struct {
 	std       *Crate
 	main      *Crate
 	file      string
-	src       string         // source of the user program (for lints)
-	edition   syntax.Edition // of the user program
-	Stdout    *bufio.Writer
-	Stderr    io.Writer
-	Stdin     *bufio.Reader
-	Args      []string
-	gil       sync.Mutex
-	nextMark  uint32
+	// modBase holds the directory of the file an `include!` read, for the
+	// out-of-line modules it declares (resolved next to that file).
+	modBase map[*syntax.ModItem]string
+	// cfgOffMods are out-of-line modules whose file is configured away by
+	// an inner `#![cfg(..)]`: they do not exist.
+	cfgOffMods map[*syntax.ModItem]bool
+	// expandSelf is the self type of the frame a builtin macro is being
+	// expanded in (`offset_of!(Self, f)`).
+	expandSelf *Ty
+	src        string         // source of the user program (for lints)
+	edition    syntax.Edition // of the user program
+	Stdout     *bufio.Writer
+	Stderr     io.Writer
+	Stdin      *bufio.Reader
+	Args       []string
+	gil        sync.Mutex
+	nextMark   uint32
 	// markMacro maps an expansion mark to the macro_rules definition that
 	// produced it (for definition-site name resolution).
 	markMacro map[uint32]*MacroDef

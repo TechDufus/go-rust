@@ -225,7 +225,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return builtinExpr(pos, "none")
 	case "include_str", "include_bytes":
 		path := in.literalText(toks, pos, m)
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		data, err := os.ReadFile(in.srcPath(m, path))
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
@@ -235,7 +235,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitByteStr, Val: string(data)}
 	case "include":
 		path := in.literalText(toks, pos, m)
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		data, err := os.ReadFile(in.srcPath(m, path))
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
@@ -243,7 +243,13 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		if err != nil {
 			fail(pos, "%v", err)
 		}
-		return in.parseExprToks(ltoks, pos)
+		// rustc parses one expression and only lints what follows it
+		// (incomplete_include).
+		e, _, err := syntax.NewParser(in.g.file, ltoks).ParseExprPrefix()
+		if err != nil {
+			fail(pos, "%v", err)
+		}
+		return e
 	case "dbg":
 		var exprs []syntax.Expr
 		b := builtinExpr(pos, "dbg")
@@ -408,7 +414,8 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 		fail(pos, "%s", in.literalText(mac.Tokens, pos, m))
 	case "include":
 		path := in.literalText(mac.Tokens, pos, m)
-		data, err := os.ReadFile(filepath.Join(filepath.Dir(in.g.file), path))
+		full := in.srcPath(m, path)
+		data, err := os.ReadFile(full)
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
@@ -416,12 +423,35 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 		if err != nil {
 			fail(pos, "%v", err)
 		}
+		// Out-of-line modules declared by the included items are found
+		// next to the included file.
+		for _, it := range f.Items {
+			if mi, ok := it.(*syntax.ModItem); ok && !mi.Inline {
+				if in.g.modBase == nil {
+					in.g.modBase = map[*syntax.ModItem]string{}
+				}
+				in.g.modBase[mi] = filepath.Dir(full)
+			}
+		}
 		return f.Items
 	case "macro_rules":
 		return nil
 	}
 	fail(pos, "macro `%s!` cannot be used in item position", name)
 	return nil
+}
+
+// srcPath resolves a path written in an `include!`-family macro of module
+// m: relative to the file m's items are written in.
+func (in *Interp) srcPath(m *Module, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	file := in.g.file
+	if m != nil && m.File != "" {
+		file = m.File
+	}
+	return filepath.Join(filepath.Dir(file), path)
 }
 
 // ---------------------------------------------------------------------------

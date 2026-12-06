@@ -1,0 +1,13 @@
+# Run-pass tests whose recorded rustc output cannot be a target for gorust.
+# `paritycheck` (run mode) skips them; `gorust check` still checks them.
+
+# Nondeterministic: running the rustc build twice gives different output.
+binop__binops.rs                              # prints stack addresses
+cast__cast-region-to-uint.rs                  # prints a stack address
+collections__hashmap__hashmap-debug-format.rs # HashMap iteration order is random per run
+match__match-string-slice.rs                  # prints the executable's path
+
+# The installed rustc miscompiles these, so its binary fails the test's own
+# assertions; newer rustc fixes them. gorust does what the tests assert.
+drop__or-pattern-drop-order.rs                # rust#142163: drop order of partially moved arrays
+match__match-float-zero-guard.rs              # rust#165311: `0.0 if guard` arm hides a later `-0.0` arm

@@ -1861,9 +1861,12 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 				p.next()
 				a.AssocBound = p.parseBounds()
 			}
-		case t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, "<") && p.assocWithArgsAhead():
+		case t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, "<") && p.assocWithArgsAhead(1),
+			t.Kind == Ident && t.IsPlainIdent() && p.isAt(1, "::") && p.isAt(2, "<") && p.assocWithArgsAhead(2):
+			// `Name<..> = T`, `Name<..>: Bound`, also `Name::<..>: Bound`
 			a.AssocName, a.AssocPos = t.Text, t.Pos
 			p.next()
+			p.eat("::")
 			a.AssocArgs = p.parseGenericArgs()
 			if p.eat("=") {
 				a.Type = p.parseType()
@@ -1885,10 +1888,11 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 	return ga
 }
 
-// assocWithArgsAhead detects `Name<...> =` / `Name<...>:` (GAT bindings).
-func (p *Parser) assocWithArgsAhead() bool {
+// assocWithArgsAhead detects `Name<...> =` / `Name<...>:` (GAT bindings),
+// the `<` being k tokens ahead.
+func (p *Parser) assocWithArgsAhead(k int) bool {
 	depth := 0
-	for i := 1; i < 64; i++ {
+	for i := k; i < 64; i++ {
 		t := p.peek(i)
 		switch {
 		case t.Is("<"):

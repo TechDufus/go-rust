@@ -661,7 +661,13 @@ func (ck *checker) guard(f func()) {
 	f()
 }
 
-func (ck *checker) frame() *Frame { return &Frame{mod: ck.mod} }
+func (ck *checker) frame() *Frame {
+	fr := &Frame{mod: ck.mod}
+	if ck.selfTy.known() {
+		fr.selfTy = ck.selfTy // `offset_of!(Self, f)` in an impl
+	}
+	return fr
+}
 
 // ---------------------------------------------------------------------------
 // Items

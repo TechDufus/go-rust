@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // Lex tokenizes a complete Rust source file of the given edition. Doc
@@ -359,7 +361,15 @@ func (lx *lexer) ident() string {
 		}
 		lx.advance(size)
 	}
-	return lx.src[start:lx.off]
+	s := lx.src[start:lx.off]
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			// Identifiers are NFC-normalized (RFC 2457): `K` (KELVIN SIGN)
+			// and `K` name the same thing.
+			return norm.NFC.String(s)
+		}
+	}
+	return s
 }
 
 func (lx *lexer) lineComment() error {

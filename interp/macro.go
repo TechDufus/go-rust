@@ -788,7 +788,12 @@ func (in *Interp) offsetOf(toks []syntax.Token, pos syntax.Pos, m *Module) uint6
 			}
 		}
 	}
-	t := in.resolveTyIn(node.(syntax.Type), m, nil, nil)
+	var t *Ty
+	if pt, ok := node.(*syntax.PathType); ok && in.g.expandSelf != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" {
+		t = in.g.expandSelf // `offset_of!(Self, f)` in an impl
+	} else {
+		t = in.resolveTyIn(node.(syntax.Type), m, nil, nil)
+	}
 	var off uint64
 	for _, name := range names {
 		if !t.known() {
@@ -834,7 +839,7 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 	md := in.macroFor(mac, fr.mod)
 	var e syntax.Expr
 	if md.builtin != "" {
-		e = in.expandBuiltin(md.builtin, mac, fr.mod)
+		e = in.expandBuiltinIn(md.builtin, mac, fr)
 	} else {
 		toks := in.expandUser(md, mac)
 		p := syntax.NewParser(in.g.file, toks)
@@ -850,7 +855,9 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 			e = &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: stmts}
 		}
 	}
-	in.g.macroCache[mac] = e
+	if md.builtin != "offset_of" || fr.selfTy == nil { // a generic Self varies per call
+		in.g.macroCache[mac] = e
+	}
 	return e
 }
 
@@ -864,7 +871,7 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 		if md.builtin == "macro_rules" {
 			ex = stmtExpansion{}
 		} else {
-			ex.expr = in.expandBuiltin(md.builtin, mac, fr.mod)
+			ex.expr = in.expandBuiltinIn(md.builtin, mac, fr)
 		}
 	} else {
 		var toks []syntax.Token
@@ -895,6 +902,15 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 	}
 	in.g.macroCache[mac] = ex
 	return ex
+}
+
+// expandBuiltinIn expands a builtin macro called in frame fr, whose self
+// type `offset_of!(Self, f)` names.
+func (in *Interp) expandBuiltinIn(name string, mac *syntax.MacroCall, fr *Frame) syntax.Expr {
+	saved := in.g.expandSelf
+	in.g.expandSelf = fr.selfTy
+	defer func() { in.g.expandSelf = saved }()
+	return in.expandBuiltin(name, mac, fr.mod)
 }
 
 func (in *Interp) expandItemMacro(mac *syntax.MacroCall, m *Module) []syntax.Item {

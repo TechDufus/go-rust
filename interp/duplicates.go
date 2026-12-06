@@ -91,6 +91,9 @@ func (ck *checker) dupScope(items []syntax.Item) {
 			if !ck.in.cfgAttrs(itemAttrs(it)) {
 				continue
 			}
+			if mi, ok := it.(*syntax.ModItem); ok && ck.in.g.cfgOffMods[mi] {
+				continue
+			}
 			if eb, ok := it.(*syntax.ExternBlockItem); ok {
 				visit(eb.Items)
 				continue

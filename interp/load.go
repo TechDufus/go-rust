@@ -78,6 +78,7 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 	}
 	if path != "" {
 		root.Dir = filepath.Dir(path)
+		root.File = path
 	}
 	c.Root = root
 	in.g.loadingRoot = root
@@ -201,7 +202,12 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		child := newModule(it.Name, m, m.Crate)
 		m.Types[it.Name] = child
 		if it.Inline {
-			if pathAttr := attrString(it.Attrs, "path"); pathAttr != "" {
+			child.inline = true
+			pathAttr := attrString(it.Attrs, "path")
+			if pathAttr == "" {
+				pathAttr = attrString(it.InnerAttrs, "path")
+			}
+			if pathAttr != "" {
 				child.Dir = filepath.Join(m.Dir, pathAttr)
 			} else {
 				child.Dir = filepath.Join(m.Dir, it.Name)
@@ -283,12 +289,22 @@ func attrString(attrs []syntax.Attr, name string) string {
 }
 
 func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
+	dir := parent.Dir
+	if d, ok := in.g.modBase[it]; ok {
+		dir = d
+	}
 	candidates := []string{
-		filepath.Join(parent.Dir, it.Name+".rs"),
-		filepath.Join(parent.Dir, it.Name, "mod.rs"),
+		filepath.Join(dir, it.Name+".rs"),
+		filepath.Join(dir, it.Name, "mod.rs"),
 	}
 	if p := attrString(it.Attrs, "path"); p != "" {
-		candidates = []string{filepath.Join(parent.Dir, p)}
+		// #[path] is relative to the directory of the file the declaration
+		// is in, or, inside inline modules, to theirs.
+		base := dir
+		if _, inc := in.g.modBase[it]; !inc && !parent.inline && parent.File != "" {
+			base = filepath.Dir(parent.File)
+		}
+		candidates = []string{filepath.Join(base, p)}
 	}
 	for _, c := range candidates {
 		src, err := os.ReadFile(c)
@@ -299,8 +315,23 @@ func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
 		if err != nil {
 			panic(err)
 		}
-		child.Dir = filepath.Join(parent.Dir, it.Name)
+		// A module file found through #[path] or as `mod.rs` owns its
+		// directory; `name.rs` puts its children under `name/`.
+		child.File = c
+		if filepath.Base(c) == "mod.rs" || attrString(it.Attrs, "path") != "" {
+			child.Dir = filepath.Dir(c)
+		} else {
+			child.Dir = filepath.Join(dir, it.Name)
+		}
 		if !in.cfgAttrs(f.Attrs) {
+			// `#![cfg(false)]` inside the file removes the module itself.
+			if parent.Types[it.Name] == child {
+				delete(parent.Types, it.Name)
+			}
+			if in.g.cfgOffMods == nil {
+				in.g.cfgOffMods = map[*syntax.ModItem]bool{}
+			}
+			in.g.cfgOffMods[it] = true
 			return
 		}
 		in.collectItems(child, f.Items)
