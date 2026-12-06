@@ -123,9 +123,10 @@ indexing a `Vec`, array or slice by an integer type other than `usize` (E0277; a
 index is rustc's "negative integers cannot be used to index", which has no code), missing
 methods and associated items (also on trait objects whose traits do not declare the method, on
 `()`, on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
-`T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), methods whose explicit self
-type (`self: Box<Self>`, `self: &&A`)
-the receiver cannot reach, trait methods whose trait is not in scope, methods none of a type
+`T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), associated functions
+without `self` called as methods (`a.new(1)`), methods whose explicit self type (`self:
+Box<Self>`, `self: &&A`) the receiver cannot reach, trait methods whose trait is not in scope,
+methods none of a type
 parameter's crate-trait bounds provide, and derived or inherent methods whose derive or impl
 bounds the receiver's type arguments break, `cloned`/`copied` on an `Option`/`Result` of a
 non-reference, methods no integer type has on an untyped integer, a user trait's method on a std

@@ -1,11 +1,17 @@
 package interp
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"slices"
+
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Methods with an explicit self type the receiver cannot reach (E0599):
 // `fn foo(self: Box<Self>)` called on a plain value, or `fn len(self:
 // &&A)` called on `A` (method probing autorefs once). Judged only when every
 // method of that name for the receiver's user type has such a self type.
+// An associated function (no self) is never a method: `a.new(1)` is E0599
+// when nothing else may provide the name (derives, std traits).
 
 // unreachableSelf reports whether calling name on recv (a user type d,
 // behind refs references) cannot reach any method of that name.
@@ -18,7 +24,7 @@ func (ck *checker) unreachableSelf(d *TypeDef, refs int, name string) bool {
 			return false
 		}
 	}
-	found := false
+	found, assoc := false, false
 	for _, im := range d.Impls {
 		f, ok := im.Fns[name]
 		if !ok && im.Trait != nil {
@@ -29,14 +35,48 @@ func (ck *checker) unreachableSelf(d *TypeDef, refs int, name string) bool {
 		}
 		sp := f.Item.Sig.SelfParam
 		if sp == nil {
-			continue // an associated function: other checks judge it
+			found, assoc = true, true
+			continue
 		}
 		if sp.Type == nil || selfTypeReachable(sp.Type, d, refs) {
 			return false
 		}
 		found = true
 	}
+	if assoc && !ck.onlyUserProvides(d, name) {
+		return false
+	}
 	return found
+}
+
+// onlyUserProvides reports whether every source of methods for user type d
+// other than its own impls is known not to provide name: its derives are
+// known and lack it, it has no impls on references, and every trait it
+// implements (with supertraits) is the user crate's.
+func (ck *checker) onlyUserProvides(d *TypeDef, name string) bool {
+	if d.hasRefImpls {
+		return false
+	}
+	for k := range d.Derives {
+		ms, known := deriveMethods[k]
+		if !known || slices.Contains(ms, name) {
+			return false
+		}
+	}
+	for _, im := range d.Impls {
+		if im.Trait == nil {
+			continue
+		}
+		if im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+			return false
+		}
+		for _, s := range ck.in.supertraits(im.Trait) {
+			if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // selfTypeReachable reports whether a receiver of user type d behind refs
