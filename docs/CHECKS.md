@@ -112,8 +112,10 @@ method), and closures that capture locals where a fn pointer is expected, `&`
 patterns on values that are not references, range pattern endpoints of another type, range
 expression ends of two types (`0u32..10i32`), string literal patterns against `&&str`, loop
 bodies whose tail has a value, literal const generic arguments of the wrong type
-(`generic::<{ true }>()` for a `u32` parameter), tuple patterns against a scalar or a tuple of
-another length, or-pattern alternatives binding a name at different types, and an `if` without
+(`generic::<{ true }>()` for a `u32` parameter), tuple patterns against a scalar, a tuple of
+another length or a type that is not a tuple (`String`, `Option`, a user struct), sub-patterns of
+struct patterns and of array or slice patterns against the field or element type,
+or-pattern alternatives binding a name at different types, and an `if` without
 `else` whose block has a value (E0317 or E0308 by position, as rustc decides) (E0308,
 E0317, E0369, E0277 for operators), a bare `return;` in a function that returns a value
 (E0069), `sum`/`product` into a number from items that are not that
