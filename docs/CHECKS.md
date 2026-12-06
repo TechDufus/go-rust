@@ -402,12 +402,15 @@ named by their own module's code; lint levels of enclosing modules apply; traits
 `dangling_pointers_from_temporaries` (`.as_ptr()`/`.as_mut_ptr()` on a temporary `String`, `Vec`,
 `CString`, `Cell`, ... outside a call argument of the same statement), `dropping_copy_types`,
 `forgetting_copy_types`, `dropping_references`, `forgetting_references` (`std::mem::drop`/`forget`
-of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference), and
+of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference),
 `improper_ctypes`/`improper_ctypes_definitions` (types that are not FFI-safe in non-Rust extern
 blocks, with pointees checked, in `extern "C" fn` definitions and in the parameters of
 `extern "C" fn` pointer types of item signatures: `char`, tuples, slices and `str`, raw arrays
 by value, `String`/`Vec`/`CString`/`CStr`, Rust-ABI fn pointers, `Option` without the nullable
-pointer optimization, and user types without `repr(C)`/`repr(transparent)`). `unknown_lints`:
+pointer optimization, and user types without `repr(C)`/`repr(transparent)`), and
+`mismatched_lifetime_syntaxes` (functions whose output lifetime comes by elision from a `self`
+reference or single input lifetime, written by name on one side and elided, `'_` or hidden in a
+path on the other, or hidden in a path on one side and elided/`'_` on the other). `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
