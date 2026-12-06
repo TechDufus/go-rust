@@ -137,7 +137,9 @@ concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: 
 the selected impl contradicts (E0271) and of `[x; n]` repeats needing `Copy`, `for` over
 non-iterables (scalars, strings, `&&Vec`, user types without the traits, ranges without a
 start), `.await` on `()` or a shared reference, arithmetic with a `()` operand (E0277), argument
-counts (E0061), missing match arms (E0004, by pattern-matrix usefulness) and refutable bindings
+counts (E0061), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
+on a type that has values, such as `bool`, `()`, `Option` or any reference, and a match on an
+untyped integer literal, which is `i32`) and refutable bindings
 (E0005), patterns naming an item of the wrong kind (`C(_)` on a constant, `E::B` on a tuple
 variant, a struct variant as a tuple: E0532, E0164, E0533) or a plain binding named like a
 static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, E0606, E0604,

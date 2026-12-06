@@ -89,6 +89,9 @@ func catchAbort(f func()) (ok bool) {
 // exhaustive reports E0004 when the arms of e (scrutinee of type x) leave
 // some value unmatched.
 func (ck *checker) exhaustive(e *syntax.MatchExpr, x *Ty) {
+	if x.known() && x.Def == litIntDef && ck.plainIntArms(e) {
+		x = defTy(intDefs[I32]) // nothing fixes the literal's type: i32
+	}
 	ex := &exh{ck: ck}
 	var rows [][]*dpat
 	if !catchAbort(func() {
@@ -98,7 +101,13 @@ func (ck *checker) exhaustive(e *syntax.MatchExpr, x *Ty) {
 			}
 			rows = append(rows, []*dpat{ex.lower(arm.Pat, x)})
 		}
-	}) || len(rows) == 0 {
+	}) {
+		return
+	}
+	if len(rows) == 0 {
+		if ck.certainlyInhabited(x, 0) {
+			ck.errorf(e.X.ExprPos(), "E0004", "non-exhaustive patterns: type `%s` is non-empty", diagTypeName(x))
+		}
 		return
 	}
 	var useful bool
@@ -177,6 +186,9 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 		})
 		named := map[string]syntax.Pat{}
 		for _, f := range p.Fields {
+			if _, dup := named[f.Name]; dup {
+				abortExh() // E0025: the pattern is in error, rustc does not judge the match
+			}
 			named[f.Name] = f.Pat
 		}
 		return ex.entity(ent, nil, named, t)
@@ -334,7 +346,10 @@ func (ex *exh) entity(ent any, elems []syntax.Pat, named map[string]syntax.Pat, 
 		abortExh()
 	}
 	var args []*Ty
-	if t.known() && t.Def == def {
+	if t.known() && t.K == TyDef {
+		if t.Def != def {
+			abortExh() // a pattern of another type (E0308): not judged
+		}
 		args = t.Args
 	}
 	if p.k == cVar {
@@ -346,11 +361,16 @@ func (ex *exh) entity(ent any, elems []syntax.Pat, named map[string]syntax.Pat, 
 	}
 	if named != nil {
 		p.fields = make([]*dpat, len(fields))
+		used := 0
 		for i := range fields {
 			p.fields[i] = wildP
 			if sp, ok := named[fields[i].Name]; ok {
 				p.fields[i] = ex.lower(sp, tys[i])
+				used++
 			}
+		}
+		if used != len(named) {
+			abortExh() // a field the type lacks (E0026)
 		}
 		return p
 	}
