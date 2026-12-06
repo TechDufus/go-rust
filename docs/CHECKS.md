@@ -232,7 +232,11 @@ with an elided lifetime (also in a tuple, or reborrowed through it: `&x[1..]`), 
 unannotated `let` or given by the callee's bound `F: Fn(&T) -> B`, is rejected at the result. A
 closure bound by an unannotated `let` with a parameter type left to inference, passed where
 `Fn(&T)` needs every lifetime, is rejected at the call ("implementation of `Fn` is not general
-enough").
+enough"). Return-position `impl Trait` (also in tuple returns and `async fn`s) whose hidden type
+captures an input lifetime not mentioned in its bounds (before edition 2024 outside trait impls)
+or omitted from `use<...>` in any edition — through returned parameters, borrowing iterator
+methods and adapters, closures capturing borrowed parameters, invariant containers, or multi-branch
+`if`/`match` expressions whose lifetimes share no captured lower bound — is rejected (E0700).
 
 ## Closure kinds
 

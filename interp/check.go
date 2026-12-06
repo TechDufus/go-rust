@@ -1157,6 +1157,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		ck.retTy, ck.retRef = savedRet, savedRetRef
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)
+		ck.rpitCaptureCheck(sig, body)
 		ck.fnLints(sig, body)
 	})
 }

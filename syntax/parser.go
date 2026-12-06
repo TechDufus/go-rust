@@ -1739,7 +1739,7 @@ func (p *Parser) parseBound() Bound {
 		p.next()
 		p.expect("<")
 		for !p.isSplit(">") {
-			p.next()
+			b.UseArgs = append(b.UseArgs, p.next().Text)
 			if !p.eat(",") {
 				break
 			}

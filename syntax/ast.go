@@ -101,11 +101,12 @@ type WherePredicate struct {
 // Bound is a trait bound or lifetime bound.
 type Bound struct {
 	Lifetime     string
-	LtPos        Pos  // position of Lifetime
-	Maybe        bool // ?Sized
-	Const        bool // ~const / const
-	Async        bool // async Fn() (unstable)
-	AsyncPos     Pos  // the `async` keyword
+	LtPos        Pos      // position of Lifetime
+	UseArgs      []string // arguments of `use<'a, T>` when Lifetime == "use"
+	Maybe        bool     // ?Sized
+	Const        bool     // ~const / const
+	Async        bool     // async Fn() (unstable)
+	AsyncPos     Pos      // the `async` keyword
 	ForLifetimes []string
 	ForTyPos     Pos // the first non-lifetime parameter of the for<..> binder
 	Trait        *Path
