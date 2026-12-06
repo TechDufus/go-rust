@@ -725,6 +725,7 @@ func (ck *checker) item(it syntax.Item) {
 	}()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	ck.signaturePlaceholders(it, false)
+	ck.ffiItem(it)
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		ck.freeSelfParam(&it.Sig)
@@ -926,6 +927,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
 	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
 	ck.signaturePlaceholders(it, true)
+	ck.ffiItem(it)
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		saved := ck.vars
