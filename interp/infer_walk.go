@@ -41,9 +41,15 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 			in.ret = newVar(litNone)
 		}
 	}
-	t := in.block(body)
+	var bodyExp *term
+	if isUnitTerm(in.ret) {
+		bodyExp = unitT // a unit function's block-like tail is checked against `()`
+	}
+	t := in.blockExp(body, bodyExp)
 	if n := len(body.Stmts); n > 0 {
-		if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+		if es, ok := body.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi && !(isUnitTerm(in.ret) && blockLikeExpr(unparenExpr(es.Expr))) {
+			// A block-like tail of a unit function is checked against `()`
+			// by the checker, value by value (see markUnit).
 			in.coerce(t, in.ret, startPos(es.Expr))
 		}
 	}
@@ -667,6 +673,8 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			var se *term // only the tail expression takes the block's expectation
 			if last && !s.Semi {
 				se = exp
+			} else if !last && !(s.Semi && !s.Implicit) {
+				se = unitT // a block-like statement is `()`
 			}
 			t := in.exprExp(s.Expr, se)
 			if amb {
@@ -896,6 +904,9 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 			return unitT
 		}
 		el := in.exprExp(e.Else, exp)
+		if exp != nil && isUnitTerm(exp) {
+			return unitT // each branch is checked against `()` (see markUnit)
+		}
 		return in.join(th, el, tailPos(e.Else), "`if` and `else`")
 	case *syntax.LetExpr:
 		x := in.expr(e.X)
@@ -1644,4 +1655,10 @@ func (in *inferer) builtin(e *syntax.BuiltinExpr, exp *term) *term {
 		return unitT
 	}
 	return errT
+}
+
+// isUnitTerm reports whether t is `()`.
+func isUnitTerm(t *term) bool {
+	x := find(t)
+	return x.k == tTuple && len(x.args) == 0
 }

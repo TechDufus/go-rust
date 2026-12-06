@@ -85,7 +85,11 @@ iterators as one `Iter<Item>` type with their producers and common adapters, ran
 called on as iterators over their start's type; it runs first, and the other checks take the
 inferred type of each binding and method-call result they cannot type themselves, such as types
 fixed by later uses or iterator chains), with mismatches in annotations, arguments,
-returns, operators, conditions and patterns, array lengths that are not `usize`, enum
+returns (also a value returned from a `-> !` function), operators, conditions (an assignment
+`if Some(_) = x` is `()`) and patterns, block-like expressions expected to be `()` (a statement
+without `;` before the end of its block, or a unit function's tail) that give a value: a block's
+tail (also `unsafe`/`const` blocks), each `if`/`else` branch, a `match` whose arms agree on a
+type, array lengths that are not `usize`, enum
 discriminants of another type than the repr, arguments fixed by a turbofish or by the only impl
 of a bound trait (`T: Convert<U>`), or by an earlier argument of the same type parameter,
 `r.clone()` on `&X` where X has no Clone (a user type without a Clone derive or impl, a type

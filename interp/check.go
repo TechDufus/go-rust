@@ -175,6 +175,9 @@ type checker struct {
 	// expectation is certain, whether it is `()` (true: rustc checks the
 	// block against `()`, E0308) or none (false: E0317).
 	ifCtx map[*syntax.IfExpr]bool
+	// unitCtx marks the block-like expressions whose expected type is `()`
+	// (see markUnit).
+	unitCtx map[syntax.Expr]bool
 	// mutClosures holds the types of closures that write or mutably borrow
 	// a captured local: they implement FnMut, not Fn.
 	mutClosures map[*Ty]bool

@@ -1241,6 +1241,9 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 	if b.Label != "" || b.Try {
 		return nil
 	}
+	if ck.unitCtx[b] {
+		return ck.unitValue(unitTailPos(b), t)
+	}
 	return t
 }
 
@@ -1399,9 +1402,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			case s.Semi && !s.Implicit:
 				ck.noteIfCtx(s.Expr, false)
 			case !last:
-				ck.noteIfCtx(s.Expr, true) // a block-like statement is `()`
+				ck.markUnit(s.Expr) // a block-like statement is `()`
 			case len(ck.flow.frames) == 1 && ck.retTy.known() && isUnitTy(ck.retTy):
-				ck.noteIfCtx(s.Expr, true) // a unit function's tail
+				ck.markUnit(s.Expr) // a unit function's tail
 			}
 			t := ck.expr(s.Expr)
 			ck.stmtTemps(s.Expr)
@@ -1696,7 +1699,11 @@ func wildOnly(p syntax.Pat) bool {
 func (ck *checker) boolCond(e syntax.Expr) {
 	t := ck.expr(e)
 	if t.known() && t.Def != boolDef {
-		ck.errorf(e.ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", t)
+		pos := e.ExprPos()
+		if _, ok := unparenExpr(e).(*syntax.AssignExpr); ok {
+			pos = leftmost(e).ExprPos() // `if Some(_) = x`: rustc points at the whole assignment
+		}
+		ck.errorf(pos, "E0308", "mismatched types: expected `bool`, found `%s`", t)
 	}
 }
 
@@ -3678,6 +3685,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.exhaustive(e, x)
 		ck.unreachableAlts(e, x)
 	}
+	if ck.unitCtx[e] {
+		return ck.unitValue(e.Pos, res)
+	}
 	return res
 }
 
@@ -4218,7 +4228,16 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.checkEscape(e.X)
 			}
 		}
-		ck.expect(e.Pos, t, ck.retTy, "E0308")
+		at := e.Pos
+		if e.X != nil {
+			at = startPos(e.X) // rustc points at the returned value
+		}
+		if isNever(ck.retTy) && e.X != nil && t.known() && !isNever(t) && !isUnitTy(t) {
+			// Nothing but `!` coerces to `!` (`fn f() -> ! { return "x"; }`).
+			ck.errorf(at, "E0308", "mismatched types: expected `!`, found `%s`", t)
+		} else {
+			ck.expect(at, t, ck.retTy, "E0308")
+		}
 		return neverTy
 	case *syntax.BreakExpr:
 		ck.jumpOutside(e.Pos, "break", e.Label)
