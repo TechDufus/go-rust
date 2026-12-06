@@ -1050,6 +1050,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				}
 				ck.closureSiteKind(sig.Ret, es.Expr)
 			}
+			if ms, ok := body.Stmts[n-1].(*syntax.MacroStmt); ok && !ms.Semi && ms.Mac != nil && ms.Mac.Path != nil {
+				at = ms.Mac.Path.Pos // a tail macro call (`writeln!(w, ..)`)
+			}
 		}
 		errsAtRet := len(ck.errs)
 		if ck.refIntoOwnParam(got, ck.retTy) {

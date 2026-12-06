@@ -2416,6 +2416,9 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 		return defTy(vecDef)
 	case d == boxDef && name == "new" && len(args) == 1:
 		return defTy(boxDef, args[0])
+	case d.Kind == TDPrim && d != litIntDef && d != litFloatDef && name == "from" && len(args) == 1:
+		// `From::from` returns Self (`i32::from(0_u8)` is an i32).
+		return defTy(d)
 	case d.Kind == TDNative && d.Mod != nil && d.Mod.Crate == ck.in.g.std:
 		switch d.Name {
 		case "RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock":
@@ -3999,6 +4002,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		t := ck.method(e)
 		if r := ck.cloneOfRef(e); r != nil {
 			return r
+		}
+		if rt := stripRefs(ck.exprTys[e.Recv]); t == nil && e.Method == "write_fmt" && len(e.Args) == 1 && !ck.in.g.userMethods["write_fmt"] && rt.known() {
+			// `write!`/`writeln!`: io::Write and fmt::Write both return
+			// `Result<(), Error>` (the error type depends on the writer).
+			return defTy(resultDef, unitTy, nil)
 		}
 		return t
 	case *syntax.FieldExpr:
