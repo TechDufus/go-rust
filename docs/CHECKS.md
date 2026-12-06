@@ -265,8 +265,10 @@ projects, `Vec` indexing borrows the whole); type parameters that must outlive `
 whose type implements `Drop`), assignment or pushed element still borrows through a call
 argument (of a function or user method whose result carries the argument's lifetime: `&'a T`,
 `Holder<'a>`) or an autoref'd receiver (`let p = id(&String::new());`,
-`String::from("x").as_str()`) or that a `&'static` annotation borrows without rustc promoting
-them (`let x: &'static u8 = &id(3);`, `&vec![..]`, `&(5_i32.wrapping_add(3))`) (E0716).
+`String::from("x").as_str()`, also `let r = &*id(&f());`, `let ref r = *id(&f());`,
+`let &ref r = id(&f());`) or that a `&'static` annotation, a `&'static T` parameter or a
+`T: 'static` bound borrows without rustc promoting them (`let x: &'static u8 = &id(3);`,
+`&vec![..]`, `&(5_i32.wrapping_add(3))`, `st(&id(5))`, `let x = &id(3); bound(x)`) (E0716).
 
 ## Unsafe code
 

@@ -74,6 +74,10 @@ type checkVar struct {
 	// shortLived is set once E0597 was reported for this local: rustc
 	// reports a local that does not live long enough once.
 	shortLived bool
+	// tempAt is the position of a temporary rustc does not promote whose
+	// borrow this local holds by lifetime extension (`let x = &id(3);`):
+	// it lives to the end of the block, not for 'static (E0716).
+	tempAt syntax.Pos
 	// pending is the unannotated `let` that bound this local to a Vec whose
 	// element type a later push may fix.
 	pending *syntax.LetStmt

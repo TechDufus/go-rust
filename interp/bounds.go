@@ -15,6 +15,7 @@ import (
 // the argument types.
 func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 	ck.reborrowConflicts(fd, e)
+	ck.staticArgTemps(fd, e.Args)
 	if fd.Impl != nil || fd.Trait != nil {
 		return
 	}
@@ -23,6 +24,52 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 		turbo = pe.Path.Segments[len(pe.Path.Segments)-1].Args
 	}
 	ck.argBounds(fd, e, e.Args, args, turbo)
+}
+
+// staticArgTemps reports E0716 for an argument `&t` given to a parameter
+// declared `&'static T` when t is a temporary rustc does not promote to a
+// static (`foo(&unpromotable(5))`): it is dropped at the end of the
+// statement while borrowed for 'static. rustc points at the temporary.
+func (ck *checker) staticArgTemps(fd *FnDef, args []syntax.Expr) {
+	if fd.Item == nil || ck.flow.moved == nil {
+		return
+	}
+	for i, p := range fd.Item.Sig.Params {
+		if i >= len(args) {
+			break
+		}
+		if !staticParamType(&fd.Item.Sig.Generics, p.Type) {
+			continue
+		}
+		if re, ok := unparenExpr(args[i]).(*syntax.RefExpr); ok && ck.returnedTemp(re) {
+			ck.errorf(startPos(re.X), "E0716", "temporary value dropped while borrowed")
+		} else if j := ck.varIdx(unparenExpr(args[i])); j >= 0 && ck.vars[j].tempAt.Line > 0 {
+			ck.errorf(ck.vars[j].tempAt, "E0716", "temporary value dropped while borrowed")
+		}
+	}
+}
+
+// staticParamType reports whether a parameter of type t only accepts
+// 'static values: `&'static T`, or a type parameter bounded `T: 'static`.
+func staticParamType(g *syntax.Generics, t syntax.Type) bool {
+	switch t := t.(type) {
+	case *syntax.RefType:
+		return t.Lifetime == "'static"
+	case *syntax.PathType:
+		if t.Path.QSelf != nil || len(t.Path.Segments) != 1 || t.Path.Segments[0].Args != nil {
+			return false
+		}
+		name := t.Path.Segments[0].Name
+		if !isTypeParam(g, name) {
+			return false
+		}
+		for _, b := range paramBounds(g, name) {
+			if b.Trait == nil && b.Lifetime == "'static" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // argBounds checks the bounds of fd's own type parameters (a free

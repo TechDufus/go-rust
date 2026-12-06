@@ -17,14 +17,23 @@ import (
 // tempChecks reports E0716 for the temporaries the value of e (bound to or
 // assigned into the local holder, or pushed into it) borrows, when holder
 // is used by a later statement. extended marks a let initializer, whose
-// top-level `&temp` is extended.
-func (ck *checker) tempChecks(e syntax.Expr, holder int, extended bool) {
+// top-level `&temp` is extended; there `&*call(..)` (and, for a `ref`
+// binding, `*call(..)`) borrows what the call's result borrows.
+func (ck *checker) tempChecks(e syntax.Expr, holder int, extended bool, refBind ...bool) {
 	if ck.flow.moved == nil || len(ck.flow.frames) == 0 || holder < 0 {
 		return
 	}
 	var temps []syntax.Expr
 	if extended {
-		temps = ck.heldTemps(unparenExpr(e), 0)
+		x := unparenExpr(e)
+		if r, ok := x.(*syntax.RefExpr); ok && !r.Raw {
+			if u, ok := unparenExpr(r.X).(*syntax.UnaryExpr); ok && u.Op == "*" {
+				x = unparenExpr(u.X)
+			}
+		} else if u, ok := x.(*syntax.UnaryExpr); ok && u.Op == "*" && len(refBind) > 0 && refBind[0] {
+			x = unparenExpr(u.X)
+		}
+		temps = ck.heldTemps(x, 0)
 	} else {
 		temps = ck.tempsOf(e, 0)
 	}
@@ -44,7 +53,7 @@ func (ck *checker) tempChecks(e syntax.Expr, holder int, extended bool) {
 func (ck *checker) tempsOf(e syntax.Expr, depth int) []syntax.Expr {
 	e = unparenExpr(e)
 	if r, ok := e.(*syntax.RefExpr); ok && !r.Raw {
-		if t := tempOperand(r.X); t != nil {
+		if t := ck.tempOperand(r.X); t != nil {
 			return []syntax.Expr{t}
 		}
 		return nil
@@ -72,7 +81,7 @@ func (ck *checker) heldTemps(e syntax.Expr, depth int) []syntax.Expr {
 		}
 	case *syntax.MethodCallExpr:
 		if ck.borrowsRecv(x) {
-			if t := tempOperand(x.Recv); t != nil {
+			if t := ck.tempOperand(x.Recv); t != nil {
 				out = append(out, t)
 			}
 		}
@@ -266,10 +275,10 @@ func (ck *checker) borrowsRecv(e *syntax.MethodCallExpr) bool {
 // it is a value expression rustc does not promote (a call other than a
 // constructor, a method call, vec!/format!), or such a value behind a
 // dereference (`&*Box::new(1)`); nil otherwise.
-func tempOperand(e syntax.Expr) syntax.Expr {
+func (ck *checker) tempOperand(e syntax.Expr) syntax.Expr {
 	e = unparenExpr(e)
 	if u, ok := e.(*syntax.UnaryExpr); ok && u.Op == "*" {
-		if t := tempOperand(u.X); t != nil {
+		if t := ck.tempOperand(u.X); t != nil {
 			return t
 		}
 		return nil
@@ -282,8 +291,9 @@ func tempOperand(e syntax.Expr) syntax.Expr {
 		if !ok || len(pe.Path.Segments) == 0 {
 			return nil
 		}
-		// Constructors (`Some(..)`, `W(..)`) may be promoted or extended.
-		if c := pe.Path.Segments[len(pe.Path.Segments)-1].Name; c != "" && c[0] >= 'A' && c[0] <= 'Z' {
+		// Constructors (`Some(..)`, `W(..)`) may be promoted or extended;
+		// a capitalized name is taken for one unless it names a function.
+		if c := pe.Path.Segments[len(pe.Path.Segments)-1].Name; c != "" && c[0] >= 'A' && c[0] <= 'Z' && ck.calledFn(x) == nil {
 			return nil
 		}
 		return e

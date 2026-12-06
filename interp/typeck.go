@@ -1350,6 +1350,11 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && bt.known() && bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
 				ck.vars[mark].pending = s
 			}
+			if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && len(ck.vars) == mark+1 && s.Init != nil {
+				if re, ok := unparenExpr(s.Init).(*syntax.RefExpr); ok && ck.returnedTemp(re) {
+					ck.vars[mark].tempAt = startPos(re.X)
+				}
+			}
 			if cl := closureArg(s.Init); cl != nil && len(ck.vars) == mark+1 {
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
 					ck.vars[mark].closure = cl
@@ -1363,8 +1368,12 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			if s.Init != nil {
 				ck.noteBorrow(s)
-				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && len(ck.vars) == mark+1 {
-					ck.tempChecks(s.Init, mark, true)
+				if ip, ok := s.Pat.(*syntax.IdentPat); ok && ip.Sub == nil && len(ck.vars) == mark+1 {
+					ck.tempChecks(s.Init, mark, true, ip.ByRef)
+				} else if rp, ok := s.Pat.(*syntax.RefPat); ok && len(ck.vars) == mark+1 {
+					if ip, ok := rp.Elem.(*syntax.IdentPat); ok && ip.ByRef && ip.Sub == nil {
+						ck.tempChecks(s.Init, mark, true)
+					}
 				}
 			}
 		case *syntax.ExprStmt:
