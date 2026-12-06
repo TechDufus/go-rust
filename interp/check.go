@@ -223,6 +223,10 @@ type checker struct {
 	// operation directly in an unsafe fn body is linted by
 	// unsafe_op_in_unsafe_fn.
 	unsafeBlocks int
+	// unsafeStack holds the open unsafe blocks of the body being checked,
+	// unsafeDone those finished while an enclosing one is open
+	// (unused_unsafe, see unusedunsafe.go).
+	unsafeStack, unsafeDone []*unsafeRec
 	// threadLocal is set while checking the items of a `thread_local!`.
 	threadLocal int
 	// scopeTrait is the trait of the enclosing impl or trait definition,
@@ -520,6 +524,9 @@ func (ck *checker) item(it syntax.Item) {
 	// Items do not see the locals of an enclosing function.
 	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl, savedBlocks := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks
 	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = nil, nil, nil, 0, nil, 0
+	savedUStack, savedUDone := ck.unsafeStack, ck.unsafeDone
+	ck.unsafeStack, ck.unsafeDone = nil, nil
+	defer func() { ck.unsafeStack, ck.unsafeDone = savedUStack, savedUDone }()
 	// Nor its generic parameters: using one is E0401.
 	savedOuter := ck.outerGenerics
 	ck.outerGenerics = append(append([]string(nil), savedOuter...), ck.generics...)

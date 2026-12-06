@@ -3119,9 +3119,10 @@ func (p *Parser) parsePrimary() Expr {
 			}
 			return p.parseFor("")
 		case "unsafe":
-			p.next()
+			upos := p.next().Pos
 			b := p.flaggedBlock()
 			b.Unsafe = true
+			b.UnsafePos = upos
 			return b
 		case "const":
 			if p.blockAt(1) {

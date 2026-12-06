@@ -727,12 +727,14 @@ type BlockExpr struct {
 	ExprBase
 	Label  string
 	Unsafe bool
-	Async  bool
-	Const  bool
-	Move   bool
-	Try    bool
-	Stmts  []Stmt
-	Attrs  []Attr // inner attributes
+	// UnsafePos is the position of the `unsafe` keyword of an unsafe block.
+	UnsafePos Pos
+	Async     bool
+	Const     bool
+	Move      bool
+	Try       bool
+	Stmts     []Stmt
+	Attrs     []Attr // inner attributes
 }
 
 type IfExpr struct {

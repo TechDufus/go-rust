@@ -1086,11 +1086,13 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 	if b.Unsafe {
 		ck.unsafeCtx++
 		ck.unsafeBlocks++
+		ck.enterUnsafe(b)
 	}
 	t := ck.stmts(b.Stmts)
 	if b.Unsafe {
 		ck.unsafeCtx--
 		ck.unsafeBlocks--
+		ck.exitUnsafe()
 	}
 	ck.flow.unreachable = savedUnreachable
 	ck.popVars(mark)
@@ -1836,6 +1838,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.closureEscape(e.Args[0]) // F: 'static
 		}
 	}
+	ck.stdUnsafeAssoc(e)
 	switch d := ent.(type) {
 	case *FnDef:
 		if d.Item.Sig.Unsafe || d.Foreign && !d.Item.Sig.Safe {
@@ -2631,6 +2634,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	})
 	ck.patternArgs(e, recv)
 	ck.elemBounds(e, recv)
+	ck.stdUnsafeMethod(e, recv)
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
 		ck.recvConflicts(e, recvMut, !recvMut && ck.refSelfMethod(rb, e.Method))
@@ -4109,6 +4113,7 @@ func rawDerefOperand(x syntax.Expr) *syntax.UnaryExpr {
 // one directly in an unsafe fn body when unsafe_op_in_unsafe_fn is denied
 // (rustc reports that lint with the same code).
 func (ck *checker) unsafeOp(pos syntax.Pos, what string) {
+	ck.provenUnsafe()
 	switch {
 	case ck.unsafeCtx == 0:
 		ck.errorf(pos, "E0133", "%s is unsafe and requires unsafe function or block", what)
@@ -4120,6 +4125,7 @@ func (ck *checker) unsafeOp(pos syntax.Pos, what string) {
 // unionAccess records a read of a union field outside unsafe code
 // (E0133), reported once the function body type-checks.
 func (ck *checker) unionAccess(pos syntax.Pos) {
+	ck.provenUnsafe()
 	msg := "access to union field is unsafe and requires unsafe function or block"
 	switch {
 	case ck.unsafeCtx == 0:

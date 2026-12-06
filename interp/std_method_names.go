@@ -30,6 +30,34 @@ var realStdMethods = map[string]map[string]bool{
 	"f64":    words("abs abs_sub acos acosh add add_assign algebraic_add algebraic_div algebraic_mul algebraic_rem algebraic_sub asin asinh atan atan2 atanh borrow borrow_mut cbrt ceil clamp clamp_magnitude classify clone clone_from clone_into clone_to_uninit copysign cos cosh default div div_assign div_euclid eq erf erfc exp exp2 exp_m1 floor fmt fract from from_be_bytes from_bits from_le_bytes from_ne_bytes from_str gamma ge gt hypot into is_finite is_infinite is_nan is_normal is_sign_negative is_sign_positive is_subnormal le ln ln_1p ln_gamma log log10 log2 lt max maximum midpoint min minimum mul mul_add mul_assign ne neg next_down next_up partial_cmp powf powi product recip rem rem_assign rem_euclid round round_ties_even signum sin sin_cos sinh sqrt sub sub_assign sum tan tanh to_be_bytes to_bits to_degrees to_int_unchecked to_le_bytes to_ne_bytes to_owned to_radians to_string total_cmp trunc try_from try_into type_id"),
 }
 
+// realStdUnsafeMethods maps a std receiver type to its unsafe inherent
+// methods and associated functions (including those reached through Deref).
+var realStdUnsafeMethods = map[string]map[string]bool{
+	"Vec":    words("align_to align_to_mut as_chunks_unchecked as_chunks_unchecked_mut from_parts from_parts_in from_raw_parts from_raw_parts_in get_disjoint_unchecked_mut get_unchecked get_unchecked_mut set_len split_at_mut_unchecked split_at_unchecked swap_unchecked"),
+	"String": words("as_ascii_unchecked as_bytes_mut as_mut_vec from_raw_parts from_utf8_unchecked get_unchecked get_unchecked_mut slice_mut_unchecked slice_unchecked"),
+	"str":    words("as_ascii_unchecked as_bytes_mut from_utf8_unchecked from_utf8_unchecked_mut get_unchecked get_unchecked_mut slice_mut_unchecked slice_unchecked"),
+	"slice":  words("align_to align_to_mut as_ascii_unchecked as_chunks_unchecked as_chunks_unchecked_mut assume_init assume_init_drop assume_init_mut assume_init_ref get_disjoint_unchecked_mut get_unchecked get_unchecked_mut split_at_mut_unchecked split_at_unchecked swap_unchecked"),
+	"array":  words("as_ascii_unchecked"),
+	"Option": words("unwrap_unchecked"),
+	"Result": words("unwrap_err_unchecked unwrap_unchecked"),
+	"bool":   words(""),
+	"char":   words("as_ascii_unchecked from_u32_unchecked"),
+	"i8":     words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"i16":    words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"i32":    words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"i64":    words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"i128":   words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"isize":  words("unchecked_add unchecked_cast unchecked_div_exact unchecked_mul unchecked_neg unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"u8":     words("as_ascii_unchecked unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"u16":    words("unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"u32":    words("unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"u64":    words("unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"u128":   words("unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"usize":  words("unchecked_add unchecked_cast unchecked_disjoint_bitor unchecked_div_exact unchecked_funnel_shl unchecked_funnel_shr unchecked_mul unchecked_shl unchecked_shl_exact unchecked_shr unchecked_shr_exact unchecked_sub"),
+	"f32":    words("to_int_unchecked"),
+	"f64":    words("to_int_unchecked"),
+}
+
 // realStdModules maps std, core and alloc to the public modules at their
 // root that rustdoc documents (doc-hidden ones are in stdHiddenModules).
 var realStdModules = map[string]map[string]bool{

@@ -90,6 +90,39 @@ func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.
 	return denied
 }
 
+// lintAllowed reports whether lint is certainly allowed at the current
+// position: the last attribute naming it (or the `unused` group for its
+// members) is an `allow` and none forbids it. `warnings` and `expect` are
+// not judged.
+func (ck *checker) lintAllowed(lint string, extra ...[]syntax.Attr) bool {
+	allowed, forbidden := false, false
+	apply := func(attrs []syntax.Attr) {
+		for _, a := range attrs {
+			for _, n := range lintNames(a) {
+				if n != lint && !(n == "unused" && unusedGroup[lint]) {
+					continue
+				}
+				switch a.Path {
+				case "forbid":
+					allowed, forbidden = false, true
+				case "allow":
+					allowed = !forbidden
+				case "deny", "warn", "expect":
+					allowed = false
+				}
+			}
+		}
+	}
+	apply(ck.crateAttrs)
+	for _, attrs := range ck.lintAttrs {
+		apply(attrs)
+	}
+	for _, attrs := range extra {
+		apply(attrs)
+	}
+	return allowed
+}
+
 // codedErrsSince reports whether an error with a code (a type, borrow or
 // resolution error, not a lint) was reported after the first n errors.
 func (ck *checker) codedErrsSince(n int) bool {

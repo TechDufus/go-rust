@@ -223,9 +223,11 @@ them (`let x: &'static u8 = &id(3);`, `&vec![..]`, `&(5_i32.wrapping_add(3))`) (
 
 ## Unsafe code
 
-Unsafe operations outside unsafe code (E0133), including reads of union fields (field
-expressions other than a plain `=` target or `&raw` operand, and patterns that bind or test a
-union field), reported, as rustc does, only in bodies that type-check.
+Unsafe operations outside unsafe code (E0133), including calls of std's unsafe inherent methods
+and associated functions (`v.set_len(0)`, `x.get_unchecked(0)`, `String::from_utf8_unchecked(..)`)
+and reads of union fields (field expressions other than a plain `=` target or `&raw` operand, and
+patterns that bind or test a union field), reported, as rustc does, only in bodies that
+type-check.
 
 ## Constants, patterns and attributes
 
@@ -252,7 +254,8 @@ mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them),
 `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens` (also around types and array lengths),
-`unused_must_use` (Result,
+`unused_unsafe` (unsafe blocks with no unsafe operation of their own, and blocks nested in a used
+one, a block where the lint is allowed counting as used), `unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
 of the crate root named nowhere else, traits excepted).
 
