@@ -109,7 +109,14 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 			}
 			g.seen[p] = true
 			if f := v.Elem().FieldByName("Attrs"); f.IsValid() && f.Type() == reflect.TypeOf([]syntax.Attr(nil)) && !g.ck.in.cfgAttrs(f.Interface().([]syntax.Attr)) {
-				return // stripped by cfg: feature gates apply after expansion
+				// Stripped by cfg: feature gates apply after expansion, but
+				// the cfg predicates themselves are gated while evaluated.
+				for _, a := range f.Interface().([]syntax.Attr) {
+					if a.Path == "cfg" || a.Path == "cfg_attr" {
+						g.attr(a)
+					}
+				}
+				return
 			}
 		}
 		if v.CanInterface() && g.node(v.Interface(), neverOK, &ctx) {
@@ -204,7 +211,12 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 			g.report(n.BinderPos, "`for<...>` binders for closures are experimental")
 		}
 	case *syntax.FnItem:
+		if n.Default {
+			g.report(n.Pos, "specialization is experimental")
+		}
 		*ctx = gateNone // items in a body are not impl or extern items
+	case *syntax.Macro2Item:
+		g.report(n.Pos, "`macro` is experimental")
 	case *syntax.FnSig:
 		g.abi(n.ABI)
 	case *syntax.FnPtrType:
@@ -213,6 +225,9 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		g.abi(n.ABI)
 		g.walk(reflect.ValueOf(n.Attrs), false, *ctx)
 		for _, it := range n.Items {
+			if f, ok := it.(*syntax.FnItem); ok && strings.HasPrefix(attrString(f.Attrs, "link_name"), "llvm.") {
+				g.report(f.Pos, "linking to LLVM intrinsics is experimental")
+			}
 			g.walk(reflect.ValueOf(&it).Elem(), false, gateExtern)
 		}
 		return true
@@ -226,6 +241,9 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 	case *syntax.ImplItem:
 		if n.Const {
 			g.report(n.Pos, "const trait impls are experimental")
+		}
+		if n.Default {
+			g.report(n.Pos, "specialization is experimental")
 		}
 		inner := gateInherentImpl
 		if n.Trait != nil {
@@ -243,6 +261,8 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		return true
 	case *syntax.TypeAliasItem:
 		switch {
+		case n.Default:
+			g.report(n.Pos, "specialization is experimental")
 		case *ctx == gateExtern:
 			g.report(n.Pos, "extern types are experimental")
 		case *ctx == gateInherentImpl:
@@ -260,6 +280,9 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		}
 		*ctx = gateNone
 	case *syntax.ConstItem:
+		if n.Default {
+			g.report(n.Pos, "specialization is experimental")
+		}
 		if len(n.Generics.Params) > 0 || len(n.Generics.Where) > 0 {
 			g.report(n.Pos, "generic const items are experimental")
 		}
@@ -398,11 +421,23 @@ var builtinAttrs = map[string]bool{
 	"no_start": true, "unwind": true, "pin_v2": true, "ffi_returns_twice": true,
 }
 
-// cfgTokens reports unstable predicates in a cfg expression.
+// cfgTokens reports unstable predicates in a cfg expression, at the
+// predicate's name as rustc does (pos when tokens carry no position).
 func (g *gateWalker) cfgTokens(pos syntax.Pos, toks []syntax.Token) {
-	for _, t := range toks {
-		if t.Kind == syntax.Ident && gatedCfgs[t.Text] {
-			g.report(pos, "`cfg(%s)` is experimental and subject to change", t.Text)
+	for i, t := range toks {
+		if t.Kind != syntax.Ident {
+			continue
+		}
+		at := t.Pos
+		if at.Line == 0 {
+			at = pos
+		}
+		if gatedCfgs[t.Text] {
+			g.report(at, "`cfg(%s)` is experimental and subject to change", t.Text)
+			return
+		}
+		if t.Text == "target" && i+1 < len(toks) && toks[i+1].Is("(") {
+			g.report(at, "compact `cfg(target(..))` is experimental and subject to change")
 			return
 		}
 	}

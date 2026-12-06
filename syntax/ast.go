@@ -235,6 +235,7 @@ type TypeAliasItem struct {
 	Generics Generics
 	Bounds   []Bound
 	Type     Type // may be nil in traits
+	Default  bool // `default type` (specialization)
 }
 
 type ConstItem struct {
@@ -243,6 +244,7 @@ type ConstItem struct {
 	Generics Generics
 	Type     Type
 	Value    Expr // may be nil in traits
+	Default  bool // `default const` (specialization)
 }
 
 type StaticItem struct {

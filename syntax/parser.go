@@ -1359,7 +1359,9 @@ func (p *Parser) parseAssocItem() Item {
 	pos := p.tok().Pos
 	vis := p.parseVis()
 	base := ItemBase{Pos: pos, Attrs: attrs, Vis: vis}
+	def := false
 	if p.is("default") && (p.isKwAt(1, "type") || p.isKwAt(1, "const")) {
+		def = true
 		p.next()
 	}
 	if p.isKw("final") && p.isKwAt(1, "fn") {
@@ -1368,11 +1370,13 @@ func (p *Parser) parseAssocItem() Item {
 	}
 	if p.isKw("type") {
 		p.next()
-		return p.parseTypeAlias(base)
+		t := p.parseTypeAlias(base)
+		t.Default = def
+		return t
 	}
 	if p.isKw("const") && !p.isFnAhead() {
 		p.next()
-		c := &ConstItem{ItemBase: base}
+		c := &ConstItem{ItemBase: base, Default: def}
 		if p.eat("_") {
 			c.Name = "_"
 		} else {
@@ -3129,6 +3133,7 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			return p.parsePrimary()
 		case "static":
+			p.gate("coroutine syntax is experimental")
 			p.next()
 			return p.parsePrimary()
 		case "async":
