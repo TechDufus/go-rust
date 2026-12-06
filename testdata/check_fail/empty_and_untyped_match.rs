@@ -14,6 +14,17 @@ fn f() { match 0 { 1 => () } }
 fn g(x: i8) { match x { -16..=0 => {} } }
 fn h(t: (bool, bool)) { match t { (true, true) => {} (false, _) => {} } }
 fn i() { match (A, 1u8) {} }
+// all variants and arms removed by cfg: the match is empty, as in rustc
+enum B {
+    #[cfg(feature = "x")]
+    D,
+}
+fn j(b: &B) -> u8 {
+    match b {
+        #[cfg(feature = "x")]
+        B::D => 1,
+    }
+}
 // fine
 fn k(v: Void) -> u8 { match v {} }
 fn l(x: u8) { match x { 0 => {} 1..=255 => {} } }
