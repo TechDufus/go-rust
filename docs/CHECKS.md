@@ -193,7 +193,9 @@ closure those it uses by value, `|| x`, `|| drop(s)`), by `dbg!(x)`, by a `for` 
 value seen by its body, moves in a match guard (seen by the later arms, also through a binding of
 the moved scrutinee, and by an or-pattern's later alternatives), uses of a field moved out of a
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
-`take(s.name); &s`), moving out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
+`take(s.name); &s`; also the parts a destructuring `let` binds by value, array elements by
+constant index, `let [x, ..] = a; let z = a;`; moving a union field moves the whole union), moving
+out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
 a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy`
 part out of a place behind a reference (`match *s { S(v) => v }`, `let X(t) = *s;`), a `mut`
 binding under default binding modes (`let (a, mut b) = p;` with `p: &(String, String)`; from

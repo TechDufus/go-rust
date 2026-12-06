@@ -43,6 +43,9 @@ func (ck *checker) notePartMove(e syntax.Expr) {
 	if !t.known() || t.Def == refDef || t.Def == boxDef || t.Def == ptrDef || !ck.movesTy(ck.exprTys[e]) {
 		return
 	}
+	if t.Def.Kind == TDUnion {
+		path = nil // the fields of a union share its storage: the whole value moves
+	}
 	ck.flow.pendingParts = append(ck.flow.pendingParts, partMove{i, path, e.ExprPos()})
 }
 
@@ -73,9 +76,12 @@ func (ck *checker) partRead(i int, name string, proj []string, at syntax.Pos) {
 		if !overlaps(proj, m.path) {
 			continue
 		}
-		if len(proj) < len(m.path) {
+		switch {
+		case len(m.path) == 0:
+			ck.errorf(at, "E0382", "use of moved value: `%s`", name)
+		case len(proj) < len(m.path):
 			ck.errorf(at, "E0382", "use of partially moved value: `%s`", name)
-		} else {
+		default:
 			ck.errorf(at, "E0382", "use of moved value: `%s.%s`", name, strings.Join(m.path, "."))
 		}
 		delete(ck.flow.partMoved, i)
@@ -89,6 +95,9 @@ func (ck *checker) reinitParts(i int, path []string) {
 	parts := ck.flow.partMoved[i]
 	if len(parts) == 0 {
 		return
+	}
+	if t := ck.vars[i].ty; t.known() && t.Def.Kind == TDUnion {
+		path = nil // a union field's storage is the whole union
 	}
 	kept := parts[:0]
 	for _, m := range parts {

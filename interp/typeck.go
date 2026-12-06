@@ -627,6 +627,8 @@ func (ck *checker) movesTy(t *Ty) bool {
 		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap",
 			"RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock", "OnceCell":
 			return true
+		case "ManuallyDrop": // Copy exactly when its content is
+			return len(t.Args) == 1 && ck.movesTy(t.Args[0])
 		}
 	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
 		if d.Mod == nil || d.Mod.Crate == ck.in.g.std || d.Derives["Copy"] {
@@ -1248,6 +1250,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.flow.partial = !whole
 					ck.noteMove(s.Init)
 					ck.flow.partial = false
+				}
+				if _, whole := s.Pat.(*syntax.IdentPat); !whole {
+					ck.patPartMoves(s.Init, got, s.Pat)
 				}
 				ck.expectValue(s.Init, got, want)
 				ck.intoLet(s.Init, want)
@@ -3624,9 +3629,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		if e.Raw {
 			ck.rawDeref = rawDerefOperand(e.X)
 		}
-		// rustc reports a borrow of a moved local at the `&`.
+		// rustc reports a borrow of a moved local, or of a field of one, at
+		// the `&`.
 		savedRefAt := ck.refAt
-		if ck.varIdx(unparenExpr(e.X)) >= 0 {
+		if i, path := ck.placePath(e.X); i >= 0 && !slices.ContainsFunc(path, func(s string) bool { return s == "*" || s == "[_]" }) {
 			ck.refAt = e.Pos
 		}
 		x := ck.expr(e.X)
