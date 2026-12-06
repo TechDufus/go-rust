@@ -251,7 +251,8 @@ mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out
 `-> !` closures or awaits of `async fn -> !`; lint levels also apply from statement attributes),
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them),
-`while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens`, `unused_must_use` (Result,
+`while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens` (also around types and array lengths),
+`unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
 of the crate root named nowhere else, traits excepted).
 

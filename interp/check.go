@@ -1013,10 +1013,21 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.SliceType:
 		ck.ty(t.Elem)
 	case *syntax.ArrayType:
+		if p, ok := t.Len.(*syntax.ParenExpr); ok && p.Pos.Line > 0 && ck.lintDenied("unused_parens") {
+			ck.errorf(p.Pos, "", "unnecessary parentheses around const expression")
+		}
 		ck.ty(t.Elem)
 		ck.constOperand(t.Len, true)
 		ck.arrayLen(t.Len)
 	case *syntax.ParenType:
+		switch t.Elem.(type) {
+		case *syntax.DynTraitType, *syntax.ImplTraitType:
+			// `&(dyn A + B)`: the parentheses may be needed
+		default:
+			if t.Pos.Line > 0 && ck.lintDenied("unused_parens") {
+				ck.errorf(t.Pos, "", "unnecessary parentheses around type")
+			}
+		}
 		ck.ty(t.Elem)
 	case *syntax.TupleType:
 		for _, e := range t.Elems {
