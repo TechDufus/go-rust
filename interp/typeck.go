@@ -2229,7 +2229,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	if !isPath {
 		ft := ck.expr(e.Fn)
 		ck.notCallableErr(e.Fn, ft)
-		ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
+		ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(_ int, a syntax.Expr) {
 			ck.expr(a)
 			ck.noteMove(a)
 		})
@@ -2240,7 +2240,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	ck.typeIDOf(pe.Path, startPos(e.Fn))
 	ck.callSized(pe.Path)
 	args := make([]*Ty, len(e.Args))
-	ck.callArgs(e.Args, func(i int, a syntax.Expr) {
+	ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(i int, a syntax.Expr) {
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
 	})
@@ -2825,6 +2825,7 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 }
 
 func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
+	divBefore := ck.div
 	l := ck.expr(e.L)
 	if _, cmp := cmpTraits[e.Op]; !cmp && e.Op != "&&" && e.Op != "||" {
 		// Operator traits take both operands by value: the left one is
@@ -2877,7 +2878,14 @@ func (ck *checker) binary(e *syntax.BinaryExpr) *Ty {
 			ck.boolInits[e] = facts
 		}
 	} else {
+		lDiv := !divBefore && ck.div
+		if lDiv {
+			ck.unreachableExpr(startPos(e.R), "unreachable expression")
+		}
 		r = ck.expr(e.R)
+		if !divBefore && !lDiv && ck.div {
+			ck.unreachableExpr(leftmost(e).ExprPos(), "unreachable expression")
+		}
 	}
 	if t := ck.opWithoutImpl(e.Op, l, r); t != "" {
 		ck.errorf(e.Pos, "E0369", "binary operation `%s` cannot be applied to type `%s`", e.Op, t)
@@ -3151,7 +3159,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	ck.genericArgs(e.Turbo)
-	ck.callArgs(e.Args, func(_ int, a syntax.Expr) {
+	ck.reachOperands(e.Pos, "unreachable call", e.Args, func(_ int, a syntax.Expr) {
 		ck.expr(a)
 		ck.noteMove(a)
 	})
@@ -4131,10 +4139,18 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return rangeTy(e, lo, hi)
 	case *syntax.TupleExpr:
 		args := make([]*Ty, len(e.Elems))
+		divBefore, reported := ck.div, false
 		for i, x := range e.Elems {
+			if !divBefore && ck.div && !reported {
+				reported = true
+				ck.unreachableExpr(startPos(x), "unreachable expression")
+			}
 			args[i] = ck.expr(x)
 			ck.noteMove(x)
 			ck.commitMoves()
+		}
+		if !divBefore && ck.div && !reported && len(e.Elems) > 0 {
+			ck.unreachableExpr(e.Pos, "unreachable expression")
 		}
 		return defTy(tupleDef, args...)
 	case *syntax.ParenExpr:
@@ -4388,7 +4404,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.ReturnExpr:
 		t := unitTy
 		if e.X != nil {
+			divBefore := ck.div
 			t = ck.expr(e.X)
+			if !divBefore && ck.div {
+				ck.unreachableExpr(e.Pos, "unreachable expression")
+			}
 			ck.noteMove(e.X)
 			ck.closureEscape(e.X)
 			if ck.flow.moved != nil {

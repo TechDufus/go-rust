@@ -376,7 +376,9 @@ other derives and `repr` types are not judged), `unused_variables`, `unused_mut`
 bindings, parameters and `mut self` never mutated through their own mutability; mutations
 through a reference do not count, and anything the checker cannot see through counts as a
 mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, and calls of
-`-> !` closures or awaits of `async fn -> !`; lint levels also apply from statement attributes),
+`-> !` closures or awaits of `async fn -> !`; also an operand after a diverging one in a call,
+tuple or binary operation, and the call, tuple, binary operation or `return` whose last operand
+diverges; lint levels also apply from statement attributes),
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them, also over arrays of unsuffixed integers,
 byte string patterns and constants whose value is built from literals, arrays and references),
