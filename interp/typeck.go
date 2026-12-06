@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"math/big"
 	"slices"
 	"strings"
 
@@ -1815,6 +1816,10 @@ func (ck *checker) primTy(name string) *Ty {
 func (ck *checker) litTy(e *syntax.LitExpr) *Ty {
 	switch e.Kind {
 	case syntax.LitInt:
+		if !e.UOK && intLitTooLarge(e.Text) {
+			ck.errorf(e.Pos, "", "integer literal is too large")
+			return nil
+		}
 		if e.Suffix != "" {
 			return ck.primTy(e.Suffix)
 		}
@@ -1838,6 +1843,28 @@ func (ck *checker) litTy(e *syntax.LitExpr) *Ty {
 		return defTy(refDef, a)
 	}
 	return nil
+}
+
+// intLitTooLarge reports whether integer literal text (any base, with
+// underscores, no suffix) does not fit in 128 bits.
+func intLitTooLarge(text string) bool {
+	text = strings.ReplaceAll(text, "_", "")
+	base := 10
+	if len(text) > 2 && text[0] == '0' {
+		switch text[1] {
+		case 'x':
+			base = 16
+		case 'o':
+			base = 8
+		case 'b':
+			base = 2
+		}
+		if base != 10 {
+			text = text[2:]
+		}
+	}
+	v, ok := new(big.Int).SetString(text, base)
+	return ok && v.BitLen() > 128
 }
 
 // valuePath checks a path used as a value (`x`, `foo::bar`, `Some`) and

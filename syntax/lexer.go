@@ -37,6 +37,9 @@ func Lex(file, src string, ed Edition) ([]Token, error) {
 		}
 	}
 	plainDyn(lx.toks, ed)
+	if len(lx.soft) > 0 {
+		return nil, lx.soft[0]
+	}
 	return lx.toks, nil
 }
 
@@ -95,7 +98,7 @@ func LexRecover(file, src string, ed Edition) ([]Token, []*Error, error) {
 		}
 	}
 	plainDyn(lx.toks, ed)
-	return lx.toks, errs, nil
+	return lx.toks, append(errs, lx.soft...), nil
 }
 
 // plainDyn marks, in edition 2015, each `dyn` that does not start a trait
@@ -175,6 +178,9 @@ type lexer struct {
 	// names interns identifier text so equal names share storage (string
 	// comparisons in name lookup then short-circuit on the pointer).
 	names map[string]string
+	// soft holds the errors rustc reports while keeping the token (an
+	// invalid digit of a literal).
+	soft []*Error
 }
 
 func (lx *lexer) intern(s string) string {
@@ -469,6 +475,10 @@ func (lx *lexer) number(start Pos) error {
 			}
 			if !ok {
 				break
+			}
+			if c != '_' && (base == 'o' && c >= '8' || base == 'b' && c >= '2') {
+				n := map[byte]int{'o': 8, 'b': 2}[base]
+				lx.soft = append(lx.soft, &Error{File: lx.file, Pos: lx.pos(), Msg: fmt.Sprintf("invalid digit for a base %d literal", n)})
 			}
 			lx.advance(1)
 		}
