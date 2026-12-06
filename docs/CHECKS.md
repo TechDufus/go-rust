@@ -237,8 +237,9 @@ or use only the parts their bindings name; closures capture what closures nested
 a function returning its argument's type passes its loans on) and with the loans a `for` loop's
 iterator holds for its body (`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a
 conflict followed by `break` or `return` is accepted, as the iterator is not used again) (E0499,
-E0502, E0505, E0506, E0515 for references returned to locals, by-value parameters and
-temporaries rustc does not promote: `&id(3)`, `&mut 4`, `&[x]` with `x` a local,
+E0502, E0505, E0506, E0515 for references returned to locals, by-value parameters (also through
+an owned `Box`, `&*v`, or into an owned `Vec`, `String` or `Box`, `&v[..]`) and temporaries rustc
+does not promote: `&id(3)`, `&mut 4`, `&[x]` with `x` a local, `&T { s }`,
 E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r = Some(&x)`,
 `f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
 `s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and

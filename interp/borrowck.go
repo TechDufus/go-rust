@@ -25,6 +25,9 @@ func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 	}
 	i := ck.rootVar(re.X)
 	if i < 0 {
+		i = ck.ownedBoxRoot(re.X)
+	}
+	if i < 0 {
 		return nil
 	}
 	v := &ck.vars[i]
@@ -33,23 +36,44 @@ func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 	}
 	// `&x.f` where a field step derefs a reference is not local data.
 	if _, bare := re.X.(*syntax.PathExpr); !bare {
-		if t, _ := ck.placeMut(re.X); t == nil {
+		if t, _ := ck.placeMut(re.X); t == nil && !ck.ownedDerefPlace(re.X) {
 			return nil
 		}
 		for x := re.X; ; {
 			var base syntax.Expr
+			step := ""
 			switch y := x.(type) {
 			case *syntax.FieldExpr:
-				base = y.X
+				base, step = y.X, "field"
 			case *syntax.IndexExpr:
-				base = y.X
+				base, step = y.X, "index"
 			case *syntax.ParenExpr:
 				base = y.X
+			case *syntax.UnaryExpr:
+				if y.Op == "*" {
+					base, step = y.X, "deref"
+				}
 			}
 			if base == nil {
 				break
 			}
-			if bt, _ := ck.placeMut(base); !bt.known() || bt.Def == refDef || bt.Def == boxDef || bt.Def.Kind == TDNative {
+			bt := ck.exprTys[base]
+			if pt, _ := ck.placeMut(base); pt.known() {
+				bt = pt
+			}
+			switch {
+			case !bt.known() || bt.Def == refDef || bt.Def == ptrDef:
+				return nil
+			case step == "deref":
+				// `&*v` of an owned Box is the local's own heap data.
+				if bt.Def != boxDef {
+					return nil
+				}
+			case step == "index" && (bt.Def == vecDef || bt.Def == stringDef):
+				// `&v[..]` of an owned Vec or String borrows its own buffer.
+			case step == "index" && bt.Def == boxDef && bt.arg(0).known() && bt.arg(0).Def != refDef:
+				// Through an owned Box to its non-reference contents.
+			case bt.Def == boxDef || bt.Def.Kind == TDNative:
 				return nil
 			}
 			x = base
@@ -58,11 +82,60 @@ func (ck *checker) escapingLocal(e syntax.Expr, params ...bool) *checkVar {
 	return v
 }
 
+// ownedDerefPlace reports whether e is `*b` of an owned Box local or an
+// index of an owned Vec or String local (places placeMut does not type).
+func (ck *checker) ownedDerefPlace(e syntax.Expr) bool {
+	var base syntax.Expr
+	switch y := unparenExpr(e).(type) {
+	case *syntax.UnaryExpr:
+		if y.Op != "*" {
+			return false
+		}
+		base = y.X
+	case *syntax.IndexExpr:
+		base = y.X
+	default:
+		return false
+	}
+	i := ck.varIdx(unparenExpr(base))
+	if i < 0 {
+		return false
+	}
+	t := ck.vars[i].ty
+	return t.known() && (t.Def == boxDef || t.Def == vecDef || t.Def == stringDef)
+}
+
+// ownedBoxRoot returns the local a place is rooted at when the path to it
+// passes through `*b` of an owned Box local (`*v`, `(*v).f`), or -1.
+func (ck *checker) ownedBoxRoot(e syntax.Expr) int {
+	for {
+		switch x := e.(type) {
+		case *syntax.ParenExpr:
+			e = x.X
+		case *syntax.FieldExpr:
+			e = x.X
+		case *syntax.IndexExpr:
+			e = x.X
+		case *syntax.UnaryExpr:
+			if x.Op != "*" {
+				return -1
+			}
+			i := ck.varIdx(unparenExpr(x.X))
+			if i < 0 || !ck.vars[i].ty.known() || ck.vars[i].ty.Def != boxDef {
+				return -1
+			}
+			return i
+		default:
+			return -1
+		}
+	}
+}
+
 // checkEscape reports E0515 when a function returns a reference to one of
 // its own locals or by-value parameters, or to a temporary rustc does not
 // promote to a static.
 func (ck *checker) checkEscape(e syntax.Expr) {
-	if r := ck.retTy; !r.known() || r.Def != refDef {
+	if r := ck.retTy; !ck.retRef && (!r.known() || r.Def != refDef) {
 		return // e.g. a coercion to a raw pointer
 	}
 	if v := ck.escapingLocal(e, true); v != nil {

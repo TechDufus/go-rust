@@ -216,6 +216,9 @@ type checker struct {
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
 	selfTy, retTy *Ty
+	// retRef is set when the innermost function's written return type is
+	// a reference (`&'a T`), also when its referent does not resolve.
+	retRef bool
 	// implSelf is the self type of the enclosing impl as written (nil
 	// outside impls), for the region checker.
 	implSelf syntax.Type
@@ -989,8 +992,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		for i := mark; i < len(ck.vars); i++ {
 			ck.vars[i].param = true
 		}
-		savedRet := ck.retTy
+		savedRet, savedRetRef := ck.retTy, ck.retRef
 		ck.retTy = unitTy
+		_, ck.retRef = sig.Ret.(*syntax.RefType)
 		if sig.Ret != nil {
 			ck.retTy = ck.resolve(sig.Ret)
 		}
@@ -1046,7 +1050,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			// type-check; borrow errors themselves are reported together.
 			ck.errs = append(ck.errs, ck.deferred...)
 		}
-		ck.retTy = savedRet
+		ck.retTy, ck.retRef = savedRet, savedRetRef
 		ck.popVars(mark)
 		ck.regionCheck(sig, body)
 		ck.fnLints(sig, body)
