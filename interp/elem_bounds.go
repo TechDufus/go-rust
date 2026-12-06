@@ -23,6 +23,10 @@ func (ck *checker) elemBounds(e *syntax.MethodCallExpr, recv *Ty) {
 	if ck.in.g.userMethods[e.Method] {
 		return
 	}
+	if e.Method == "clone" && len(e.Args) == 0 && ck.cloneBoundsUnmet(recv) {
+		ck.errorf(e.Pos, "E0599", "the method `clone` exists for %s `%s`, but its trait bounds were not satisfied", kindWord(recv.Def), diagTypeName(recv))
+		return
+	}
 	rb := derefBase(recv)
 	if !rb.known() {
 		return
@@ -46,6 +50,26 @@ func (ck *checker) elemBounds(e *syntax.MethodCallExpr, recv *Ty) {
 	default:
 		ck.errorf(e.Pos, "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(elem), tr)
 	}
+}
+
+// cloneBoundsUnmet reports whether recv (not a reference: autoref would
+// then clone the reference) is a std container whose contents certainly
+// are not Clone, or a Box of a trait object (`dyn Trait` is never Clone).
+// rustc picks `Clone::clone` for the container and reports its unmet bound.
+func (ck *checker) cloneBoundsUnmet(recv *Ty) bool {
+	if !recv.known() {
+		return false
+	}
+	switch d := recv.Def; {
+	case d == boxDef:
+		if a := recv.arg(0); a != nil && a.K == TyDyn {
+			return true
+		}
+	case d == vecDef || d == optionDef || d == resultDef || d == arrayDef || d == tupleDef && len(recv.Args) > 0:
+	default:
+		return false
+	}
+	return ck.fieldLacks(recv, "Clone")
 }
 
 // cmpLacks is fieldLacks for comparison traits, which a shared reference
