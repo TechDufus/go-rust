@@ -49,4 +49,12 @@ fn main() {
     let _ = Derived { p: 1 } == Derived { p: 2 };
     let _ = Repr { q: 1 };
     let _ = Pub { r: 1, s: 2 };
+    let w = Upd { kept: 1, copied: 2 };
+    let v = Upd { kept: 3, ..w };
+    let _ = v.kept;
+}
+// a struct update (`..w`) does not read the fields it copies
+struct Upd {
+    kept: u8,
+    copied: u8,
 }
