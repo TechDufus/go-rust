@@ -81,8 +81,10 @@ func (ck *checker) captureBorrows(cl *syntax.ClosureExpr, limit int) ([]string, 
 		})
 	}
 	recv := map[*syntax.PathExpr]string{} // receiver -> method
-	refd := map[*syntax.PathExpr]bool{}   // operand of & / &mut
-	opaque := map[string]bool{}           // used through a field, deref or macro
+	nested := map[string]bool{}           // captured by nested closures -> mutably
+	var nestedOrder []string
+	refd := map[*syntax.PathExpr]bool{} // operand of & / &mut
+	opaque := map[string]bool{}         // used through a field, deref or macro
 	single := func(e syntax.Expr) *syntax.PathExpr {
 		pe, ok := unparenExpr(e).(*syntax.PathExpr)
 		if !ok || pe.Path == nil || len(pe.Path.Segments) != 1 || pe.Path.Global || pe.Path.QSelf != nil || pe.Path.Segments[0].Args != nil {
@@ -136,8 +138,26 @@ func (ck *checker) captureBorrows(cl *syntax.ClosureExpr, limit int) ([]string, 
 			}
 		case *syntax.ClosureExpr:
 			if n != cl {
+				// A nested non-move closure's by-reference captures are
+				// the outer closure's too; anything else it mentions is
+				// not judged.
+				var names []string
+				var nm map[string]bool
+				if !n.Move && !n.Async {
+					names, nm = ck.captureBorrows(n, limit)
+				}
+				got := map[string]bool{}
+				for _, name := range names {
+					got[name] = true
+					if _, seen := nested[name]; !seen {
+						nestedOrder = append(nestedOrder, name)
+					}
+					nested[name] = nested[name] || nm[name]
+				}
 				for _, name := range closureMentions(n) {
-					opaque[name] = true
+					if !got[name] {
+						opaque[name] = true
+					}
 				}
 				return false
 			}
@@ -190,6 +210,20 @@ func (ck *checker) captureBorrows(cl *syntax.ClosureExpr, limit int) ([]string, 
 		}
 		return true
 	})
+	for _, name := range nestedOrder {
+		if inner[name] || opaque[name] || ck.lookupVarBelow(name, 0, limit) == nil {
+			continue
+		}
+		if u := uses[name]; u == nil {
+			uses[name] = &use{borrow: true}
+			order = append(order, name)
+		} else {
+			u.borrow = true
+		}
+		if nested[name] {
+			muts[name] = true
+		}
+	}
 	var out []string
 	for _, name := range order {
 		if u := uses[name]; u.borrow && !u.other && !opaque[name] {

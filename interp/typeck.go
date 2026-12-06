@@ -1240,8 +1240,14 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				_, whole := s.Pat.(*syntax.IdentPat)
 				ck.flow.scrutRead = bare && !whole
 				ck.flow.scrutAt = ck.lastBindPos(s.Pat)
+				parts := ck.scrutParts(s.Init, s.Pat)
+				ck.flow.partsRead = parts >= 0
 				got = ck.expr(s.Init)
+				ck.flow.partsRead = false
 				ck.flow.scrutRead = false
+				if parts >= 0 {
+					ck.accessParts(parts, s.Pat)
+				}
 				ck.checkStaticBorrow(s.Type, s.Init)
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
@@ -1407,7 +1413,13 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		ck.flow.placeOnly = bare && wildOnly(c.Pat) // `if let _ = x` does not read x
 		ck.flow.scrutRead = bare
 		ck.flow.scrutAt = ck.lastBindPos(c.Pat)
+		parts := ck.scrutParts(c.X, c.Pat)
+		ck.flow.partsRead = parts >= 0
 		x := ck.expr(c.X)
+		ck.flow.partsRead = false
+		if parts >= 0 {
+			ck.accessParts(parts, c.Pat)
+		}
 		ck.flow.scrutRead = false
 		ck.flow.placeOnly = false
 		mark := len(ck.vars)
@@ -1722,7 +1734,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					}
 				}
 				var proj []string
-				if !ck.flow.placeOnly {
+				if !ck.flow.placeOnly && !ck.flow.partsRead {
 					if ck.flow.readSet && ck.flow.readRoot == i {
 						proj, ck.flow.readSet = ck.flow.readPath, false
 						if len(proj) > 0 && proj[len(proj)-1] == fruRead {
@@ -3410,7 +3422,21 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			break
 		}
 	}
+	var pats []syntax.Pat
+	for _, arm := range e.Arms {
+		if ck.in.cfgAttrs(arm.Attrs) {
+			pats = append(pats, arm.Pat)
+		}
+	}
+	parts := ck.scrutParts(e.X, pats...)
+	ck.flow.partsRead = parts >= 0
 	x := ck.expr(e.X)
+	ck.flow.partsRead = false
+	if parts >= 0 {
+		for _, p := range pats {
+			ck.accessParts(parts, p)
+		}
+	}
 	ck.flow.scrutRead = false
 	ck.flow.placeOnly = false
 	res := neverTy

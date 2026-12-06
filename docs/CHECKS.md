@@ -224,11 +224,13 @@ named in a macro call the checker cannot expand, such as `asm!`, counts as assig
 conflicts within straight-line code (also a `&mut self` call whose argument borrows its receiver,
 `self.foo(self.bar())`, one `&mut` local passed as both `&mut` and `&`, a field or method reached
 through a user `Deref` impl, which borrows the whole base, and a reference a `&self` method returns
-through `c: &mut C`, which reborrows `*c`) and with the loans a `for` loop's iterator holds for its
-body (`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a conflict followed
-by `break` or `return` is accepted, as the iterator is not used again) (E0499, E0502, E0505,
-E0506, E0515 for references returned to locals, by-value parameters and temporaries rustc does
-not promote: `&id(3)`, `&mut 4`, `&[x]` with `x` a local,
+through `c: &mut C`, which reborrows `*c`; destructuring `let`/`match`/`if let` patterns borrow
+or use only the parts their bindings name; closures capture what closures nested in them do, and
+a function returning its argument's type passes its loans on) and with the loans a `for` loop's
+iterator holds for its body (`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a
+conflict followed by `break` or `return` is accepted, as the iterator is not used again) (E0499,
+E0502, E0505, E0506, E0515 for references returned to locals, by-value parameters and
+temporaries rustc does not promote: `&id(3)`, `&mut 4`, `&[x]` with `x` a local,
 E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r = Some(&x)`,
 `f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
 `s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and

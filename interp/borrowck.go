@@ -1081,7 +1081,32 @@ func (ck *checker) callLoans(e *syntax.CallExpr, depth int) []loan {
 			out = append(out, ck.loansOf(e.Args[i], depth+1)...)
 		}
 	}
+	// A function returning its own type parameter P passes on the loans
+	// of the arguments declared as P: `fn to_fn_mut<F>(f: F) -> F`.
+	if p := typeParamName(&fd.Item.Sig, fd.Item.Sig.Ret); p != "" {
+		for i, prm := range fd.Item.Sig.Params {
+			if i < len(e.Args) && typeParamName(&fd.Item.Sig, prm.Type) == p {
+				out = append(out, ck.loansOf(e.Args[i], depth+1)...)
+			}
+		}
+	}
 	return out
+}
+
+// typeParamName returns the name of the type parameter of sig that t
+// names exactly (no arguments, not qualified), or "".
+func typeParamName(sig *syntax.FnSig, t syntax.Type) string {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || pt.Path.Global || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Args != nil {
+		return ""
+	}
+	name := pt.Path.Segments[0].Name
+	for _, g := range sig.Generics.Params {
+		if g.Kind == syntax.TypeParam && g.Name == name {
+			return name
+		}
+	}
+	return ""
 }
 
 // retSources returns the indices of the parameters whose loans a function
@@ -1410,6 +1435,10 @@ func (ck *checker) noteRefBindings(p syntax.Pat, scrut syntax.Expr, mark int) {
 		return
 	}
 	if t := ck.vars[target].ty; !t.known() || t.Def == refDef || t.Def == ptrDef || t.Def == boxDef || t.Def.Kind == TDNative {
+		return
+	}
+	if len(path) == 0 && ck.partsPat(p, ck.vars[target].ty, 0) {
+		ck.refParts(target, p, mark) // tuple and struct parts, precisely
 		return
 	}
 	frame := len(ck.flow.frames) - 1

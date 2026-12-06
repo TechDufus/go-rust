@@ -309,6 +309,9 @@ type flowState struct {
 	// destructuring let, match or if-let: the pattern uses only the parts
 	// it binds, so a partially moved local is not used whole there.
 	scrutRead bool
+	// partsRead is set while evaluating such a scrutinee when the pattern's
+	// accesses are checked part by part afterwards (accessParts).
+	partsRead bool
 	// scrutAt is the last binding (in written order) of the pattern such a
 	// scrutinee is matched against: rustc reports a use of a moved
 	// scrutinee there.
