@@ -357,7 +357,9 @@ trait methods under `unused_attributes`). Only unsafe attributes (`no_mangle`, `
 edition 2024 they must be (earlier, under `unsafe_attr_outside_unsafe` or
 `rust_2024_compatibility`). The value of a built-in key-value attribute must be a literal
 (`#[doc = MyTrait]`); a macro call is expanded, except in the crate attributes read before
-expansion (`#![crate_name = concat!(..)]`, `crate_type`, `recursion_limit`).
+expansion (`#![crate_name = concat!(..)]`, `crate_type`, `recursion_limit`). Limit crate
+attributes (`recursion_limit`, `type_length_limit`, ...) need a non-negative integer that fits;
+a bad `recursion_limit` stops checking, as it stops rustc.
 
 ## Lints
 

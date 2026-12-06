@@ -415,6 +415,13 @@ func (ck *checker) popVars(mark int) {
 // checkCrate statically checks the items of the user crate parsed as f.
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
+	for _, a := range f.Attrs {
+		if a.Inner && a.Path == "recursion_limit" && badLimit(a) {
+			// rustc reads the limit before anything else and stops there.
+			ck.errorf(a.Pos, "", "`limit` must be a non-negative integer")
+			return ck.errs
+		}
+	}
 	ck.macroMatchers(f)
 	ck.items(f.Items)
 	ck.imports()

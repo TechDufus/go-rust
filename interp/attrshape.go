@@ -2,6 +2,7 @@ package interp
 
 import (
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -199,6 +200,12 @@ func (ck *checker) attrShape(a syntax.Attr) {
 		ck.errorf(value[0].Pos, "", "attribute value must be a literal")
 		return
 	}
+	if a.Inner && limitAttrs[a.Path] && a.Path != "recursion_limit" {
+		if badLimit(a) {
+			ck.errorf(a.Pos, "", "`limit` must be a non-negative integer")
+		}
+		return
+	}
 	switch {
 	case !formed:
 		return
@@ -251,6 +258,22 @@ func (ck *checker) attrShape(a syntax.Attr) {
 		return
 	}
 	ck.errorf(attrNamePos(a), code, "malformed `%s` attribute input", a.Path)
+}
+
+// limitAttrs are the crate attributes whose value is a limit
+// (`#![recursion_limit = "256"]`).
+var limitAttrs = map[string]bool{"recursion_limit": true, "type_length_limit": true, "move_size_limit": true, "pattern_complexity_limit": true}
+
+// badLimit reports whether limit attribute a has a string value that is not
+// a non-negative integer fitting in 64 bits.
+func badLimit(a syntax.Attr) bool {
+	_, _, _, value, isValue := attrForm(a.Tokens)
+	if !isValue || len(value) != 1 || value[0].Kind != syntax.Str {
+		return false
+	}
+	v := value[0].Val
+	_, err := strconv.ParseUint(v, 10, 64)
+	return err != nil || v == "" || v[0] == '+'
 }
 
 // attrLitValue reports whether value may be the value of the built-in
