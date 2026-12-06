@@ -95,7 +95,7 @@ func (ck *checker) scrutParts(x syntax.Expr, pats ...syntax.Pat) int {
 	if i < 0 {
 		return -1
 	}
-	any := false
+	binds := false
 	for _, p := range pats {
 		if _, wild := p.(*syntax.WildPat); wild {
 			continue
@@ -103,9 +103,9 @@ func (ck *checker) scrutParts(x syntax.Expr, pats ...syntax.Pat) int {
 		if !ck.partsPat(p, ck.vars[i].ty, 0) {
 			return -1
 		}
-		any = true
+		binds = true
 	}
-	if !any {
+	if !binds {
 		return -1
 	}
 	return i
