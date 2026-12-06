@@ -48,7 +48,9 @@ a variant followed by more segments, attribute paths whose head is not a tool
 `use` imports count, and a file with another `extern crate` or a glob import is not judged),
 `macro_rules!` macros used before their definition (textual scope; not for `#[macro_export]`
 ones), types used as values (E0423), private items (E0603), generic parameters of an enclosing
-item used in a nested one (E0401), traits written as types without
+item used in a nested one (E0401), local variables, parameters, or `self` of an enclosing function
+or block captured by a nested `fn` or `impl` method (E0434) or used in a `const`, `static`,
+`const { ... }` block, array length, repeat count, or enum discriminant (E0435), traits written as types without
 `dyn` since edition 2021 (E0782), private fields read outside their module (E0616), fields named
 on raw pointers, `str`, arrays and slices (E0609, or E0615 for a std method name),
 `break`/`continue` outside a loop or inside a closure (E0268, E0267), tuple struct constructors

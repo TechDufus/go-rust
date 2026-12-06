@@ -58,6 +58,7 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 type checkVar struct {
 	name string
 	mark uint32
+	mod  *Module
 	ty   *Ty // nil when unknown
 	// immut marks a binding declared without `mut`; lateInit one declared
 	// without an initializer (`let x;`), which may be assigned once.
@@ -116,10 +117,21 @@ func (ck *checker) closureOf(e syntax.Expr) (*syntax.ClosureExpr, int) {
 	return nil, 0
 }
 
+type outerVar struct {
+	name    string
+	mark    uint32
+	mod     *Module
+	inConst bool
+}
+
 type checker struct {
 	in   *Interp
 	mod  *Module
 	vars []checkVar
+	// outerVars are local variables of enclosing functions/blocks not usable
+	// inside nested fn items (E0434) or const contexts (E0435).
+	outerVars     []outerVar
+	constBoundary int
 	// generic parameter names in scope (type and const parameters).
 	generics []string
 	// lifetimes are the lifetime parameters in scope (items, impls, binders).
@@ -720,6 +732,32 @@ func (ck *checker) item(it syntax.Item) {
 	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
 	// Items do not see the locals of an enclosing function.
 	savedVars, savedGen, savedSelf, savedRet, savedUnsafe, savedImpl, savedBlocks := ck.vars, ck.generics, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks
+	savedOuterVars, savedCB := ck.outerVars, ck.constBoundary
+	if _, isMod := it.(*syntax.ModItem); isMod {
+		ck.outerVars, ck.constBoundary = nil, 0
+	} else {
+		isConstItem := false
+		switch it.(type) {
+		case *syntax.ConstItem, *syntax.StaticItem, *syntax.EnumItem:
+			isConstItem = true
+		}
+		if len(savedVars) > 0 {
+			ov := make([]outerVar, len(savedOuterVars), len(savedOuterVars)+len(savedVars))
+			copy(ov, savedOuterVars)
+			for _, v := range savedVars {
+				if slices.Contains(savedGen, v.name) {
+					continue // generic const params belong to outerGenerics (E0401)
+				}
+				ov = append(ov, outerVar{name: v.name, mark: v.mark, mod: v.mod, inConst: isConstItem})
+			}
+			ck.outerVars = ov
+		}
+		if isConstItem {
+			ck.constBoundary++
+		} else if _, isFn := it.(*syntax.FnItem); isFn {
+			ck.constBoundary = 0
+		}
+	}
 	ck.vars, ck.selfTy, ck.retTy, ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks = nil, nil, nil, 0, nil, 0
 	savedUStack, savedUDone := ck.unsafeStack, ck.unsafeDone
 	ck.unsafeStack, ck.unsafeDone = nil, nil
@@ -733,6 +771,7 @@ func (ck *checker) item(it syntax.Item) {
 	defer func() { ck.loop = savedLoop }()
 	defer func() {
 		ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks, ck.outerGenerics = savedUnsafe, savedImpl, savedBlocks, savedOuter
+		ck.outerVars, ck.constBoundary = savedOuterVars, savedCB
 	}()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
 	ck.signaturePlaceholders(it, false)
@@ -955,14 +994,16 @@ func (ck *checker) assocItem(it syntax.Item) {
 	ck.ffiItem(it)
 	switch it := it.(type) {
 	case *syntax.FnItem:
-		saved := ck.vars
-		ck.vars = nil
+		saved, savedCB := ck.vars, ck.constBoundary
+		ck.vars, ck.constBoundary = nil, 0
 		ck.fn(&it.Sig, it.Body)
-		ck.vars = saved
+		ck.vars, ck.constBoundary = saved, savedCB
 	case *syntax.ConstItem:
 		ck.ty(it.Type)
 		ck.requireSized(it.Type, it.Pos)
+		ck.constBoundary++
 		ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
+		ck.constBoundary--
 		ck.assocConstCycle(it)
 	case *syntax.TypeAliasItem:
 		ck.withGenerics(&it.Generics, func() {
@@ -1354,7 +1395,7 @@ func (ck *checker) ty(t syntax.Type) {
 		}
 		ck.ty(t.Elem)
 		ck.constOperand(t.Len, true)
-		ck.arrayLen(t.Len)
+		ck.withOuterVars(true, func() { ck.arrayLen(t.Len) })
 	case *syntax.ParenType:
 		switch t.Elem.(type) {
 		case *syntax.DynTraitType, *syntax.ImplTraitType:
@@ -1480,6 +1521,9 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 		ck.bounds(g.AssocBound)
 		if g.AssocName == "" {
 			ck.constOperand(g.Const, true)
+			if g.Const != nil {
+				ck.withOuterVars(true, func() { ck.checkConstOuterVars(g.Const) })
+			}
 		}
 	}
 	// `Fn(&T) -> &U` sugar elides its lifetimes (late bound): allowed even
@@ -1568,13 +1612,123 @@ func (ck *checker) typeOnlyName(name string) string {
 // Scopes
 
 func (ck *checker) bindT(name string, mark uint32, t *Ty) {
-	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, ty: t})
+	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, mod: ck.mod, ty: t})
 }
 
 // bindVar binds a local whose mutability is known: immut marks a binding
 // declared without `mut`.
 func (ck *checker) bindVar(name string, mark uint32, t *Ty, immut bool) {
-	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, ty: t, immut: immut})
+	ck.vars = append(ck.vars, checkVar{name: name, mark: mark, mod: ck.mod, ty: t, immut: immut})
+}
+
+// withOuterVars isolates ck.vars into ck.outerVars while running f (e.g. for
+// const blocks, array lengths, and repeat counts).
+func (ck *checker) withOuterVars(inConst bool, f func()) {
+	savedVars, savedOuter, savedCB := ck.vars, ck.outerVars, ck.constBoundary
+	if len(savedVars) > 0 {
+		ov := make([]outerVar, len(savedOuter), len(savedOuter)+len(savedVars))
+		copy(ov, savedOuter)
+		for _, v := range savedVars {
+			if slices.Contains(ck.generics, v.name) {
+				continue // generic const params are allowed in const ops / handled by E0401
+			}
+			ov = append(ov, outerVar{name: v.name, mark: v.mark, mod: v.mod, inConst: inConst})
+		}
+		ck.outerVars = ov
+	}
+	ck.vars = nil
+	if inConst {
+		ck.constBoundary++
+	} else {
+		ck.constBoundary = 0
+	}
+	defer func() { ck.vars, ck.outerVars, ck.constBoundary = savedVars, savedOuter, savedCB }()
+	f()
+}
+
+// checkOuterVar reports E0435 (const context) or E0434 (nested fn item) when
+// name refers to a local variable of an enclosing function/block that is not
+// shadowed by an inner block-local item.
+func (ck *checker) checkOuterVar(name string, mark uint32, pos syntax.Pos) bool {
+	if pos.Line == 0 || len(ck.outerVars) == 0 {
+		return false
+	}
+	for i := len(ck.outerVars) - 1; i >= 0; i-- {
+		ov := ck.outerVars[i]
+		if ov.name != name || ov.mark != mark {
+			continue
+		}
+		// Check whether an inner block module defines a local value item
+		// (const/static/fn/use) shadowing the enclosing local.
+		for cur := ck.mod; cur != nil && cur != ov.mod; cur = cur.Parent {
+			var found any
+			ck.quiet(func() { found = ck.in.lookupInModule(cur, name, nsValue, map[*Module]bool{}) })
+			if found != nil {
+				return false
+			}
+		}
+		if ov.inConst || ck.constBoundary > 0 {
+			ck.errorf(pos, "E0435", "attempt to use a non-constant value in a constant")
+		} else {
+			ck.errorf(pos, "E0434", "can't capture dynamic environment in a fn item")
+		}
+		return true
+	}
+	return false
+}
+
+// checkConstOuterVars reports E0435 when a const expression in type position
+// (array length or const generic argument) references an outer runtime local.
+func (ck *checker) checkConstOuterVars(e syntax.Expr) {
+	if e == nil || len(ck.outerVars) == 0 {
+		return
+	}
+	localShadow := map[string]bool{}
+	var walk func(n syntax.Expr)
+	walk = func(n syntax.Expr) {
+		visitSyntax(n, func(node any) bool {
+			switch x := node.(type) {
+			case *syntax.ClosureExpr, *syntax.ItemStmt, *syntax.MacroCall:
+				return false
+			case *syntax.BlockExpr:
+				// Track locals bound inside the block itself so `{ let x = 1; x }` is allowed.
+				saved := map[string]bool{}
+				for k, v := range localShadow {
+					saved[k] = v
+				}
+				for _, s := range x.Stmts {
+					switch st := s.(type) {
+					case *syntax.LetStmt:
+						if st.Init != nil {
+							walk(st.Init)
+						}
+						visitSyntax(st.Pat, func(pn any) bool {
+							if ip, ok := pn.(*syntax.IdentPat); ok {
+								localShadow[ip.Name] = true
+							}
+							return true
+						})
+					case *syntax.ExprStmt:
+						walk(st.Expr)
+					}
+				}
+				localShadow = saved
+				return false
+			case *syntax.PathExpr:
+				if x.Path == nil || x.Path.QSelf != nil || x.Path.Global || len(x.Path.Segments) != 1 {
+					return true
+				}
+				seg := x.Path.Segments[0]
+				if localShadow[seg.Name] || ck.isGeneric(seg.Name) {
+					return false
+				}
+				ck.checkOuterVar(seg.Name, seg.Mark, x.Path.Pos)
+				return false
+			}
+			return true
+		})
+	}
+	walk(e)
 }
 
 // lookupVar returns the innermost local named name with the given hygiene

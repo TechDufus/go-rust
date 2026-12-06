@@ -729,6 +729,10 @@ func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
 // arrayLen checks that an array length (of a type or a repeat expression)
 // is a usize; each length is judged once, as types may be checked twice.
 func (ck *checker) arrayLen(e syntax.Expr) {
+	ck.arrayLenTyped(e, nil, false)
+}
+
+func (ck *checker) arrayLenTyped(e syntax.Expr, got *Ty, haveGot bool) {
 	if e == nil || ck.lenSeen[e] {
 		return
 	}
@@ -754,8 +758,9 @@ func (ck *checker) arrayLen(e syntax.Expr) {
 	if macro {
 		return
 	}
-	var got *Ty
-	ck.quiet(func() { got = ck.expr(e) })
+	if !haveGot {
+		ck.quiet(func() { got = ck.expr(e) })
+	}
 	ck.expect(startPos(e), got, usizeTy, "E0308")
 }
 
@@ -1988,11 +1993,17 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		if ck.isGeneric(first.Name) {
 			return nil
 		}
+		if first.Name == "self" && ck.checkOuterVar("self", first.Mark, path.Pos) {
+			return nil
+		}
 		switch first.Name {
 		case "self", "Self", "super", "crate":
 			return nil
 		}
 		if ck.outerGeneric(first.Name, path.Pos) {
+			return nil
+		}
+		if ck.checkOuterVar(first.Name, first.Mark, path.Pos) {
 			return nil
 		}
 		if !ck.typeNameKnown(first.Name) {
@@ -4193,22 +4204,38 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		a.Len = len(e.Elems)
 		return a
 	case *syntax.ArrayRepeatExpr:
+		isVec := ck.inVec
+		ck.inVec = false
 		elem := ck.expr(e.Elem)
-		ck.inConst("constants", func() { ck.expr(e.Len) })
+		var lenTy *Ty
+		if isVec {
+			ck.expr(e.Len)
+		} else {
+			ck.withOuterVars(true, func() {
+				ck.inConst("constants", func() { lenTy = ck.expr(e.Len) })
+			})
+		}
+		ck.inVec = isVec
 		ck.repeatCopy(e, elem)
-		ck.constOperand(e.Len, false)
-		ck.arrayLen(e.Len)
+		if !isVec {
+			ck.constOperand(e.Len, false)
+			ck.arrayLenTyped(e.Len, lenTy, true)
+		}
+		ck.inVec = false
 		a := defTy(arrayDef, elem)
 		if l, ok := e.Len.(*syntax.LitExpr); ok && l.Kind == syntax.LitInt && l.UOK {
 			a.Len = int(l.U)
 		}
+		ck.inVec = isVec
 		return a
 	case *syntax.StructExpr:
 		return ck.structLit(e)
 	case *syntax.BlockExpr:
 		if e.Const {
 			var t *Ty
-			ck.inBody("const", func() { ck.inConst("constants", func() { t = ck.block(e) }) })
+			ck.withOuterVars(true, func() {
+				ck.inBody("const", func() { ck.inConst("constants", func() { t = ck.block(e) }) })
+			})
 			return t
 		}
 		if e.Async {

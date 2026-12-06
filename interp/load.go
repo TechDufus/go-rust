@@ -627,7 +627,7 @@ func (in *Interp) settleModule(m *Module) {
 	for _, def := range enums {
 		for _, vd := range def.Variants {
 			if in.g.recoverParse && m.Crate != in.g.std {
-				in.discOfRecover(vd, enums)
+				in.discOfRecover(vd, enums, m.isBlock)
 			} else {
 				in.discOf(vd)
 			}
@@ -641,7 +641,7 @@ func (in *Interp) settleModule(m *Module) {
 // others of enums (`B = E::A as isize + 1`): every variant of enums left
 // mid-evaluation is settled, and the panic is recorded on the variants whose
 // expression raised it (else on vd), so no bogus E0391 cycle follows.
-func (in *Interp) discOfRecover(vd *VariantDef, enums []*TypeDef) {
+func (in *Interp) discOfRecover(vd *VariantDef, enums []*TypeDef, inBlock bool) {
 	depth := in.depth
 	tracked, trackLoc, mutPlace, callerMod, callerFr := in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr
 	defer func() {
@@ -651,6 +651,22 @@ func (in *Interp) discOfRecover(vd *VariantDef, enums []*TypeDef) {
 		}
 		p, ok := r.(*RustPanic)
 		if !ok {
+			if inBlock {
+				if ce, ok := r.(*CompileError); ok && ce.Code != "E0391" {
+					// Let the static checker report unresolved names / E0435 in
+					// local enum discriminants instead of aborting during load.
+					in.depth, in.ctl = depth, ctlNone
+					in.tracked, in.trackLoc, in.mutPlace, in.callerMod, in.callerFr = tracked, trackLoc, mutPlace, callerMod, callerFr
+					for _, def := range enums {
+						for _, v := range def.Variants {
+							if v.discState == discEvaluating {
+								v.Disc, v.discState = 0, discKnown
+							}
+						}
+					}
+					return
+				}
+			}
 			panic(r)
 		}
 		in.depth, in.ctl = depth, ctlNone
