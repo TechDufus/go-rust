@@ -68,16 +68,14 @@ func (in *Interp) matchPat(p syntax.Pat, place *Value, mode bindMode, fr *Frame)
 			return false
 		}
 		var v Value
+		// `mut x` binds by value, also under default binding modes: it
+		// takes the default branch (copy, recording the move).
 		switch {
 		case p.ByRef:
 			v = refV(place, p.Mut)
-		case p.Mut:
-			// `mut x` binds by value, also under default binding modes:
-			// the default branch below copies the referent.
-			v = copyVal(*place)
-		case mode == bindRef:
+		case mode == bindRef && !p.Mut:
 			v = refV(place, false)
-		case mode == bindRefMut:
+		case mode == bindRefMut && !p.Mut:
 			v = refV(place, true)
 		default:
 			v = copyVal(*place)
