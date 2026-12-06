@@ -437,6 +437,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 	dead := func(name string, vis syntax.Vis) bool {
 		return !vis.Pub && !strings.HasPrefix(name, "_") && count[name] == 1 && !inFormatString(strs, name)
 	}
+	members := collectMemberUses(f)
 	var items func(items []syntax.Item, root bool)
 	var body func(b *syntax.BlockExpr)
 	report := func(kind, name, verb string) {
@@ -465,10 +466,14 @@ func (ck *checker) sourceLints(f *syntax.File) {
 						} else {
 							report("struct", it.Name, "constructed")
 						}
+					} else {
+						ck.deadFields(it, members)
 					}
 				case *syntax.EnumItem:
 					if dead(it.Name, it.Vis) {
 						report("enum", it.Name, "used")
+					} else {
+						ck.deadVariants(it, members)
 					}
 				case *syntax.ConstItem:
 					if dead(it.Name, it.Vis) {
