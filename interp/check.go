@@ -1012,7 +1012,17 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				at = es.Expr.ExprPos() // rustc points at the tail expression
 			}
 		}
+		errsAtRet := len(ck.errs)
 		ck.expect(at, got, ck.retTy, "E0308")
+		if len(ck.errs) == errsAtRet && !ck.retTy.known() && got.known() && got.K == TyDef && !isNever(got) && !mentionsParam(got, 0) && !endsInMacro(body) {
+			if rigid, self := ck.rigidProjection(sig, sig.Ret); rigid {
+				pos := at
+				if self && pos == typePos(sig.Ret) {
+					pos = body.Pos // rustc points at the body for `Self::X`
+				}
+				ck.errorf(pos, "E0308", "mismatched types: expected associated type, found `%s`", diagTypeName(got))
+			}
+		}
 		ck.boxedTail(sig.Ret, body)
 		ck.finishInfer(inf, body, errsBefore)
 		ck.unusedMut(mark) // parameters and self, before the deferred errors are taken
