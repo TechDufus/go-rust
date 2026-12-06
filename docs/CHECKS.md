@@ -191,7 +191,10 @@ untyped integer literal, which is `i32`) and refutable bindings
 (E0005), patterns naming an item of the wrong kind (`C(_)` on a constant, `E::B` on a tuple
 variant, a struct variant as a tuple: E0532, E0164, E0533) or a plain binding named like a
 static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, E0606, E0604,
-E0054), calls of values that are not functions (E0618), and values whose type nothing can fix,
+E0054: non-primitive casts including `()`, `!`, non-unit-only enums, casts to references or
+function pointers, capturing closures or mismatched `fn` items cast to `fn` pointers; invalid casts
+including float/pointer, unit-only enum/pointer, integer to wide pointer, `&T as *mut U`, and
+mismatched `&T as *const U`), calls of values that are not functions (E0618), and values whose type nothing can fix,
 such as an unused `let v = Vec::new();`, `let x = [];`, `let x = vec![];`, a never-assigned `let
 x;` or a bare `[];`, also behind `&`, in a tuple pattern, an annotation with `_` (`let x: Vec<_>
 = Vec::new();`) or a `for` loop, also when its only use is `let _ = v;` or argument-less std
