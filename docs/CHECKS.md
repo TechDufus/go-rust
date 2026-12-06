@@ -272,7 +272,8 @@ holding a borrow of another local matched by a pattern written with `'static`
 (`let Foo::<'static>(z) = foo;`, also in match arms),
 and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
 including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
-t: &c }`), block tail expressions whose temporaries outlive the block's locals before edition
+t: &c }`) and `Self(&c)` in an impl of `A<&'static u8>`, `A<&'a u8>` or `A<&u8>`), block tail
+expressions whose temporaries outlive the block's locals before edition
 2024 (a `RefCell` guard `c.borrow().len()`, or a `Drop` value `D(&t).end()`), and holders
 dropped after the local they borrow whose destructor can see it (`let (h, x); x = ..; h =
 Foo(&x);` with `Foo: Drop`, also inside `Rc`/`Arc`/`Box`/`Option`/`Vec`, a holder in an outer

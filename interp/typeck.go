@@ -2147,6 +2147,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(p, nsValue, ck.mod, nil) })
+	if ent == nil && len(p.Segments) == 1 && p.Segments[0].Name == "Self" {
+		ck.selfCtorForced(e)
+	}
 	if ne, ok := ent.(*nativeFnEntity); ok && len(e.Args) == 1 && ne.Name == "spawn" {
 		if m := ck.in.stdModule("thread"); m != nil && m.Values["spawn"] == any(ne) {
 			if cl, limit := ck.closureOf(e.Args[0]); cl != nil {

@@ -1778,6 +1778,52 @@ func (ck *checker) forcedFields(generics []string, ga *syntax.GenericArgs, field
 	}
 }
 
+// selfCtorForced checks `Self(..)` in an impl of a tuple struct written with
+// reference arguments (`impl A<&'static u8>`, `impl<'a> A<&'a u8>`,
+// `impl A<&u8>`): every such lifetime outlives the method body, so a field
+// of that parameter's type cannot hold a borrow of a local (E0597).
+func (ck *checker) selfCtorForced(e *syntax.CallExpr) {
+	pt, ok := ck.implSelf.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || len(pt.Path.Segments) == 0 {
+		return
+	}
+	var t *Ty
+	ck.quiet(func() { t = ck.resolve(ck.implSelf) })
+	if !t.known() || t.Def.Kind != TDStruct || t.Def.SKind != syntax.TupleFields {
+		return
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return
+	}
+	names := t.Def.Generics
+	var forced map[string]bool
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+			continue
+		}
+		if k >= len(names) {
+			break
+		}
+		if _, ok := a.Type.(*syntax.RefType); ok {
+			if forced == nil {
+				forced = map[string]bool{}
+			}
+			forced[names[k]] = true
+		}
+		k++
+	}
+	if forced == nil {
+		return
+	}
+	for i, f := range t.Def.Fields {
+		if i < len(e.Args) {
+			ck.forcedBorrow(forced, f.Type, e.Args[i])
+		}
+	}
+}
+
 // fnMutCall checks a call of the local callee names: calling an FnMut
 // value (a closure that writes or mutably borrows its captures, or a
 // parameter bounded by FnMut) borrows it mutably, so a binding not
