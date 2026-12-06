@@ -374,7 +374,8 @@ with bounds or used in generic bounds), `while_true`, `unsafe_op_in_unsafe_fn`, 
 `unused_unsafe` (unsafe blocks with no unsafe operation of their own, and blocks nested in a used
 one, a block where the lint is allowed counting as used), `unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
-of the crate root named nowhere else, traits excepted).
+of the main file's modules named nowhere else, or, in a crate whose modules are all inline, not
+named by their own module's code; lint levels of enclosing modules apply; traits excepted).
 
 ## Feature gates
 

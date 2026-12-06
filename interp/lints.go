@@ -615,7 +615,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 		}
 	}
 	items(f.Items, true)
-	ck.unusedImports(count, strs)
+	ck.unusedImports(f, count, strs)
 	ck.styleLints(f, toks)
 }
 
@@ -637,17 +637,27 @@ func namePosAfter(toks []syntax.Token, pos syntax.Pos, name string) syntax.Pos {
 // unusedImports reports imports of the crate root whose name occurs only
 // once in the source (the import itself). Traits are not judged: their
 // methods are used without naming them.
-func (ck *checker) unusedImports(count map[string]int, strs []string) {
+func (ck *checker) unusedImports(f *syntax.File, count map[string]int, strs []string) {
+	scopes := importScopes(f)
 	for _, u := range ck.in.g.uses {
-		if u.glob || u.item == nil || u.item.Vis.Pub || u.mod != ck.in.g.main.Root || strings.HasPrefix(u.path[0], "$") {
+		if u.glob || u.item == nil || u.item.Vis.Pub || u.mod == nil || u.mod.Crate != ck.in.g.main || u.mod.File != ck.in.g.file || strings.HasPrefix(u.path[0], "$") {
 			continue
 		}
 		name := u.rename
 		if name == "" {
 			name = u.path[len(u.path)-1]
 		}
-		if name == "_" || name == "" || count[name] != 1 || inFormatString(strs, name) {
+		if name == "_" || name == "" || inFormatString(strs, name) {
 			continue
+		}
+		// Named nowhere else in the source, or not by the code of the
+		// module the import is in (its items, nested modules and the
+		// crate's macro definitions).
+		if count[name] != 1 {
+			used, ok := scopes.mentions(u.item)[name]
+			if !ok || used {
+				continue
+			}
 		}
 		if !ck.in.cfgAttrs(u.item.Attrs) {
 			continue
@@ -662,9 +672,133 @@ func (ck *checker) unusedImports(count map[string]int, strs []string) {
 		if trait || !resolved {
 			continue
 		}
-		if ck.lintDenied("unused_imports", u.item.Attrs) {
+		// Lint levels of the enclosing modules apply, then the item's own.
+		denied := false
+		var under func(i int)
+		mods := scopes.modsOf[u.item]
+		under = func(i int) {
+			if i == len(mods) {
+				denied = ck.lintDenied("unused_imports", u.item.Attrs)
+				return
+			}
+			ck.withLintAttrs(append(append([]syntax.Attr(nil), mods[i].Attrs...), mods[i].InnerAttrs...), func() { under(i + 1) })
+		}
+		under(0)
+		if denied {
 			ck.errorf(u.leaf, "", "unused import: `%s`", strings.Join(u.path, "::"))
 		}
+	}
+}
+
+// importScope holds, per module of the main file, the names its code
+// mentions (see unusedImports).
+type importScope struct {
+	listOf map[*syntax.UseItem][]syntax.Item
+	modsOf map[*syntax.UseItem][]*syntax.ModItem // enclosing modules, outermost first
+	cache  map[*syntax.UseItem]map[string]bool
+	macros map[string]bool // identifiers of every macro definition
+	bail   bool
+}
+
+func importScopes(f *syntax.File) *importScope {
+	s := &importScope{listOf: map[*syntax.UseItem][]syntax.Item{}, modsOf: map[*syntax.UseItem][]*syntax.ModItem{}, cache: map[*syntax.UseItem]map[string]bool{}, macros: map[string]bool{}}
+	var walk func(list []syntax.Item, mods []*syntax.ModItem)
+	walk = func(list []syntax.Item, mods []*syntax.ModItem) {
+		for _, it := range list {
+			switch it := it.(type) {
+			case *syntax.UseItem:
+				s.listOf[it] = list
+				s.modsOf[it] = mods
+			case *syntax.ModItem:
+				if !it.Inline {
+					s.bail = true
+				}
+				walk(it.Items, append(mods[:len(mods):len(mods)], it))
+			case *syntax.MacroRulesItem, *syntax.Macro2Item:
+				sc, un := mentionedNames(it)
+				for _, n := range append(sc, un...) {
+					s.macros[n] = true
+				}
+			}
+		}
+	}
+	walk(f.Items, nil)
+	return s
+}
+
+// mentions returns, for the module holding use item u, a set whose entry
+// for a name is present with value "mentioned"; nil when unknown (the
+// crate has out-of-line modules).
+func (s *importScope) mentions(u *syntax.UseItem) map[string]bool {
+	if s.bail {
+		return nil
+	}
+	list, ok := s.listOf[u]
+	if !ok {
+		return nil
+	}
+	if m, ok := s.cache[u]; ok {
+		return m
+	}
+	m := map[string]bool{}
+	for n := range s.macros {
+		m[n] = true
+	}
+	for _, it := range list {
+		if ui, ok := it.(*syntax.UseItem); ok {
+			// Another import naming this one by its first segment
+			// (`use a::b; use b::c;`).
+			prefixes(ui.Tree, func(n string) { m[n] = true })
+			continue
+		}
+		sc, un := mentionedNames(it)
+		for _, n := range sc {
+			m[n] = true
+		}
+		for _, n := range un {
+			m[n] = true
+		}
+	}
+	// Present-but-false entries mark names the module does not mention.
+	out := map[string]bool{}
+	for _, it := range list {
+		if ui, ok := it.(*syntax.UseItem); ok {
+			leaves(ui.Tree, func(n string) { out[n] = m[n] })
+		}
+	}
+	for _, it := range list {
+		if ui, ok := it.(*syntax.UseItem); ok {
+			s.cache[ui] = out
+		}
+	}
+	return out
+}
+
+// prefixes calls f with the first segment of every path in use tree t that
+// imports something under it (not `use x;` itself).
+func prefixes(t *syntax.UseTree, f func(string)) {
+	if len(t.Path) > 1 || len(t.Path) == 1 && (t.Glob || len(t.Children) > 0) {
+		f(t.Path[0])
+		return
+	}
+	for _, c := range t.Children {
+		prefixes(c, f)
+	}
+}
+
+// leaves calls f with the name each import of use tree t binds.
+func leaves(t *syntax.UseTree, f func(string)) {
+	if len(t.Children) > 0 || t.Glob {
+		for _, c := range t.Children {
+			leaves(c, f)
+		}
+		return
+	}
+	switch {
+	case t.Rename != "":
+		f(t.Rename)
+	case len(t.Path) > 0:
+		f(t.Path[len(t.Path)-1])
 	}
 }
 
