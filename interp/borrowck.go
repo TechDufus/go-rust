@@ -1360,6 +1360,7 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 // conflict, as in rustc (plain arguments are not two-phase borrows).
 func (ck *checker) callArgs(args []syntax.Expr, evalArg func(int, syntax.Expr)) {
 	eval := func(i int, a syntax.Expr) {
+		ck.markValueBlock(a)
 		evalArg(i, a)
 		ck.unsizedArg(a)
 	}

@@ -223,6 +223,11 @@ type checker struct {
 	// retRef is set when the innermost function's written return type is
 	// a reference (`&'a T`), also when its referent does not resolve.
 	retRef bool
+	// valueBlock is a block whose value is used, marked just before it is
+	// checked; escTail holds its statements while the tail is pending
+	// (see blockTailEscape).
+	valueBlock *syntax.BlockExpr
+	escTail    []syntax.Stmt
 	// implSelf is the self type of the enclosing impl as written (nil
 	// outside impls), for the region checker.
 	implSelf syntax.Type

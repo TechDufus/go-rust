@@ -1205,6 +1205,10 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 		ck.retTy = nil // `return`/`?` leave the block, not the function
 	}
 	mark := len(ck.vars)
+	if ck.valueBlock == b && !b.Async && !b.Try && !b.Const && b.Label == "" && len(b.Stmts) > 0 {
+		ck.escTail = b.Stmts
+	}
+	ck.valueBlock = nil
 	savedUnreachable := ck.flow.unreachable
 	if b.Unsafe {
 		ck.unsafeCtx++
@@ -1234,6 +1238,8 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 // forms: its tail expression, else `!` when a statement diverges, else ().
 func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	diverges := false
+	esc := ck.escTail != nil && len(stmts) > 0 && &ck.escTail[0] == &stmts[0]
+	ck.escTail = nil
 	reportedUnreachable := false
 	var tail *Ty
 	hasTail := false
@@ -1276,6 +1282,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.flow.scrutAt = ck.lastBindPos(s.Pat)
 				parts := ck.scrutParts(s.Init, s.Pat)
 				ck.flow.partsRead = parts >= 0
+				ck.markValueBlock(s.Init)
 				got = ck.expr(s.Init)
 				ck.flow.partsRead = false
 				ck.flow.scrutRead = false
@@ -1396,6 +1403,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if last && !s.Semi {
 				tail, hasTail = t, true
 				ck.tailTemps(s.Expr, mark)
+				if esc && ck.flow.moved != nil {
+					ck.blockTailEscape(s.Expr, mark)
+				}
 				ck.div = false // the tail's own type stands for the block
 				if len(ck.flow.frames) == 1 && ck.flow.moved != nil {
 					ck.checkEscape(s.Expr) // the function body's tail
@@ -3827,6 +3837,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BinaryExpr:
 		return ck.binary(e)
 	case *syntax.AssignExpr:
+		ck.markValueBlock(e.R)
 		r := ck.expr(e.R)
 		if lt, ok := unparenExpr(e.L).(*syntax.TupleExpr); ok && e.Op == "=" && r.known() && r.Def == tupleDef && len(r.Args) != len(lt.Elems) {
 			rest := false

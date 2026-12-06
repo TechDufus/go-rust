@@ -26,10 +26,12 @@ func (ck *checker) callBounds(fd *FnDef, e *syntax.CallExpr, args []*Ty) {
 	ck.argBounds(fd, e, e.Args, args, turbo)
 }
 
-// staticArgTemps reports E0716 for an argument `&t` given to a parameter
-// declared `&'static T` when t is a temporary rustc does not promote to a
-// static (`foo(&unpromotable(5))`): it is dropped at the end of the
-// statement while borrowed for 'static. rustc points at the temporary.
+// staticArgTemps reports, for an argument given to a parameter that only
+// accepts 'static values (staticParamType), E0716 for `&t` when t is a
+// temporary rustc does not promote to a static (`foo(&unpromotable(5))`;
+// rustc points at the temporary), and E0597 for `&x` of a local or
+// by-value parameter of the current function (`foo(&x)`; rustc points at
+// the borrow).
 func (ck *checker) staticArgTemps(fd *FnDef, args []syntax.Expr) {
 	if fd.Item == nil || ck.flow.moved == nil {
 		return
@@ -45,16 +47,33 @@ func (ck *checker) staticArgTemps(fd *FnDef, args []syntax.Expr) {
 			ck.errorf(startPos(re.X), "E0716", "temporary value dropped while borrowed")
 		} else if j := ck.varIdx(unparenExpr(args[i])); j >= 0 && ck.vars[j].tempAt.Line > 0 {
 			ck.errorf(ck.vars[j].tempAt, "E0716", "temporary value dropped while borrowed")
+		} else if ok {
+			if v := ck.escapingLocal(re, true); v != nil {
+				ck.deferErr(CheckError{Pos: re.Pos, Code: "E0597", Msg: "`" + v.name + "` does not live long enough"})
+			}
 		}
 	}
 }
 
 // staticParamType reports whether a parameter of type t only accepts
-// 'static values: `&'static T`, or a type parameter bounded `T: 'static`.
+// 'static values: `&'static T`, `&'a T` with `'a: 'static`, or a type
+// parameter bounded `T: 'static`.
 func staticParamType(g *syntax.Generics, t syntax.Type) bool {
 	switch t := t.(type) {
 	case *syntax.RefType:
-		return t.Lifetime == "'static"
+		if t.Lifetime == "'static" {
+			return true
+		}
+		for _, p := range g.Params {
+			if p.Kind == syntax.LifetimeParam && p.Name == t.Lifetime && t.Lifetime != "" {
+				for _, b := range p.Bounds {
+					if b.Lifetime == "'static" {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	case *syntax.PathType:
 		if t.Path.QSelf != nil || len(t.Path.Segments) != 1 || t.Path.Segments[0].Args != nil {
 			return false
