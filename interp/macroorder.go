@@ -19,6 +19,7 @@ func (ck *checker) macrosBeforeDefinition(f *syntax.File) {
 		exported bool
 	}
 	defs := map[string][]def{}
+	imported := map[string]bool{} // `use m;` makes a macro path-scoped
 	var calls []*syntax.MacroCall
 	attrType := reflect.TypeOf([]syntax.Attr(nil))
 	visitSyntax(f, func(n any) bool {
@@ -36,6 +37,15 @@ func (ck *checker) macrosBeforeDefinition(f *syntax.File) {
 			defs[x.Name] = append(defs[x.Name], def{x.Pos, hasAttr(x.Attrs, "macro_export")})
 		case *syntax.MacroCall:
 			calls = append(calls, x)
+		case *syntax.UseTree:
+			switch {
+			case x.Glob:
+				imported["*"] = true
+			case len(x.Children) == 0 && x.Rename != "":
+				imported[x.Rename] = true
+			case len(x.Children) == 0 && len(x.Path) > 0:
+				imported[x.Path[len(x.Path)-1]] = true
+			}
 		}
 		return true
 	})
@@ -46,6 +56,9 @@ func (ck *checker) macrosBeforeDefinition(f *syntax.File) {
 		}
 		name := p.Segments[0].Name
 		ds := defs[name]
+		if imported[name] || imported["*"] {
+			continue // reachable by path through an import
+		}
 		if len(ds) == 0 || ck.in.g.std.Root.Macros[name] != nil {
 			continue
 		}

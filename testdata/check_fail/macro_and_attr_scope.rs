@@ -26,4 +26,7 @@ fn h() {
 #[cfg(any())]
 fn i() { never_defined_later!(); }
 macro_rules! never_defined_later { () => {} }
+fn j() { reexported!(); }
+macro_rules! reexported { () => {} }
+pub(crate) use reexported;
 fn main() {}
