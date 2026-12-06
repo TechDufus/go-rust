@@ -1217,6 +1217,12 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		ck.ty(p.Default)
 		ck.noWF = savedWF
 		ck.ty(p.Type)
+		if p.Kind == syntax.ConstParam && p.Type != nil && !ck.anyFeature() {
+			// Without adt_const_params only integers, bool and char.
+			if t := ck.resolve(p.Type); isNever(t) || t.known() && t.K != TyParam && !isIntDef(t.Def) && t.Def != boolDef && t.Def != charDef {
+				ck.errorf(typePos(p.Type), "", "`%s` is forbidden as the type of a const generic parameter", diagTypeName(t))
+			}
+		}
 	}
 	for _, w := range g.Where {
 		ck.withBinder(w.ForLifetimes, func() {

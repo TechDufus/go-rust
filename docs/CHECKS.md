@@ -341,8 +341,10 @@ type-check.
 
 ## Constants, patterns and attributes
 
-Generic parameters in const operations (`[u8; N + 1]`, a parameter in two levels of braces, a
-named lifetime in a const argument), a generic `Self` in an array length or const argument of
+Const generic parameters of a type other than an integer, `bool` or `char` (`const N: ()`,
+`const N: &'static str`) without a feature. Generic parameters in const operations
+(`[u8; N + 1]`, a parameter in two levels of braces, a named lifetime in a const argument), a
+generic `Self` in an array length or const argument of
 a type, casts of raw pointers and fns to integers in constant contexts (const and static
 initializers, const fns, array repeat lengths, const blocks), constants used as patterns whose
 value is not structural-match (a type without derived `PartialEq`, also nested in a derived one, or a
