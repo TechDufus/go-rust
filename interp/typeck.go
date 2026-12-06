@@ -1123,6 +1123,12 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 		}
 		saved := ck.div
 		ck.div = false
+		// Lint attributes on a statement (`#[deny(..)] loop { .. }`) apply
+		// to the code inside it.
+		stmtLints := len(ck.lintAttrs)
+		if a := stmtAttrs(s); len(a) > 0 {
+			ck.lintAttrs = append(ck.lintAttrs, a)
+		}
 		switch s := s.(type) {
 		case *syntax.LetStmt:
 			if !ck.in.cfgAttrs(s.Attrs) {
@@ -1271,6 +1277,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.div = false
 			}
 		}
+		ck.lintAttrs = ck.lintAttrs[:stmtLints]
 		if ck.div {
 			diverges = true
 			// Code after a diverging statement is unreachable: rustc's
@@ -3355,7 +3362,11 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.expr(e.X)
 		return nil
 	case *syntax.CallExpr:
-		return ck.call(e)
+		t := ck.call(e)
+		if ck.neverCall(e, false) {
+			ck.div = true
+		}
+		return t
 	case *syntax.MethodCallExpr:
 		return ck.method(e)
 	case *syntax.FieldExpr:
@@ -3383,6 +3394,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		// `()` and shared references are never futures (`&mut F` may be).
 		if x.known() && (x.Def == tupleDef && len(x.Args) == 0 || x.Def == refDef && !x.Mut) {
 			ck.errorf(syntax.Pos{Line: e.Pos.Line, Col: e.Pos.Col + 1}, "E0277", "`%s` is not a future", diagTypeName(x))
+		}
+		if c, ok := unparenExpr(e.X).(*syntax.CallExpr); ok && ck.neverCall(c, true) {
+			ck.div = true // awaiting an `async fn ... -> !`
 		}
 		return nil
 	case *syntax.RangeExpr:
@@ -3468,6 +3482,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return unitTy
 	case *syntax.LoopExpr:
 		ck.loopMoves(ck.cut(func() { ck.inLoop(func() { ck.loopBody(e.Body) }) }))
+		if !breaksOut(e.Body, e.Label, false) {
+			ck.div = true // nothing leaves the loop but return, panic or exit
+		}
 		return nil
 	case *syntax.ForExpr:
 		it := ck.expr(e.Iter)

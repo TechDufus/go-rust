@@ -108,6 +108,19 @@ func (ck *checker) withLintAttrs(attrs []syntax.Attr, f func()) {
 	f()
 }
 
+// stmtAttrs returns the outer attributes written on statement s.
+func stmtAttrs(s syntax.Stmt) []syntax.Attr {
+	switch s := s.(type) {
+	case *syntax.LetStmt:
+		return s.Attrs
+	case *syntax.ExprStmt:
+		return s.Attrs
+	case *syntax.MacroStmt:
+		return s.Attrs
+	}
+	return nil
+}
+
 // unreachableLint reports the first statement after a diverging one; it
 // returns false for statements that are not code (items, empty ones), so
 // the next statement is considered instead.

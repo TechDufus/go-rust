@@ -245,7 +245,8 @@ Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`):
 private items named only at their declaration, `unused_variables`, `unused_mut` (`mut`
 bindings, parameters and `mut self` never mutated through their own mutability; mutations
 through a reference do not count, and anything the checker cannot see through counts as a
-mutation), `unreachable_code`,
+mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, and calls of
+`-> !` closures or awaits of `async fn -> !`; lint levels also apply from statement attributes),
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them),
 `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens`, `unused_must_use` (Result,
