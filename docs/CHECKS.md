@@ -52,7 +52,9 @@ trait items (E0046), impl items the trait lacks or declares as another kind (E04
 E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter count, receiver
 mutability, safety (`unsafe fn`), or concrete parameter and return types differ from the trait's
 (E0185, E0186, E0050, E0049, E0053), unconstrained impl type parameters (E0207), conflicting
-impls (E0119, including bounded and blanket impls whose bounds may both hold), names defined
+impls (E0119, including bounded and blanket impls whose bounds may both hold, and impls
+overlapping core's `From<T> for T` or `Into<U> for T`: `impl<I> From<I> for S`,
+`impl<U> Into<U> for S`), names defined
 twice in one scope's namespace or enum (E0428), imported twice into it (E0252) or both imported
 and declared (E0255), generic parameters (E0403), fields (E0124) and impl items (E0592, E0201)
 declared twice, a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern

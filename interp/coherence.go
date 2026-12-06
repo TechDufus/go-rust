@@ -60,15 +60,33 @@ func (ck *checker) coherence(crateAttrs []syntax.Attr) {
 		}
 		return true
 	}
+	// paramBounded reports whether the impl parameter that unify variable
+	// v stands for has a trait bound.
+	paramBounded := func(r resolved, v *Ty) bool {
+		for _, b := range r.bounds {
+			if p := r.env[b.param]; p == v || p != nil && p.Name == v.Name {
+				return true
+			}
+		}
+		return false
+	}
 	for j, b := range impls {
 		if !res[j].ok {
 			continue
 		}
-		if tr := b.Trait; tr.Name == "From" && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && len(res[j].targs) == 1 && len(res[j].bounds) == 0 &&
-			unifyTys(res[j].self, res[j].targs[0], map[string]*Ty{}, ck.in) {
-			// core's `impl<T> From<T> for T` already covers it.
-			ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `From<%s>` for type `%s`", coherenceName(res[j].targs[0]), coherenceName(res[j].self))
-			continue
+		if tr := b.Trait; tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && len(res[j].targs) == 1 {
+			s := map[string]*Ty{}
+			switch {
+			case tr.Name == "From" && unifyTys(res[j].self, res[j].targs[0], s, ck.in) && boundsHold(res[j], s):
+				// core's `impl<T> From<T> for T` already covers it.
+				ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `From<%s>` for type `%s`", coherenceName(res[j].targs[0]), coherenceName(res[j].self))
+				continue
+			case tr.Name == "Into" && isUnifyVar(res[j].targs[0]) && !paramBounded(res[j], res[j].targs[0]):
+				// core's `impl<T, U> Into<U> for T where U: From<T>`: any U
+				// may implement From<Self>.
+				ck.errorf(b.Item.Pos, "E0119", "conflicting implementations of trait `Into<_>` for type `%s`", coherenceName(res[j].self))
+				continue
+			}
 		}
 		for i := 0; i < j; i++ {
 			a := impls[i]
@@ -126,6 +144,9 @@ func (ck *checker) coherenceBounds(im *Impl) ([]implBound, bool) {
 		for _, b := range bs {
 			if b.Trait == nil || b.Maybe {
 				continue // lifetimes, ?Sized
+			}
+			if last := b.Trait.Segments[len(b.Trait.Segments)-1]; last.Name == "Sized" && last.Args == nil {
+				continue // implied for every type parameter
 			}
 			if len(b.ForLifetimes) > 0 || len(b.Trait.Segments) == 0 || b.Trait.Segments[len(b.Trait.Segments)-1].Args != nil {
 				return false
