@@ -896,6 +896,17 @@ func (ck *checker) missingAssoc(t *Ty, name string) string {
 		}
 		return ""
 	}
+	switch d {
+	case vecDef, stringDef, optionDef, resultDef:
+		// `Vec::<Q>::mew()`: judged against the names rustdoc lists.
+		if _, ok := d.VariantIdx[name]; ok || !ck.stdMissingMethod(d, name) {
+			return ""
+		}
+		if d.Kind == TDEnum {
+			return "variant, associated function, or constant"
+		}
+		return "associated function or constant"
+	}
 	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion {
 		return ""
 	}

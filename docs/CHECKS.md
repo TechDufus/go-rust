@@ -131,7 +131,8 @@ without `PartialEq`), `!` and unary `-` on a user type with no `Not`/`Neg` impl 
 indexing a `Vec`, array or slice by an integer type other than `usize` (E0277; a negated literal
 index is rustc's "negative integers cannot be used to index", which has no code), missing
 methods and associated items (also on trait objects whose traits do not declare the method, on
-`()`, on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
+`()`, on primitives, `u32::XXX`, `<i32>::ID`, `Vec::<Q>::mew()` and `Option::Nothing` on
+Vec, String, Option and Result, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), associated functions
 without `self` called as methods (`a.new(1)`), methods on a value of type `!` (`break.push(1)`)
 other than those of the traits `!` implements, `.clone()` on a std container whose contents are
