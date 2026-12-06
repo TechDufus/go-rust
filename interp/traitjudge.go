@@ -358,6 +358,7 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 		}
 	}
 	if it.SelfTy != nil {
+		ck.implSupertraitOutlives(it, td)
 		self := ck.resolve(it.SelfTy)
 		for _, s := range ck.boundTraits(td.Item.Supertraits, td.Mod) {
 			if !ck.isMarker(s) && ck.lacksTrait(self, s) {
@@ -393,9 +394,31 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 			ck.assocBindingsExt(sb, sup, self, pos, td.Mod, implAssocs)
 		}
 	}
+	// Map the trait's type parameters to the arguments written on `impl Trait<Args>`.
+	traitParamEnv := map[string]*Ty{}
+	if it.Trait != nil && len(it.Trait.Segments) > 0 {
+		if ga := it.Trait.Segments[len(it.Trait.Segments)-1].Args; ga != nil && !ga.Paren {
+			var tArgs []syntax.Type
+			for _, a := range ga.Args {
+				if a.Lifetime == "" && a.AssocName == "" && a.Type != nil {
+					tArgs = append(tArgs, a.Type)
+				}
+			}
+			ti := 0
+			for _, gp := range td.Item.Generics.Params {
+				if gp.Kind != syntax.TypeParam {
+					continue
+				}
+				if ti < len(tArgs) {
+					traitParamEnv[gp.Name] = ck.resolve(tArgs[ti])
+				}
+				ti++
+			}
+		}
+	}
 	for _, sub := range it.Items {
 		ta, ok := sub.(*syntax.TypeAliasItem)
-		if !ok || ta.Type == nil || len(ta.Generics.Params) > 0 {
+		if !ok || ta.Type == nil {
 			continue
 		}
 		decl := assocTypeDecl(td, ta.Name)
@@ -413,9 +436,11 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 			continue
 		}
 		t := ck.resolve(ta.Type)
-		for _, tr := range ck.boundTraits(bs, td.Mod) {
-			if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
-				ck.boundErr(typePos(ta.Type), t, tr)
+		if len(ta.Generics.Params) == 0 {
+			for _, tr := range ck.boundTraits(bs, td.Mod) {
+				if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
+					ck.boundErr(typePos(ta.Type), t, tr)
+				}
 			}
 		}
 		for _, b := range bs {
@@ -425,7 +450,7 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 			var tr *TraitDef
 			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
 			if tr != nil {
-				ck.assocBindingsExt(b, tr, t, typePos(ta.Type), td.Mod, implAssocs)
+				ck.assocBindingsEnv(b, tr, t, typePos(ta.Type), td.Mod, implAssocs, traitParamEnv)
 			}
 		}
 	}
@@ -564,6 +589,8 @@ func (ck *checker) wfPath(pt *syntax.PathType) {
 			}
 		}
 	}
+	ck.checkAdtAssocBounds(d, ga, pt.Path.Pos)
+	ck.wfPathOutlives(pt, d, g, args)
 }
 
 // repeatCopy checks an array repeat `[x; n]`: unless the element is a

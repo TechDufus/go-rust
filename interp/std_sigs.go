@@ -189,6 +189,9 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 		if t.k == tArray {
 			t = &term{k: tSlice, args: t.args[:1]}
 		}
+		if t.k == tCon && t.def != nil && t.def.Name == "IntoIter" && len(t.args) == 1 && (t.def.Mod == nil || t.def.Mod.Crate == in.ck.in.g.std) {
+			t = con(iterDef, t.args[0])
+		}
 		key := stdKey(t)
 		if key == "" {
 			return nil

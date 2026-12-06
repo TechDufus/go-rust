@@ -105,6 +105,7 @@ var nativeTypeSpecs = []struct {
 }{
 	{"string", "String", nil},
 	{"vec", "Vec", []string{"T"}},
+	{"vec", "IntoIter", []string{"T"}},
 	{"boxed", "Box", []string{"T"}},
 	{"collections", "HashMap", []string{"K", "V"}},
 	{"collections", "HashSet", []string{"T"}},

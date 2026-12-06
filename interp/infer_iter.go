@@ -99,11 +99,16 @@ func (in *inferer) iterIntoIter(recv *term) *term {
 	return nil
 }
 
-// iterOrIntoIter returns `Iter<T>` if recv is already `Iter<T>` or if expr is
-// a `.into_iter()` call on an array, Vec, or reference to one.
+// iterOrIntoIter returns `Iter<T>` if recv is already `Iter<T>` or `IntoIter<T>`
+// or if expr is a `.into_iter()` call on an array, Vec, or reference to one.
 func (in *inferer) iterOrIntoIter(expr syntax.Expr, ty *term) *term {
-	if it := in.autoderef(ty); it.k == tCon && it.def == iterDef && len(it.args) == 1 {
-		return it
+	if it := in.autoderef(ty); it.k == tCon && len(it.args) == 1 {
+		if it.def == iterDef {
+			return it
+		}
+		if it.def != nil && it.def.Name == "IntoIter" && (it.def.Mod == nil || it.def.Mod.Crate == in.ck.in.g.std) {
+			return con(iterDef, it.args[0])
+		}
 	}
 	if mc, ok := unparenExpr(expr).(*syntax.MethodCallExpr); ok && mc.Method == "into_iter" && len(mc.Args) == 0 {
 		if ii := in.iterIntoIter(in.expr(mc.Recv)); ii != nil {
@@ -111,6 +116,20 @@ func (in *inferer) iterOrIntoIter(expr syntax.Expr, ty *term) *term {
 		}
 	}
 	return nil
+}
+
+// iterClonedCopied types `it.cloned()` / `it.copied()` and reports E0271 when
+// `it`'s item type is certainly not a shared reference `&_`.
+func (in *inferer) iterClonedCopied(e *syntax.MethodCallExpr, item *term) *term {
+	el := find(item)
+	if el.k == tRef && !el.mut && len(el.args) == 1 {
+		return con(iterDef, el.args[0])
+	}
+	if (el.k == tRef && el.mut) || el.k == tCon || el.k == tTuple || el.k == tArray || el.k == tSlice || el.k == tFn || el.k == tPtr {
+		in.report(e.Pos, "E0271", "expected iterator to yield `&_`, but it yields `%s`", termString(el))
+		return errT
+	}
+	return con(iterDef, newVar(litNone))
 }
 
 // iterChain types `it.chain(other)` and reports E0271 when `other` is an

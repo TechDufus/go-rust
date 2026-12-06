@@ -1370,7 +1370,12 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if !ck.in.cfgAttrs(s.Attrs) {
 				break
 			}
+			savedWF := ck.wfSitePos
+			if ck.wfSitePos.Line == 0 {
+				ck.wfSitePos = typePos(s.Type)
+			}
 			ck.ty(s.Type)
+			ck.wfSitePos = savedWF
 			ck.noImplTrait(s.Type, "the type of variable bindings")
 			ck.requireSizedValue(s.Type, s.Pos)
 			ck.staticRefs(s.Type, true)
@@ -1403,6 +1408,10 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.checkStaticBorrow(s.Type, s.Init)
 				ck.letClosureEscape(s)
 				ck.closureSiteKind(s.Type, s.Init)
+				ck.checkBoxDynFnRet(s.Type, s.Init)
+				if targetLt, ok := ck.boxDynLifetime(s.Type); ok {
+					ck.checkBoxDynExpr(s.Init, targetLt)
+				}
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
 					// A destructuring pattern moves only the fields it binds.
@@ -1474,6 +1483,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && len(ck.vars) == mark+1 && s.Init != nil {
 				if re, ok := unparenExpr(s.Init).(*syntax.RefExpr); ok && ck.returnedTemp(re) {
 					ck.vars[mark].tempAt = startPos(re.X)
+				}
+				if pName, aName := ck.exprAssocOrigin(s.Init); pName != "" {
+					ck.vars[mark].assocOrigin = [2]string{pName, aName}
 				}
 			}
 			ck.noteLetEscapeInfo(s, mark)
@@ -1907,10 +1919,16 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	if path == nil || len(path.Segments) == 0 {
 		return nil
 	}
+	savedWF := ck.wfSitePos
+	if ck.wfSitePos.Line == 0 {
+		ck.wfSitePos = path.Pos
+	}
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)
 	}
+	ck.wfSitePos = savedWF
 	ck.typeSegSized(path)
+	ck.checkValuePathAdtAssoc(path)
 	if path.QSelf != nil {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {
@@ -2342,6 +2360,11 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	p := pe.Path
 	if p.QSelf != nil {
 		ck.qselfForced(p, e)
+		qpos := typePos(p.QSelf)
+		if qpos.Line == 0 {
+			qpos = startPos(e.Fn)
+		}
+		ck.checkQSelfImplWhereAssoc(p, qpos)
 	} else if i := ck.varIdx(pe); i >= 0 && ck.vars[i].callPath != nil {
 		// `let f = SomeStruct::<&'static u32>; f(&c)`
 		cp := ck.vars[i].callPath
@@ -2807,6 +2830,7 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		ck.expect(startPos(f.Value), vals[i], ck.fieldTy(def, &fields[j], nil), "E0308")
 		ck.forcedBorrow(forced, fields[j].Type, f.Value)
 	}
+	ck.checkStructFnFields(def, e)
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {
 			if !seen[f.Name] {
@@ -2842,6 +2866,10 @@ func (ck *checker) litTypeArgs(def *TypeDef, fields []FieldDef, idx map[string]i
 			continue
 		}
 		v := vals[i]
+		if v != nil && v.K == TyParam {
+			bound[pt.Path.Segments[0].Name] = v
+			continue
+		}
 		if !v.known() {
 			continue
 		}
@@ -3406,6 +3434,8 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	recv := ck.expr(e.Recv)
 	ck.danglingTemp(e, recv, ck.argDepth > 0)
+	ck.checkMethodClosureNeverRet(e, recv)
+	ck.checkAnyMethodOutlives(e, recv)
 	ck.flow.borrowRead = borrowNone
 	if isNever(recv) && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.in.g.userMethods[e.Method] {
 		// `break.push(1)`: `!` has only the methods of the traits it implements.
@@ -4286,6 +4316,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case nil:
 		return nil
 	case *syntax.PathExpr:
+		if i := ck.varIdx(e); i >= 0 && ck.vars[i].assocOrigin[0] != "" {
+			if ck.exprAssoc == nil {
+				ck.exprAssoc = map[syntax.Expr][2]string{}
+			}
+			ck.exprAssoc[e] = ck.vars[i].assocOrigin
+		}
 		return ck.valuePath(e.Path)
 	case *syntax.LitExpr:
 		return ck.litTy(e)
@@ -4378,6 +4414,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			if plain {
 				ck.expectFixed(startPos(e.R), r, l)
 			}
+			ck.checkAssignBoxDyn(e)
 		} else if e.Op != "<<=" && e.Op != ">>=" && scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
 			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
 		}
@@ -4385,6 +4422,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.CastExpr:
 		from := ck.expr(e.X)
 		ck.checkStaticBorrow(e.Type, e.X)
+		ck.checkBoxDynFnRet(e.Type, e.X)
 		ck.noImplTrait(e.Type, "cast expression types")
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)

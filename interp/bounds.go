@@ -143,11 +143,18 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		}
 		t, a := p.Type, args[i]
 		for {
-			r, ok := t.(*syntax.RefType)
-			if !ok || !a.known() || a.Def != refDef {
-				break
+			if r, ok := t.(*syntax.RefType); ok && a.known() && a.Def == refDef {
+				t, a = r.Elem, a.arg(0)
+				continue
 			}
-			t, a = r.Elem, a.arg(0)
+			if pt, ok := unparenType(t).(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) > 0 &&
+				pt.Path.Segments[len(pt.Path.Segments)-1].Name == "Box" && a.known() && a.Def == boxDef && len(a.Args) == 1 {
+				if ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args; ga != nil && !ga.Paren && len(ga.Args) == 1 && ga.Args[0].Type != nil {
+					t, a = ga.Args[0].Type, a.arg(0)
+					continue
+				}
+			}
+			break
 		}
 		var name string
 		if it, ok := t.(*syntax.ImplTraitType); ok {
@@ -258,9 +265,10 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && (tr.Name == "Fn" || tr.Name == "FnMut") {
 				// A closure written where Fn/FnMut is required takes that
-				// kind: moving a captured local in it is E0507 at the move.
+				// kind: moving a captured local in it is E0507 at the move
+				// (deferred like borrowck so type/trait errors take precedence).
 				if mv, ok := ck.closureMoves[cl]; ok {
-					ck.errorf(mv.moveAt, "E0507", "cannot move out of `%s`, a captured variable in an `%s` closure", mv.moveVar, tr.Name)
+					ck.deferErr(CheckError{Pos: mv.moveAt, Code: "E0507", Msg: "cannot move out of `" + mv.moveVar + "`, a captured variable in an `" + tr.Name + "` closure"})
 				}
 			}
 			lacks := false
@@ -303,7 +311,10 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if lacks {
 				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
 			} else {
-				ck.assocBindings(b, tr, a, at[name], fd.Mod)
+				ck.assocBindingsEnv(b, tr, a, at[name], fd.Mod, nil, bound)
+				if a != nil && a.K == TyDyn {
+					ck.checkDynSelfAssocs(a, tr, at[name])
+				}
 				if a != nil && a.known() && tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
 					if !ck.checkBlanketCycle(a, tr, startPos(site)) {
 						ck.checkBlanketWhereAssoc(tr, a, at[name])
@@ -312,6 +323,7 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 		}
 	}
+	ck.checkCallWhereAssoc(fd, site, bound, at, litArg)
 }
 
 // closureKindErr reports E0525 when closure cl, passed (by value, or by

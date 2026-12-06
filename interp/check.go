@@ -90,6 +90,9 @@ type checkVar struct {
 	// callPath is the path a local was bound to (`let f = S::<&'static
 	// u32>;`), whose calls through the local are judged like direct ones.
 	callPath *syntax.Path
+	// assocOrigin records `(paramName, assocName)` when this local was
+	// initialized from a trait method returning `Self::Assoc` on type param `T`.
+	assocOrigin [2]string
 	// mutPos is the position of the `mut` that declared this local (zero
 	// for other bindings); mutUsed is set once a mutation needs that `mut`
 	// (see unused_mut, noteMutUse).
@@ -180,6 +183,8 @@ type checker struct {
 	sigStatic bool
 	curSig    *syntax.FnSig
 	curImpl   *syntax.ImplItem
+	exprAssoc map[syntax.Expr][2]string
+	wfSitePos syntax.Pos
 	// topMacros holds the macro_rules! items written at module level of the
 	// crate file (see moduleMacroMark).
 	topMacros map[*syntax.MacroRulesItem]bool
@@ -1215,6 +1220,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.ty(p.Type)
 		}
 		ck.ty(sig.Ret)
+		ck.checkAsyncTraitRetRefImpl(sig)
 		ck.checkFnLifetimes(sig, syntax.Pos{})
 		ck.lifetimeSyntaxes(sig)
 	})
@@ -1241,9 +1247,11 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	defer func() { ck.flow = savedFlow }()
 	savedStatic := ck.sigStatic
 	savedCurSig := ck.curSig
+	savedExprAssoc := ck.exprAssoc
 	ck.curSig = sig
+	ck.exprAssoc = nil
 	ck.sigStatic = ck.sigImpliesStatic(sig) || ck.implSelf != nil && ck.impliesStatic(ck.implSelf)
-	defer func() { ck.sigStatic = savedStatic; ck.curSig = savedCurSig }()
+	defer func() { ck.sigStatic = savedStatic; ck.curSig = savedCurSig; ck.exprAssoc = savedExprAssoc }()
 	ck.withGenerics(&sig.Generics, func() {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {

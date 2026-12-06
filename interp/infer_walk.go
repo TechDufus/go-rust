@@ -1514,6 +1514,11 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			return in.iterChain(e, it.args[0])
 		}
 	}
+	if (e.Method == "cloned" || e.Method == "copied") && len(e.Args) == 0 && !ck.in.g.userMethods[e.Method] {
+		if it := in.iterOrIntoIter(e.Recv, recv); it != nil {
+			return in.iterClonedCopied(e, it.args[0])
+		}
+	}
 	base := in.autoderef(recv)
 	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && !in.cloneBounded() {
 		if t := cloneResult(recv); t != nil {
