@@ -2,6 +2,7 @@ package interp
 
 import (
 	"math"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -472,6 +473,16 @@ func (ck *checker) sourceLints(f *syntax.File) {
 	dead := func(name string, vis syntax.Vis) bool {
 		return !vis.Pub && !strings.HasPrefix(name, "_") && count[name] == 1 && !inFormatString(strs, name)
 	}
+	dl := ck.liveItems(f)
+	// unreached reports whether module-level item it is never reached from
+	// live code (see liveItems); its name position is returned as well.
+	unreached := func(it syntax.Item, name string) bool {
+		if strings.HasPrefix(name, "_") || inFormatString(strs, name) || !dl.dead(it) {
+			return false
+		}
+		pos[name] = namePosAfter(toks, it.ItemPos(), name)
+		return pos[name].Line > 0
+	}
 	members := collectMemberUses(f)
 	var items func(items []syntax.Item, root bool)
 	var body func(b *syntax.BlockExpr)
@@ -490,12 +501,12 @@ func (ck *checker) sourceLints(f *syntax.File) {
 			ck.withLintAttrs(attrs, func() {
 				switch it := it.(type) {
 				case *syntax.FnItem:
-					if dead(it.Name, it.Vis) && !(root && it.Name == "main") && it.Sig.ABI == "" {
+					if (dead(it.Name, it.Vis) || unreached(it, it.Name)) && !(root && it.Name == "main") && it.Sig.ABI == "" {
 						report("function", it.Name, "used")
 					}
 					body(it.Body)
 				case *syntax.StructItem:
-					if dead(it.Name, it.Vis) {
+					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
 						if it.Union {
 							report("union", it.Name, "used")
 						} else {
@@ -505,28 +516,35 @@ func (ck *checker) sourceLints(f *syntax.File) {
 						ck.deadFields(it, members)
 					}
 				case *syntax.EnumItem:
-					if dead(it.Name, it.Vis) {
+					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
 						report("enum", it.Name, "used")
 					} else {
 						ck.deadVariants(it, members)
 					}
 				case *syntax.ConstItem:
-					if dead(it.Name, it.Vis) {
+					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
 						report("constant", it.Name, "used")
 					}
 					body(blockOf(it.Value))
 				case *syntax.StaticItem:
-					if dead(it.Name, it.Vis) {
+					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
 						report("static", it.Name, "used")
 					}
 				case *syntax.TypeAliasItem:
-					if dead(it.Name, it.Vis) {
+					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
 						report("type alias", it.Name, "used")
+					}
+				case *syntax.TraitItem:
+					if unreached(it, it.Name) {
+						report("trait", it.Name, "used")
 					}
 				case *syntax.ImplItem:
 					if it.Trait != nil {
 						return
 					}
+					// rustc reports the dead items of one impl block together,
+					// at the first of them.
+					grouped := false
 					for _, sub := range it.Items {
 						sa := itemAttrs(sub)
 						if !ck.in.cfgAttrs(sa) {
@@ -535,17 +553,19 @@ func (ck *checker) sourceLints(f *syntax.File) {
 						ck.withLintAttrs(sa, func() {
 							switch m := sub.(type) {
 							case *syntax.FnItem:
-								if dead(m.Name, m.Vis) {
+								if (dead(m.Name, m.Vis) || unreached(m, m.Name)) && !grouped {
 									kind := "associated function"
 									if m.Sig.SelfParam != nil {
 										kind = "method"
 									}
 									report(kind, m.Name, "used")
+									grouped = true
 								}
 								body(m.Body)
 							case *syntax.ConstItem:
-								if dead(m.Name, m.Vis) {
+								if (dead(m.Name, m.Vis) || unreached(m, m.Name)) && !grouped {
 									report("associated constant", m.Name, "used")
+									grouped = true
 								}
 							}
 						})
@@ -597,6 +617,21 @@ func (ck *checker) sourceLints(f *syntax.File) {
 	items(f.Items, true)
 	ck.unusedImports(count, strs)
 	ck.styleLints(f, toks)
+}
+
+// namePosAfter returns the position of the first identifier token name at
+// or after pos (an item's name after its start).
+func namePosAfter(toks []syntax.Token, pos syntax.Pos, name string) syntax.Pos {
+	i := sort.Search(len(toks), func(i int) bool {
+		p := toks[i].Pos
+		return p.Line > pos.Line || p.Line == pos.Line && p.Col >= pos.Col
+	})
+	for ; i < len(toks); i++ {
+		if toks[i].Kind == syntax.Ident && toks[i].Text == name {
+			return toks[i].Pos
+		}
+	}
+	return syntax.Pos{}
 }
 
 // unusedImports reports imports of the crate root whose name occurs only

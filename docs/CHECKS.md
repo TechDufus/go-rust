@@ -352,9 +352,12 @@ trait methods under `unused_attributes`).
 inference gives them (`let _: u8 = 256;`, `-129` as `i8`, `1e40_f32`).
 
 Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`): `dead_code` for
-private items named only at their declaration, for variants no expression constructs and for
-named fields nothing reads (by name; derived `Debug`/`Clone` do not read, other derives and
-`repr` types are not judged), `unused_variables`, `unused_mut` (`mut`
+private items named only at their declaration and, in a crate whose modules are all inline, for
+items (also traits and inherent methods) no live code reaches from `main`, the crate's exported
+items and allowed or `#[no_mangle]` items (a trait impl is live code only once its self type and
+its trait are; dead methods of one impl block are reported once), for variants no expression
+constructs and for named fields nothing reads (by name; derived `Debug`/`Clone` do not read,
+other derives and `repr` types are not judged), `unused_variables`, `unused_mut` (`mut`
 bindings, parameters and `mut self` never mutated through their own mutability; mutations
 through a reference do not count, and anything the checker cannot see through counts as a
 mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, and calls of
