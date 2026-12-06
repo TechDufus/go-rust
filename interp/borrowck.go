@@ -745,6 +745,24 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 		}
 		t, path := ck.placePath(x.X)
 		if t < 0 {
+			// A field of the reference a borrowing call returns
+			// (`&c.get().f`) keeps that call's loans.
+			base := x.X
+			for {
+				switch b := base.(type) {
+				case *syntax.ParenExpr:
+					base = b.X
+					continue
+				case *syntax.FieldExpr:
+					base = b.X
+					continue
+				}
+				break
+			}
+			switch base.(type) {
+			case *syntax.MethodCallExpr, *syntax.CallExpr:
+				return ck.loansOf(base, depth+1)
+			}
 			return nil
 		}
 		held := ck.heldLoans(t)
@@ -929,7 +947,10 @@ func (ck *checker) methodLoans(e *syntax.MethodCallExpr, depth int) []loan {
 	}
 	recvLoans := func(mut bool) []loan {
 		if viaRef {
-			return ck.heldLoans(i) // a reborrow through the reference
+			// A reborrow `&*r` through the reference: a loan of `*r`,
+			// keeping r's own loans alive.
+			ck.flow.origins++
+			return append([]loan{{target: i, path: []string{"*"}, mut: mut, origin: ck.flow.origins}}, ck.heldLoans(i)...)
 		}
 		ck.flow.origins++
 		return []loan{{target: i, mut: mut, origin: ck.flow.origins}}
@@ -958,6 +979,13 @@ func (ck *checker) methodLoans(e *syntax.MethodCallExpr, depth int) []loan {
 	}
 	var m *methodRef
 	ck.quiet(func() { m = ck.in.staticMethodOf(d, e.Method) })
+	if m == nil {
+		// A method of a user Deref impl's target: autoderef borrows the
+		// receiver through `deref(&self)` / `deref_mut(&mut self)`.
+		if td := ck.derefTargetDef(d); td != nil {
+			ck.quiet(func() { m = ck.in.staticMethodOf(td, e.Method) })
+		}
+	}
 	if m == nil || m.fn == nil || len(m.alts) > 0 || m.fn.Item == nil {
 		return nil
 	}
@@ -996,6 +1024,30 @@ func (ck *checker) heldLoans(i int) []loan {
 		}
 	}
 	return out
+}
+
+// derefTargetDef returns the user type a non-generic user type d derefs to
+// through its own `impl Deref`, or nil.
+func (ck *checker) derefTargetDef(d *TypeDef) *TypeDef {
+	if len(d.Generics) != 0 {
+		return nil
+	}
+	for _, im := range d.Impls {
+		if im.Trait == nil || im.Trait.Name != "Deref" || im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.std {
+			continue
+		}
+		st, ok := im.Types["Target"]
+		if !ok {
+			return nil
+		}
+		var t *Ty
+		ck.quiet(func() { t = ck.in.resolveTyIn(st, im.Mod, nil, nil) })
+		if t.known() && t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main && (t.Def.Kind == TDStruct || t.Def.Kind == TDEnum) {
+			return t.Def
+		}
+		return nil
+	}
+	return nil
 }
 
 // callLoans returns the loans held by the reference a call of a user
