@@ -3312,15 +3312,16 @@ func (p *Parser) parsePrimary() Expr {
 			p.next()
 			return p.parsePrimary()
 		case "async":
+			start := p.tok().Pos
 			if p.blockAt(1) || (p.isAt(1, "move") && p.blockAt(2)) {
 				p.next()
 				mv := p.eat("move")
 				b := p.flaggedBlock()
+				b.Pos = start
 				b.Async = true
 				b.Move = mv
 				return b
 			}
-			start := p.tok().Pos
 			p.next()
 			mv := p.eat("move")
 			return p.parseClosure(start, mv, true)

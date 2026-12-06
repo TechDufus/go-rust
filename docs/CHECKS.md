@@ -286,7 +286,12 @@ with an elided lifetime (also in a tuple, or reborrowed through it: `&x[1..]`), 
 unannotated `let` or given by the callee's bound `F: Fn(&T) -> B`, is rejected at the result. A
 closure bound by an unannotated `let` with a parameter type left to inference, passed where
 `Fn(&T)` needs every lifetime, is rejected at the call ("implementation of `Fn` is not general
-enough"). Return-position `impl Trait` (also in tuple returns and `async fn`s) whose hidden type
+enough"), as are higher-ranked trait bounds (`for<'a> ...`) satisfied only by a `'static` impl,
+an impl that conflates distinct bound or free lifetimes, an impl with outlives constraints on a
+bound lifetime, a non-higher-ranked vs higher-ranked `fn` pointer mismatch, or an `Fn`/`FnMut`
+return mismatch ("implementation of `Tr` is not general enough"), and impossible higher-ranked
+outlives bounds (`where for<'a> &'a T: 'static` / `'free`: "higher-ranked lifetime error").
+Return-position `impl Trait` (also in tuple returns and `async fn`s) whose hidden type
 captures an input lifetime not mentioned in its bounds (before edition 2024 outside trait impls)
 or omitted from `use<...>` in any edition — through returned parameters, borrowing iterator
 methods and adapters, closures capturing borrowed parameters, invariant containers, or multi-branch
@@ -295,7 +300,11 @@ methods and adapters, closures capturing borrowed parameters, invariant containe
 ## Closure kinds
 
 Closures bound to a local and passed where `Fn` or `FnMut` is required although their body makes
-them only `FnMut` (writing a capture) or `FnOnce` (moving one out) (E0525).
+them only `FnMut` (writing a capture) or `FnOnce` (moving one out) (E0525), and non-`FnOnce`
+closures whose return value lets a captured variable escape (`&mut cap`, a nested closure or
+`async` block borrowing a capture, a nested `move` closure capturing a borrow of a capture, or a
+lazy iterator adapter borrowing a `move`-captured variable: "captured variable cannot escape
+`FnMut` closure body").
 
 ## Escaping closures
 
