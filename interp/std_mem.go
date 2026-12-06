@@ -59,6 +59,23 @@ var (
 	ptrAlign        = uint64(0x10000)
 )
 
+// NullPtr is a typed null raw pointer (`0 as *const u8`, `ptr::null::<T>()`),
+// preserving its pointee type for size_of_val_raw and wrapping_offset.
+type NullPtr struct {
+	Elem *Ty
+}
+
+// BytePtr is a raw pointer at a byte offset within a root allocation (or a
+// pure integer address when Root == nil && List == nil), viewed as pointee
+// type Elem.
+type BytePtr struct {
+	Root    *Value // root allocation cell (mutually exclusive with List)
+	List    *List  // root list allocation (for array/slice/vec byte ops)
+	IntAddr uint64 // synthetic integer address when Root == nil && List == nil
+	Off     int64  // signed byte offset from Root or List[0]
+	Elem    *Ty    // pointee type T of *const T / *mut T
+}
+
 // ptrAddr returns a stable synthetic address for a pointer-like value.
 func ptrAddr(v Value) uint64 {
 	key := v.R
@@ -67,6 +84,8 @@ func ptrAddr(v Value) uint64 {
 		if r == nil {
 			return 0
 		}
+	case *NullPtr:
+		return 0
 	case *ElemPtr:
 		return r.addr()
 	case *Callable:
@@ -117,6 +136,13 @@ func (in *Interp) turboArg(i int, want *Ty, fn string) *Ty {
 }
 
 func nullPtr() Value { return Value{T: VPtr, R: (*Value)(nil)} }
+
+func nullPtrTy(elem *Ty) Value {
+	if elem.known() {
+		return Value{T: VPtr, R: &NullPtr{Elem: elem}}
+	}
+	return nullPtr()
+}
 
 func (in *Interp) elemStride(l *List) uint64 {
 	var sz uint64
@@ -179,23 +205,56 @@ type danglingKey struct {
 }
 
 // castPtr implements `expr as *const T` / `as *mut T`.
+// LazyZeroed is the placeholder returned by `mem::zeroed()` when its target
+// type is only known from a later use (`let mut res = zeroed(); &mut res as *mut [T; N]`).
+type LazyZeroed struct{}
+
+func (*LazyZeroed) TypeName() string { return "LazyZeroed" }
+
 func (in *Interp) castPtr(v Value, t *Ty) Value {
 	elem := t.arg(0)
-	elemKnown := elem.known() && elem.Def != arrayDef && elem.Def != sliceDef && elem.Def != vecDef && elem.Def != strDef
-	if ep, ok := v.R.(*ElemPtr); ok && elem.known() && elem.Def == arrayDef && elem.Len > 0 {
-		// `slice.as_ptr() as *const [T; N]`: an N-element view of the same
-		// storage starting at the pointed-to element.
-		full := ep.L.E[:cap(ep.L.E)]
-		if ep.I >= 0 && ep.I+elem.Len <= len(full) {
-			cell := new(Value)
-			*cell = Value{T: VArray, R: &List{E: full[ep.I : ep.I+elem.Len : ep.I+elem.Len], Elem: ep.L.Elem}}
-			return Value{T: VPtr, R: cell}
+	if p := v.Ref0(); p != nil && p.T == VNative && elem.known() {
+		if _, ok := p.R.(*LazyZeroed); ok {
+			*p = in.zeroValue(elem)
+		}
+	}
+	elemKnown := elem.known() && elem.Def != arrayDef && elem.Def != sliceDef && elem.Def != vecDef && elem.Def != strDef && !in.unsized(elem)
+	if bp, ok := v.R.(*BytePtr); ok {
+		if bp.Root == nil && bp.List == nil {
+			addr := bp.IntAddr + uint64(bp.Off)
+			if addr == 0 {
+				return nullPtrTy(elem)
+			}
+			return in.danglingPtr(addr, elem)
+		}
+		return Value{T: VPtr, R: &BytePtr{Root: bp.Root, List: bp.List, Off: bp.Off, Elem: elem}}
+	}
+	if _, ok := v.R.(*NullPtr); ok {
+		return nullPtrTy(elem)
+	}
+	if ep, ok := v.R.(*ElemPtr); ok {
+		if elem.known() && elem.Def == arrayDef && elem.Len > 0 {
+			// `slice.as_ptr() as *const [T; N]`: an N-element view of the same
+			// storage starting at the pointed-to element.
+			full := ep.L.E[:cap(ep.L.E)]
+			if ep.I >= 0 && ep.I+elem.Len <= len(full) {
+				cell := new(Value)
+				*cell = Value{T: VArray, R: &List{E: full[ep.I : ep.I+elem.Len : ep.I+elem.Len], Elem: ep.L.Elem}}
+				return Value{T: VPtr, R: cell}
+			}
+		}
+		if elemKnown {
+			elSz := in.layoutOf(elem).size
+			if elSz != ep.Stride {
+				root, off := ep.L.root()
+				return Value{T: VPtr, R: &BytePtr{List: root, Off: int64(ep.I+off) * int64(ep.Stride), Elem: elem}}
+			}
 		}
 	}
 	switch v.T {
 	case VInt:
 		if v.N == 0 {
-			return nullPtr()
+			return nullPtrTy(elem)
 		}
 		if o, ok := in.g.mem.reg[v.N]; ok {
 			if o.T == VRef {
@@ -218,6 +277,17 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			}
 		}
 		if p := v.Ref0(); p != nil && elemKnown {
+			if p.T == VNative {
+				if m, ok := p.R.(*MaybeUninitObj); ok && !isNativeDef(elem, "MaybeUninit") {
+					mt := m.ty
+					if !mt.known() {
+						mt = in.valueTy(m.val)
+					}
+					if mt.known() && mt.Def == elem.Def {
+						return Value{T: VPtr, R: &m.val}
+					}
+				}
+			}
 			switch p.T {
 			case VArray, VVec, VSlice:
 				l := p.List()
@@ -228,6 +298,24 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 					}
 				}
 				return in.elemPtr(l, 0)
+			case VStruct:
+				s := p.Struct()
+				if s.Def != elem.Def && len(s.F) == 1 && (s.F[0].T == VArray || s.F[0].T == VSlice || s.F[0].T == VVec) {
+					l := s.F[0].List()
+					if (l.Elem.known() && l.Elem.Def == elem.Def) || (len(l.E) > 0 && typeDefOf(l.E[0]) == elem.Def) {
+						return in.elemPtr(l, 0)
+					}
+				}
+			}
+			pt := in.valueTy(*p)
+			if isConcrete(elem) && pt.known() && (isConcrete(pt) || pt.Def == ptrDef || pt.Def == refDef) && !(pt.Def == elem.Def && tyCompatible(pt, elem) && tyCompatible(elem, pt)) {
+				if a, dangling := in.g.mem.dangAddr[p]; dangling {
+					return in.danglingPtr(a, elem)
+				}
+				if loc, hasLoc := in.g.mem.placeLoc[p]; hasLoc {
+					return Value{T: VPtr, R: &BytePtr{Root: loc.root, List: loc.list, Off: loc.byteOff, Elem: elem}}
+				}
+				return Value{T: VPtr, R: &BytePtr{Root: p, Off: 0, Elem: elem}}
 			}
 		}
 		if v.T == VRef {
@@ -325,8 +413,15 @@ func (in *Interp) strBytes(s string) *List {
 
 // Ref0Nil reports a null raw pointer.
 func (v Value) Ref0Nil() bool {
-	p, ok := v.R.(*Value)
-	return ok && p == nil
+	switch r := v.R.(type) {
+	case *Value:
+		return r == nil
+	case *NullPtr:
+		return true
+	case *BytePtr:
+		return r.Root == nil && r.List == nil && r.IntAddr == 0 && r.Off == 0
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------
@@ -477,7 +572,7 @@ func (d *Discriminant) debug(in *Interp, sb *strings.Builder, st *fmtState, pos 
 
 func (in *Interp) ptrPlace(p Value, pos syntax.Pos) *Value {
 	if p.T == VRef || p.T == VPtr {
-		if r, ok := p.R.(*Value); ok && r == nil {
+		if p.Ref0Nil() {
 			in.panicf(pos, "null pointer dereference")
 		}
 		return p.Ref()
@@ -495,8 +590,14 @@ func (in *Interp) ptrPlace(p Value, pos syntax.Pos) *Value {
 func (in *Interp) pointee(v Value) Value {
 	switch v.T {
 	case VRef, VPtr:
-		if r, ok := v.R.(*Value); ok && r == nil {
+		if v.Ref0Nil() {
 			return unitV
+		}
+		if bp, ok := v.R.(*BytePtr); ok {
+			if bp.Root != nil && bp.Off == 0 {
+				return *bp.Root
+			}
+			return in.readBytePtr(bp, syntax.Pos{})
 		}
 		return *v.Ref()
 	case VBox:
@@ -520,26 +621,83 @@ func refOfPlace(p *Value, mut bool) Value {
 	return refV(p, mut)
 }
 
-func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
+// ptrOrigin extracts the allocation origin, byte offset, and pointee type of a
+// pointer-like value for pointer arithmetic and offset_from.
+func (in *Interp) ptrOrigin(p Value) (root *Value, list *List, intAddr uint64, byteOff int64, elemTy *Ty, ok bool) {
 	switch r := p.R.(type) {
+	case *BytePtr:
+		return r.Root, r.List, r.IntAddr, r.Off, r.Elem, true
 	case *ElemPtr:
-		return Value{T: VPtr, R: &ElemPtr{L: r.L, I: r.I + int(n), Stride: r.Stride}}
+		rt, off := r.L.root()
+		et := r.L.Elem
+		if !et.known() && len(r.L.E) > 0 {
+			et = in.valueTy(r.L.E[0])
+		}
+		stride := int64(r.Stride)
+		if et.known() && in.layoutOf(et).size == 0 {
+			stride = 0
+		}
+		return nil, rt, 0, int64(r.I+off) * stride, et, true
+	case *NullPtr:
+		return nil, nil, 0, 0, r.Elem, true
 	case *Value:
-		if n == 0 {
-			return Value{T: VPtr, R: r}
-		}
 		if r == nil {
-			in.panicf(pos, "arithmetic on a null pointer")
+			return nil, nil, 0, 0, nil, true
 		}
-		if r.T == VArray || r.T == VVec || r.T == VSlice {
-			l := r.List()
-			if len(l.E) > 0 {
-				return in.elemPtr(l, int(n))
-			}
+		if a, dangling := in.g.mem.dangAddr[r]; dangling {
+			return nil, nil, a, 0, in.valueTy(*r), true
+		}
+		if loc, hasLoc := in.g.mem.placeLoc[r]; hasLoc {
+			return loc.root, loc.list, 0, loc.byteOff, in.valueTy(*r), true
+		}
+		return r, nil, 0, 0, in.valueTy(*r), true
+	}
+	return nil, nil, 0, 0, nil, false
+}
+
+func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
+	if n == 0 {
+		return p
+	}
+	if r, ok := p.R.(*ElemPtr); ok {
+		stride := r.Stride
+		if stride == 0 {
+			stride = 1
+		}
+		if et := r.L.Elem; et.known() && in.layoutOf(et).size == 0 {
+			return p
+		}
+		delta := int64(uint64(n) * stride)
+		if delta%int64(stride) == 0 {
+			return Value{T: VPtr, R: &ElemPtr{L: r.L, I: r.I + int(delta/int64(stride)), Stride: r.Stride}}
 		}
 	}
-	in.panicf(pos, "pointer arithmetic on a pointer that does not point into an array")
-	return p
+	if r, ok := p.R.(*Value); ok && r != nil && (r.T == VArray || r.T == VVec || r.T == VSlice) {
+		l := r.List()
+		if len(l.E) > 0 {
+			return in.elemPtr(l, int(n))
+		}
+	}
+	root, list, intAddr, byteOff, elemTy, ok := in.ptrOrigin(p)
+	if !ok {
+		in.panicf(pos, "pointer arithmetic on a pointer that does not point into an array")
+		return p
+	}
+	var elemSize uint64
+	if elemTy.known() {
+		elemSize = in.layoutOf(elemTy).size
+	} else if root != nil {
+		elemSize = in.layoutOfValue(*root).size
+	}
+	if root == nil && list == nil {
+		newAddr := intAddr + uint64(n)*elemSize
+		if newAddr == 0 {
+			return nullPtrTy(elemTy)
+		}
+		return in.danglingPtr(newAddr, elemTy)
+	}
+	newOff := int64(uint64(byteOff) + uint64(n)*elemSize)
+	return Value{T: VPtr, R: &BytePtr{Root: root, List: list, Off: newOff, Elem: elemTy}}
 }
 
 // ptrByteAdd offsets pointer p by n bytes. A pointer to a zero-sized value
@@ -548,6 +706,17 @@ func ptrAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 func ptrByteAdd(in *Interp, p Value, n int64, pos syntax.Pos) Value {
 	if n == 0 {
 		return p
+	}
+	if bp, ok := p.R.(*BytePtr); ok {
+		if bp.Root == nil && bp.List == nil {
+			return in.danglingPtr(bp.IntAddr+uint64(bp.Off)+uint64(n), bp.Elem)
+		}
+		if bp.Root != nil {
+			if _, zst := in.zstAddr(Value{T: VPtr, R: bp.Root}); zst {
+				return in.danglingPtr(in.addrOf(p)+uint64(n), bp.Elem)
+			}
+		}
+		return Value{T: VPtr, R: &BytePtr{Root: bp.Root, List: bp.List, Off: int64(uint64(bp.Off) + uint64(n)), Elem: bp.Elem}}
 	}
 	if r, ok := p.R.(*Value); ok && r != nil {
 		_, dangling := in.g.mem.dangAddr[r]
@@ -751,7 +920,7 @@ func init() {
 	zeroed := func(in *Interp, args []Value, want *Ty) Value {
 		t := in.turboArg(0, want, "zeroed")
 		if !t.known() {
-			return unitV
+			return nativeV(&LazyZeroed{})
 		}
 		return in.zeroValue(t)
 	}
@@ -789,13 +958,22 @@ func init() {
 	// --- std::ptr ---
 	freeFns["std::ptr::read"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
-		return copyVal(*in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{}))
+		p := unwrapNonNull(args[0])
+		if bp, ok := p.R.(*BytePtr); ok {
+			return in.readBytePtr(bp, syntax.Pos{})
+		}
+		return copyVal(*in.ptrPlace(p, syntax.Pos{}))
 	}
 	freeFns["std::ptr::read_volatile"] = freeFns["std::ptr::read"]
 	freeFns["std::ptr::read_unaligned"] = freeFns["std::ptr::read"]
 	freeFns["std::ptr::write"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
-		p := in.ptrPlace(unwrapNonNull(args[0]), syntax.Pos{})
+		pv := unwrapNonNull(args[0])
+		if bp, ok := pv.R.(*BytePtr); ok {
+			in.writeBytePtr(bp, args[1], syntax.Pos{})
+			return unitV
+		}
+		p := in.ptrPlace(pv, syntax.Pos{})
 		*p = coerceLike(args[1], *p)
 		return unitV
 	}
@@ -873,13 +1051,22 @@ func init() {
 	freeFns["std::slice::from_raw_parts"] = sliceFromRaw(false)
 	freeFns["std::slice::from_raw_parts_mut"] = sliceFromRaw(true)
 	rawSlice := func(in *Interp, args []Value, want *Ty) Value {
-		in.takeTurbo()
+		tt := in.takeTurbo()
 		cell := new(Value)
 		p := unwrapNonNull(args[0])
+		var elem *Ty
+		if len(tt) > 0 && tt[0].known() {
+			elem = tt[0]
+		} else if np, ok := p.R.(*NullPtr); ok && np.Elem.known() {
+			elem = np.Elem
+		} else if pt := in.valueTy(p); pt.known() && pt.Def == ptrDef && pt.arg(0).known() {
+			elem = pt.arg(0)
+		}
 		if p.T == VPtr && p.Ref0Nil() {
-			*cell = sliceV(nil, true)
+			*cell = Value{T: VSlice, K: 1, R: &List{Elem: elem, RawLen: uint64(args[1].Int64())}}
 		} else {
-			*cell = sliceV(in.ptrSlice(p, args[1].Int(), syntax.Pos{}), true)
+			l := &List{E: in.ptrSlice(p, args[1].Int(), syntax.Pos{}), Elem: elem}
+			*cell = Value{T: VSlice, K: 1, R: l}
 		}
 		return Value{T: VPtr, R: cell}
 	}
@@ -901,12 +1088,25 @@ func init() {
 			return ptrAdd(in, *recv, args[0].Int64(), c.pos)
 		},
 		"offset_from": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return ptrOffsetFrom(in, *recv, args[0], c.pos)
+			return ptrOffsetFrom(in, *recv, args[0], c.pos, false)
+		},
+		"offset_from_unsigned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrOffsetFrom(in, *recv, args[0], c.pos, true)
+		},
+		"sub_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return ptrOffsetFrom(in, *recv, args[0], c.pos, true)
 		},
 		"read": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if bp, ok := recv.R.(*BytePtr); ok {
+				return in.readBytePtr(bp, c.pos)
+			}
 			return copyVal(*in.ptrPlace(*recv, c.pos))
 		},
 		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if bp, ok := recv.R.(*BytePtr); ok {
+				in.writeBytePtr(bp, args[0], c.pos)
+				return unitV
+			}
 			p := in.ptrPlace(*recv, c.pos)
 			*p = coerceLike(args[0], *p)
 			return unitV
@@ -934,7 +1134,13 @@ func init() {
 			}
 			return someV(refOfPlace(in.ptrPlace(*recv, c.pos), true))
 		},
-		"cast":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"cast": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if c != nil && c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil {
+				elem := in.resolveTy(c.turbo.Args[0].Type, c.fr)
+				return in.castPtr(*recv, defTy(ptrDef, elem))
+			}
+			return *recv
+		},
 		"cast_mut":   func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
 		"cast_const": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
 		"addr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
@@ -945,7 +1151,11 @@ func init() {
 			if p := recv.Ref0(); p != nil && !recv.Ref0Nil() {
 				switch p.T {
 				case VSlice, VArray, VVec:
-					return usizeV(len(p.List().E))
+					l := p.List()
+					if l.RawLen > 0 {
+						return Value{T: VInt, K: uint8(Usize), N: l.RawLen}
+					}
+					return usizeV(len(l.E))
 				case VStr, VString:
 					return usizeV(len(p.Str()))
 				}
@@ -1009,8 +1219,6 @@ func init() {
 	for _, n := range []string{"byte_sub", "wrapping_byte_sub"} {
 		methodTables["ptr"][n] = byteAdd(-1)
 	}
-	ptrAlias("offset_from_unsigned", "offset_from")
-	ptrAlias("sub_ptr", "offset_from")
 	ptrAlias("read_volatile", "read")
 	ptrAlias("read_unaligned", "read")
 	ptrAlias("write_volatile", "write")
@@ -1025,11 +1233,18 @@ func init() {
 		switch recv.T {
 		case VVec, VArray, VSlice:
 			l := recv.List()
-			if cap(l.E) == 0 && recv.T != VArray && l.Elem.known() {
-				// An unallocated Vec or a promoted empty slice: rustc's
-				// pointer dangles at the alignment (a local array has a
-				// stack address instead).
-				return in.danglingPtr(in.layoutOf(l.Elem).align, l.Elem)
+			if cap(l.E) == 0 {
+				if recv.T != VArray && l.Elem.known() {
+					// An unallocated Vec or a promoted empty slice: rustc's
+					// pointer dangles at the alignment (a local array has a
+					// stack address instead).
+					return in.danglingPtr(in.layoutOf(l.Elem).align, l.Elem)
+				}
+				if recv.T == VArray && !l.Elem.known() && c != nil && c.want.known() && c.want.Def == ptrDef && c.want.arg(0).known() {
+					// Promoted empty slice/array literal `(&[]).as_ptr()`.
+					elem := c.want.arg(0)
+					return in.danglingPtr(in.layoutOf(elem).align, elem)
+				}
 			}
 			return in.elemPtr(l, 0)
 		case VStr, VString:
@@ -1270,15 +1485,43 @@ func init() {
 	})
 }
 
-func ptrOffsetFrom(in *Interp, p, q Value, pos syntax.Pos) Value {
+func ptrOffsetFrom(in *Interp, p, q Value, pos syntax.Pos, unsigned bool) Value {
 	q = unwrapNonNull(q)
+	ret := func(d int64) Value {
+		if unsigned {
+			return Value{T: VInt, K: uint8(Usize), N: uint64(d)}
+		}
+		return Value{T: VInt, K: uint8(Isize), N: uint64(d)}
+	}
 	a, aok := p.R.(*ElemPtr)
 	b, bok := q.R.(*ElemPtr)
-	switch {
-	case aok && bok && (a.L == b.L || sameBacking(a.L, b.L)):
-		return Value{T: VInt, K: uint8(Isize), N: uint64(int64(a.I - b.I))}
-	case ptrKey(p) == ptrKey(q):
-		return Value{T: VInt, K: uint8(Isize)}
+	if aok && bok && (a.L == b.L || sameBacking(a.L, b.L)) {
+		return ret(int64(a.I - b.I))
+	}
+	r1, l1, a1, off1, et1, ok1 := in.ptrOrigin(p)
+	r2, l2, a2, off2, et2, ok2 := in.ptrOrigin(q)
+	if ok1 && ok2 {
+		et := et1
+		if !et.known() {
+			et = et2
+		}
+		var elemSize int64 = 1
+		if et.known() {
+			if sz := int64(in.layoutOf(et).size); sz > 0 {
+				elemSize = sz
+			}
+		}
+		switch {
+		case r1 != nil && r2 != nil && canonPlace(r1) == canonPlace(r2):
+			return ret((off1 - off2) / elemSize)
+		case l1 != nil && l2 != nil && (l1 == l2 || sameBacking(l1, l2)):
+			return ret((off1 - off2) / elemSize)
+		case r1 == nil && l1 == nil && r2 == nil && l2 == nil:
+			return ret(int64(a1-a2) / elemSize)
+		}
+	}
+	if ptrKey(p) == ptrKey(q) && ptrKey(p) != 0 {
+		return ret(0)
 	}
 	in.panicf(pos, "offset_from on pointers into different allocations")
 	return unitV

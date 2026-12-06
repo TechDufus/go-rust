@@ -118,46 +118,80 @@ func init() {
 		"from": func(in *Interp, args []Value, want *Ty) Value {
 			return nativeV(&CellObj{val: args[0]})
 		},
+		"from_mut": func(in *Interp, args []Value, want *Ty) Value {
+			v := args[0]
+			if v.T == VRef {
+				return refTo(nativeV(&CellObj{place: v.Ref()}))
+			}
+			// &mut [T] / &mut str: value already aliases backing storage.
+			return refTo(nativeV(&CellObj{val: v}))
+		},
 	})
 	methods("Cell", map[string]NativeMethod{
 		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return copyVal(recv.R.(*CellObj).val)
+			return copyVal(*recv.R.(*CellObj).ptr())
 		},
 		"set": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			cl := recv.R.(*CellObj)
-			cl.val = coerceLike(args[0], cl.val)
+			p := recv.R.(*CellObj).ptr()
+			*p = coerceLike(args[0], *p)
 			return unitV
 		},
 		"replace": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			cl := recv.R.(*CellObj)
-			old := cl.val
-			cl.val = coerceLike(args[0], old)
+			p := recv.R.(*CellObj).ptr()
+			old := *p
+			*p = coerceLike(args[0], old)
 			return old
 		},
 		"take": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			cl := recv.R.(*CellObj)
-			old := cl.val
-			cl.val = in.defaultFor(in.valueTy(old), c.pos)
+			p := recv.R.(*CellObj).ptr()
+			old := *p
+			*p = in.defaultFor(in.valueTy(old), c.pos)
 			return old
 		},
 		"into_inner": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return recv.R.(*CellObj).val
+			return *recv.R.(*CellObj).ptr()
 		},
 		"swap": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			a, b := recv.R.(*CellObj), unwrapRefs(args[0]).R.(*CellObj)
-			a.val, b.val = b.val, a.val
+			a, b := recv.R.(*CellObj).ptr(), unwrapRefs(args[0]).R.(*CellObj).ptr()
+			*a, *b = *b, *a
 			return unitV
 		},
 		"update": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			cl := recv.R.(*CellObj)
-			cl.val = coerceLike(in.callValue(args[0], []Value{copyVal(cl.val)}, nil, c.pos), cl.val)
+			p := recv.R.(*CellObj).ptr()
+			*p = coerceLike(in.callValue(args[0], []Value{copyVal(*p)}, nil, c.pos), *p)
 			return unitV
 		},
 		"get_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return refV(&recv.R.(*CellObj).val, true)
+			return refV(recv.R.(*CellObj).ptr(), true)
 		},
 		"as_ptr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return Value{T: VPtr, R: &recv.R.(*CellObj).val}
+			return Value{T: VPtr, R: recv.R.(*CellObj).ptr()}
+		},
+		"as_slice_of_cells": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			v := deref(*recv.R.(*CellObj).ptr())
+			l := v.List()
+			cells := make([]Value, len(l.E))
+			for i := range l.E {
+				cells[i] = nativeV(&CellObj{place: &l.E[i]})
+			}
+			res := sliceV(cells, false)
+			if l.Elem.known() {
+				res.List().Elem = defTy(nativeDefs["Cell"], l.Elem)
+			}
+			return res
+		},
+		"as_array_of_cells": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			v := deref(*recv.R.(*CellObj).ptr())
+			l := v.List()
+			cells := make([]Value, len(l.E))
+			for i := range l.E {
+				cells[i] = nativeV(&CellObj{place: &l.E[i]})
+			}
+			res := arrayV(cells)
+			if l.Elem.known() {
+				res.List().Elem = defTy(nativeDefs["Cell"], l.Elem)
+			}
+			return refTo(res)
 		},
 	})
 
@@ -596,17 +630,28 @@ func asWeak(v Value) *WeakPtr {
 // ---------------------------------------------------------------------------
 // Cell
 
-// CellObj is Cell<T>.
-type CellObj struct{ val Value }
+// CellObj is Cell<T>. When place is non-nil (Cell::from_mut,
+// as_slice_of_cells, as_array_of_cells), it aliases that place in-place.
+type CellObj struct {
+	val   Value
+	place *Value
+}
+
+func (c *CellObj) ptr() *Value {
+	if c.place != nil {
+		return c.place
+	}
+	return &c.val
+}
 
 func (*CellObj) TypeName() string { return "Cell" }
 
 func (c *CellObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
-	debugStructLike(in, sb, st, pos, "Cell", []string{"value"}, []Value{c.val})
+	debugStructLike(in, sb, st, pos, "Cell", []string{"value"}, []Value{*c.ptr()})
 }
 
 func (c *CellObj) clone(in *Interp, pos syntax.Pos) Value {
-	return nativeV(&CellObj{val: in.cloneValue(c.val, pos)})
+	return nativeV(&CellObj{val: in.cloneValue(*c.ptr(), pos)})
 }
 
 func (c *CellObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
@@ -614,7 +659,7 @@ func (c *CellObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	return in.valEq(c.val, o.val, pos), true
+	return in.valEq(*c.ptr(), *o.ptr(), pos), true
 }
 
 func (c *CellObj) cmp(in *Interp, other Value, pos syntax.Pos) (int, bool) {
@@ -622,21 +667,32 @@ func (c *CellObj) cmp(in *Interp, other Value, pos syntax.Pos) (int, bool) {
 	if !ok {
 		return 0, false
 	}
-	return in.valCmp(c.val, o.val, pos)
+	return in.valCmp(*c.ptr(), *o.ptr(), pos)
 }
 
 func (c *CellObj) coerceElems(in *Interp, t *Ty) {
 	if t.known() && len(t.Args) > 0 {
-		c.val = in.coerce(c.val, t.Args[0])
+		p := c.ptr()
+		*p = in.coerce(*p, t.Args[0])
 	}
 }
 
 func (c *CellObj) valueTy(in *Interp) *Ty {
-	return defTy(nativeDefs["Cell"], in.valueTy(c.val))
+	return defTy(nativeDefs["Cell"], in.valueTy(*c.ptr()))
 }
 
-func (c *CellObj) needsDrop(in *Interp, depth int) bool { return in.needsDrop(c.val, depth+1) }
-func (c *CellObj) drop(in *Interp)                      { in.dropValue(c.val) }
+func (c *CellObj) needsDrop(in *Interp, depth int) bool {
+	if c.place != nil {
+		return false
+	}
+	return in.needsDrop(c.val, depth+1)
+}
+func (c *CellObj) drop(in *Interp) {
+	if c.place != nil {
+		return
+	}
+	in.dropValue(c.val)
+}
 
 // debugStructLike renders `Name { field: value, .. }` the way derive(Debug)
 // does (honouring {:#?}).

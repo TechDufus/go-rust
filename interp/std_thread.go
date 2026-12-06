@@ -665,12 +665,18 @@ func init() {
 			return boolV(in.payloadIs(recv.R.(*PanicBox).v, c))
 		},
 	})
-	// Box<dyn Error> / Box<dyn Any>: test the boxed value itself.
+	// Box<dyn Error> / Box<dyn Any>: unwrap references and the outer trait-object Box
+	// (stopping after a dynAny Box so a boxed Box<T> payload stays intact).
 	unbox := func(p *Value) *Value {
-		for p.T == VRef || p.T == VBox {
-			if p.T == VRef {
-				p = p.Ref()
-			} else {
+		for p.T == VRef {
+			p = p.Ref()
+		}
+		if p.T == VBox {
+			b := p.R.(*Box)
+			if b.dynAny {
+				return &b.V
+			}
+			for p.T == VBox {
 				p = &p.R.(*Box).V
 			}
 		}
@@ -760,7 +766,8 @@ func (p *Parallelism) debug(in *Interp, sb *strings.Builder, st *fmtState, pos s
 	in.fmtInt(sb, usizeV(p.n), st)
 }
 
-// payloadIs checks a panic payload against the turbofish type of downcast_*.
+// payloadIs checks a panic payload or Box<dyn Any> value against the turbofish
+// type of downcast_*.
 func (in *Interp) payloadIs(pv Value, c *callCtx) bool {
 	if c.turbo == nil || len(c.turbo.Args) == 0 || c.turbo.Args[0].Type == nil {
 		return false
@@ -776,7 +783,54 @@ func (in *Interp) payloadIs(pv Value, c *callCtx) bool {
 	if t.Def == stringDef {
 		return pv.T == VString
 	}
-	return typeDefOf(pv) == t.Def
+	if typeDefOf(pv) != t.Def {
+		return false
+	}
+	vt := in.valueTy(pv)
+	if isTypeIdConcrete(vt) && isTypeIdConcrete(t) {
+		return typeIdName(vt) == typeIdName(t)
+	}
+	return true
+}
+
+func isTypeIdConcrete(t *Ty) bool {
+	if t == nil {
+		return false
+	}
+	switch t.K {
+	case TyInfer, TyParam:
+		return false
+	case TyDyn:
+		for _, a := range t.Args {
+			if !isTypeIdConcrete(a) {
+				return false
+			}
+		}
+		for _, a := range t.TraitArgs {
+			if !isTypeIdConcrete(a) {
+				return false
+			}
+		}
+		for _, a := range t.Assoc {
+			if !isTypeIdConcrete(a) {
+				return false
+			}
+		}
+		return true
+	case TyDef:
+		for _, a := range t.Args {
+			if !isTypeIdConcrete(a) {
+				return false
+			}
+		}
+		for _, a := range t.Assoc {
+			if !isTypeIdConcrete(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------

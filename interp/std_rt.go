@@ -305,8 +305,15 @@ func init() {
 	freeFns["std::ptr::eq"] = func(in *Interp, args []Value, want *Ty) Value {
 		return boolV(samePtr(args[0], args[1]))
 	}
-	freeFns["std::ptr::null"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
-	freeFns["std::ptr::null_mut"] = func(in *Interp, args []Value, want *Ty) Value { return Value{T: VPtr, R: (*Value)(nil)} }
+	nullFn := func(in *Interp, args []Value, want *Ty) Value {
+		t := in.turboArg(0, nil, "null")
+		if !t.known() && want.known() && want.Def == ptrDef {
+			t = want.arg(0)
+		}
+		return nullPtrTy(t)
+	}
+	freeFns["std::ptr::null"] = nullFn
+	freeFns["std::ptr::null_mut"] = nullFn
 
 	methods("Discriminant", map[string]NativeMethod{})
 }
@@ -595,6 +602,14 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 		if inner.T == VStr {
 			return inner
 		}
+		if inner.T == VSlice {
+			if t.Mut {
+				inner.K = 1
+			} else {
+				inner.K = 0
+			}
+			return inner
+		}
 		cell := new(Value)
 		*cell = inner
 		return refV(cell, t.Mut)
@@ -621,9 +636,17 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 	case d == stringDef:
 		return stringV("")
 	case d == vecDef:
-		return vecV(nil)
+		v := vecV(nil)
+		if isConcrete(t.arg(0)) {
+			v.List().Elem = t.arg(0)
+		}
+		return v
 	case d == sliceDef:
-		return sliceV(nil, false)
+		v := sliceV(nil, false)
+		if isConcrete(t.arg(0)) {
+			v.List().Elem = t.arg(0)
+		}
+		return v
 	case d == strDef:
 		return strV("")
 	case d == boxDef:
@@ -799,7 +822,7 @@ func init() {
 			return fmtOk()
 		},
 		"type_id": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return nativeV(&TypeID{name: in.typeName(*recv)})
+			return nativeV(&TypeID{name: typeIdName(in.valueTy(*recv))})
 		},
 	}
 }

@@ -272,12 +272,92 @@ func (in *Interp) nativeOperator(op string, a, b Value, pos syntax.Pos) (Value, 
 
 // Future is a lazily evaluated async block or async fn call.
 type Future struct {
-	run  func() Value
-	done bool
-	val  Value
+	run      func() Value
+	done     bool
+	val      Value
+	args     []Value // captured arguments of an async fn (for size_of_val)
+	hasAwait bool
 }
 
 func (*Future) TypeName() string { return "Future" }
+
+// blockHasAwait reports whether an async fn body contains an `.await` expression.
+func blockHasAwait(b *syntax.BlockExpr) bool {
+	if b == nil {
+		return false
+	}
+	found := false
+	var walk func(e syntax.Expr)
+	walk = func(e syntax.Expr) {
+		if e == nil || found {
+			return
+		}
+		switch x := e.(type) {
+		case *syntax.AwaitExpr:
+			found = true
+		case *syntax.BlockExpr:
+			for _, st := range x.Stmts {
+				switch s := st.(type) {
+				case *syntax.ExprStmt:
+					walk(s.Expr)
+				case *syntax.LetStmt:
+					walk(s.Init)
+					walk(s.Else)
+				}
+			}
+		case *syntax.CallExpr:
+			walk(x.Fn)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *syntax.MethodCallExpr:
+			walk(x.Recv)
+			for _, a := range x.Args {
+				walk(a)
+			}
+		case *syntax.IfExpr:
+			walk(x.Cond)
+			walk(x.Then)
+			walk(x.Else)
+		case *syntax.MatchExpr:
+			walk(x.X)
+			for _, arm := range x.Arms {
+				walk(arm.Guard)
+				walk(arm.Body)
+			}
+		case *syntax.LoopExpr:
+			walk(x.Body)
+		case *syntax.WhileExpr:
+			walk(x.Cond)
+			walk(x.Body)
+		case *syntax.ForExpr:
+			walk(x.Iter)
+			walk(x.Body)
+		case *syntax.ReturnExpr:
+			walk(x.X)
+		case *syntax.TryExpr:
+			walk(x.X)
+		case *syntax.ParenExpr:
+			walk(x.X)
+		case *syntax.BinaryExpr:
+			walk(x.L)
+			walk(x.R)
+		case *syntax.UnaryExpr:
+			walk(x.X)
+		case *syntax.AssignExpr:
+			walk(x.L)
+			walk(x.R)
+		case *syntax.RefExpr:
+			walk(x.X)
+		case *syntax.TupleExpr:
+			for _, el := range x.Elems {
+				walk(el)
+			}
+		}
+	}
+	walk(b)
+	return found
+}
 
 func (in *Interp) makeFuture(b *syntax.BlockExpr, fr *Frame) Value {
 	captured := append([]binding(nil), fr.vars...)

@@ -32,9 +32,12 @@ func (in *Interp) indexPlace(e *syntax.IndexExpr, fr *Frame) *Value {
 		return new(Value)
 	}
 	saved := in.mutPlace
+	savedTrack := in.trackPlaceLoc
 	in.mutPlace = false
+	in.trackPlaceLoc = false
 	idx := in.eval(e.Index, fr, usizeTy)
 	in.mutPlace = saved
+	in.trackPlaceLoc = savedTrack
 	if in.ctl != ctlNone {
 		return new(Value)
 	}
@@ -64,6 +67,9 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 			n := i.Int64()
 			if n < 0 || n >= int64(len(l.E)) || (i.R != nil) {
 				in.panicf(pos, "index out of bounds: the len is %d but the index is %s", len(l.E), in.displayString(i))
+			}
+			if in.trackPlaceLoc {
+				in.recordIndexLoc(l, &l.E[n], int(n))
 			}
 			return &l.E[n]
 		case VStr, VString:

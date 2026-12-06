@@ -234,6 +234,9 @@ type Interp struct {
 	// turbo holds the resolved turbofish arguments of the native free
 	// function being called (see takeTurbo).
 	turbo []*Ty
+	// trackPlaceLoc records parent-allocation byte offsets for field/index
+	// places taken by `&` / `addr_of!`.
+	trackPlaceLoc bool
 	// expected type of the field expression at fieldWantPos (union reads)
 	fieldWant    *Ty
 	fieldWantPos syntax.Pos
@@ -543,6 +546,24 @@ func (in *Interp) evalBlock(b *syntax.BlockExpr, fr *Frame, want *Ty) Value {
 }
 
 func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
+	var tailLet *syntax.LetStmt
+	if want.known() && len(stmts) >= 2 {
+		if es, ok := stmts[len(stmts)-1].(*syntax.ExprStmt); ok && !es.Semi {
+			if pe, ok := es.Expr.(*syntax.PathExpr); ok && !pe.Path.Global && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Args == nil {
+				name := pe.Path.Segments[0].Name
+				for j := len(stmts) - 2; j >= 0; j-- {
+					if ls, ok := stmts[j].(*syntax.LetStmt); ok {
+						if ip, ok := ls.Pat.(*syntax.IdentPat); ok && ip.Name == name && ip.Sub == nil {
+							if ls.Type == nil && ls.Inferred == nil {
+								tailLet = ls
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	for i, s := range stmts {
 		last := i == len(stmts)-1
 		tm := len(fr.temps)
@@ -552,7 +573,11 @@ func (in *Interp) evalStmts(stmts []syntax.Stmt, fr *Frame, want *Ty) Value {
 			if !in.cfgAttrs(s.Attrs) {
 				continue
 			}
-			in.execLet(s, fr)
+			var hint *Ty
+			if s == tailLet {
+				hint = want
+			}
+			in.execLet(s, fr, hint)
 		case *syntax.ExprStmt:
 			if last && !s.Semi {
 				return in.eval(s.Expr, fr, want)
@@ -694,12 +719,14 @@ func (in *Interp) patTyHint(p syntax.Pat, fr *Frame) *Ty {
 	return defTy(def, args...)
 }
 
-func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame) {
+func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame, hint *Ty) {
 	var ty *Ty
 	if t, ok := s.Inferred.(*Ty); ok {
 		ty = t // inferred by the checker from later uses (covers `Vec<_>`)
 	} else if s.Type != nil {
 		ty = in.resolveTy(s.Type, fr)
+	} else if hint.known() {
+		ty = hint
 	} else if !isPlaceExpr(s.Init) {
 		ty = in.patTyHint(s.Pat, fr)
 	}
@@ -1535,6 +1562,61 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 				return
 			}
 		}
+		// `*byte_ptr = val`: write through a byte-offset / type-punned raw pointer.
+		if u, ok := e.L.(*syntax.UnaryExpr); ok && u.Op == "*" {
+			if pureLHS(u.X) {
+				pv := in.evalPlaceMut(u.X, fr)
+				if in.ctl != ctlNone {
+					return
+				}
+				if pv.T == VPtr {
+					if bp, ok := pv.R.(*BytePtr); ok {
+						v := in.eval(e.R, fr, bp.Elem)
+						if in.ctl != ctlNone {
+							return
+						}
+						in.writeBytePtr(bp, v, e.Pos)
+						return
+					}
+				}
+			} else {
+				v := in.eval(e.R, fr, nil)
+				if in.ctl != ctlNone {
+					return
+				}
+				pv := in.evalPlaceMut(u.X, fr)
+				if in.ctl != ctlNone {
+					in.dropTemp(v)
+					return
+				}
+				if pv.T == VPtr {
+					if bp, ok := pv.R.(*BytePtr); ok {
+						in.writeBytePtr(bp, v, e.Pos)
+						return
+					}
+				}
+				var p *Value
+				if pv.T == VStruct || pv.T == VEnum {
+					p = in.userDeref(pv, u.Pos)
+				}
+				if p == nil {
+					p = in.derefPlace(*pv, u.Pos)
+				}
+				old := *p
+				in.claimGuards(v)
+				v = coerceLike(v, old)
+				if in.g.anyDrop {
+					if cur := *p; cur.T != VUnit {
+						in.dropValue(cur)
+					}
+				}
+				*p = v
+				if len(in.g.mem.views) > 0 {
+					in.onAssignPlace(p)
+				}
+				return
+			}
+		}
 		// A side-effect free place is evaluated first to find the expected
 		// type; otherwise the value is evaluated before the place, as rustc
 		// does (`*{ x = z; &mut *y } = x;` reads `x` before the block runs).
@@ -1572,6 +1654,9 @@ func (in *Interp) evalAssign(e *syntax.AssignExpr, fr *Frame) {
 			}
 		}
 		*p = v
+		if len(in.g.mem.views) > 0 {
+			in.onAssignPlace(p)
+		}
 		return
 	}
 	op := e.Op[:len(e.Op)-1]
@@ -1705,7 +1790,10 @@ func coerceLike(v, old Value) Value {
 
 func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 	if e.Raw {
+		savedTrack := in.trackPlaceLoc
+		in.trackPlaceLoc = true
 		p := in.evalPlace(e.X, fr)
+		in.trackPlaceLoc = savedTrack
 		return Value{T: VPtr, R: p}
 	}
 	// &arr[a..b] and &s[a..b] produce slices.
@@ -1732,12 +1820,15 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		return refV(in.derefPlace(*p, u.Pos), e.Mut)
 	}
 	if isPlaceExpr(e.X) {
+		savedTrack := in.trackPlaceLoc
+		in.trackPlaceLoc = true
 		var p *Value
 		if e.Mut {
 			p = in.evalPlaceMut(e.X, fr)
 		} else {
 			p = in.evalPlace(e.X, fr)
 		}
+		in.trackPlaceLoc = savedTrack
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -1944,6 +2035,9 @@ func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame
 				if s.Def.Kind == TDUnion {
 					return in.unionFieldHint(s, i, in.takeFieldHint(pos))
 				}
+				if in.trackPlaceLoc {
+					in.recordFieldLoc(p, &s.F[i], i)
+				}
 				return &s.F[i]
 			}
 			if q := in.userDeref(p, pos); q != nil {
@@ -1956,6 +2050,9 @@ func (in *Interp) fieldPlace(base *Value, name string, pos syntax.Pos, fr *Frame
 			l := p.List()
 			if err != nil || i >= len(l.E) {
 				fail(pos, "no field `%s` on tuple", name)
+			}
+			if in.trackPlaceLoc {
+				in.recordFieldLoc(p, &l.E[i], i)
 			}
 			return &l.E[i]
 		case VEnum:

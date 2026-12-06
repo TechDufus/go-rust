@@ -101,7 +101,7 @@ are listed with the reason in `scripts/runpass-exclude.txt` and skipped when run
 ## Roadmap
 
 - [x] Full Rust grammar (all 15,000 crates.io files parse)
-- [x] Interpreter and std for real programs (99.0% of rustc's run-pass tests)
+- [x] Interpreter and std for real programs (99.95% of rustc's run-pass tests)
 - [x] Compile-time checks with zero false rejections
 - [ ] Type inference before running, for programs whose meaning depends on it
 - [ ] A complete trait solver and borrow checker

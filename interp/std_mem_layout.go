@@ -905,7 +905,11 @@ func (in *Interp) layoutOfValue(v Value) *layout {
 		} else {
 			el = unitLay
 		}
-		return &layout{size: el.size * uint64(len(l.E)), align: el.align}
+		n := uint64(len(l.E))
+		if l.RawLen > 0 {
+			n = l.RawLen
+		}
+		return &layout{size: el.size * n, align: el.align}
 	case VFn:
 		c := v.R.(*Callable)
 		if c.Kind != CClosure {
@@ -943,6 +947,23 @@ func (in *Interp) layoutOfValue(v Value) *layout {
 			}
 		}
 		return ptrLayout(false, v.T == VRef)
+	case VNative:
+		if f, ok := v.R.(*Future); ok {
+			fs := make([]*layout, 0, 1+len(f.args)*2)
+			fs = append(fs, scalarLayout(1, niche{})) // coroutine discriminant
+			for _, a := range f.args {
+				al := in.layoutOfValue(a)
+				fs = append(fs, al)
+				if f.hasAwait && a.T == VNative {
+					if _, isFut := a.R.(*Future); isFut {
+						// Async state machine stores both the parameter and the
+						// awaited future across the .await suspension point.
+						fs = append(fs, al)
+					}
+				}
+			}
+			return univariant(fs, false, 0, 0, reprInfo{}, false)
+		}
 	case VEnum:
 		// Option<closure>: the payload's layout comes from the value (a
 		// closure's type is its captures).

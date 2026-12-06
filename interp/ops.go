@@ -806,6 +806,9 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 		if la, lb := slicePointee(a), slicePointee(b); la != nil && lb != nil {
 			return cmpU64(uint64(len(la.E)), uint64(len(lb.E))), true
 		}
+		if pa, pb := a.Ref0(), b.Ref0(); pa != nil && pb != nil && typeDefOf(*pa) != typeDefOf(*pb) {
+			return cmpU64(ptrAddr(Value{T: VUnit, R: typeDefOf(*pa)}), ptrAddr(Value{T: VUnit, R: typeDefOf(*pb)})), true
+		}
 		return 0, true
 	case VFloat:
 		x, y := a.Float(), b.Float()
@@ -933,6 +936,11 @@ func (in *Interp) evalUnary(e *syntax.UnaryExpr, fr *Frame, want *Ty) Value {
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		if p.T == VPtr {
+			if bp, ok := p.R.(*BytePtr); ok {
+				return in.readBytePtr(bp, e.Pos)
+			}
+		}
 		dp := in.derefPlace(*p, e.Pos)
 		v := copyVal(*dp)
 		if in.g.anyDrop && p.T == VBox {
@@ -1053,7 +1061,18 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 	}
 	d := t.Def
 	if d == fnPtrDef {
-		return reify(v)
+		return reifyTy(v, t)
+	}
+	if d == boxDef && v.T == VBox {
+		if inner := t.arg(0); inner != nil && inner.K == TyDyn {
+			b := *v.R.(*Box)
+			if len(inner.Traits) > 0 && inner.Traits[0].Name == "Any" && inner.Traits[0].Mod.Crate == in.g.std {
+				b.dynAny = true
+			} else {
+				b.Ty = t
+			}
+			return Value{T: VBox, R: &b}
+		}
 	}
 	switch {
 	case d.IntK != IUnk:
@@ -1098,16 +1117,24 @@ func (in *Interp) castTo(v Value, t *Ty, pos syntax.Pos) Value {
 }
 
 // reify converts a fn item value to a fn pointer.
-func reify(v Value) Value {
+func reify(v Value) Value { return reifyTy(v, nil) }
+
+func reifyTy(v Value, t *Ty) Value {
 	if v.T != VFn {
 		return v
 	}
 	c := v.R.(*Callable)
-	if c.Kind != CUser || c.Reified {
+	if c.Kind != CUser && c.Kind != CClosure {
+		return v
+	}
+	if c.Reified && (t == nil || c.FnTy == t) {
 		return v
 	}
 	r := *c
 	r.Reified = true
+	if t != nil && t.known() && t.Def == fnPtrDef {
+		r.FnTy = t
+	}
 	return fnV(&r)
 }
 

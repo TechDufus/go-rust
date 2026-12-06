@@ -106,6 +106,10 @@ type List struct {
 	// is Base's plus Off elements.
 	Base *List
 	Off  int
+	// RawLen is the length of a raw slice pointer made from a null or
+	// dangling pointer (`ptr::slice_from_raw_parts(0 as *const u8, len)`),
+	// where E is nil because no backing storage is allocated.
+	RawLen uint64
 }
 
 // root returns the allocation l views and l's element offset in it.
@@ -144,6 +148,8 @@ type Box struct {
 	V Value
 	// dynAny marks a Box<dyn Any>, whose Debug is `Any { .. }`.
 	dynAny bool
+	// Ty records the trait-object type when coerced/cast to `Box<dyn Trait>` (non-Any).
+	Ty *Ty
 }
 
 // Native is implemented by runtime-provided heap objects (collections,
@@ -237,7 +243,10 @@ func (v Value) Ref() *Value {
 	if p, ok := v.R.(*Value); ok {
 		return p
 	}
-	return v.R.(*ElemPtr).place()
+	if ep, ok := v.R.(*ElemPtr); ok {
+		return ep.place()
+	}
+	return nil
 }
 func (v Value) StrBuf() *StrBuf { return v.R.(*StrBuf) }
 

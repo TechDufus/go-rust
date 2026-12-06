@@ -136,6 +136,237 @@ func typePathPrefix(m *Module) string {
 // crateName is the name rustc gives a single-file crate (the file stem).
 var crateName = "main"
 
+// typeIdName produces a canonical type key for std::any::TypeId, preserving
+// higher-rank lifetime binders with De Bruijn indices and alpha-renaming, as
+// well as distinct identities for anonymous closure types.
+func typeIdName(t *Ty) string {
+	var c tidCanon
+	return c.render(t, nil, false)
+}
+
+type tidLtRef struct {
+	binder   *tidBinder
+	idx      int
+	isStatic bool
+}
+
+type tidBinder struct {
+	bound  map[string]int // source name -> canonical index (-1 until first use)
+	next   int
+	inputs []tidLtRef // lifetimes appearing in top-level input positions
+}
+
+type tidCanon struct {
+	stack []*tidBinder
+}
+
+func (c *tidCanon) formatRef(r tidLtRef) string {
+	if r.isStatic || r.binder == nil {
+		return "'static"
+	}
+	for i := len(c.stack) - 1; i >= 0; i-- {
+		if c.stack[i] == r.binder {
+			return fmt.Sprintf("^%d.%d", len(c.stack)-1-i, r.idx)
+		}
+	}
+	return "'static"
+}
+
+func (c *tidCanon) resolveLt(lt string, elision *tidBinder, isInput bool) string {
+	var ref tidLtRef
+	if lt == "" || lt == "'_" {
+		if elision != nil {
+			if isInput {
+				idx := elision.next
+				elision.next++
+				ref = tidLtRef{binder: elision, idx: idx}
+				elision.inputs = append(elision.inputs, ref)
+				return c.formatRef(ref)
+			}
+			if len(elision.inputs) == 1 {
+				return c.formatRef(elision.inputs[0])
+			}
+		}
+		return "'static"
+	}
+	if lt == "'static" {
+		ref = tidLtRef{isStatic: true}
+	} else {
+		found := false
+		for i := len(c.stack) - 1; i >= 0; i-- {
+			b := c.stack[i]
+			if idx, ok := b.bound[lt]; ok {
+				if idx < 0 {
+					idx = b.next
+					b.next++
+					b.bound[lt] = idx
+				}
+				ref = tidLtRef{binder: b, idx: idx}
+				found = true
+				break
+			}
+		}
+		if !found {
+			ref = tidLtRef{isStatic: true}
+		}
+	}
+	if elision != nil && isInput {
+		elision.inputs = append(elision.inputs, ref)
+	}
+	return c.formatRef(ref)
+}
+
+func defLifetimeCount(d *TypeDef) int {
+	if d == nil || d.Item == nil {
+		return 0
+	}
+	var g *syntax.Generics
+	switch it := d.Item.(type) {
+	case *syntax.StructItem:
+		g = &it.Generics
+	case *syntax.EnumItem:
+		g = &it.Generics
+	case *syntax.TypeAliasItem:
+		g = &it.Generics
+	default:
+		return 0
+	}
+	n := 0
+	for _, p := range g.Params {
+		if p.Kind == syntax.LifetimeParam {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *tidCanon) pushBinder(forLts []string) *tidBinder {
+	b := &tidBinder{bound: make(map[string]int, len(forLts))}
+	for _, lt := range forLts {
+		b.bound[lt] = -1
+	}
+	c.stack = append(c.stack, b)
+	return b
+}
+
+func (c *tidCanon) popBinder() {
+	c.stack = c.stack[:len(c.stack)-1]
+}
+
+func (c *tidCanon) render(t *Ty, elision *tidBinder, isInput bool) string {
+	if t == nil {
+		return "_"
+	}
+	if t.Closure != nil {
+		return fmt.Sprintf("closure@%p", t.Closure)
+	}
+	switch t.K {
+	case TyParam:
+		return t.Name
+	case TyInfer:
+		return "_"
+	case TyNever:
+		return "!"
+	case TyDyn:
+		b := c.pushBinder(t.ForLifetimes)
+		defer c.popBinder()
+		var names []string
+		for i, tr := range t.Traits {
+			name := typePathPrefix(tr.Mod) + tr.Name
+			if i == 0 {
+				if len(t.Args) > 0 || t.Assoc["Output"] != nil {
+					var ins []string
+					for _, a := range t.Args {
+						ins = append(ins, c.render(a, b, true))
+					}
+					out := "()"
+					if o := t.Assoc["Output"]; o != nil {
+						out = c.render(o, b, false)
+					}
+					name += "(" + strings.Join(ins, ", ") + ")->" + out
+				} else if len(t.Lifetimes) > 0 || len(t.TraitArgs) > 0 {
+					var parts []string
+					for _, lt := range t.Lifetimes {
+						parts = append(parts, c.resolveLt(lt, nil, false))
+					}
+					for _, a := range t.TraitArgs {
+						parts = append(parts, c.render(a, nil, false))
+					}
+					name += "<" + strings.Join(parts, ", ") + ">"
+				}
+			}
+			names = append(names, name)
+		}
+		return "dyn " + strings.Join(names, " + ")
+	}
+	d := t.Def
+	switch d {
+	case refDef:
+		lt := ""
+		if len(t.Lifetimes) > 0 {
+			lt = t.Lifetimes[0]
+		}
+		lts := c.resolveLt(lt, elision, isInput)
+		if t.Mut {
+			return "&" + lts + " mut " + c.render(t.arg(0), elision, isInput)
+		}
+		return "&" + lts + " " + c.render(t.arg(0), elision, isInput)
+	case ptrDef:
+		if t.Mut {
+			return "*mut " + c.render(t.arg(0), elision, isInput)
+		}
+		return "*const " + c.render(t.arg(0), elision, isInput)
+	case sliceDef:
+		return "[" + c.render(t.arg(0), elision, isInput) + "]"
+	case arrayDef:
+		return "[" + c.render(t.arg(0), elision, isInput) + "; " + itoa(t.Len) + "]"
+	case tupleDef:
+		var parts []string
+		for _, a := range t.Args {
+			parts = append(parts, c.render(a, elision, isInput))
+		}
+		if len(parts) == 1 {
+			return "(" + parts[0] + ",)"
+		}
+		return "(" + strings.Join(parts, ", ") + ")"
+	case fnPtrDef:
+		b := c.pushBinder(t.ForLifetimes)
+		defer c.popBinder()
+		var ins []string
+		for _, a := range t.Args {
+			ins = append(ins, c.render(a, b, true))
+		}
+		out := "()"
+		if o := t.Assoc["Output"]; o != nil {
+			out = c.render(o, b, false)
+		}
+		return "fn(" + strings.Join(ins, ", ") + ")->" + out
+	}
+	name := d.Name
+	if d.Kind != TDPrim {
+		name = stdTypePath(d) + d.Name
+	}
+	nLt := len(t.Lifetimes)
+	if nDefLt := defLifetimeCount(d); nDefLt > nLt {
+		nLt = nDefLt
+	}
+	if nLt == 0 && len(t.Args) == 0 {
+		return name
+	}
+	var parts []string
+	for i := 0; i < nLt; i++ {
+		lt := ""
+		if i < len(t.Lifetimes) {
+			lt = t.Lifetimes[i]
+		}
+		parts = append(parts, c.resolveLt(lt, elision, isInput))
+	}
+	for _, a := range t.Args {
+		parts = append(parts, c.render(a, elision, isInput))
+	}
+	return name + "<" + strings.Join(parts, ", ") + ">"
+}
+
 func init() {
 	freeFns["std::any::type_name"] = func(in *Interp, args []Value, want *Ty) Value {
 		return strV(rustTypeName(in.tyArg(0, nil)))
@@ -145,7 +376,7 @@ func init() {
 	}
 	assocFns("TypeId", map[string]NativeFn{
 		"of": func(in *Interp, args []Value, want *Ty) Value {
-			return nativeV(&TypeID{name: rustTypeName(in.tyArg(0, nil))})
+			return nativeV(&TypeID{name: typeIdName(in.tyArg(0, nil))})
 		},
 	})
 

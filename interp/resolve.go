@@ -570,6 +570,9 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 	case *syntax.RefType:
 		r := defTy(refDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
 		r.Mut = t.Mut
+		if t.Lifetime != "" {
+			r.Lifetimes = []string{t.Lifetime}
+		}
 		return r
 	case *syntax.PtrType:
 		r := defTy(ptrDef, in.resolveTyCtx(t.Elem, m, fr, env, self))
@@ -616,6 +619,9 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 		}
 		r := defTy(fnPtrDef, args...)
 		r.Assoc = map[string]*Ty{"Output": in.resolveTyCtx(t.Ret, m, fr, env, self)}
+		if len(t.ForLifetimes) > 0 {
+			r.ForLifetimes = t.ForLifetimes
+		}
 		return r
 	case *syntax.MacroType:
 		return in.resolveTyCtx(in.expandTypeMacro(t.Mac, m), m, fr, env, self)
@@ -634,6 +640,9 @@ func (in *Interp) boundsTy(bounds []syntax.Bound, m *Module, fr *Frame, env map[
 			continue
 		}
 		r.Traits = append(r.Traits, tr)
+		if len(r.Traits) == 1 && len(b.ForLifetimes) > 0 {
+			r.ForLifetimes = b.ForLifetimes
+		}
 		last := b.Trait.Segments[len(b.Trait.Segments)-1]
 		if last.Args == nil {
 			continue
@@ -651,6 +660,8 @@ func (in *Interp) boundsTy(bounds []syntax.Bound, m *Module, fr *Frame, env map[
 		for _, a := range last.Args.Args {
 			if a.AssocName != "" && a.Type != nil {
 				r.Assoc[a.AssocName] = in.resolveTyCtx(a.Type, m, fr, env, self)
+			} else if len(r.Traits) == 1 && a.Lifetime != "" {
+				r.Lifetimes = append(r.Lifetimes, a.Lifetime)
 			} else if len(r.Traits) == 1 && a.AssocName == "" && a.Lifetime == "" && a.Type != nil {
 				r.TraitArgs = append(r.TraitArgs, in.resolveTyCtx(a.Type, m, fr, env, self))
 			}
@@ -756,6 +767,8 @@ func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, 
 	}
 	for _, a := range args.Args {
 		switch {
+		case a.Lifetime != "":
+			t.Lifetimes = append(t.Lifetimes, a.Lifetime)
 		case a.Type != nil && a.AssocName == "":
 			t.Args = append(t.Args, in.resolveTyCtx(a.Type, m, fr, env, self))
 		case a.Const != nil:
@@ -1052,6 +1065,14 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 			if r != nil {
 				pt = in.valueTyDepth(*r, depth+1)
 			}
+		case *NullPtr:
+			if r.Elem != nil {
+				pt = r.Elem
+			}
+		case *BytePtr:
+			if r.Elem != nil {
+				pt = r.Elem
+			}
 		case *ElemPtr:
 			if full := r.L.E[:cap(r.L.E)]; r.L.Elem != nil {
 				pt = r.L.Elem
@@ -1061,9 +1082,16 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		}
 		return defTy(ptrDef, pt)
 	case VBox:
-		return defTy(boxDef, in.valueTyDepth(v.R.(*Box).V, depth+1))
+		b := v.R.(*Box)
+		if b.Ty != nil {
+			return b.Ty
+		}
+		return defTy(boxDef, in.valueTyDepth(b.V, depth+1))
 	case VStruct:
 		s := v.Struct()
+		if s.Def.Kind == TDUnion {
+			return in.unionTy(s, unionSt(s), nil)
+		}
 		if s.Ty != nil {
 			return s.Ty
 		}
@@ -1080,8 +1108,15 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 		}
 	case VFn:
 		c := v.R.(*Callable)
-		if c.Kind == CClosure && c.Closure.retTy != nil {
-			return &Ty{K: TyDef, Def: fnPtrDef, Assoc: map[string]*Ty{"Output": c.Closure.retTy}}
+		if c.FnTy != nil {
+			return c.FnTy
+		}
+		if c.Kind == CClosure {
+			t := &Ty{K: TyDef, Def: fnPtrDef, Closure: c.Closure.expr}
+			if c.Closure.retTy != nil {
+				t.Assoc = map[string]*Ty{"Output": c.Closure.retTy}
+			}
+			return t
 		}
 	}
 	d := typeDefOf(v)
@@ -1121,7 +1156,7 @@ func (in *Interp) typeHintOf(v Value) *Ty {
 	switch v.T {
 	case VInt, VFloat:
 		return numHint(v)
-	case VEnum, VStruct, VVec, VTuple, VArray:
+	case VEnum, VStruct, VVec, VTuple, VArray, VPtr:
 		return in.valueTy(v)
 	}
 	return nil
@@ -1165,6 +1200,8 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		switch r := v.R.(type) {
 		case *LazyDefault:
 			return in.defaultFor(t, syntax.Pos{})
+		case *LazyZeroed:
+			return in.zeroValue(t)
 		case *LazyRepeat:
 			if t.Def == arrayDef && t.Len >= 0 {
 				return arrayV(in.repeatValue(in.coerce(r.elem, t.arg(0)), t.Len, r.pos))
@@ -1294,14 +1331,18 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 	case VFn:
 		if d == fnPtrDef {
-			return reify(v)
+			return reifyTy(v, t)
 		}
 	case VBox:
 		if d == boxDef {
 			b := v.R.(*Box)
 			b.V = in.coerce(b.V, t.arg(0))
-			if a := t.arg(0); a != nil && a.K == TyDyn && len(a.Traits) > 0 && a.Traits[0].Name == "Any" && a.Traits[0].Mod.Crate == in.g.std {
-				b.dynAny = true
+			if a := t.arg(0); a != nil && a.K == TyDyn {
+				if len(a.Traits) > 0 && a.Traits[0].Name == "Any" && a.Traits[0].Mod.Crate == in.g.std {
+					b.dynAny = true
+				} else if b.Ty == nil {
+					b.Ty = t
+				}
 			}
 		}
 	case VNative:
@@ -1319,7 +1360,8 @@ func (in *Interp) coerceUntypedFields(vals []Value, fields []FieldDef, d *TypeDe
 	var env map[string]*Ty
 	for i := range vals {
 		v := vals[i]
-		if !(v.T == VInt && v.K == uint8(IUnk) || v.T == VFloat && v.K == FUnk) || i >= len(fields) {
+		untypedEnum := v.T == VEnum && v.Enum().Ty == nil && len(v.Enum().F) == 0 && len(v.Enum().Def.Generics) > 0
+		if !(v.T == VInt && v.K == uint8(IUnk) || v.T == VFloat && v.K == FUnk || untypedEnum) || i >= len(fields) {
 			continue
 		}
 		if env == nil {
@@ -1508,10 +1550,15 @@ func (in *Interp) staticCell(c *ConstDef) *Value {
 	}
 	cell := new(Value)
 	in.g.statics[c] = cell
+	if in.g.mem.staticCells == nil {
+		in.g.mem.staticCells = map[*Value]bool{}
+	}
+	in.g.mem.staticCells[cell] = true
 	done := false
 	defer func() {
 		if !done {
 			delete(in.g.statics, c) // abandoned (e.g. a check-time evaluation): retry on next use
+			delete(in.g.mem.staticCells, cell)
 		}
 	}()
 	*cell = in.evalConstExpr(c.Expr, c.Mod, in.resolveTyIn(c.Type, c.Mod, nil, nil))

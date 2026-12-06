@@ -13,11 +13,37 @@ import (
 // represented as bytes; they are encoded as synthetic addresses recorded in
 // memState.reg so that decoding the same address yields the original value.
 
+// allocLoc locates a field or array-element cell within its parent allocation.
+type allocLoc struct {
+	root    *Value // root allocation cell (for struct/tuple fields)
+	list    *List  // root list allocation (for array/slice/vec elements)
+	byteOff int64  // signed byte offset within root or list
+	elemIdx int    // element index in list (when list != nil)
+	stride  uint64 // element stride in list (when list != nil)
+}
+
+// mutView tracks a live mutable reference produced by `mem::transmute`
+// between distinct types (`&mut MyEnum` -> `&mut MyEnumRepr`), syncing
+// writes back to target via byte reinterpretation.
+type mutView struct {
+	target *Value
+	tgtTy  *Ty
+	view   *Value
+	viewTy *Ty
+}
+
 // memState is per-run memory-model state hanging off Global.
 type memState struct {
 	dang map[danglingKey]Value
 	// dangAddr is the address each dangling pointer's place stands for.
 	dangAddr map[*Value]uint64
+	// staticCells marks cells allocated for `static` items, which always have
+	// a unique non-dangling address even when zero-sized.
+	staticCells map[*Value]bool
+	// placeLoc records parent-allocation byte offsets for field/index places.
+	placeLoc map[*Value]allocLoc
+	// views tracks live `&mut T -> &mut U` transmute views.
+	views    []*mutView
 	lay      map[*TypeDef]*layout
 	busy     map[string]bool // ADT layouts being computed (cycle guard)
 	lenDepth int             // array length evaluations in progress
@@ -33,7 +59,7 @@ func (in *Interp) remember(v Value) uint64 {
 	if a, ok := in.zstAddr(v); ok {
 		return a
 	}
-	a := ptrAddr(v)
+	a := in.addrOf(v)
 	if a != 0 {
 		if in.g.mem.reg == nil {
 			in.g.mem.reg = map[uint64]Value{}
@@ -64,7 +90,7 @@ func (in *Interp) zstAddr(v Value) (uint64, bool) {
 		return 0, false
 	}
 	p := pointeeOrNil(v)
-	if p == nil || !maybeZST(*p) {
+	if p == nil || !maybeZST(*p) || in.g.mem.staticCells[p] {
 		return 0, false
 	}
 	if l := in.layoutOfValue(*p); l.size == 0 {
@@ -81,6 +107,31 @@ func (in *Interp) addrOf(v Value) uint64 {
 	if a, ok := in.zstAddr(v); ok {
 		return a
 	}
+	if p, ok := v.R.(*Value); ok && p != nil {
+		if a, dang := in.g.mem.dangAddr[p]; dang {
+			return a
+		}
+	}
+	if bp, ok := v.R.(*BytePtr); ok {
+		switch {
+		case bp.Root != nil:
+			return in.addrOf(Value{T: VPtr, R: bp.Root}) + uint64(bp.Off)
+		case bp.List != nil:
+			return in.listAddr(bp.List) + uint64(bp.Off)
+		default:
+			return bp.IntAddr + uint64(bp.Off)
+		}
+	}
+	if p, ok := v.R.(*Value); ok && p != nil {
+		if loc, hasLoc := in.g.mem.placeLoc[p]; hasLoc {
+			if loc.list != nil {
+				return (&ElemPtr{L: loc.list, I: loc.elemIdx, Stride: loc.stride}).addr()
+			}
+			if loc.root != nil {
+				return in.addrOf(Value{T: VPtr, R: loc.root}) + uint64(loc.byteOff)
+			}
+		}
+	}
 	if l := slicePointee(v); l != nil {
 		return in.listAddr(l)
 	}
@@ -88,6 +139,122 @@ func (in *Interp) addrOf(v Value) uint64 {
 		return ptrAddr(Value{T: VPtr, R: k})
 	}
 	return ptrAddr(v)
+}
+
+func (in *Interp) recordFieldLoc(owner, field *Value, fi int) {
+	if in.g.mem.placeLoc == nil {
+		in.g.mem.placeLoc = map[*Value]allocLoc{}
+	}
+	var off int64
+	if lay := in.layoutOfValue(*owner); fi < len(lay.offs) {
+		off = int64(lay.offs[fi])
+	}
+	if loc, ok := in.g.mem.placeLoc[owner]; ok {
+		in.g.mem.placeLoc[field] = allocLoc{
+			root:    loc.root,
+			list:    loc.list,
+			byteOff: loc.byteOff + off,
+			elemIdx: loc.elemIdx,
+			stride:  loc.stride,
+		}
+		return
+	}
+	in.g.mem.placeLoc[field] = allocLoc{root: owner, byteOff: off}
+}
+
+func (in *Interp) recordIndexLoc(l *List, elem *Value, idx int) {
+	if in.g.mem.placeLoc == nil {
+		in.g.mem.placeLoc = map[*Value]allocLoc{}
+	}
+	root, baseOff := l.root()
+	stride := in.elemStride(l)
+	if l.Elem.known() && in.layoutOf(l.Elem).size == 0 {
+		stride = 0
+	} else if len(l.E) > 0 && in.layoutOfValue(l.E[0]).size == 0 {
+		stride = 0
+	}
+	in.g.mem.placeLoc[elem] = allocLoc{
+		list:    root,
+		elemIdx: idx + baseOff,
+		stride:  stride,
+		byteOff: int64(idx+baseOff) * int64(stride),
+	}
+}
+
+func (in *Interp) readBytePtr(bp *BytePtr, pos syntax.Pos) Value {
+	if !bp.Elem.known() {
+		return unitV
+	}
+	need := in.layoutOf(bp.Elem).size
+	if bp.Off < 0 {
+		in.panicf(pos, "raw pointer is out of bounds of its allocation")
+	}
+	uoff := uint64(bp.Off)
+	if bp.Root != nil {
+		srcTy := in.srcTy(nil, *bp.Root, 0)
+		rootSz := in.layoutOf(srcTy).size
+		buf := make([]byte, max(rootSz, uoff+need))
+		in.enc(*bp.Root, srcTy, buf, 0)
+		return in.dec(bp.Elem, buf, uoff)
+	}
+	if bp.List != nil {
+		l := bp.List
+		et := l.Elem
+		if !et.known() && len(l.E) > 0 {
+			et = in.valueTy(l.E[0])
+		}
+		elSz := in.layoutOf(et).size
+		total := uint64(len(l.E)) * elSz
+		buf := make([]byte, max(total, uoff+need))
+		for i, e := range l.E {
+			in.enc(e, et, buf, uint64(i)*elSz)
+		}
+		return in.dec(bp.Elem, buf, uoff)
+	}
+	if bp.IntAddr == 0 && bp.Off == 0 {
+		in.panicf(pos, "null pointer dereference")
+	}
+	return in.zeroValue(bp.Elem)
+}
+
+func (in *Interp) writeBytePtr(bp *BytePtr, val Value, pos syntax.Pos) {
+	if !bp.Elem.known() {
+		return
+	}
+	need := in.layoutOf(bp.Elem).size
+	if bp.Off < 0 {
+		in.panicf(pos, "raw pointer is out of bounds of its allocation")
+	}
+	uoff := uint64(bp.Off)
+	if bp.Root != nil {
+		srcTy := in.srcTy(nil, *bp.Root, 0)
+		rootSz := in.layoutOf(srcTy).size
+		buf := make([]byte, max(rootSz, uoff+need))
+		in.enc(*bp.Root, srcTy, buf, 0)
+		in.enc(in.coerce(val, bp.Elem), bp.Elem, buf, uoff)
+		*bp.Root = in.dec(srcTy, buf, 0)
+		return
+	}
+	if bp.List != nil {
+		l := bp.List
+		et := l.Elem
+		if !et.known() && len(l.E) > 0 {
+			et = in.valueTy(l.E[0])
+		}
+		elSz := in.layoutOf(et).size
+		if elSz == 0 {
+			return
+		}
+		total := uint64(len(l.E)) * elSz
+		buf := make([]byte, max(total, uoff+need))
+		for i, e := range l.E {
+			in.enc(e, et, buf, uint64(i)*elSz)
+		}
+		in.enc(in.coerce(val, bp.Elem), bp.Elem, buf, uoff)
+		for i := range l.E {
+			l.E[i] = in.dec(et, buf, uint64(i)*elSz)
+		}
+	}
 }
 
 // slicePointee returns the elements a pointer to a slice or array points
@@ -132,11 +299,31 @@ func dataKey(v Value) (any, bool) {
 // fat: data address and length must both match.
 func (in *Interp) samePlace(a, b Value) bool {
 	if x, ok := in.zstAddr(a); ok {
-		y, ok := in.zstAddr(b)
-		return ok && x == y
+		if y, ok := in.zstAddr(b); ok {
+			return x == y
+		}
+		if pb, ok := b.R.(*Value); ok && pb != nil {
+			if y, dang := in.g.mem.dangAddr[pb]; dang {
+				return x == y
+			}
+		}
+		return false
+	}
+	if y, ok := in.zstAddr(b); ok {
+		if pa, ok := a.R.(*Value); ok && pa != nil {
+			if x, dang := in.g.mem.dangAddr[pa]; dang {
+				return x == y
+			}
+		}
+		return false
 	}
 	if la, lb := slicePointee(a), slicePointee(b); la != nil && lb != nil {
 		return len(la.E) == len(lb.E) && in.listAddr(la) == in.listAddr(lb)
+	}
+	_, abp := a.R.(*BytePtr)
+	_, bbp := b.R.(*BytePtr)
+	if abp || bbp {
+		return in.addrOf(a) == in.addrOf(b)
 	}
 	return placeKey(a) == placeKey(b)
 }
@@ -152,6 +339,8 @@ func placeKey(v Value) any {
 	switch r := v.R.(type) {
 	case *Value:
 		return canonPlace(r)
+	case *NullPtr:
+		return (*Value)(nil)
 	case *ElemPtr:
 		full := r.L.E[:cap(r.L.E)]
 		if r.I >= 0 && r.I < len(full) {
@@ -210,7 +399,7 @@ func wrapperInner(v Value) (Value, bool) {
 	case *UnsafeCellObj:
 		return o.val, true
 	case *CellObj:
-		return o.val, true
+		return *o.ptr(), true
 	}
 	return v, false
 }
@@ -270,6 +459,11 @@ func (in *Interp) srcTy(declared *Ty, v Value, hint uint64) *Ty {
 // enc writes v (of type t) into buf at off.
 func (in *Interp) enc(v Value, t *Ty, buf []byte, off uint64) {
 	if v.T == VNative {
+		if dur, ok := v.R.(*DurationObj); ok {
+			putUint(buf, off, 8, dur.secs)
+			putUint(buf, off+8, 4, uint64(dur.nanos))
+			return
+		}
 		if inner, ok := wrapperInner(v); ok {
 			var it *Ty
 			if isWrapperTy(t) {
@@ -416,7 +610,7 @@ func (in *Interp) encPtr(v Value, t *Ty, buf []byte, off uint64) {
 		putUint(buf, off+8, 8, uint64(len(v.List().E)))
 	default:
 		var a uint64
-		if !(v.T == VPtr && v.Ref() == nil) {
+		if !(v.T == VPtr && v.Ref0Nil()) {
 			a = in.remember(v)
 		}
 		putUint(buf, off, 8, a)
@@ -590,6 +784,8 @@ func (in *Interp) decNative(t *Ty, buf []byte, off uint64) Value {
 	case "NonNull":
 		p := in.decPtr(defTy(ptrDef, t.arg(0)), buf, off)
 		return nativeV(&NonNullObj{p: p})
+	case "Duration":
+		return mkDuration(getUint(buf, off, 8), uint32(getUint(buf, off+8, 4)))
 	}
 	// opaque: an id previously written by enc
 	if a := getUint(buf, off, 8); a != 0 {
@@ -628,7 +824,7 @@ func (in *Interp) decPtr(t *Ty, buf []byte, off uint64) Value {
 		case boxDef, refDef:
 			// null references/boxes are invalid; keep a null raw pointer
 		}
-		return Value{T: VPtr, R: (*Value)(nil)}
+		return nullPtrTy(t.arg(0))
 	}
 	if !found {
 		orig = in.danglingPtr(a, t.arg(0))
@@ -727,11 +923,59 @@ func (in *Interp) asRefTy(orig Value, pointee *Ty, extra uint64, mut bool) Value
 		if p.T == VStr || p.T == VSlice {
 			return *p
 		}
+		if pointee.known() && !in.unsized(pointee) {
+			srcTy := in.srcTy(nil, *p, 0)
+			if srcTy.known() && srcTy.Def != pointee.Def && !isWrapperTy(srcTy) && !isWrapperTy(pointee) {
+				srcSz := in.layoutOf(srcTy).size
+				dstSz := in.layoutOf(pointee).size
+				buf := make([]byte, max(srcSz, dstSz))
+				in.enc(*p, srcTy, buf, 0)
+				viewCell := new(Value)
+				*viewCell = in.dec(pointee, buf, 0)
+				ptrAlias[viewCell] = canonPlace(p)
+				if mut {
+					in.registerMutView(p, srcTy, viewCell, pointee)
+				}
+				return refV(viewCell, mut)
+			}
+		}
 		return refV(p, mut)
 	case VBox:
 		return refV(&orig.R.(*Box).V, mut)
 	}
 	return orig
+}
+
+func (in *Interp) registerMutView(target *Value, tgtTy *Ty, view *Value, viewTy *Ty) {
+	views := in.g.mem.views
+	for i := 0; i < len(views); i++ {
+		if views[i].target == target {
+			views = append(views[:i], views[i+1:]...)
+			i--
+		}
+	}
+	in.g.mem.views = append(views, &mutView{target: target, tgtTy: tgtTy, view: view, viewTy: viewTy})
+}
+
+func (in *Interp) onAssignPlace(p *Value) {
+	views := in.g.mem.views
+	if len(views) == 0 {
+		return
+	}
+	for i := 0; i < len(views); i++ {
+		mv := views[i]
+		if mv.target == p {
+			views = append(views[:i], views[i+1:]...)
+			i--
+			continue
+		}
+		srcSz := in.layoutOf(mv.tgtTy).size
+		viewSz := in.layoutOf(mv.viewTy).size
+		buf := make([]byte, max(srcSz, viewSz))
+		in.enc(*mv.view, mv.viewTy, buf, 0)
+		*mv.target = in.dec(mv.tgtTy, buf, 0)
+	}
+	in.g.mem.views = views
 }
 
 // unionBytes returns the union's current bytes: the stored byte image with

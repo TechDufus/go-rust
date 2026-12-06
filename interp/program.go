@@ -232,6 +232,9 @@ type Callable struct {
 	// Reified marks a fn item coerced to a fn pointer: a #[track_caller]
 	// target then reports its own declaration as the caller.
 	Reified bool
+	// FnTy records the explicit fn pointer type after a cast/coercion
+	// (`good as fn(&String) -> Foo`), preserving higher-rank lifetimes for Any/TypeId.
+	FnTy *Ty
 }
 
 // ---------------------------------------------------------------------------
@@ -360,6 +363,12 @@ type Ty struct {
 	// TraitArgs are the type arguments of a dyn type's first trait
 	// (`dyn Bar<bool>`: [bool]).
 	TraitArgs []*Ty
+	// Lifetimes holds lifetime arguments on references, nominal types, or dyn traits.
+	Lifetimes []string
+	// ForLifetimes holds higher-rank lifetime binder parameters (`for<'a, 'b>`).
+	ForLifetimes []string
+	// Closure uniquely identifies a closure's anonymous type for TypeId.
+	Closure *syntax.ClosureExpr
 }
 
 var inferTy = &Ty{K: TyInfer}

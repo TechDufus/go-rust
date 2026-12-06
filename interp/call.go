@@ -120,6 +120,28 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		}
 		return in.callExtern(fn, args, pos)
 	}
+	if sig.Async {
+		argsCopy := append([]Value(nil), args...)
+		var tyCopy map[string]*Ty
+		if tyArgs != nil {
+			tyCopy = make(map[string]*Ty, len(tyArgs))
+			for k, v := range tyArgs {
+				tyCopy[k] = v
+			}
+		}
+		return nativeV(&Future{
+			args:     argsCopy,
+			hasAwait: blockHasAwait(fn.Item.Body),
+			run: func() Value {
+				return in.callUserSync(fn, argsCopy, tyCopy, selfTy, want, pos)
+			},
+		})
+	}
+	return in.callUserSync(fn, args, tyArgs, selfTy, want, pos)
+}
+
+func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfTy *Ty, want *Ty, pos syntax.Pos) Value {
+	sig := &fn.Item.Sig
 	in.depth++
 	if in.depth > maxDepth {
 		in.g.Stdout.Flush()
@@ -444,6 +466,11 @@ func argNames(a syntax.GenericArg, name string) bool {
 
 // implSelfTy computes the impl's self type with its parameters bound in fr.
 func (in *Interp) implSelfTy(im *Impl, fr *Frame) *Ty {
+	if fr != nil && fr.fn != nil && fr.fn.Item.Sig.SelfParam != nil && len(fr.args) > 0 {
+		if vt := in.valueTy(deref(fr.args[0])); vt.known() && vt.Def == im.SelfDef {
+			return vt
+		}
+	}
 	t := defTy(im.SelfDef)
 	for _, g := range im.SelfDef.Generics {
 		_ = g
@@ -1910,6 +1937,11 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		return res
 	}
 	fn := m.fn
+	if m.impl != nil && len(m.impl.Params) == 0 && m.impl.SelfDef != nil && len(m.impl.SelfDef.Generics) > 0 {
+		if implSelf := in.resolveTyIn(m.impl.SelfAST, m.impl.Mod, nil, nil); isConcrete(implSelf) && implSelf.Def == typeDefOf(*selfPlace) {
+			*selfPlace = in.coerce(*selfPlace, implSelf)
+		}
+	}
 	var tyArgs map[string]*Ty
 	if e.Turbo != nil {
 		tyArgs = in.turbofish(fn.Item.Sig.Generics, e.Turbo, fr)
