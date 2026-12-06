@@ -190,7 +190,8 @@ reported at the closure), by an earlier call of an `FnOnce` closure or as the va
 (`{x} + &x`; a borrow of a moved value is reported at the `&`), by a closure written earlier (a
 `move` closure moves the non-`Copy` locals it mentions, unless captured through a field; a plain
 closure those it uses by value, `|| x`, `|| drop(s)`), by `dbg!(x)`, by a `for` loop over the
-value seen by its body, uses of a field moved out of a
+value seen by its body, moves in a match guard (seen by the later arms, also through a binding of
+the moved scrutinee, and by an or-pattern's later alternatives), uses of a field moved out of a
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
 `take(s.name); &s`), moving out of a borrow, a static item (`test(BAR)`), a `&x` pattern binding
 a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy`

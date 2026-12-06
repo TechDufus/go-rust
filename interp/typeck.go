@@ -3394,6 +3394,17 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			continue
 		}
 		mark := len(ck.vars)
+		if si := ck.varIdx(unparenExpr(e.X)); si >= 0 && !ck.flow.unreachable {
+			// An earlier arm's guard moved the scrutinee: a binding of this
+			// arm reads it (rustc reports at the first binding).
+			if _, gone := ck.flow.moved[si]; gone {
+				var bs []patBind
+				ck.patBinds(arm.Pat, &bs)
+				if len(bs) > 0 {
+					ck.errorf(bs[0].pos, "E0382", "use of moved value: `%s`", ck.vars[si].name)
+				}
+			}
+		}
 		ck.immutScrut, ck.scrutVar = ck.immutPlaceName(e.X), ck.mutRoot(e.X)+1
 		ck.patT(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
@@ -3405,6 +3416,17 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patNames(arm.Pat)
 		moves := ck.patternMove(e.X, x, arm.Pat, mark)
 		var t *Ty
+		// A guard runs whenever its pattern matches, true or not: the moves
+		// it makes of locals declared before the arm reach its body, the
+		// later arms and the code after the match.
+		var guardMoves []moveAt
+		markMoved := func() {
+			for _, m := range guardMoves {
+				if m.idx < mark {
+					ck.flow.moved[m.idx] = m.pos
+				}
+			}
+		}
 		_, inits, maybe, all := ck.branchInits(func() {
 			ck.flow.pending = append(ck.flow.pending, moves...)
 			if arm.Guard != nil {
@@ -3412,11 +3434,25 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 				saved := ck.guardVars
 				ck.guardVars = [2]int{mark, len(ck.vars)}
 				ck.guardScrut = ck.varIdx(unparenExpr(e.X)) + 1
-				ck.cond(arm.Guard)
+				guardMoves = ck.cut(func() { ck.cond(arm.Guard) })
 				ck.guardVars, ck.guardScrut = saved, 0
+				if ck.flow.moved != nil {
+					markMoved()
+				}
+				if or, ok := arm.Pat.(*syntax.OrPat); ok && len(or.Alts) > 1 {
+					// The guard runs again for a later alternative.
+					for _, m := range guardMoves {
+						if m.idx < mark {
+							ck.errorf(m.pos, "E0382", "use of moved value: `%s`", ck.vars[m.idx].name)
+						}
+					}
+				}
 			}
 			t = ck.expr(arm.Body)
 		})
+		if ck.flow.moved != nil {
+			markMoved()
+		}
 		armJoin.add(inits, all)
 		armInits = append(armInits, inits)
 		if !all {
