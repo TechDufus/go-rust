@@ -21,6 +21,8 @@ type Attr struct {
 type Vis struct {
 	Pub   bool
 	Scope string // "", "crate", "super", "self", or "in path"
+	Pos   Pos    // position of scope keyword or path in `pub(...)`
+	Path  *Path  // path in `pub(in path)`
 }
 
 // GenericArg is a lifetime, type, const expression, or associated item

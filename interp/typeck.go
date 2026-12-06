@@ -1140,6 +1140,15 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			}
 		}
 	case *syntax.PathPat:
+		if p.Path != nil && !p.Path.Global && p.Path.QSelf == nil && len(p.Path.Segments) == 1 && p.Path.Segments[0].Name == "super" {
+			cur := realModule(ck.mod)
+			if cur != nil && cur.Parent == nil {
+				ck.errorf(p.Path.Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate root", crateRelPath(cur))
+			} else {
+				ck.errorf(p.Path.Pos, "E0532", "cannot find unit struct, unit variant or constant `super` in this scope")
+			}
+			break
+		}
 		ck.pathPrefixIfQualified(p.Path)
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
@@ -2007,7 +2016,15 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			return nil
 		}
 		switch first.Name {
-		case "self", "Self", "super", "crate":
+		case "super":
+			cur := realModule(ck.mod)
+			if cur != nil && cur.Parent == nil {
+				ck.errorf(path.Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate root", crateRelPath(cur))
+			} else {
+				ck.errorf(path.Pos, "E0423", "expected value, found module `super`")
+			}
+			return nil
+		case "self", "Self", "crate":
 			return nil
 		}
 		if ck.outerGeneric(first.Name, path.Pos) {

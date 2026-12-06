@@ -538,6 +538,14 @@ func (ck *checker) imports() {
 			found = true
 		}
 		if !found {
+			if len(u.path) >= 3 && u.path[0] != "" && u.path[0] != "crate" && u.path[0] != "self" && u.path[0] != "super" {
+				var ent any
+				ck.quiet(func() { ent = in.resolveImport(&importRef{Path: u.path[:1], From: u.mod}, nsType) })
+				if ent == nil {
+					ck.errorf(u.segAt(0), "E0433", "cannot find module or crate `%s` in this scope", u.path[0])
+					continue
+				}
+			}
 			ck.errorf(ck.unresolvedImportPos(u), "E0432", "unresolved import `%s`", strings.Join(u.path, "::"))
 		} else if !u.glob {
 			ck.checkPathPrivacy(u.mod, u.path, u.segPos, false, -1, u.leaf)
@@ -586,17 +594,71 @@ func (ck *checker) importPrefixes(u useRecord, empty bool) bool {
 	if u.glob || u.self {
 		must = n
 	}
+	markBad := func() bool {
+		if ck.badUses == nil {
+			ck.badUses = map[syntax.Pos]bool{}
+		}
+		ck.badUses[u.leaf] = true
+		return true
+	}
 	report := func(k int, detail string) bool {
 		msg := "unresolved import `" + strings.Join(u.path[:k], "::") + "`"
 		if detail != "" {
 			msg += ": " + detail
 		}
 		ck.errorf(u.segAt(k-1), "E0432", "%s", msg)
-		if ck.badUses == nil {
-			ck.badUses = map[syntax.Pos]bool{}
+		return markBad()
+	}
+	// Check invalid keyword positions and overflowing `super` in `use` paths (E0433).
+	if n >= 2 && u.path[0] == "" && (u.path[1] == "super" || u.path[1] == "crate") {
+		ck.errorf(u.segAt(1), "E0433", "global paths cannot start with `%s`", u.path[1])
+		return markBad()
+	}
+	for k := 1; k < n; k++ {
+		seg := u.path[k]
+		switch {
+		case seg == "":
+			// Nested `::` inside a use group (`use foo::{::bar}`).
+			if u.path[0] != "" && u.path[0] != "crate" && u.path[0] != "self" && u.path[0] != "super" {
+				var ent any
+				ck.quiet(func() { ent = in.resolveImport(&importRef{Path: u.path[:1], From: u.mod}, nsType) })
+				if ent == nil {
+					ck.errorf(u.segAt(0), "E0433", "cannot find module or crate `%s` in this scope", u.path[0])
+					return markBad()
+				}
+			}
+			ck.errorf(u.segAt(k), "E0433", "the crate root in paths can only be used in start position")
+			return markBad()
+		case seg == "crate":
+			ck.errorf(u.segAt(k), "E0433", "`crate` in paths can only be used in start position")
+			return markBad()
+		case seg == "super" && u.path[k-1] != "super":
+			ck.errorf(u.segAt(k), "E0433", "`super` in paths can only be used in start position")
+			return markBad()
+		case strings.HasPrefix(seg, "$"):
+			if k < n-1 {
+				ck.errorf(u.segAt(k), "E0433", "`$crate` in paths can only be used in start position")
+			} else {
+				ck.errorf(u.segAt(k), "", "`$crate` in paths can only be used in start position")
+			}
+			return markBad()
+		case seg == "self" && k < n-1:
+			ck.errorf(u.segAt(k), "", "`self` in paths can only be used in start position or last position")
+			return markBad()
 		}
-		ck.badUses[u.leaf] = true
-		return true
+	}
+	if n > 0 && u.path[0] == "super" {
+		m := realModule(u.mod)
+		start := m
+		for k := 0; k < n && u.path[k] == "super"; k++ {
+			if m == nil || m.Parent == nil {
+				if start != nil {
+					ck.errorf(u.segAt(k), "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate root", crateRelPath(start))
+				}
+				return markBad()
+			}
+			m = realModule(m.Parent)
+		}
 	}
 	off := 0
 	if n > 0 && u.path[0] == "" {
@@ -777,6 +839,7 @@ func (ck *checker) item(it syntax.Item) {
 		ck.outerVars, ck.constBoundary = savedOuterVars, savedCB
 	}()
 	defer func() { ck.vars, ck.generics, ck.selfTy, ck.retTy = savedVars, savedGen, savedSelf, savedRet }()
+	ck.checkVis(itemVis(it))
 	ck.signaturePlaceholders(it, false)
 	ck.ffiItem(it)
 	switch it := it.(type) {
@@ -993,6 +1056,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 	}
 	ck.lintAttrs = append(ck.lintAttrs, itemAttrs(it))
 	defer func() { ck.lintAttrs = ck.lintAttrs[:len(ck.lintAttrs)-1] }()
+	ck.checkVis(itemVis(it))
 	ck.signaturePlaceholders(it, true)
 	ck.ffiItem(it)
 	switch it := it.(type) {
@@ -1277,6 +1341,7 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 	}
 	for i, f := range fs {
 		if ck.in.cfgAttrs(f.Attrs) {
+			ck.checkVis(f.Vis)
 			ck.ty(f.Type)
 			ck.noImplTrait(f.Type, "field types")
 			if i != last || !lastMayUnsize {
@@ -1830,12 +1895,34 @@ func (ck *checker) outerGeneric(name string, pos syntax.Pos) bool {
 // Paths
 
 // pathPrefix checks that the first segment of a multi-segment path names
-// something (a module, type, trait, enum, crate or generic parameter).
+// something (a module, type, trait, enum, crate or generic parameter), and
+// rejects misplaced `crate`/`super`/`$crate` keywords anywhere in the path.
 func (ck *checker) pathPrefix(path *syntax.Path) {
-	if path.Global || path.QSelf != nil {
+	if path.QSelf != nil || len(path.Segments) == 0 {
 		return
 	}
-	first := path.Segments[0].Name
+	segs := path.Segments
+	if path.Global && (segs[0].Name == "crate" || segs[0].Name == "super") {
+		ck.errorf(segs[0].Pos, "E0433", "global paths cannot start with `%s`", segs[0].Name)
+		return
+	}
+	for i := 1; i < len(segs); i++ {
+		switch {
+		case segs[i].Name == "crate":
+			ck.errorf(segs[i].Pos, "E0433", "`crate` in paths can only be used in start position")
+			return
+		case segs[i].Name == "super" && segs[i-1].Name != "super":
+			ck.errorf(segs[i].Pos, "E0433", "`super` in paths can only be used in start position")
+			return
+		case strings.HasPrefix(segs[i].Name, "$"):
+			ck.errorf(segs[i].Pos, "E0433", "`$crate` in paths can only be used in start position")
+			return
+		}
+	}
+	if path.Global {
+		return
+	}
+	first := segs[0].Name
 	switch first {
 	case "std", "core", "alloc":
 		if m, ok := ck.in.lookupName(ck.mod, first, nsType).(*Module); !ok || m.Crate != ck.in.g.main {
@@ -1922,10 +2009,32 @@ func (ck *checker) pathSegments(path *syntax.Path) {
 		}
 	}
 	for ; m != nil && i < len(segs)-1; i++ {
-		if m.Crate != ck.in.g.main || len(m.Globs) > 0 {
+		name := segs[i].Name
+		if m.Crate != ck.in.g.main {
+			// For std modules, gorust's std is incomplete, but if name is a
+			// known value (e.g. a function like `mpsc::channel`) and not a type
+			// or module, using it as a path prefix is certainly E0433.
+			if _, isType := m.Types[name]; !isType {
+				if _, isVal := m.Values[name]; isVal {
+					ck.errorf(segs[i].Pos, "E0433", "cannot find `%s` in `%s`: expected type, found value `%s`", name, segs[i-1].Name, name)
+				}
+			}
 			return
 		}
-		name := segs[i].Name
+		if len(m.Globs) > 0 {
+			found, closed := ck.moduleHasClosed(m, name, map[*Module]bool{})
+			if !closed {
+				return
+			}
+			if !found {
+				where := "`" + segs[i-1].Name + "`"
+				if m == m.Crate.Root && segs[i-1].Name == "crate" {
+					where = "the crate root"
+				}
+				ck.errorf(segs[i].Pos, "E0433", "cannot find `%s` in %s", name, where)
+			}
+			return
+		}
 		if !moduleHas(m, name) {
 			where := "`" + segs[i-1].Name + "`"
 			if m == m.Crate.Root && segs[i-1].Name == "crate" {
@@ -1940,9 +2049,192 @@ func (ck *checker) pathSegments(path *syntax.Path) {
 		case *TypeDef:
 			ck.variantThenMore(e, segs, i+1)
 			return
+		case nil:
+			if _, isVal := m.Values[name]; isVal {
+				ck.errorf(segs[i].Pos, "E0433", "cannot find `%s` in `%s`: expected type, found value `%s`", name, segs[i-1].Name, name)
+			}
+			return
 		default:
 			return
 		}
+	}
+}
+
+// moduleHasClosed reports whether m (or any module it glob-imports) defines
+// name, and whether all transitive globs stay inside the main crate (so a
+// false result is certain).
+func (ck *checker) moduleHasClosed(m *Module, name string, visited map[*Module]bool) (found, closed bool) {
+	if m == nil || m.Crate != ck.in.g.main {
+		return false, false
+	}
+	if visited[m] {
+		return false, true
+	}
+	visited[m] = true
+	if moduleHas(m, name) {
+		return true, true
+	}
+	for _, g := range m.Globs {
+		var target any
+		ck.quiet(func() { target = ck.in.resolveImport(g, nsType) })
+		tm, ok := target.(*Module)
+		if !ok || tm == nil || tm.Crate != ck.in.g.main {
+			return false, false
+		}
+		f, c := ck.moduleHasClosed(tm, name, visited)
+		if f {
+			return true, true
+		}
+		if !c {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+func itemVis(it syntax.Item) syntax.Vis {
+	switch it := it.(type) {
+	case *syntax.FnItem:
+		return it.Vis
+	case *syntax.StructItem:
+		return it.Vis
+	case *syntax.EnumItem:
+		return it.Vis
+	case *syntax.TraitItem:
+		return it.Vis
+	case *syntax.TypeAliasItem:
+		return it.Vis
+	case *syntax.ConstItem:
+		return it.Vis
+	case *syntax.StaticItem:
+		return it.Vis
+	case *syntax.ModItem:
+		return it.Vis
+	case *syntax.UseItem:
+		return it.Vis
+	case *syntax.ExternCrateItem:
+		return it.Vis
+	}
+	return syntax.Vis{}
+}
+
+// checkVis validates `pub(super)` and `pub(in path)` visibility paths
+// (E0433, E0577, E0742, relative-path edition rule, and unexpected generics).
+func (ck *checker) checkVis(v syntax.Vis) {
+	if !v.Pub || v.Scope == "" || v.Scope == "crate" || v.Scope == "self" {
+		return
+	}
+	cur := realModule(ck.mod)
+	if cur == nil {
+		return
+	}
+	if v.Scope == "super" {
+		if cur.Parent == nil && v.Pos.Line > 0 {
+			ck.errorf(v.Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate root", crateRelPath(cur))
+		}
+		return
+	}
+	p := v.Path
+	if p == nil || len(p.Segments) == 0 {
+		return
+	}
+	hasGenArgs := false
+	for _, seg := range p.Segments {
+		if seg.Args != nil {
+			hasGenArgs = true
+			pos := seg.Pos
+			if pos.Line > 0 {
+				pos.Col += int32(len(seg.Name))
+			}
+			ck.errorf(pos, "", "unexpected generic arguments in path")
+		}
+	}
+	segs := p.Segments
+	first := segs[0].Name
+	if !p.Global && (ck.in.g.edition == 0 || ck.in.g.edition >= syntax.Edition2018) && first != "crate" && first != "self" && first != "super" {
+		ck.errorf(p.Pos, "", "relative paths are not supported in visibilities in 2018 edition or later")
+		return
+	}
+	if p.Global && (first == "crate" || first == "super") {
+		ck.errorf(segs[0].Pos, "E0433", "global paths cannot start with `%s`", first)
+		return
+	}
+	// Resolve the visibility path to its target module.
+	var m *Module
+	i := 0
+	switch {
+	case p.Global:
+		if first == "std" || first == "core" || first == "alloc" {
+			ck.errorf(p.Pos, "E0742", "visibilities can only be restricted to ancestor modules")
+			return
+		}
+		m = ck.mod.Crate.Root
+	case first == "crate":
+		m = ck.mod.Crate.Root
+		i = 1
+	case first == "self":
+		m = cur
+		i = 1
+	case first == "super":
+		m = cur
+		for i < len(segs) && segs[i].Name == "super" {
+			if m == nil || m.Parent == nil {
+				ck.errorf(segs[i].Pos, "E0433", "too many leading `super` keywords within `%s`: this `super` would go above the crate root", crateRelPath(cur))
+				return
+			}
+			m = realModule(m.Parent)
+			i++
+		}
+	default:
+		// Edition 2015 absolute path from crate root (or std/core/alloc).
+		if first == "std" || first == "core" || first == "alloc" {
+			ck.errorf(p.Pos, "E0742", "visibilities can only be restricted to ancestor modules")
+			return
+		}
+		m = ck.mod.Crate.Root
+	}
+	for ; i < len(segs); i++ {
+		if m == nil || m.Crate != ck.in.g.main {
+			return
+		}
+		name := segs[i].Name
+		if name == "crate" || name == "super" || name == "self" {
+			ck.errorf(segs[i].Pos, "E0433", "`%s` in paths can only be used in start position", name)
+			return
+		}
+		var ent any
+		ck.quiet(func() { ent = ck.in.lookupInModule(m, name, nsType, map[*Module]bool{}) })
+		if ent == nil {
+			if len(m.Globs) > 0 {
+				if _, closed := ck.moduleHasClosed(m, name, map[*Module]bool{}); !closed {
+					return
+				}
+			}
+			where := "`" + m.Name + "`"
+			if m == m.Crate.Root {
+				where = "the crate root"
+			}
+			ck.errorf(segs[i].Pos, "E0433", "cannot find `%s` in %s", name, where)
+			return
+		}
+		switch e := ent.(type) {
+		case *Module:
+			if e.Crate != ck.in.g.main {
+				ck.errorf(p.Pos, "E0742", "visibilities can only be restricted to ancestor modules")
+				return
+			}
+			m = e
+		default:
+			if i < len(segs)-1 || hasGenArgs {
+				ck.errorf(segs[i].Pos, "E0433", "cannot find module `%s`", name)
+			} else {
+				ck.errorf(p.Pos, "E0577", "expected module, found %s", describeEntity(e))
+			}
+			return
+		}
+	}
+	if m != nil && !cur.within(m) {
+		ck.errorf(p.Pos, "E0742", "visibilities can only be restricted to ancestor modules")
 	}
 }
 

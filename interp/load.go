@@ -855,8 +855,13 @@ func (in *Interp) registerImpl(im *Impl) {
 		t := in.resolvePathIn(im.TraitPath, nsType, im.Mod, nil)
 		td, ok := t.(*TraitDef)
 		if !ok {
-			if p := im.TraitPath; t == nil && !p.Global && len(p.Segments) == 1 {
-				return // unresolved single name: the static checker reports E0405
+			if p := im.TraitPath; t == nil && !p.Global {
+				if len(p.Segments) == 1 {
+					return // unresolved single name: the static checker reports E0405
+				}
+				if len(p.Segments) > 1 && p.Segments[0].Name != "Self" && in.resolvePathIn(&syntax.Path{Segments: p.Segments[:len(p.Segments)-1]}, nsType, im.Mod, nil) == nil {
+					return // unresolved prefix: the static checker reports E0433
+				}
 			}
 			if t == nil {
 				failCode(im.TraitPath.Pos, "E0405", "cannot find trait `%s` in this scope", pathText(im.TraitPath))

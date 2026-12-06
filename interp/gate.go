@@ -415,7 +415,17 @@ func (g *gateWalker) attrPath(a syntax.Attr) {
 	segs := strings.Split(a.Path, "::")
 	first := segs[0]
 	switch first {
-	case "", "std", "core", "alloc", "crate", "self", "super":
+	case "std", "core":
+		if len(segs) == 2 {
+			switch segs[1] {
+			case "bench", "test", "global_allocator", "test_case":
+				pos := attrNamePos(a)
+				pos.Col += int32(len(first) + 2)
+				g.ck.errorf(pos, "E0433", "cannot find `%s` in `%s`", segs[1], first)
+			}
+		}
+		return
+	case "", "alloc", "crate", "self", "super":
 		return
 	}
 	if toolAttrs[first] {

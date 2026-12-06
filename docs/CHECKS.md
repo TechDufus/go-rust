@@ -38,13 +38,19 @@ accepted.
 
 Unresolved values (including a local named in a module-level `macro_rules!` body, which sees
 only its own expansion's locals), types, traits, modules and imports (E0425, E0405, E0433,
-E0432, E0422), including a missing middle segment of a path into a crate module
-(`m::missing::f`) or into the root of std, core or alloc (`std::hahmap::HashMap`, checked against
-the modules rustdoc lists), imports through a struct, type alias, function or variant
-(`use S::new;`, `use E::V::{self};`, `use Alias::*;`, also empty `use S::{};`), a module
-glob-imported into itself (`use self::*;`), `Self::X` outside an impl, trait or type definition,
-a variant followed by more segments, attribute paths whose head is not a tool
-(`#[stable::skip]`), derive macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a
+E0432, E0422), including a missing middle segment of a path into a crate module (including closed
+main-crate glob re-export chains, or using a value/function as a path prefix like
+`mpsc::channel::new`) or into the root of std, core or alloc (`std::hahmap::HashMap`, checked against
+the modules rustdoc lists), invalid `use` and path keyword placements (`::super`, `::crate`,
+non-start `::`/`super`/`crate`/`$crate`, non-final `self`, overflowing `super` in `use`, patterns,
+or expressions, and 3+-segment imports with an unresolved head), `pub(super)` and `pub(in ...)`
+visibility paths (unresolved modules E0433, non-module targets E0577, non-ancestor modules E0742,
+edition 2018+ relative paths, and unexpected generic arguments), imports through a struct, type alias,
+function or variant (`use S::new;`, `use E::V::{self};`, `use Alias::*;`, also empty `use S::{};`),
+a module glob-imported into itself (`use self::*;`), `Self::X` outside an impl, trait or type
+definition, a variant followed by more segments, attribute paths whose head is not a tool
+(`#[stable::skip]`) or disallowed `std::`/`core::` built-in attribute/derive paths (`#[core::bench]`,
+`#[derive(Tr::Anything)]`), derive macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a
 `use` imports count, and a file with another `extern crate` or a glob import is not judged),
 `macro_rules!` macros used before their definition (textual scope; not for `#[macro_export]`
 ones), types used as values (E0423), private items (E0603), generic parameters of an enclosing

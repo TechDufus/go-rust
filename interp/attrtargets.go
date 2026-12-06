@@ -67,19 +67,30 @@ var stdDerives = words("Clone Copy Debug Default Eq Hash Ord PartialEq PartialOr
 // macro in scope ("cannot find derive macro `X` in this scope", at the
 // name).
 func (ck *checker) unknownDerives(a syntax.Attr, ps attrParents) {
-	if ps.deriveOff {
-		return
-	}
 	_, list, isList, _, _ := attrForm(a.Tokens)
 	if !isList {
 		return
 	}
 	for _, h := range list {
-		if len(h) != 1 || h[0].Kind != syntax.Ident || h[0].Raw {
+		if len(h) == 1 && h[0].Kind == syntax.Ident && !h[0].Raw {
+			if !ps.deriveOff {
+				if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && h[0].Pos.Line > 0 {
+					ck.errorf(h[0].Pos, "", "cannot find derive macro `%s` in this scope", name)
+				}
+			}
 			continue
 		}
-		if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && h[0].Pos.Line > 0 {
-			ck.errorf(h[0].Pos, "", "cannot find derive macro `%s` in this scope", name)
+		// Multi-segment derive path (`Foo::Anything`, `core::RustcDecodable`).
+		if len(h) == 3 && h[0].Kind == syntax.Ident && h[1].Kind == syntax.Punct && h[1].Text == "::" && h[2].Kind == syntax.Ident {
+			head, tail := h[0].Text, h[2].Text
+			if (head == "core" || head == "std") && (tail == "RustcDecodable" || tail == "RustcEncodable") {
+				ck.errorf(h[2].Pos, "E0433", "cannot find `%s` in `%s`", tail, head)
+				continue
+			}
+			switch e := ck.in.lookupName(ck.mod, head, nsType).(type) {
+			case *TraitDef, *TypeDef, *TypeAlias:
+				ck.errorf(h[0].Pos, "E0433", "cannot find derive macro `%s` in %s", tail, describeEntity(e))
+			}
 		}
 	}
 }

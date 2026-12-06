@@ -657,11 +657,14 @@ func (p *Parser) parseVis() Vis {
 		switch {
 		case (t1.Is("crate") || t1.Is("self") || t1.Is("super")) && p.isAt(2, ")"):
 			v.Scope = t1.Text
+			v.Pos = t1.Pos
 			p.pos += 3
 		case t1.Is("in"):
 			p.pos += 2
 			path := p.parsePath(pathMod)
 			v.Scope = "in " + pathString(path)
+			v.Pos = path.Pos
+			v.Path = path
 			p.expect(")")
 		}
 	}
