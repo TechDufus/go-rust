@@ -99,3 +99,28 @@ func fnBoundOfParam(fn *syntax.FnItem, i int) string {
 	}
 	return ""
 }
+
+// lacksUnaryOp reports whether a value of the user crate's own type d
+// certainly has no `!` (Not) or unary `-` (Neg) operator: no impl of that
+// std trait of the user crate is for d or for a type the checker does not
+// resolve (a blanket impl), and none can come from elsewhere.
+func (ck *checker) lacksUnaryOp(d *TypeDef, op string) bool {
+	if d == nil || d.Mod == nil || d.Mod.Crate != ck.in.g.main || (d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion) {
+		return false
+	}
+	trait := "Not"
+	if op == "-" {
+		trait = "Neg"
+	}
+	for _, im := range ck.in.g.userImpls {
+		if im.Trait != nil && im.Trait.Name == trait && (im.SelfDef == nil || im.SelfDef == d) {
+			return false
+		}
+	}
+	for _, im := range ck.in.g.blanketImpls {
+		if im.Trait != nil && im.Trait.Name == trait {
+			return false
+		}
+	}
+	return true
+}

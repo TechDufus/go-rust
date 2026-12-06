@@ -108,7 +108,9 @@ number or a reference to it, `?` on an `Option` in a function returning `Result`
 and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types without the trait
 (E0369, also on std types std gives no operator: arithmetic on `Vec`, `Box`, `()`, `Option`,
 `&str`, `&&{integer}`, `String` except `+`; `==` on fn items, closures and containers of types
-without `PartialEq`), missing
+without `PartialEq`), `!` and unary `-` on a user type with no `Not`/`Neg` impl (E0600),
+indexing a `Vec`, array or slice by an integer type other than `usize` (E0277; a negated literal
+index is rustc's "negative integers cannot be used to index", which has no code), missing
 methods and associated items (also on trait objects whose traits do not declare the method, on
 `()`, on primitives, `u32::XXX`, `<i32>::ID`, on type parameters,
 `T::Item` as a value, and in patterns, `Foo::Missing()`, `S::B {}`), methods whose explicit self

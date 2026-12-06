@@ -2547,6 +2547,10 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 		return nil
 	}
 	d := x.Def
+	if (e.Op == "!" || e.Op == "-") && ck.lacksUnaryOp(d, e.Op) {
+		ck.errorf(e.Pos, "E0600", "cannot apply unary operator `%s` to type `%s`", e.Op, diagTypeName(x))
+		return nil
+	}
 	switch e.Op {
 	case "-":
 		if isIntDef(d) && d != litIntDef && !d.IntK.Signed() || d == boolDef || d == charDef || d == strDef || d == stringDef || d == refDef && x.arg(0).known() && x.arg(0).Def == strDef {
@@ -3287,11 +3291,23 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 	if !x.known() || !i.known() || !isIntDef(i.Def) {
 		return nil
 	}
+	at := startPos(e.Index) // rustc points at the index expression
 	switch x.Def {
 	case arrayDef, sliceDef, vecDef:
+		if u, ok := unparenExpr(e.Index).(*syntax.UnaryExpr); ok && u.Op == "-" && (i.Def == litIntDef || i.Def.IntK.Signed()) {
+			if _, lit := unparenExpr(u.X).(*syntax.LitExpr); lit {
+				ck.errorf(at, "", "negative integers cannot be used to index on a `%s`", diagTypeName(x))
+				return x.arg(0)
+			}
+		}
+		if i.Def != litIntDef && i.Def != intDefs[Usize] {
+			// Std's own Index impls take usize; none can be added for these
+			// std types (orphan rules).
+			ck.errorf(at, "E0277", "the type `[%s]` cannot be indexed by `%s`", diagTypeName(x.arg(0)), i)
+		}
 		return x.arg(0)
 	case strDef, stringDef:
-		ck.errorf(e.Pos, "E0277", "the type `str` cannot be indexed by `%s`", i)
+		ck.errorf(at, "E0277", "the type `str` cannot be indexed by `%s`", i)
 	}
 	return nil
 }
