@@ -26,14 +26,16 @@ import (
 
 // rty is a type of the signature with its regions made explicit.
 type rty struct {
-	ref    bool
-	mut    bool
-	region string // for references
-	elem   *rty   // referent of a reference
-	shape  string // the type without regions, for shape comparison
-	args   []*rty // type arguments of a path type
-	lts    []string
-	def    *TypeDef // user ADT of a path type, if any
+	ref        bool
+	mut        bool
+	region     string // for references
+	elem       *rty   // referent of a reference
+	shape      string // the type without regions, for shape comparison
+	args       []*rty // type arguments of a path type
+	lts        []string
+	def        *TypeDef // user ADT of a path type, if any
+	isDyn      bool     // `dyn Trait + 'lt`
+	dynDefault bool     // dyn lifetime inherited from enclosing `&`
 }
 
 // regions lists every region of t, outermost first.
@@ -48,6 +50,41 @@ func (t *rty) regions() []string {
 		out = append(out, a.regions()...)
 	}
 	return out
+}
+
+// inputRegions lists the distinct elision-relevant input regions of t
+// (skipping a dyn object's lifetime when defaulted from its enclosing `&`).
+func (t *rty) inputRegions() []string {
+	var out []string
+	if t.ref {
+		out = append(out, t.region)
+		return append(out, t.elem.inputRegions()...)
+	}
+	if !t.dynDefault {
+		out = append(out, t.lts...)
+	}
+	for _, a := range t.args {
+		out = append(out, a.inputRegions()...)
+	}
+	return out
+}
+
+func cloneRty(t *rty) *rty {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	if len(t.lts) > 0 {
+		c.lts = append([]string(nil), t.lts...)
+	}
+	if len(t.args) > 0 {
+		c.args = make([]*rty, len(t.args))
+		for i, a := range t.args {
+			c.args[i] = cloneRty(a)
+		}
+	}
+	c.elem = cloneRty(t.elem)
+	return &c
 }
 
 type regionCk struct {
@@ -65,7 +102,8 @@ type regionCk struct {
 	noE0621 bool
 	// variances caches the variance of user ADTs' generic parameters.
 	variances map[varKey]variance
-	selfTy    *rty // the impl's self type with its regions, or Self
+	selfTy    *rty            // the impl's self type with its regions, or Self
+	tparams   map[string]*rty // ADT type parameter substitutions for fieldsFlow/fieldRty
 }
 
 // noLifetimeStd are std types known to have no lifetime parameters.
@@ -92,6 +130,10 @@ func (rc *regionCk) lifetime(l string) string {
 }
 
 func (rc *regionCk) typ(t syntax.Type, self *rty, depth int) *rty {
+	return rc.typDef(t, self, "", depth)
+}
+
+func (rc *regionCk) typDef(t syntax.Type, self *rty, defaultLt string, depth int) *rty {
 	if depth > 16 {
 		rc.bad = true
 		return &rty{}
@@ -100,10 +142,11 @@ func (rc *regionCk) typ(t syntax.Type, self *rty, depth int) *rty {
 	case nil:
 		return &rty{shape: "()"}
 	case *syntax.ParenType:
-		return rc.typ(t.Elem, self, depth+1)
+		return rc.typDef(t.Elem, self, defaultLt, depth+1)
 	case *syntax.RefType:
-		e := rc.typ(t.Elem, self, depth+1)
-		return &rty{ref: true, mut: t.Mut, region: rc.lifetime(t.Lifetime), elem: e, shape: "&" + e.shape}
+		reg := rc.lifetime(t.Lifetime)
+		e := rc.typDef(t.Elem, self, reg, depth+1)
+		return &rty{ref: true, mut: t.Mut, region: reg, elem: e, shape: "&" + e.shape}
 	case *syntax.TupleType:
 		r := &rty{shape: "("}
 		for _, e := range t.Elems {
@@ -123,9 +166,90 @@ func (rc *regionCk) typ(t syntax.Type, self *rty, depth int) *rty {
 		return &rty{shape: "!"}
 	case *syntax.PathType:
 		return rc.pathType(t, self, depth)
+	case *syntax.DynTraitType:
+		return rc.dynType(t, defaultLt)
 	}
-	rc.bad = true // dyn, impl, fn pointers, macros, inferred types
+	rc.bad = true // impl, fn pointers, macros, inferred types
 	return &rty{}
+}
+
+func (rc *regionCk) dynType(t *syntax.DynTraitType, defaultLt string) *rty {
+	var principal string
+	var explicitLt string
+	for _, b := range t.Bounds {
+		if len(b.ForLifetimes) > 0 || len(b.UseArgs) > 0 {
+			rc.bad = true
+			return &rty{}
+		}
+		if b.Lifetime != "" {
+			if explicitLt != "" {
+				rc.bad = true
+				return &rty{}
+			}
+			explicitLt = b.Lifetime
+			continue
+		}
+		if b.Trait == nil || b.Maybe {
+			rc.bad = true
+			return &rty{}
+		}
+		for _, seg := range b.Trait.Segments {
+			if seg.Args != nil {
+				rc.bad = true
+				return &rty{}
+			}
+		}
+		if principal == "" {
+			principal = pathText(b.Trait)
+		}
+		// If the trait itself has a lifetime supertrait bound (e.g. `trait T: 'static`),
+		// its object lifetime default differs from the enclosing `&` / `'static`.
+		if explicitLt == "" {
+			var td *TraitDef
+			rc.ck.quiet(func() { td, _ = rc.ck.in.resolvePathIn(b.Trait, nsType, rc.ck.mod, nil).(*TraitDef) })
+			if td != nil && td.Item != nil && traitHasLifetimeSuperbound(td.Item) {
+				rc.bad = true
+				return &rty{}
+			}
+		}
+	}
+	if principal == "" {
+		rc.bad = true
+		return &rty{}
+	}
+	var lt string
+	def := false
+	switch {
+	case explicitLt != "":
+		lt = rc.lifetime(explicitLt)
+	case defaultLt == "ambig":
+		rc.bad = true
+		return &rty{}
+	case defaultLt != "":
+		lt = defaultLt
+		def = true
+	default:
+		lt = "'static"
+	}
+	return &rty{shape: "dyn " + principal, isDyn: true, dynDefault: def, lts: []string{lt}}
+}
+
+func traitHasLifetimeSuperbound(it *syntax.TraitItem) bool {
+	for _, b := range it.Supertraits {
+		if b.Lifetime != "" {
+			return true
+		}
+	}
+	for _, w := range it.Generics.Where {
+		if isBareSelfType(w.Type) {
+			for _, b := range w.Bounds {
+				if b.Lifetime != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
@@ -143,6 +267,7 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 	}
 	r := &rty{}
 	var lts, targs []string
+	var rawTypeArgs []syntax.Type
 	if last.Args != nil {
 		if last.Args.Paren {
 			rc.bad = true
@@ -156,9 +281,7 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 			case a.Lifetime != "":
 				lts = append(lts, rc.lifetime(a.Lifetime))
 			default:
-				at := rc.typ(a.Type, self, depth+1)
-				r.args = append(r.args, at)
-				targs = append(targs, at.shape)
+				rawTypeArgs = append(rawTypeArgs, a.Type)
 			}
 		}
 	}
@@ -168,9 +291,19 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 			return r
 		}
 	}
+	if len(p.Segments) == 1 && !p.Global && last.Args == nil && rc.tparams != nil {
+		if sub, ok := rc.tparams[last.Name]; ok {
+			return cloneRty(sub)
+		}
+	}
 	name := pathText(p)
-	r.shape = name + "<" + strings.Join(targs, ",") + ">"
 	if len(p.Segments) == 1 && (primitiveTypeNames[name] || rc.ck.isGeneric(name)) {
+		for _, ta := range rawTypeArgs {
+			at := rc.typ(ta, self, depth+1)
+			r.args = append(r.args, at)
+			targs = append(targs, at.shape)
+		}
+		r.shape = name + "<" + strings.Join(targs, ",") + ">"
 		return r // a primitive or a type parameter: no regions of its own
 	}
 	var ent any
@@ -181,6 +314,12 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 		return r
 	}
 	if d.Mod != nil && d.Mod.Crate == rc.ck.in.g.std {
+		for _, ta := range rawTypeArgs {
+			at := rc.typ(ta, self, depth+1)
+			r.args = append(r.args, at)
+			targs = append(targs, at.shape)
+		}
+		r.shape = name + "<" + strings.Join(targs, ",") + ">"
 		if !noLifetimeStd[d.Name] || len(lts) > 0 {
 			rc.bad = true
 		}
@@ -192,12 +331,16 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 		return r
 	}
 	var params []syntax.GenericParam
+	var typeParamNames []string
 	for _, gp := range g.Params {
-		if gp.Kind == syntax.LifetimeParam {
+		switch gp.Kind {
+		case syntax.LifetimeParam:
 			params = append(params, gp)
 			if len(gp.Bounds) > 0 {
 				rc.bad = true // bounds between the ADT's lifetimes are implied
 			}
+		case syntax.TypeParam:
+			typeParamNames = append(typeParamNames, gp.Name)
 		}
 	}
 	for _, w := range g.Where {
@@ -216,8 +359,73 @@ func (rc *regionCk) pathType(t *syntax.PathType, self *rty, depth int) *rty {
 	case len(lts) != len(params):
 		rc.bad = true
 	}
+	// Resolve type arguments with RFC 599 object-lifetime defaults from the
+	// ADT's `T: 'a` bounds (e.g. `struct Ref<'a, T: 'a + ?Sized>`).
+	for i, ta := range rawTypeArgs {
+		defLt := ""
+		if i < len(typeParamNames) && len(lts) == len(params) {
+			defLt = adtParamObjDefaultLt(g, typeParamNames[i], params, lts)
+		}
+		at := rc.typDef(ta, self, defLt, depth+1)
+		r.args = append(r.args, at)
+		targs = append(targs, at.shape)
+	}
+	r.shape = name + "<" + strings.Join(targs, ",") + ">"
 	r.lts, r.def = lts, d
 	return r
+}
+
+// adtParamObjDefaultLt computes the RFC 599 default trait-object lifetime for
+// type parameter tpName of an ADT with generics g and instantiated lifetimes lts.
+func adtParamObjDefaultLt(g *syntax.Generics, tpName string, ltParams []syntax.GenericParam, lts []string) string {
+	var found []string
+	addLt := func(lt string) {
+		if lt == "" || lt == "'_" {
+			return
+		}
+		for _, x := range found {
+			if x == lt {
+				return
+			}
+		}
+		found = append(found, lt)
+	}
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam && p.Name == tpName {
+			for _, b := range p.Bounds {
+				if b.Lifetime != "" && len(b.ForLifetimes) == 0 {
+					addLt(b.Lifetime)
+				}
+			}
+		}
+	}
+	for _, w := range g.Where {
+		if len(w.ForLifetimes) > 0 {
+			continue
+		}
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && !pt.Path.Global && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == tpName {
+			for _, b := range w.Bounds {
+				if b.Lifetime != "" && len(b.ForLifetimes) == 0 {
+					addLt(b.Lifetime)
+				}
+			}
+		}
+	}
+	if len(found) == 0 {
+		return ""
+	}
+	if len(found) > 1 {
+		return "ambig"
+	}
+	if found[0] == "'static" {
+		return "'static"
+	}
+	for i, lp := range ltParams {
+		if lp.Name == found[0] {
+			return lts[i]
+		}
+	}
+	return "ambig"
 }
 
 // adtGenerics returns the generics of a user struct, enum or union.
@@ -325,19 +533,14 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	var inputs []string
 	if self != nil {
 		rc.implied(self)
-		inputs = append(inputs, self.regions()...)
+		inputs = append(inputs, self.inputRegions()...)
 		rc.vars["self"] = self
 	}
 	for _, p := range sig.Params {
 		t := rc.typ(p.Type, selfTy, 0)
 		rc.implied(t)
-		inputs = append(inputs, t.regions()...)
-		if ip, ok := p.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
-			rc.vars[ip.Name] = t
-			if t.ref && rc.anon[t.region] {
-				rc.paramOf[t.region] = ip.Name
-			}
-		}
+		inputs = append(inputs, t.inputRegions()...)
+		rc.bindParamPat(p.Pat, t)
 	}
 	if rc.bad {
 		return
@@ -383,6 +586,31 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if !rc.anon[p[0]] && !rc.anon[p[1]] && rc.errPairs[[2]string{p[1], p[0]}] && sig.NamePos.Line > 0 {
 			ck.errorf(sig.NamePos, "", "one or more lifetime errors were found in this item")
 			break
+		}
+	}
+}
+
+// bindParamPat binds a parameter pattern (simple ident or tuple pattern)
+// into rc.vars and records its anonymous regions in rc.paramOf for E0621.
+func (rc *regionCk) bindParamPat(pat syntax.Pat, t *rty) {
+	if pat == nil || t == nil {
+		return
+	}
+	switch p := pat.(type) {
+	case *syntax.IdentPat:
+		if !p.ByRef && p.Sub == nil {
+			rc.vars[p.Name] = t
+			for _, r := range t.regions() {
+				if rc.anon[r] {
+					rc.paramOf[r] = p.Name
+				}
+			}
+		}
+	case *syntax.TuplePat:
+		if !t.ref && t.def == nil && strings.HasPrefix(t.shape, "(") && len(p.Elems) == len(t.args) {
+			for i, el := range p.Elems {
+				rc.bindParamPat(el, t.args[i])
+			}
 		}
 	}
 }
@@ -489,10 +717,7 @@ func (rc *regionCk) annotation(s *syntax.LetStmt) {
 			return
 		}
 	}
-	savedE := rc.noE0621
-	rc.noE0621 = true
 	rc.flow(s.Init, t, "type annotation", typePos(s.Type))
-	rc.noE0621 = savedE
 }
 
 var syntaxPkg = reflect.TypeOf(syntax.Pos{}).PkgPath()
@@ -674,6 +899,22 @@ func (rc *regionCk) place(e syntax.Expr) (regs []string, t *rty, shared, ok bool
 		if ft != nil {
 			return regs, ft, shared, true
 		}
+	case *syntax.IndexExpr:
+		if _, isRange := e.Index.(*syntax.RangeExpr); !isRange {
+			return nil, nil, false, false
+		}
+		if regs, t, shared, ok = rc.place(e.X); !ok {
+			return nil, nil, false, false
+		}
+		for t.ref { // auto-deref
+			if !deref() {
+				return nil, nil, false, false
+			}
+		}
+		if t.def == nil && len(t.args) == 1 && strings.HasPrefix(t.shape, "[") {
+			// Slicing `[T]` or `[T; N]` with a range yields `[T]`.
+			return regs, &rty{shape: "[" + t.args[0].shape + "]", args: []*rty{t.args[0]}}, shared, true
+		}
 	}
 	return nil, nil, false, false
 }
@@ -720,18 +961,8 @@ func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
 		if at.Line > 0 {
 			pos = at
 		}
-		if to.ref && rc.noE0621 && !rc.outlive(v.t.region, to.region) {
-			rc.regionErr(pos, what, v.t.region, to.region)
-			continue
-		}
 		if to.ref && !rc.boundsOutlive(v, to.region, pos, what) {
 			continue
-		}
-		if to.ref && !rc.outlive(v.t.region, to.region) {
-			if p, ok := rc.paramOf[v.t.region]; ok && !rc.anon[to.region] {
-				rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, to.region)
-				continue
-			}
 		}
 		if sub, sup, ok := rc.within(v.t, to, vCo); !ok {
 			rc.regionErr(pos, what, sub, sup)
@@ -740,12 +971,10 @@ func (rc *regionCk) flow(e syntax.Expr, to *rty, what string, at syntax.Pos) {
 }
 
 // structFlow checks a struct literal of a user struct with one lifetime
-// parameter (and no type parameters) flowing into to, a type of that
-// struct: each field value must fit its field type with the lifetime
-// parameter replaced by to's region. rustc reports such errors at the
-// literal, without E0621's parameter wording.
+// parameter flowing into to, a type of that struct: each field value must
+// fit its field type with the lifetime and type parameters replaced by to's.
 func (rc *regionCk) structFlow(s *syntax.StructExpr, to *rty, what string, at syntax.Pos) {
-	if to.ref || to.def == nil || len(to.lts) != 1 || len(to.args) != 0 || s.Path == nil {
+	if to.ref || to.def == nil || len(to.lts) != 1 || s.Path == nil {
 		return
 	}
 	var d *TypeDef
@@ -774,9 +1003,9 @@ func (rc *regionCk) structFlow(s *syntax.StructExpr, to *rty, what string, at sy
 
 // ctorFields returns the fields of the tuple struct or tuple variant a
 // call constructs when it is a value of to's user type with one lifetime
-// parameter (and no type parameters), and that lifetime's name.
+// parameter, and that lifetime's name.
 func (rc *regionCk) ctorFields(c *syntax.CallExpr, to *rty) ([]FieldDef, string) {
-	if to.ref || to.def == nil || len(to.lts) != 1 || len(to.args) != 0 {
+	if to.ref || to.def == nil || len(to.lts) != 1 {
 		return nil, ""
 	}
 	pe, ok := c.Fn.(*syntax.PathExpr)
@@ -810,29 +1039,57 @@ func (rc *regionCk) ctorFields(c *syntax.CallExpr, to *rty) ([]FieldDef, string)
 	return fields, lt
 }
 
-// soleLifetime returns the name of the only generic parameter of user
-// type d when it is a lifetime, or "".
+// soleLifetime returns the name of the sole lifetime parameter of user
+// type d (which may also have type parameters), or "".
 func soleLifetime(d *TypeDef) string {
 	g := adtGenerics(d)
-	if g == nil || len(g.Params) != 1 || g.Params[0].Kind != syntax.LifetimeParam {
+	if g == nil {
 		return ""
 	}
-	return g.Params[0].Name
+	lt := ""
+	for _, p := range g.Params {
+		if p.Kind == syntax.LifetimeParam {
+			if lt != "" {
+				return ""
+			}
+			lt = p.Name
+		}
+	}
+	return lt
+}
+
+// adtTypeParamMap maps each type parameter of d to its argument in to.
+func adtTypeParamMap(d *TypeDef, to *rty) map[string]*rty {
+	g := adtGenerics(d)
+	if g == nil || len(to.args) == 0 {
+		return nil
+	}
+	var names []string
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam {
+			names = append(names, p.Name)
+		}
+	}
+	if len(names) != len(to.args) {
+		return nil
+	}
+	m := make(map[string]*rty, len(names))
+	for i, n := range names {
+		m[n] = to.args[i]
+	}
+	return m
 }
 
 // fieldsFlow checks values flowing into the fields of a value of type to,
 // a user type whose lifetime parameter lt is to's region: each must fit its
-// field type with lt replaced. rustc reports such errors at the
-// constructor, without E0621's parameter wording.
+// field type with lt and type parameters replaced.
 func (rc *regionCk) fieldsFlow(fields []FieldDef, lt string, values []syntax.Expr, to *rty, what string, at syntax.Pos) {
-	saved := rc.noE0621
-	rc.noE0621 = true
-	defer func() { rc.noE0621 = saved }()
+	tp := adtTypeParamMap(to.def, to)
 	for i, f := range fields {
 		if i >= len(values) || !mentionsLifetime(f.Type, lt) {
 			continue
 		}
-		sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20}
+		sub := &regionCk{ck: rc.ck, anon: map[string]bool{}, fresh: 1 << 20, tparams: tp}
 		ft := sub.typ(f.Type, nil, 0)
 		if sub.bad {
 			continue
@@ -842,8 +1099,20 @@ func (rc *regionCk) fieldsFlow(fields []FieldDef, lt string, values []syntax.Exp
 	}
 }
 
-// regionErr reports that region sub must outlive sup, worded as rustc does.
+// regionErr reports that region sub must outlive sup, worded as rustc does,
+// emitting E0621 when an anonymous parameter region conflicts with a named
+// (non-'static) signature lifetime.
 func (rc *regionCk) regionErr(pos syntax.Pos, what, sub, sup string) {
+	if !rc.noE0621 {
+		if p, ok := rc.paramOf[sub]; ok && !rc.anon[sup] && sup != "'static" {
+			rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, sup)
+			return
+		}
+		if p, ok := rc.paramOf[sup]; ok && !rc.anon[sub] && sub != "'static" {
+			rc.ck.errorf(pos, "E0621", "explicit lifetime required in the type of `%s`: lifetime `%s` required", p, sub)
+			return
+		}
+	}
 	if rc.errPairs == nil {
 		rc.errPairs = map[[2]string]bool{}
 	}
@@ -895,6 +1164,8 @@ func (rc *regionCk) within(v, to *rty, mode variance) (string, string, bool) {
 		m := vUnknown
 		if v.def != nil {
 			m = mode.xform(rc.adtVariance(v.def, true, i))
+		} else if v.isDyn {
+			m = mode.xform(vCo)
 		}
 		if sub, sup, ok := related(v.lts[i], to.lts[i], m); !ok {
 			return sub, sup, false
@@ -1029,11 +1300,7 @@ func (rc *regionCk) assign(a *syntax.AssignExpr) {
 			rc.flow(a.R, t.elem, "assignment", startPos(a.L))
 		}
 	case *syntax.FieldExpr:
-		t := rc.param(l.X)
-		if t == nil || t.ref && !t.mut {
-			return
-		}
-		if ft := rc.fieldRty(t, l.Name); ft != nil {
+		if _, ft, shared, ok := rc.place(l); ok && !shared && ft != nil {
 			rc.flow(a.R, ft, "assignment", startPos(a.L))
 		}
 	}
