@@ -187,9 +187,16 @@ func (p *Parser) syncItem(start int) {
 }
 
 // syncStmt moves past the block statement that began at token start: after
-// its `;` at bracket depth 0, or onto the closing brace of the block.
+// its `;` at bracket depth 0, onto the closing brace of the block, or, for
+// a block-like statement (`if`, `match`, loops, blocks), after the brace
+// that closes it (unless an `else` follows).
 func (p *Parser) syncStmt(start int) {
 	depth := 0
+	blockLike := false
+	if start < len(p.toks) {
+		s := p.toks[start]
+		blockLike = s.Is("{") || s.Kind == Lifetime || s.Kind == Ident && !s.Raw && (s.Text == "if" || s.Text == "match" || s.Text == "while" || s.Text == "for" || s.Text == "loop" || s.Text == "unsafe")
+	}
 	for i := start; i < len(p.toks); i++ {
 		t := p.toks[i]
 		switch {
@@ -207,6 +214,10 @@ func (p *Parser) syncStmt(start int) {
 				return
 			}
 			depth--
+			if depth == 0 && blockLike && t.Is("}") && i+1 < len(p.toks) && !p.toks[i+1].Is("else") {
+				p.pos = i + 1
+				return
+			}
 		case t.Is(";") && depth == 0:
 			p.pos = i + 1
 			return
