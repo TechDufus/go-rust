@@ -455,6 +455,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 	if err != nil {
 		return
 	}
+	ck.keywordIdents(toks)
 	count := map[string]int{}
 	pos := map[string]syntax.Pos{}
 	var strs []string

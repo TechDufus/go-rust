@@ -258,7 +258,10 @@ mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out
 `-> !` closures or awaits of `async fn -> !`; lint levels also apply from statement attributes),
 `unreachable_patterns` (arms and or-pattern alternatives no value can reach, by pattern-matrix
 usefulness against the unguarded arms before them),
-`while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens` (also around types and array lengths),
+`keyword_idents` (identifiers that are keywords of a later edition, `async`/`await`/`try`/`dyn`
+in 2015 and `gen` before 2024, also in macro definitions and inputs, at the level the attributes
+over each token give), `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens` (also around
+types and array lengths),
 `unused_unsafe` (unsafe blocks with no unsafe operation of their own, and blocks nested in a used
 one, a block where the lint is allowed counting as used), `unused_must_use` (Result,
 `#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports

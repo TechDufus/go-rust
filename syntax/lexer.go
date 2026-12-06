@@ -34,6 +34,7 @@ func Lex(file, src string, ed Edition) ([]Token, error) {
 			break
 		}
 	}
+	plainDyn(lx.toks, ed)
 	return lx.toks, nil
 }
 
@@ -91,7 +92,39 @@ func LexRecover(file, src string, ed Edition) ([]Token, []*Error, error) {
 			break
 		}
 	}
+	plainDyn(lx.toks, ed)
 	return lx.toks, errs, nil
+}
+
+// plainDyn marks, in edition 2015, each `dyn` that does not start a trait
+// object type as a plain identifier (`let dyn = 1;`, `fn dyn()`): `dyn` is
+// a keyword there only before a type.
+func plainDyn(toks []Token, ed Edition) {
+	if ed != Edition2015 {
+		return
+	}
+	for i := range toks {
+		if t := &toks[i]; t.Kind == Ident && !t.Raw && t.Text == "dyn" && !DynStartsType(toks, i) {
+			t.Raw, t.Plain = true, true
+		}
+	}
+}
+
+// DynStartsType reports whether `dyn` at toks[i] starts a trait object
+// type (`dyn Trait`, `dyn for<'a> ..`, `dyn ?Sized`, `dyn 'a + ..`,
+// `dyn ::p`, `dyn (Trait)`), not when it names a function (`fn dyn(`).
+func DynStartsType(toks []Token, i int) bool {
+	if i+1 >= len(toks) {
+		return false
+	}
+	n := toks[i+1]
+	switch {
+	case n.Kind == Ident && n.Text != "as" && n.Text != "in", n.Kind == Lifetime, n.Is("::"), n.Is("?"):
+		return true
+	case n.Is("("):
+		return i == 0 || !toks[i-1].Is("fn")
+	}
+	return false
 }
 
 // skipTrivia drops leading whitespace and comments (rustc decides whether
