@@ -961,6 +961,10 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		if sp := sig.SelfParam; sp != nil && !sp.Ref && sp.Type == nil && ck.selfTy != nil {
 			if st := ck.selfTy; st.K == TyDyn || st.known() && (st.Def == strDef || st.Def == sliceDef) {
 				ck.unsizedErr(st, nil, body.Pos)
+			} else if ck.selfMayBeUnsized(sig.Generics.Where) {
+				// a default method body taking `self` by value in a trait
+				// that does not imply `Self: Sized`
+				ck.unsizedErr(&Ty{K: TyParam, Name: "Self"}, nil, sp.Pos)
 			}
 		}
 	})
@@ -1166,6 +1170,10 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 func (ck *checker) bounds(bs []syntax.Bound) {
 	for _, b := range bs {
 		ck.lifetime(b.Lifetime, b.LtPos)
+		if t := b.Trait; b.Maybe && t != nil && len(t.Segments) > 0 && len(b.ForLifetimes) == 0 && t.Segments[len(t.Segments)-1].Name != "Sized" && t.Pos.Col > 1 {
+			// rustc points at the `?`, just before the trait path.
+			ck.errorf(syntax.Pos{Line: t.Pos.Line, Col: t.Pos.Col - 1}, "", "bound modifier `?` can only be applied to `Sized`")
+		}
 		if b.Trait != nil {
 			ck.withBinder(b.ForLifetimes, func() {
 				ck.typePath(b.Trait, true)

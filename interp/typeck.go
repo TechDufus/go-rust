@@ -1817,6 +1817,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)
 	}
+	ck.typeSegSized(path)
 	if path.QSelf != nil {
 		ck.ty(path.QSelf)
 		if path.QTrait != nil {

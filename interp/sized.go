@@ -231,10 +231,55 @@ func (ck *checker) unsizedTy(t syntax.Type) *Ty {
 	if r == nil {
 		return nil
 	}
-	if r.K == TyDyn || r.known() && (r.Def == strDef || r.Def == sliceDef) {
+	if r.K == TyDyn || r.known() && unsizedDef(r.Def) {
 		return r
 	}
 	return nil
+}
+
+// unsizedDef reports whether values of d are dynamically sized: `str`,
+// slices, and std's `Path`, `OsStr` and `CStr`.
+func unsizedDef(d *TypeDef) bool {
+	switch {
+	case d == strDef || d == sliceDef:
+		return true
+	case d.Kind == TDNative && nativeDefs[d.Name] == d:
+		return d.Name == "Path" || d.Name == "OsStr" || d.Name == "CStr"
+	}
+	return false
+}
+
+// typeSegSized checks the explicit type arguments of the type segments of
+// a value path (`Option::<[u8]>::None`) against the Sized requirements of
+// the type's parameters, reporting at the argument as rustc does.
+func (ck *checker) typeSegSized(p *syntax.Path) {
+	if p.QSelf != nil || ck.noWF {
+		return
+	}
+	for i := 0; i+1 < len(p.Segments); i++ {
+		args := p.Segments[i].Args
+		if args == nil || args.Paren {
+			continue
+		}
+		prefix := &syntax.PathType{Path: &syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:i+1]}}
+		var r *Ty
+		ck.quiet(func() { r = ck.resolve(prefix) })
+		if !r.known() || r.Def.Kind == TDPrim {
+			continue
+		}
+		k := 0
+		for _, a := range args.Args {
+			if a.Type == nil || a.AssocName != "" || a.Lifetime != "" {
+				continue
+			}
+			if ck.paramNeedsSized(r.Def, k) {
+				if u := ck.unsizedTy(a.Type); u != nil {
+					ck.unsizedErr(u, a.Type, typePos(a.Type))
+				}
+			}
+			k++
+		}
+	}
 }
 
 // requireSized reports t when it is certainly dynamically sized, in a
@@ -473,6 +518,64 @@ func (ck *checker) implSized(it *syntax.ImplItem) {
 			ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
 		}
 	}
+}
+
+// selfMayBeUnsized reports whether `Self` in the trait being checked is
+// certainly not implied Sized for a default method with where clauses
+// ws: every bound on `Self` (supertraits, and `Self:` predicates of ws,
+// the trait and its supertraits) is a resolved trait of the user crate,
+// itself free of such bounds (std ones such as Clone, Copy, Default or
+// Into imply Sized).
+func (ck *checker) selfMayBeUnsized(ws []syntax.WherePredicate) bool {
+	st := ck.scopeTrait
+	if st == nil || ck.selfTy == nil || ck.selfTy.K != TyParam || ck.implSelf != nil {
+		return false
+	}
+	seen := map[*TraitDef]bool{}
+	var free func(t *TraitDef) bool
+	var boundsFree func(bs []syntax.Bound, m *Module) bool
+	boundsFree = func(bs []syntax.Bound, m *Module) bool {
+		for _, b := range bs {
+			if b.Trait == nil {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, m, nil).(*TraitDef) })
+			if b.Maybe || tr == nil || !free(tr) {
+				return false
+			}
+		}
+		return true
+	}
+	whereFree := func(ws []syntax.WherePredicate, m *Module) bool {
+		for _, w := range ws {
+			if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && !boundsFree(w.Bounds, m) {
+				return false
+			}
+		}
+		return true
+	}
+	free = func(t *TraitDef) bool {
+		if seen[t] {
+			return true
+		}
+		seen[t] = true
+		if t.Mod == nil || t.Mod.Crate != ck.in.g.main || t.Item == nil {
+			return false
+		}
+		return whereFree(t.Item.Generics.Where, t.Mod) && boundsFree(t.Item.Supertraits, t.Mod)
+	}
+	return whereFree(ws, ck.mod) && free(st)
+}
+
+// maybeSizedBounds reports whether bs includes `?Sized`.
+func maybeSizedBounds(bs []syntax.Bound) bool {
+	for _, b := range bs {
+		if b.Maybe && b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" {
+			return true
+		}
+	}
+	return false
 }
 
 // declaredMaybeSized reports whether type parameter name of g is declared

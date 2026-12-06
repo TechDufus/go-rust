@@ -21,7 +21,8 @@ syntax it rejects: fn qualifiers out of order
 parsing, as in rustc), parameters without a type outside edition 2015 trait methods
 (`fn f(x)`), chained ranges (`1..2..3`), `let` outside `if`/`while` conditions and match guards
 (`!let x = 1`, `if (let ..)`), and let chains (`if let .. && ..`) before edition 2024; the last
-two, like in rustc, without dropping the item.
+two, like in rustc, without dropping the item. A `?` bound on a trait other than `Sized`
+(`T: ?Send`) is rejected at the `?`.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
@@ -147,7 +148,11 @@ methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
 value (also of a struct whose last field is unsized), `?Sized` parameters and a trait's `Self`
 given to ADT parameters that need Sized, unsized trait arguments and self types in impls of user
-traits, and unsized `extern` statics), unsatisfied trait bounds (E0277) of generic calls,
+traits, unsized `extern` statics, std's `Path`, `OsStr` and `CStr` held by value, a generic
+parameter not declared ?Sized bound to `str` or a slice through a reference argument or
+turbofish (`foo("")` for `fn foo<T>(_: &T)`), `Option::<[u8]>::None`, and `self` by value in a
+trait's default method when the trait does not imply `Self: Sized`), unsatisfied trait bounds
+(E0277) of generic calls,
 trait methods called through the trait's path (`Tr::f(x)`: Self is the first argument declared
 `Self`, `&Self` or `&mut Self`) and inherent method calls (type parameters and `impl Trait`
 argument positions judged by their declared bounds, untyped literals by every type they may

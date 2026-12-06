@@ -103,7 +103,15 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 	if len(sig.Generics.Params) == 0 {
 		anon := false
 		for _, p := range sig.Params {
-			if _, ok := p.Type.(*syntax.ImplTraitType); ok {
+			t := p.Type
+			for {
+				r, ok := t.(*syntax.RefType)
+				if !ok {
+					break
+				}
+				t = r.Elem
+			}
+			if _, ok := t.(*syntax.ImplTraitType); ok {
 				anon = true
 			}
 		}
@@ -203,6 +211,19 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			k++
 		}
+	}
+	// A type parameter not declared ?Sized (also an `impl Trait` argument)
+	// bound to `str` or a slice, through a reference argument (`foo("")`
+	// for `fn foo<T>(_: &T)`) or a type argument. Trait objects are left
+	// out: the checker types an `impl Trait` value like one.
+	for name, t := range bound {
+		if !t.known() || !unsizedDef(t.Def) {
+			continue
+		}
+		if bs, anon := implBounds[name]; anon && maybeSizedBounds(bs) || !anon && declaredMaybeSized(&sig.Generics, name) {
+			continue
+		}
+		ck.errorf(at[name], "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(t))
 	}
 	for name, a := range bound {
 		bs := paramBounds(&sig.Generics, name)
