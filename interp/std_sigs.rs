@@ -328,3 +328,114 @@ impl<T> Iter<&T> {
     fn cloned(self) -> Iter<T>;
     fn copied(self) -> Iter<T>;
 }
+
+// Inherent methods of every integer type: `Int` stands for the receiver's
+// own integer type (std_sigs.go keys every concrete integer as `Int`).
+// Methods only signed or only unsigned types have are listed when their
+// signature is the same shape; the E0599 checks judge their existence.
+impl<Int> Int {
+    fn pow(self, exp: u32) -> Int;
+    fn checked_add(self, rhs: Int) -> Option<Int>;
+    fn checked_sub(self, rhs: Int) -> Option<Int>;
+    fn checked_mul(self, rhs: Int) -> Option<Int>;
+    fn checked_div(self, rhs: Int) -> Option<Int>;
+    fn checked_rem(self, rhs: Int) -> Option<Int>;
+    fn checked_div_euclid(self, rhs: Int) -> Option<Int>;
+    fn checked_rem_euclid(self, rhs: Int) -> Option<Int>;
+    fn checked_neg(self) -> Option<Int>;
+    fn checked_abs(self) -> Option<Int>;
+    fn checked_shl(self, rhs: u32) -> Option<Int>;
+    fn checked_shr(self, rhs: u32) -> Option<Int>;
+    fn checked_pow(self, exp: u32) -> Option<Int>;
+    fn checked_next_power_of_two(self) -> Option<Int>;
+    fn saturating_add(self, rhs: Int) -> Int;
+    fn saturating_sub(self, rhs: Int) -> Int;
+    fn saturating_mul(self, rhs: Int) -> Int;
+    fn saturating_div(self, rhs: Int) -> Int;
+    fn saturating_pow(self, exp: u32) -> Int;
+    fn wrapping_add(self, rhs: Int) -> Int;
+    fn wrapping_sub(self, rhs: Int) -> Int;
+    fn wrapping_mul(self, rhs: Int) -> Int;
+    fn wrapping_div(self, rhs: Int) -> Int;
+    fn wrapping_rem(self, rhs: Int) -> Int;
+    fn wrapping_neg(self) -> Int;
+    fn wrapping_abs(self) -> Int;
+    fn wrapping_shl(self, rhs: u32) -> Int;
+    fn wrapping_shr(self, rhs: u32) -> Int;
+    fn wrapping_pow(self, exp: u32) -> Int;
+    fn overflowing_add(self, rhs: Int) -> (Int, bool);
+    fn overflowing_sub(self, rhs: Int) -> (Int, bool);
+    fn overflowing_mul(self, rhs: Int) -> (Int, bool);
+    fn count_ones(self) -> u32;
+    fn count_zeros(self) -> u32;
+    fn leading_zeros(self) -> u32;
+    fn trailing_zeros(self) -> u32;
+    fn leading_ones(self) -> u32;
+    fn trailing_ones(self) -> u32;
+    fn rotate_left(self, n: u32) -> Int;
+    fn rotate_right(self, n: u32) -> Int;
+    fn swap_bytes(self) -> Int;
+    fn reverse_bits(self) -> Int;
+    fn to_be(self) -> Int;
+    fn to_le(self) -> Int;
+    fn div_euclid(self, rhs: Int) -> Int;
+    fn rem_euclid(self, rhs: Int) -> Int;
+    fn abs(self) -> Int;
+    fn signum(self) -> Int;
+    fn is_positive(self) -> bool;
+    fn is_negative(self) -> bool;
+    fn is_power_of_two(self) -> bool;
+    fn next_power_of_two(self) -> Int;
+    fn ilog2(self) -> u32;
+    fn ilog10(self) -> u32;
+    fn isqrt(self) -> Int;
+}
+
+// Inherent methods of f32 and f64 (`Float` is the receiver's type).
+impl<Float> Float {
+    fn sqrt(self) -> Float;
+    fn cbrt(self) -> Float;
+    fn abs(self) -> Float;
+    fn floor(self) -> Float;
+    fn ceil(self) -> Float;
+    fn round(self) -> Float;
+    fn trunc(self) -> Float;
+    fn fract(self) -> Float;
+    fn exp(self) -> Float;
+    fn exp2(self) -> Float;
+    fn ln(self) -> Float;
+    fn log2(self) -> Float;
+    fn log10(self) -> Float;
+    fn log(self, base: Float) -> Float;
+    fn sin(self) -> Float;
+    fn cos(self) -> Float;
+    fn tan(self) -> Float;
+    fn asin(self) -> Float;
+    fn acos(self) -> Float;
+    fn atan(self) -> Float;
+    fn atan2(self, other: Float) -> Float;
+    fn sinh(self) -> Float;
+    fn cosh(self) -> Float;
+    fn tanh(self) -> Float;
+    fn sin_cos(self) -> (Float, Float);
+    fn hypot(self, other: Float) -> Float;
+    fn recip(self) -> Float;
+    fn to_degrees(self) -> Float;
+    fn to_radians(self) -> Float;
+    fn signum(self) -> Float;
+    fn copysign(self, sign: Float) -> Float;
+    fn powi(self, n: i32) -> Float;
+    fn powf(self, n: Float) -> Float;
+    fn mul_add(self, a: Float, b: Float) -> Float;
+    fn min(self, other: Float) -> Float;
+    fn max(self, other: Float) -> Float;
+    fn clamp(self, min: Float, max: Float) -> Float;
+    fn div_euclid(self, rhs: Float) -> Float;
+    fn rem_euclid(self, rhs: Float) -> Float;
+    fn is_nan(self) -> bool;
+    fn is_infinite(self) -> bool;
+    fn is_finite(self) -> bool;
+    fn is_normal(self) -> bool;
+    fn is_sign_positive(self) -> bool;
+    fn is_sign_negative(self) -> bool;
+}

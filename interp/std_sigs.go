@@ -66,6 +66,12 @@ func stdKey(t *term) string {
 		case resultDef:
 			return "Result"
 		}
+		if isIntDef(t.def) && t.def != litIntDef {
+			return "Int"
+		}
+		if isFloatDef(t.def) && t.def != litFloatDef {
+			return "Float"
+		}
 		if t.def.Kind == TDNative && nativeDefs[t.def.Name] == t.def {
 			return t.def.Name
 		}

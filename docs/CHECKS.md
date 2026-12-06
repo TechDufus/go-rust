@@ -7,7 +7,9 @@ is reported only when the checker can see it is certain, so no program rustc acc
 
 Missing methods on std receivers count as certain only for names that Rust's std does not have
 (`interp/std_method_names.go`, generated from the toolchain's rustdoc by
-`scripts/gen-std-methods.sh`); a real std method gorust lacks fails only if it runs.
+`scripts/gen-std-methods.sh`); a real std method gorust lacks fails only if it runs. They are
+judged only when every `use` of the file resolves (or the crate itself defines a method of that
+name): a trait from a file or crate that is not loaded may add any method.
 
 Like rustc, `gorust check` recovers from syntax errors in items and block statements and lexes
 past unknown characters (reading Unicode lookalikes of ASCII punctuation as ASCII): it reports
@@ -84,6 +86,7 @@ static initializers that write a static, read themselves by value or read an ext
 ## Types
 
 Unification-based inference over function bodies (std methods typed from `interp/std_sigs.rs`,
+including the inherent methods of integers and floats,
 iterators as one `Iter<Item>` type with their producers and common adapters, ranges iterated or
 called on as iterators over their start's type; it runs first, and the other checks take the
 inferred type of each binding and method-call result they cannot type themselves, such as types
