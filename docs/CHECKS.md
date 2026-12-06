@@ -181,8 +181,13 @@ Into<Tuple>` argument), of std methods whose element type needs a comparison tra
 `Ord`; `dedup` without `PartialEq` is E0599), of radix and exponent format specs on
 non-numbers (`{:X}` of a `str`, `{:x}` of a float), of user types' parameters where the types
 are used, of impls' supertraits and associated types, of `<T as Trait>::X` projections, of
-concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`)
-the selected impl contradicts (E0271) and of `[x; n]` repeats needing `Copy`, `for` over
+concrete parameter defaults (`T: Copy = String`), associated type bindings (`T: Tr<Out = u32>`,
+also on supertraits, untyped integer literals, generic parameters, opaque `impl Trait` values,
+generic impls, single-blanket-impl where clauses, return-position `impl Trait` bounds including
+`Iterator<Item = X>` and unconstrained projections `T::Assoc`, impl associated-type bounds
+referencing `Self::Assoc`, iterator `.chain(...)` item mismatches, and `async`/self-returning
+closure return types against `Fn`/`FnMut`/`FnOnce` bounds) that the selected impl or bounds
+contradict (E0271) and of `[x; n]` repeats needing `Copy`, `for` over
 non-iterables (scalars, strings, `&&Vec`, user types without the traits, ranges without a
 start), `.await` on `()` or a shared reference, arithmetic with a `()` operand (E0277), argument
 counts (E0061), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`

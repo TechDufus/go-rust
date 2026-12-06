@@ -1153,6 +1153,16 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		ck.boxedTail(sig.Ret, body)
+		if it, opaque := unparenType(sig.Ret).(*syntax.ImplTraitType); opaque {
+			var rpitGot *Ty
+			if inf != nil {
+				rpitGot = toTy(inf.ret, 0)
+			}
+			if rpitGot == nil || rpitGot.K == TyInfer || (got != nil && got.K == TyDyn && rpitGot.K == TyParam) {
+				rpitGot = got
+			}
+			ck.checkRpitAssocBounds(it, rpitGot)
+		}
 		ck.finishInfer(inf, body, errsBefore)
 		ck.flushContMoves()
 		ck.unusedMut(mark) // parameters and self, before the deferred errors are taken

@@ -349,12 +349,48 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 	if td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main || it.Negative {
 		return
 	}
+	implAssocs := map[string]*Ty{}
+	implAssocPos := map[string]syntax.Pos{}
+	for _, sub := range it.Items {
+		if ta, ok := sub.(*syntax.TypeAliasItem); ok && ta.Type != nil && len(ta.Generics.Params) == 0 {
+			implAssocs[ta.Name] = ck.resolve(ta.Type)
+			implAssocPos[ta.Name] = typePos(ta.Type)
+		}
+	}
 	if it.SelfTy != nil {
 		self := ck.resolve(it.SelfTy)
 		for _, s := range ck.boundTraits(td.Item.Supertraits, td.Mod) {
 			if !ck.isMarker(s) && ck.lacksTrait(self, s) {
 				ck.boundErr(typePos(it.SelfTy), self, s)
 			}
+		}
+		for _, sb := range td.Item.Supertraits {
+			if sb.Maybe || sb.Trait == nil {
+				continue
+			}
+			var sup *TraitDef
+			ck.quiet(func() { sup, _ = ck.in.resolvePathIn(sb.Trait, nsType, td.Mod, nil).(*TraitDef) })
+			if sup == nil {
+				continue
+			}
+			// If a supertrait constrains an associated type to `Self::Key`,
+			// report the mismatch at `type Key = ...` (rustc points there).
+			pos := typePos(it.SelfTy)
+			if len(sb.Trait.Segments) > 0 {
+				if ga := sb.Trait.Segments[len(sb.Trait.Segments)-1].Args; ga != nil && !ga.Paren {
+					for _, ag := range ga.Args {
+						if ag.AssocName != "" && ag.Type != nil {
+							for an, ap := range implAssocPos {
+								if selfAssocType(ag.Type, an, td.Name) && ap.Line > 0 {
+									pos = ap
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			ck.assocBindingsExt(sb, sup, self, pos, td.Mod, implAssocs)
 		}
 	}
 	for _, sub := range it.Items {
@@ -380,6 +416,16 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 		for _, tr := range ck.boundTraits(bs, td.Mod) {
 			if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
 				ck.boundErr(typePos(ta.Type), t, tr)
+			}
+		}
+		for _, b := range bs {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var tr *TraitDef
+			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
+			if tr != nil {
+				ck.assocBindingsExt(b, tr, t, typePos(ta.Type), td.Mod, implAssocs)
 			}
 		}
 	}
@@ -565,61 +611,7 @@ func (ck *checker) repeatCopy(e *syntax.ArrayRepeatExpr, elem *Ty) {
 // not generic and with no blanket impl around, sets `type Out = Y` and Y
 // certainly differs from X.
 func (ck *checker) assocBindings(b syntax.Bound, tr *TraitDef, a *Ty, pos syntax.Pos, m *Module) {
-	ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
-	if ga == nil || ga.Paren || !a.known() || a.Def == litIntDef || a.Def == litFloatDef {
-		return
-	}
-	userTrait := tr.Mod != nil && tr.Mod.Crate == ck.in.g.main
-	userSelf := a.Def.Mod != nil && a.Def.Mod.Crate == ck.in.g.main
-	if !userTrait && !userSelf {
-		return // std impls for std types are not all modelled
-	}
-	for _, bi := range ck.in.g.blanketImpls {
-		if bi.Trait == tr {
-			return
-		}
-	}
-	var cand *Impl
-	for _, im := range tr.Impls {
-		if im.SelfDef == nil {
-			return
-		}
-		if im.SelfDef == a.Def {
-			if cand != nil {
-				return
-			}
-			cand = im
-		}
-	}
-	if cand == nil || len(cand.Params) > 0 || cand.Item == nil {
-		return
-	}
-	for _, g := range ga.Args {
-		if g.AssocName == "" || g.Type == nil || g.AssocArgs != nil {
-			continue
-		}
-		var want *Ty
-		ck.quiet(func() { want = ck.in.resolveTyIn(g.Type, m, nil, nil) })
-		if !want.known() || mentionsParam(want, 0) {
-			continue
-		}
-		for _, sub := range cand.Item.Items {
-			ta, ok := sub.(*syntax.TypeAliasItem)
-			if !ok || ta.Name != g.AssocName || ta.Type == nil {
-				continue
-			}
-			var got *Ty
-			ck.quiet(func() { got = ck.in.resolveTyIn(ta.Type, cand.Mod, nil, nil) })
-			if !got.known() || !ck.mismatch(got, want) {
-				continue
-			}
-			if tr.Name == "Iterator" && g.AssocName == "Item" && tr.Mod.Crate == ck.in.g.std {
-				ck.errorf(pos, "E0271", "expected `%s` to be an iterator that yields `%s`, but it yields `%s`", diagTypeName(a), diagTypeName(want), diagTypeName(got))
-			} else {
-				ck.errorf(pos, "E0271", "type mismatch resolving `<%s as %s>::%s == %s`", diagTypeName(a), tr.Name, g.AssocName, diagTypeName(want))
-			}
-		}
-	}
+	ck.assocBindingsExt(b, tr, a, pos, m, nil)
 }
 
 // paramLacksMethod reports whether a method named m certainly cannot be

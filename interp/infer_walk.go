@@ -1508,6 +1508,11 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			return in.sumOrProduct(e, it.args[0], exp)
 		}
 	}
+	if e.Method == "chain" && len(e.Args) == 1 && !ck.in.g.userMethods["chain"] {
+		if it := in.iterOrIntoIter(e.Recv, recv); it != nil {
+			return in.iterChain(e, it.args[0])
+		}
+	}
 	base := in.autoderef(recv)
 	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && !in.cloneBounded() {
 		if t := cloneResult(recv); t != nil {

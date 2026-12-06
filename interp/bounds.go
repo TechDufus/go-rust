@@ -250,6 +250,7 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			}
 			if cl := litArg[name]; cl != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] {
 				ck.argClosureEscape(cl, b.Trait.Segments[len(b.Trait.Segments)-1].Args, &sig.Generics)
+				ck.checkClosureBoundRet(cl, name, b.Trait.Segments[len(b.Trait.Segments)-1].Args, fd.Mod)
 			}
 			if cl := letArg[name]; cl != nil && !generalReported && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] && inferredRefParam(cl, b.Trait.Segments[len(b.Trait.Segments)-1].Args) {
 				generalReported = true
@@ -303,6 +304,9 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
 			} else {
 				ck.assocBindings(b, tr, a, at[name], fd.Mod)
+				if a != nil && a.known() && tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
+					ck.checkBlanketWhereAssoc(tr, a, at[name])
+				}
 			}
 		}
 	}

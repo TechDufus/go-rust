@@ -62,3 +62,124 @@ func (in *inferer) sumOrProduct(e *syntax.MethodCallExpr, item, exp *term) *term
 	}
 	return target
 }
+
+// iterIntoIter types `.into_iter()` on arrays, Vecs, and references to them.
+func (in *inferer) iterIntoIter(recv *term) *term {
+	r := find(recv)
+	switch r.k {
+	case tArray:
+		if len(r.args) == 1 {
+			if in.ck.in.g.edition >= syntax.Edition2021 {
+				return con(iterDef, r.args[0])
+			}
+			return con(iterDef, refT(r.args[0], false))
+		}
+	case tCon:
+		if r.def == vecDef && len(r.args) == 1 {
+			return con(iterDef, r.args[0])
+		}
+		if r.def == iterDef && len(r.args) == 1 {
+			return r
+		}
+	case tRef:
+		if len(r.args) == 1 {
+			el := find(r.args[0])
+			switch el.k {
+			case tArray, tSlice:
+				if len(el.args) == 1 {
+					return con(iterDef, refT(el.args[0], r.mut))
+				}
+			case tCon:
+				if el.def == vecDef && len(el.args) == 1 {
+					return con(iterDef, refT(el.args[0], r.mut))
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// iterOrIntoIter returns `Iter<T>` if recv is already `Iter<T>` or if expr is
+// a `.into_iter()` call on an array, Vec, or reference to one.
+func (in *inferer) iterOrIntoIter(expr syntax.Expr, ty *term) *term {
+	if it := in.autoderef(ty); it.k == tCon && it.def == iterDef && len(it.args) == 1 {
+		return it
+	}
+	if mc, ok := unparenExpr(expr).(*syntax.MethodCallExpr); ok && mc.Method == "into_iter" && len(mc.Args) == 0 {
+		if ii := in.iterIntoIter(in.expr(mc.Recv)); ii != nil {
+			return ii
+		}
+	}
+	return nil
+}
+
+// iterChain types `it.chain(other)` and reports E0271 when `other` is an
+// iterator whose item type certainly mismatches `it`'s item type.
+func (in *inferer) iterChain(e *syntax.MethodCallExpr, item *term) *term {
+	arg := in.expr(e.Args[0])
+	if r := in.rangeIter(e.Args[0]); r != nil {
+		arg = r
+	}
+	other := in.iterOrIntoIter(e.Args[0], arg)
+	if other == nil {
+		if ii := in.iterIntoIter(arg); ii != nil {
+			other = ii
+		}
+	}
+	if other != nil && other.k == tCon && other.def == iterDef && len(other.args) == 1 {
+		if termsCertainlyClash(item, other.args[0], 0) {
+			in.report(startPos(e.Args[0]), "E0271", "expected `%s` to be an iterator that yields `%s`, but it yields `%s`", termString(other), termString(item), termString(other.args[0]))
+		}
+	}
+	return con(iterDef, item)
+}
+
+// termsCertainlyClash reports whether two resolved terms certainly cannot unify
+// (without mutating inference variables).
+func termsCertainlyClash(a, b *term, depth int) bool {
+	if a == nil || b == nil || depth > 8 {
+		return false
+	}
+	a, b = find(a), find(b)
+	if a == b || a.k == tErr || b.k == tErr || a.k == tNever || b.k == tNever || a.k == tParam || b.k == tParam {
+		return false
+	}
+	if a.k == tVar {
+		if a.lit == litInt && b.k != tVar {
+			return b.k != tCon || !isIntDef(b.def)
+		}
+		if a.lit == litFloat && b.k != tVar {
+			return b.k != tCon || !isFloatDef(b.def)
+		}
+		return false
+	}
+	if b.k == tVar {
+		return termsCertainlyClash(b, a, depth+1)
+	}
+	if a.k != b.k {
+		return true
+	}
+	switch a.k {
+	case tRef:
+		return a.mut != b.mut || (len(a.args) == 1 && len(b.args) == 1 && termsCertainlyClash(a.args[0], b.args[0], depth+1))
+	case tCon:
+		if a.def != b.def {
+			return true
+		}
+		for i := 0; i < len(a.args) && i < len(b.args); i++ {
+			if termsCertainlyClash(a.args[i], b.args[i], depth+1) {
+				return true
+			}
+		}
+	case tTuple:
+		if len(a.args) != len(b.args) {
+			return true
+		}
+		for i := range a.args {
+			if termsCertainlyClash(a.args[i], b.args[i], depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
