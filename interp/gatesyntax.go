@@ -24,6 +24,9 @@ func (g *gateWalker) isSelfType(t syntax.Type) bool {
 // as the type of `self`.
 func (g *gateWalker) fnSig(n *syntax.FnSig) {
 	g.abi(n.ABI, n.ABIPos)
+	if n.Const && n.Variadic {
+		g.report(g.pos, "c-variadic const function definitions are unstable")
+	}
 	if sp := n.SelfParam; sp != nil {
 		if pt, ok := sp.Type.(*syntax.PtrType); ok && g.isSelfType(pt.Elem) {
 			kind := "*const"

@@ -8,7 +8,7 @@ import (
 
 // fragSpecs are the fragment specifiers of macro_rules! matchers.
 var fragSpecs = map[string]bool{
-	"block": true, "expr": true, "expr_2021": true, "ident": true, "item": true,
+	"block": true, "expr": true, "expr_2021": true, "guard": true, "ident": true, "item": true,
 	"lifetime": true, "literal": true, "meta": true, "pat": true, "pat_param": true,
 	"path": true, "stmt": true, "tt": true, "ty": true, "vis": true,
 }

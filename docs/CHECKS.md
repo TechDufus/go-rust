@@ -473,9 +473,14 @@ whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
 
 ## Feature gates
 
-Unstable features used without `#![feature]` (E0658): internal and experimental attributes,
+Unstable features used without `#![feature]` (E0658): internal and experimental attributes
+(including `#[lang = ...]`, `#![crate_type = "sdylib"]`, `#[track_caller]` on closure arguments,
+and gated attributes inside expanded `macro_rules!` items),
 unstable cfg predicates (also the compact `cfg(target(..))` and on the items or crate they strip)
-and ABIs (also the perma-unstable `"llvm-intrinsic"`), auto traits, trait aliases, extern types,
+and ABIs (also the perma-unstable `"llvm-intrinsic"`), `const` C-variadic functions, `?` in
+`const` functions/items/blocks, `use` of trait associated items (`use Tr::f;`, `use Tr::*;`),
+qualified paths in struct literals and struct/tuple-struct patterns (`<T as Tr>::A { .. }`),
+`offset_of!` on enums, `$x:guard` macro fragment specifiers, auto traits, trait aliases, extern types,
 inherent associated types, `impl Trait` in type aliases, generic consts, const trait impls,
 `macro` items, specialization's `default` items and impls, extern fns linked to LLVM intrinsics,
 `#[repr(simd)]`, `try` blocks, `yield`, box patterns, negative impls, associated type defaults,
@@ -487,9 +492,11 @@ module), meta-variable expressions (`${count($x)}`, `$$`) in `macro_rules!`, and
 `#[cfg(false)]` code as rustc does, coroutine syntax (`static ||`), `do yeet`, `super let`,
 postfix `.match`, `final` trait functions, `const { }` items, `reuse` delegation, pinned
 references (`&pin mut T`, `&pin const self`, `ref pin mut x`), named `Fn(msg: T)` parameters,
-guard patterns (`(x if c)`), `unsafe<>` binder types, `move(expr)` and `try bikeshed T { }`,
+guard patterns (`(x if c)`), `unsafe<>` binder types, `move(expr)`, `try bikeshed T { }`,
+associated const equality (`bar::<Item = 42>()`), and `async` trait bounds (including in
+macro-matched fragments),
 plus unstable std items (`std::intrinsics`, `mem::TransmuteFrom`, `std::ops::FnPtr`,
-`core::io`, ...), derives (`#[derive(From)]`, `CoercePointee`), attributes (`#[bench]`,
+`core::io`, `std::gca!`, `core::test_binder_constraints!`, ...), derives (`#[derive(From)]`, `CoercePointee`), attributes (`#[bench]`,
 `#[test_case]`), macros (`trace_macros!`, also `log_syntax!` in the arguments of a std macro)
 and calling closures, fns and Fn-bounded type parameters by `Fn::call` or `.call(..)` (a crate
 that enables any feature is not judged). Default field values (`x: u8 = 3`) are gated even in

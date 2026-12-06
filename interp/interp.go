@@ -179,6 +179,7 @@ type Global struct {
 	promoted   map[[3]uint64]*Value
 	blockMods  map[*syntax.BlockExpr]*Module
 	macroCache map[*syntax.MacroCall]any
+	macroGates []syntax.Gate
 	tyCache    map[syntax.Type]*Ty
 	statics    map[*ConstDef]*Value
 	// recoverParse (set by Check) parses the user file with syntax error

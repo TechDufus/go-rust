@@ -119,6 +119,23 @@ func (ck *checker) unstableImports() {
 	for _, u := range ck.in.g.uses {
 		if u.mod != nil && u.mod.Crate == ck.in.g.main && u.leaf.Line > 0 {
 			ck.unstableStdPath(u.path, u.leaf, u.segPos)
+			if !u.self || u.glob {
+				prefix := u.path
+				if !u.glob {
+					if len(u.path) < 2 {
+						continue
+					}
+					prefix = u.path[:len(u.path)-1]
+				}
+				var ent any
+				ck.quiet(func() { ent = ck.in.resolveImport(&importRef{Path: prefix, From: u.mod}, nsType) })
+				if td, isTrait := ent.(*TraitDef); isTrait {
+					last := u.path[len(u.path)-1]
+					if u.glob || td.Fns[last] != nil || td.Consts[last] != nil || td.Types[last] != nil {
+						ck.errorf(u.leaf, "E0658", "`use` associated items of traits is unstable")
+					}
+				}
+			}
 		}
 	}
 }

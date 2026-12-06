@@ -59,8 +59,25 @@ func (ck *checker) featureGates(f *syntax.File) {
 	for _, gt := range f.Gates {
 		ck.errorf(gt.Pos, "E0658", "%s", gt.Msg)
 	}
+	for _, gt := range ck.in.g.macroGates {
+		ck.errorf(gt.Pos, "E0658", "%s", gt.Msg)
+	}
 	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
 	g.walk(reflect.ValueOf(f), gateNone)
+	for _, it := range ck.expandedItems {
+		for _, a := range itemAttrs(it) {
+			switch {
+			case strings.HasPrefix(a.Path, "rustc_") || a.Path == "pattern_complexity_limit":
+				g.report(attrNamePos(a), "use of an internal attribute")
+			case a.Path == "lang":
+				g.report(attrNamePos(a), "lang items are subject to change")
+			case a.Path == "allow_internal_unsafe" || a.Path == "allow_internal_unstable":
+				g.report(attrNamePos(a), "the `%s` attribute is an experimental feature", a.Path)
+			case gatedAttrs[a.Path]:
+				g.report(a.Pos, "the `%s` attribute is an experimental feature", a.Path)
+			}
+		}
+	}
 	ck.unstableImports()
 }
 
@@ -82,6 +99,9 @@ type gateWalker struct {
 	exprAttrs map[syntax.Expr]syntax.Pos
 	// implSelf is the self type of the impl whose items are being walked.
 	implSelf syntax.Type
+	// inConst is true while walking inside a const fn, const item, static
+	// item, or const block (for gating `?` in const contexts).
+	inConst bool
 }
 
 func (g *gateWalker) report(pos syntax.Pos, format string, args ...any) {
@@ -140,14 +160,7 @@ func (g *gateWalker) walk(v reflect.Value, ctx gateCtx) {
 				return
 			}
 			switch x := v.Interface().(type) {
-			case syntax.GenericArg:
-				if x.AssocName != "" && x.Const != nil {
-					g.report(x.AssocPos, "associated const equality is incomplete")
-				}
 			case syntax.Bound:
-				if x.Async {
-					g.report(x.AsyncPos, "`async` trait bounds are unstable")
-				}
 				if x.Trait != nil && fnFamilyAngle(x.Trait) {
 					g.report(x.Trait.Pos, "the precise format of `Fn`-family traits' type parameters is subject to change")
 				}
@@ -202,11 +215,29 @@ func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 		if n.Binder {
 			g.report(n.BinderPos, "`for<...>` binders for closures are experimental")
 		}
+		if g.inConst {
+			savedConst := g.inConst
+			g.inConst = false
+			g.walk(reflect.ValueOf(n.Params), gateNone)
+			g.walk(reflect.ValueOf(&n.Ret).Elem(), gateNone)
+			g.walk(reflect.ValueOf(&n.Body).Elem(), gateNone)
+			g.inConst = savedConst
+			return true
+		}
 	case *syntax.FnItem:
 		if n.Default {
 			g.report(n.Pos, "specialization is experimental")
 		}
-		*ctx = gateNone // items in a body are not impl or extern items
+		savedConst := g.inConst
+		g.inConst = n.Sig.Const
+		g.pos = n.Pos
+		g.walk(reflect.ValueOf(n.Attrs), gateNone)
+		g.walk(reflect.ValueOf(&n.Sig).Elem(), gateNone)
+		if n.Body != nil {
+			g.walk(reflect.ValueOf(n.Body), gateNone)
+		}
+		g.inConst = savedConst
+		return true
 	case *syntax.Macro2Item:
 		g.report(n.Pos, "`macro` is experimental")
 	case *syntax.FnPtrType:
@@ -247,6 +278,12 @@ func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 		for _, r := range n.Rules {
 			g.metavarExprs(r.Matcher)
 			g.metavarExprs(r.Body)
+			for i := 0; i+3 < len(r.Matcher); i++ {
+				if r.Matcher[i].Is("$") && r.Matcher[i+1].Kind == syntax.Ident && r.Matcher[i+2].Is(":") && r.Matcher[i+3].Kind == syntax.Ident && !r.Matcher[i+3].Raw && r.Matcher[i+3].Text == "guard" {
+					g.report(r.Matcher[i].Pos, "`guard` fragments in macro are unstable")
+					i += 3
+				}
+			}
 		}
 	case *syntax.ImplItem:
 		if n.Const {
@@ -302,15 +339,57 @@ func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 		if len(n.Generics.Params) > 0 || len(n.Generics.Where) > 0 {
 			g.report(n.Pos, "generic const items are experimental")
 		}
+		savedConst := g.inConst
+		g.inConst = true
+		g.walk(reflect.ValueOf(n.Attrs), gateNone)
+		g.walk(reflect.ValueOf(&n.Generics).Elem(), gateNone)
+		g.walk(reflect.ValueOf(&n.Type).Elem(), gateNone)
+		g.walk(reflect.ValueOf(&n.Value).Elem(), gateNone)
+		g.inConst = savedConst
+		return true
+	case *syntax.StaticItem:
+		savedConst := g.inConst
+		g.inConst = true
+		g.walk(reflect.ValueOf(n.Attrs), gateNone)
+		g.walk(reflect.ValueOf(&n.Type).Elem(), gateNone)
+		g.walk(reflect.ValueOf(&n.Value).Elem(), gateNone)
+		g.inConst = savedConst
+		return true
 	case *syntax.BlockExpr:
 		if n.Try {
 			g.report(n.Pos, "`try` expression is experimental")
+		}
+		if n.Const {
+			savedConst := g.inConst
+			g.inConst = true
+			g.walk(reflect.ValueOf(n.Stmts), gateNone)
+			g.inConst = savedConst
+			return true
+		}
+	case *syntax.TryExpr:
+		if g.inConst {
+			g.report(leftmost(n.X).ExprPos(), "`?` is not allowed in constant functions")
+		}
+	case *syntax.StructExpr:
+		if n.Path != nil && n.Path.QSelf != nil {
+			g.report(n.Path.Pos, "usage of qualified paths in this context is experimental")
+		}
+	case *syntax.StructPat:
+		if n.Path != nil && n.Path.QSelf != nil {
+			g.report(n.Path.Pos, "usage of qualified paths in this context is experimental")
+		}
+	case *syntax.TupleStructPat:
+		if n.Path != nil && n.Path.QSelf != nil {
+			g.report(n.Path.Pos, "usage of qualified paths in this context is experimental")
 		}
 	case *syntax.YieldExpr:
 		g.report(n.Pos, "yield syntax is experimental")
 	case *syntax.BoxPat:
 		g.report(syntax.Pos{}, "box pattern syntax is experimental")
 	case *syntax.MacroCall:
+		if isUnstableStdMacroPath(n.Path) {
+			g.report(n.Path.Pos, "use of unstable library feature: macro `%s`", pathText(n.Path))
+		}
 		if n.Path != nil && len(n.Path.Segments) == 1 && n.Path.Segments[0].Name == "cfg" {
 			g.cfgTokens(n.Pos, n.Tokens)
 		}
@@ -358,6 +437,14 @@ func (g *gateWalker) attr(a syntax.Attr) {
 		g.report(attrNamePos(a), "use of an internal attribute")
 	case a.Path == "may_dangle":
 		g.report(attrNamePos(a), "the `may_dangle` attribute has unstable semantics and may be removed in the future")
+	case a.Path == "lang":
+		g.report(attrNamePos(a), "lang items are subject to change")
+	case a.Path == "allow_internal_unsafe" || a.Path == "allow_internal_unstable":
+		g.report(attrNamePos(a), "the `%s` attribute is an experimental feature", a.Path)
+	case a.Path == "crate_type":
+		if attrString([]syntax.Attr{a}, "crate_type") == "sdylib" {
+			g.report(a.Pos, "the `sdylib` crate type is unstable")
+		}
 	case gatedAttrs[a.Path]:
 		g.report(a.Pos, "the `%s` attribute is an experimental feature", a.Path)
 	case a.Path == "derive":

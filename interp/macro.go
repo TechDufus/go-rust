@@ -210,6 +210,7 @@ type macroMatcher struct {
 	// patParam: `pat` fragments do not take top-level or-patterns, as in a
 	// macro defined by a crate of edition 2015 or 2018.
 	patParam bool
+	gates    []syntax.Gate
 }
 
 // matchNodes matches nodes against toks[pos:end] and returns the new
@@ -384,6 +385,9 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 	if err != nil {
 		return -1, nil
 	}
+	if len(p.Gates()) > 0 {
+		mm.gates = append(mm.gates, p.Gates()...)
+	}
 	n := p.Consumed()
 	if n == 0 {
 		return -1, nil
@@ -403,8 +407,12 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 	toks := mac.Tokens
 	for attempt := 0; attempt < 2; attempt++ {
 		for _, r := range md.rules {
+			mm.gates = nil
 			binds := map[string]*mmatch{}
 			if mm.matchNodes(r.matcher, toks, 0, len(toks), binds) == len(toks) {
+				if len(mm.gates) > 0 {
+					in.g.macroGates = append(in.g.macroGates, mm.gates...)
+				}
 				depth := 1
 				if segs := mac.Path.Segments; len(segs) > 0 {
 					depth = in.g.markDepth[segs[0].Mark] + 1
@@ -718,11 +726,24 @@ type stmtExpansion struct {
 	stmts []syntax.Stmt
 }
 
+func isUnstableStdMacroPath(p *syntax.Path) bool {
+	if p == nil || len(p.Segments) != 2 {
+		return false
+	}
+	head, tail := p.Segments[0].Name, p.Segments[1].Name
+	if head != "std" && head != "core" {
+		return false
+	}
+	return tail == "gca" || tail == "test_binder_constraints"
+}
+
 func (in *Interp) macroFor(mac *syntax.MacroCall, m *Module) *MacroDef {
 	md := in.findMacro(mac.Path, m)
 	if md == nil {
 		name := pathText(mac.Path)
 		switch {
+		case isUnstableStdMacroPath(mac.Path):
+			failCode(mac.Pos, "E0658", "use of unstable library feature: macro `%s`", name)
 		case len(mac.Path.Segments) > 1:
 			failCode(in.unresolvedMacroSeg(mac.Path, m), "E0433", "cannot find macro `%s` in this scope", name)
 		case unstableStdMacros[name]:
@@ -825,6 +846,13 @@ func (in *Interp) offsetOf(toks []syntax.Token, pos syntax.Pos, m *Module) uint6
 			}
 			idx, ft = i, in.resolveTyIn(t.Def.Fields[i].Type, t.Def.Mod, env, nil)
 		default:
+			if t.Def != nil && t.Def.Kind == TDEnum {
+				epos := pos
+				if cut+1 < len(toks) && toks[cut+1].Pos.Line > 0 {
+					epos = toks[cut+1].Pos
+				}
+				failCode(epos, "E0658", "using enums in offset_of is experimental")
+			}
 			fail(pos, "offset_of! on `%s` is not supported", t)
 		}
 		if idx < len(l.offs) {

@@ -229,6 +229,9 @@ type checker struct {
 	// derivedDefs are the main-crate ADTs with #[derive(...)] attributes,
 	// checked for duplicate/conflicting derived impls in coherence.
 	derivedDefs []*TypeDef
+	// expandedItems holds items produced by macro_rules! expansions so
+	// featureGates checks gated attributes/syntax produced by macros.
+	expandedItems []syntax.Item
 	// macroNames are the names mentioned in calls of macros other than the
 	// read-only std ones in the current function (unused_mut skips them).
 	macroNames map[string]bool
@@ -1016,6 +1019,7 @@ func (ck *checker) item(it syntax.Item) {
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
+		ck.expandedItems = append(ck.expandedItems, items...)
 		if isThreadLocal(it.Mac) {
 			ck.threadLocal++
 			defer func() { ck.threadLocal-- }()
@@ -1083,6 +1087,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
+		ck.expandedItems = append(ck.expandedItems, items...)
 		for _, sub := range items {
 			ck.assocItem(sub)
 		}

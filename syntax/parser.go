@@ -1761,6 +1761,7 @@ func (p *Parser) parseBound() Bound {
 	}
 	if t := p.tok(); p.eat("async") {
 		b.Async, b.AsyncPos = true, t.Pos
+		p.gateAt(t.Pos, "`async` trait bounds are unstable")
 	}
 	if p.eat("?") {
 		b.Maybe = true
@@ -1889,6 +1890,7 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 			p.next()
 			if p.eat("=") {
 				if p.is("{") || p.tok().IsLiteral() {
+					p.gateAt(a.AssocPos, "associated const equality is incomplete")
 					a.Const = p.parseConstArg()
 				} else {
 					a.Type = p.parseType()
@@ -3068,9 +3070,17 @@ func (p *Parser) parseCallArgs() []Expr {
 	p.noStruct = false
 	var args []Expr
 	for !p.is(")") {
-		off := p.cfgOff()
+		attrs := p.parseOuterAttrs()
+		off := !CfgTrue(attrs)
 		e := p.parseExpr()
 		if !off {
+			if _, isCl := e.(*ClosureExpr); isCl {
+				for _, a := range attrs {
+					if a.Path == "track_caller" {
+						p.gateAt(a.Pos, "`#[track_caller]` on closures is currently unstable")
+					}
+				}
+			}
 			args = append(args, e)
 		}
 		if !p.eat(",") {
@@ -3649,6 +3659,12 @@ func (p *Parser) gate(msg string) { p.gateAt(p.tok().Pos, msg) }
 func (p *Parser) gateAt(pos Pos, msg string) {
 	p.gates = append(p.gates, Gate{Pos: pos, Msg: msg})
 }
+
+// Gates returns the pre-expansion feature gates recorded during parsing.
+func (p *Parser) Gates() []Gate { return p.gates }
+
+// ExprAttrs returns the expression-attribute positions recorded during parsing.
+func (p *Parser) ExprAttrs() map[Expr]Pos { return p.exprAttrs }
 
 // fieldDefault parses a field's default value (`x: u8 = 3`, `(u8 = 3)`),
 // gated pre-expansion; rustc points from the end of the field's type.
