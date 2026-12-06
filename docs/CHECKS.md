@@ -74,9 +74,13 @@ functions and methods of a typed receiver (`S::f::<u8>()`, `().m::<()>()`), but 
 bound by an import that fails to resolve (only its E0432 is reported), missing lifetime
 specifiers (E0106), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
-E0438, E0323-E0325), impl methods whose `self`, parameter count, type parameter count, receiver
-mutability, safety (`unsafe fn`), or concrete parameter and return types differ from the trait's
-(E0185, E0186, E0050, E0049, E0053), impl methods and generic associated types with stricter trait,
+E0438, E0323-E0325), impl methods (for both user traits and prelude std traits) whose `self`
+declaration or receiver type (`self` vs `&self`/`&mut self`/`self: Box<Self>`/`Pin<&mut Self>`),
+parameter count, type parameter count, const generic parameter types, safety (`unsafe fn`),
+`async fn` against a concrete non-`impl Trait` return type, or parameter and return types
+(including defaulted trait type parameters, impl associated types, reordered method type
+parameters / APIT `impl Trait`, omitted `()` return types, and outer RPIT wrappers) differ from
+the trait's (E0185, E0186, E0050, E0049, E0053), impl methods and generic associated types with stricter trait,
 `Sized`, lifetime-outlives, type-outlives, or projection-outlives requirements than the trait
 declares (E0276), impl well-formedness cycles (`where Self::A: ...` on an associated type of the
 trait being implemented), directly recursive associated types (`type A = <S as Tr>::A;`), empty
