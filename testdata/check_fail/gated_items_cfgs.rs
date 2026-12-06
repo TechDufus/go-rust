@@ -46,3 +46,15 @@ fn main() {
     let _ = default;
     ok!();
 }
+// gated after cfg-stripping: `macro` and `default` in cfg-off code are
+// fine, while coroutine syntax is gated while parsing, even there
+#[cfg(any())]
+macro off() {}
+#[cfg(any())]
+impl<T> Other for Vec<T> {
+    default fn g() {}
+}
+#[cfg(any())]
+fn coroutine_off() {
+    let _ = static || {};
+}
