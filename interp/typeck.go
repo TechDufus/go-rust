@@ -4041,6 +4041,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)
 		ck.castCheck(e, from, to)
+		if ck.constCtx != "" && from.known() && to.known() && isIntDef(to.Def) && (from.Def == ptrDef || from.Def == fnPtrDef || from.Def == fnItemDef) {
+			ck.errorf(leftmost(e).ExprPos(), "", "pointers cannot be cast to integers during const eval")
+		}
 		return to
 	case *syntax.TypeAscribeExpr:
 		ck.expr(e.X)
@@ -4131,7 +4134,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return a
 	case *syntax.ArrayRepeatExpr:
 		elem := ck.expr(e.Elem)
-		ck.expr(e.Len)
+		ck.inConst("constants", func() { ck.expr(e.Len) })
 		ck.repeatCopy(e, elem)
 		ck.constOperand(e.Len, false)
 		ck.arrayLen(e.Len)
