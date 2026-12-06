@@ -19,7 +19,6 @@ var unstableStd = map[string]string{
 	"marker::ConstParamTy_": "const_param_ty_trait",
 	"marker::Reborrow":      "reborrow",
 	"marker::CoerceShared":  "reborrow",
-	"mem::DropGuard":        "drop_guard",
 	"mem::TransmuteFrom":    "transmutability",
 	"mem::conjure_zst":      "mem_conjure_zst",
 	"mem::type_info":        "type_info",

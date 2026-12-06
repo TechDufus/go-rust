@@ -858,9 +858,7 @@ func (ck *checker) item(it syntax.Item) {
 				ck.externFnQualifiers(it, f)
 				ck.fn(&f.Sig, nil)
 				if f.Body != nil {
-					pos := f.Sig.GenPos
-					pos.Col -= int32(len(f.Name))
-					ck.errorf(pos, "", "incorrect function inside `extern` block")
+					ck.errorf(f.Sig.NamePos, "", "incorrect function inside `extern` block")
 				}
 			}
 			if s, ok := sub.(*syntax.StaticItem); ok && ck.in.cfgAttrs(s.Attrs) {

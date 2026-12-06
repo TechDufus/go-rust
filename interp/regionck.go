@@ -56,6 +56,8 @@ type regionCk struct {
 	anon     map[string]bool   // regions introduced by elision
 	paramOf  map[string]string // anonymous top-level region -> parameter name
 	outlives map[[2]string]bool
+	// errPairs are the (sub, sup) region pairs reported.
+	errPairs map[[2]string]bool
 	vars     map[string]*rty // unshadowed parameters
 	bad      bool            // the signature mentions something not modelled
 	// noE0621 is set while checking struct literal fields, which rustc
@@ -375,6 +377,14 @@ func (ck *checker) regionCheck(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 	}
 	rc.walk(body, ret)
+	// Two named regions required to outlive each other must be the same:
+	// rustc adds a summary at the function's name.
+	for p := range rc.errPairs {
+		if !rc.anon[p[0]] && !rc.anon[p[1]] && rc.errPairs[[2]string{p[1], p[0]}] && sig.NamePos.Line > 0 {
+			ck.errorf(sig.NamePos, "", "one or more lifetime errors were found in this item")
+			break
+		}
+	}
 }
 
 // rename replaces region from by to in t.
@@ -834,6 +844,10 @@ func (rc *regionCk) fieldsFlow(fields []FieldDef, lt string, values []syntax.Exp
 
 // regionErr reports that region sub must outlive sup, worded as rustc does.
 func (rc *regionCk) regionErr(pos syntax.Pos, what, sub, sup string) {
+	if rc.errPairs == nil {
+		rc.errPairs = map[[2]string]bool{}
+	}
+	rc.errPairs[[2]string{sub, sup}] = true
 	if what == "return" && !rc.anon[sub] && !rc.anon[sup] && sup != "'static" {
 		rc.ck.errorf(pos, "", "lifetime may not live long enough: function was supposed to return data with lifetime `%s` but it is returning data with lifetime `%s`", sup, sub)
 		return

@@ -60,7 +60,7 @@ func (ck *checker) featureGates(f *syntax.File) {
 		ck.errorf(gt.Pos, "E0658", "%s", gt.Msg)
 	}
 	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
-	g.walk(reflect.ValueOf(f), false, gateNone)
+	g.walk(reflect.ValueOf(f), gateNone)
 	ck.unstableImports()
 }
 
@@ -91,13 +91,12 @@ func (g *gateWalker) report(pos syntax.Pos, format string, args ...any) {
 	g.ck.errorf(pos, "E0658", format, args...)
 }
 
-// walk visits v. neverOK is set for the immediate return-type slot of a
-// function, fn pointer, closure or Fn(..) sugar, where `!` is stable.
-func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
+// walk visits v.
+func (g *gateWalker) walk(v reflect.Value, ctx gateCtx) {
 	switch v.Kind() {
 	case reflect.Interface:
 		if !v.IsNil() {
-			g.walk(v.Elem(), neverOK, ctx)
+			g.walk(v.Elem(), ctx)
 		}
 		return
 	case reflect.Pointer:
@@ -121,14 +120,14 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 				return
 			}
 		}
-		if v.CanInterface() && g.node(v.Interface(), neverOK, &ctx) {
+		if v.CanInterface() && g.node(v.Interface(), &ctx) {
 			return
 		}
-		g.walk(v.Elem(), neverOK, ctx)
+		g.walk(v.Elem(), ctx)
 		return
 	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
-			g.walk(v.Index(i), false, ctx)
+			g.walk(v.Index(i), ctx)
 		}
 		return
 	case reflect.Struct:
@@ -169,35 +168,24 @@ func (g *gateWalker) walk(v reflect.Value, neverOK bool, ctx gateCtx) {
 				g.pos = p
 			}
 		}
-		retSlot := ""
-		switch v.Type() {
-		case reflect.TypeOf(syntax.FnSig{}), reflect.TypeOf(syntax.FnPtrType{}), reflect.TypeOf(syntax.ClosureExpr{}):
-			retSlot = "Ret"
-		case reflect.TypeOf(syntax.GenericArgs{}):
-			retSlot = "Output"
-		}
 		for i := 0; i < v.NumField(); i++ {
 			if !v.Type().Field(i).IsExported() {
 				continue
 			}
-			g.walk(v.Field(i), v.Type().Field(i).Name == retSlot, ctx)
+			g.walk(v.Field(i), ctx)
 		}
 	}
 }
 
 // node checks one AST node; it returns true when its children were walked
 // already (with a changed context).
-func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
+func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 	if e, ok := n.(syntax.Expr); ok {
 		if pos, ok := g.exprAttrs[e]; ok {
 			g.report(pos, "attributes on expressions are experimental")
 		}
 	}
 	switch n := n.(type) {
-	case *syntax.NeverType:
-		if !neverOK {
-			g.report(n.Pos, "the `!` type is experimental")
-		}
 	case *syntax.Path:
 		segs := make([]string, len(n.Segments))
 		for i, s := range n.Segments {
@@ -225,12 +213,12 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		g.abi(n.ABI, n.ABIPos)
 	case *syntax.ExternBlockItem:
 		g.abi(n.ABI, n.ABIPos)
-		g.walk(reflect.ValueOf(n.Attrs), false, *ctx)
+		g.walk(reflect.ValueOf(n.Attrs), *ctx)
 		for _, it := range n.Items {
 			if f, ok := it.(*syntax.FnItem); ok && strings.HasPrefix(attrString(f.Attrs, "link_name"), "llvm.") {
 				g.report(f.Pos, "linking to LLVM intrinsics is experimental")
 			}
-			g.walk(reflect.ValueOf(&it).Elem(), false, gateExtern)
+			g.walk(reflect.ValueOf(&it).Elem(), gateExtern)
 		}
 		return true
 	case *syntax.TraitItem:
@@ -274,16 +262,16 @@ func (g *gateWalker) node(n any, neverOK bool, ctx *gateCtx) bool {
 		if n.Trait != nil {
 			inner = gateTraitImpl
 		}
-		g.walk(reflect.ValueOf(n.Attrs), false, *ctx)
-		g.walk(reflect.ValueOf(&n.Generics).Elem(), false, *ctx)
-		g.walk(reflect.ValueOf(&n.SelfTy).Elem(), false, *ctx)
+		g.walk(reflect.ValueOf(n.Attrs), *ctx)
+		g.walk(reflect.ValueOf(&n.Generics).Elem(), *ctx)
+		g.walk(reflect.ValueOf(&n.SelfTy).Elem(), *ctx)
 		if n.Trait != nil {
-			g.walk(reflect.ValueOf(n.Trait), false, *ctx)
+			g.walk(reflect.ValueOf(n.Trait), *ctx)
 		}
 		saved := g.implSelf
 		g.implSelf = n.SelfTy
 		for _, it := range n.Items {
-			g.walk(reflect.ValueOf(&it).Elem(), false, inner)
+			g.walk(reflect.ValueOf(&it).Elem(), inner)
 		}
 		g.implSelf = saved
 		return true

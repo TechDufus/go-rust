@@ -136,6 +136,7 @@ type FnSig struct {
 	ABIPos    Pos // the ABI string literal, when written
 	Generics  Generics
 	GenPos    Pos // the `<` of the generics, or the `(` when there are none
+	NamePos   Pos // the function's name (zero for fn pointer types and closures)
 	SelfParam *SelfParam
 	Params    []Param
 	Variadic  bool

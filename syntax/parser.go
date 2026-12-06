@@ -1148,6 +1148,7 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 	p.next()
 	p.anonOK = p.inTrait && !p.strictParams
 	p.inTrait = false // items in the body are not trait items
+	f.Sig.NamePos = p.tok().Pos
 	f.Name = p.expectIdent()
 	f.Sig.GenPos = p.tok().Pos
 	f.Sig.Generics = p.parseGenericParams()
