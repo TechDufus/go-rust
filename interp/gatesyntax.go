@@ -32,7 +32,46 @@ func (g *gateWalker) fnSig(n *syntax.FnSig) {
 			}
 			g.report(pt.Pos, "`%s Self` cannot be used as the type of `self` without the `arbitrary_self_types_pointers` feature", kind)
 		}
+		if sp.Type != nil && g.userReceiver(sp.Type, 0) {
+			g.report(typePos(sp.Type), "a user type wrapping `Self` cannot be used as the type of `self` without the `arbitrary_self_types` feature")
+		}
 	}
+}
+
+// userReceiver reports whether receiver type t (through references and
+// std's Box, Rc, Arc and Pin) is a user type wrapping Self (`Ptr<Self>`),
+// which needs `arbitrary_self_types` even when it derefs to Self.
+func (g *gateWalker) userReceiver(t syntax.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch t := t.(type) {
+	case *syntax.RefType:
+		return g.userReceiver(t.Elem, depth+1)
+	case *syntax.PathType:
+		if t.Path == nil || t.Path.QSelf != nil || len(t.Path.Segments) != 1 {
+			return false
+		}
+		seg := t.Path.Segments[0]
+		if seg.Args == nil || seg.Args.Paren || len(seg.Args.Args) != 1 || seg.Args.Args[0].Type == nil {
+			return false
+		}
+		arg := seg.Args.Args[0].Type
+		switch seg.Name {
+		case "Box", "Rc", "Arc", "Pin":
+			if !g.ck.userNamed(seg.Name) {
+				return g.userReceiver(arg, depth+1)
+			}
+		}
+		if !g.ck.userNamed(seg.Name) {
+			return false
+		}
+		var ent any
+		g.ck.quiet(func() { ent = g.ck.in.lookupName(g.ck.mod, seg.Name, nsType) })
+		d, ok := ent.(*TypeDef)
+		return ok && (d.Kind == TDStruct || d.Kind == TDEnum) && g.isSelfType(arg)
+	}
+	return false
 }
 
 // reprHas reports whether attrs hold `#[repr(.., hint, ..)]`.

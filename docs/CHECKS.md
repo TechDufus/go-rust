@@ -23,11 +23,12 @@ parsing, as in rustc), parameters without a type outside edition 2015 trait meth
 (`!let x = 1`, `if (let ..)`), and let chains (`if let .. && ..`) before edition 2024; the last
 two, like in rustc, without dropping the item. A `?` bound on a trait other than `Sized`
 (`T: ?Send`) is rejected at the `?`, and a reserved keyword as a field name, field pattern or
-`ref`/`mut` binding (`struct S { let: i32 }`; a failed last statement leaves the block's value
-unknown). Foreign functions cannot have a body, `const`, `async`, or a safety qualifier outside
-`unsafe extern`, and only associated functions take `self`. Labels cannot be keywords (`'break`,
-`'static`, `'_`, at the label and at each `break`/`continue`), and literals are checked as they
-are lexed: each digit invalid for a binary or octal literal (`0o18`), and integers past 128 bits.
+`ref`/`mut` binding (`struct S { let: i32 }`, also `_` as a struct field's name; a failed
+last statement leaves the block's value unknown). Foreign functions cannot have a body, `const`,
+`async`, or a safety qualifier outside `unsafe extern`, and only associated functions take
+`self`. Labels cannot be keywords (`'break`, `'static`, `'_`, at the label and at each
+`break`/`continue`), and literals are checked as they are lexed: each digit invalid for a binary
+or octal literal (`0o18`), and integers past 128 bits.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
@@ -407,22 +408,26 @@ whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
 
 Unstable features used without `#![feature]` (E0658): internal and experimental attributes,
 unstable cfg predicates (also the compact `cfg(target(..))` and on the items or crate they strip)
-and ABIs, the `!` type outside return types, auto traits, trait aliases, extern types, inherent
-associated types, `impl Trait` in type aliases, generic consts, const trait impls, `macro` items,
-specialization's `default` items and impls, extern fns linked to LLVM intrinsics,
+and ABIs (also the perma-unstable `"llvm-intrinsic"`), auto traits, trait aliases, extern types,
+inherent associated types, `impl Trait` in type aliases, generic consts, const trait impls,
+`macro` items, specialization's `default` items and impls, extern fns linked to LLVM intrinsics,
 `#[repr(simd)]`, `try` blocks, `yield`, box patterns, negative impls, associated type defaults,
 transparent unions, `#[used(linker)]`, `#[link(.., cfg(..))]`, gated `#[doc(..)]` items
-(`cfg`, `notable_trait`, `masked`, internal ones), raw pointer `self` types, `X..` in slice
-patterns, inner macro attributes (`#![derive(..)]` in a module), meta-variable expressions
-(`${count($x)}`, `$$`) in `macro_rules!`, and, even inside `#[cfg(false)]` code as
-rustc does, coroutine syntax (`static ||`), `do yeet`, `super let`, postfix `.match`, `final` trait
-functions, `const { }` items, `reuse` delegation, pinned references (`&pin mut T`, `&pin const
-self`, `ref pin mut x`), named `Fn(msg: T)` parameters, guard patterns (`(x if c)`), `unsafe<>`
-binder types, `move(expr)` and `try bikeshed T { }`, plus unstable std items (`std::intrinsics`,
-`mem::TransmuteFrom`, ...), attributes (`#[bench]`, `#[test_case]`), macros (`trace_macros!`) and
-calling closures by `Fn::call` (a crate that enables any feature is not judged). Default field
-values (`x: u8 = 3`) are gated even in `#[cfg(false)]` code; `#[derive]` on items other than
-structs, enums and unions is E0774, and `#[test]` on anything but a function is rejected.
+(`cfg`, `notable_trait`, `masked`, internal ones), raw pointer `self` types and user types
+wrapping `Self` as the type of `self` (`self: Ptr<Self>`), `#[may_dangle]`, unnamed enum
+variants (`_ = 1`), `X..` in slice patterns, inner macro attributes (`#![derive(..)]` in a
+module), meta-variable expressions (`${count($x)}`, `$$`) in `macro_rules!`, and, even inside
+`#[cfg(false)]` code as rustc does, coroutine syntax (`static ||`), `do yeet`, `super let`,
+postfix `.match`, `final` trait functions, `const { }` items, `reuse` delegation, pinned
+references (`&pin mut T`, `&pin const self`, `ref pin mut x`), named `Fn(msg: T)` parameters,
+guard patterns (`(x if c)`), `unsafe<>` binder types, `move(expr)` and `try bikeshed T { }`,
+plus unstable std items (`std::intrinsics`, `mem::TransmuteFrom`, `std::ops::FnPtr`,
+`core::io`, ...), derives (`#[derive(From)]`, `CoercePointee`), attributes (`#[bench]`,
+`#[test_case]`), macros (`trace_macros!`, also `log_syntax!` in the arguments of a std macro)
+and calling closures, fns and Fn-bounded type parameters by `Fn::call` or `.call(..)` (a crate
+that enables any feature is not judged). Default field values (`x: u8 = 3`) are gated even in
+`#[cfg(false)]` code; `#[derive]` on items other than structs, enums and unions is E0774, and
+`#[test]` on anything but a function is rejected.
 
 ## Macros
 

@@ -3133,6 +3133,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.callArgs(e.Args, func(_ int, a syntax.Expr) { ck.expr(a) })
 		return nil
 	}
+	if fnTraitCalls[e.Method] && ck.fnBoundParam(stripRefs(recv)) && !ck.in.g.userMethods[e.Method] && !ck.blanketProvides(e.Method) && !ck.anyFeature() {
+		ck.errorf(e.Pos, "E0658", "use of unstable library feature `fn_traits`")
+	}
 	if ck.consumesSelf(recv, e.Method) {
 		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
 	} else if recv.known() && recv.Def == refDef && ck.flow.moved != nil {

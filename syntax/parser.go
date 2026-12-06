@@ -1338,6 +1338,9 @@ func (p *Parser) parseNamedFields() []Field {
 		f.Vis = p.parseVis()
 		p.eat("unsafe")
 		f.Pos = p.tok().Pos
+		if t := p.tok(); t.Kind == Ident && t.Text == "_" && !t.Raw {
+			p.softErr(t.Pos, "expected identifier, found reserved identifier `_`")
+		}
 		f.Name = p.expectNameIdent()
 		p.expect(":")
 		f.Type = p.parseType()
@@ -1372,6 +1375,9 @@ func (p *Parser) parseEnum(base ItemBase) *EnumItem {
 		v := Variant{Attrs: p.parseOuterAttrs()}
 		p.parseVis()
 		v.Pos = p.tok().Pos
+		if t := p.tok(); t.Kind == Ident && t.Text == "_" && !t.Raw {
+			p.gate("unnamed enum variants are experimental")
+		}
 		v.Name = p.expectIdent()
 		switch {
 		case p.is("("):
@@ -1572,8 +1578,8 @@ func (p *Parser) parseGenericParams() Generics {
 	}
 	p.next()
 	for !p.isSplit(">") {
-		p.parseOuterAttrs()
-		gp := GenericParam{Pos: p.tok().Pos}
+		attrs := p.parseOuterAttrs()
+		gp := GenericParam{Pos: p.tok().Pos, Attrs: attrs}
 		switch {
 		case p.tok().Kind == Lifetime:
 			gp.Kind = LifetimeParam

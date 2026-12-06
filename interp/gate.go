@@ -45,7 +45,7 @@ var gatedABIs = map[string]bool{
 	"avr-non-blocking-interrupt": true, "C-cmse-nonsecure-call": true,
 	"C-cmse-nonsecure-entry": true, "cmse-nonsecure-call": true, "cmse-nonsecure-entry": true,
 	"rust-cold": true, "rust-preserve-none": true, "tail": true, "unadjusted": true,
-	"custom": true, "wasm": true, "rust-invalid": true,
+	"custom": true, "wasm": true, "rust-invalid": true, "llvm-intrinsic": true,
 }
 
 // featureGates reports E0658 for uses of unstable features in the crate.
@@ -192,7 +192,7 @@ func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 			segs[i] = s.Name
 		}
 		if !n.Global && n.QSelf == nil {
-			g.ck.unstableStdPath(segs, n.Pos)
+			g.ck.unstableStdPath(segs, n.Pos, nil)
 		}
 	case *syntax.PathType:
 		if fnFamilyAngle(n.Path) {
@@ -317,6 +317,14 @@ func (g *gateWalker) node(n any, ctx *gateCtx) bool {
 		if p := n.Path; p != nil && len(p.Segments) == 1 && unstableMacros[p.Segments[0].Name] && g.ck.in.g.main.Root.Macros[p.Segments[0].Name] == nil {
 			g.report(p.Pos, "`%s` is not stable enough for use and is subject to change", p.Segments[0].Name)
 		}
+		// An unstable builtin macro in the arguments of a std macro.
+		if p := n.Path; p != nil && len(p.Segments) == 1 && stdArgMacros[p.Segments[0].Name] && g.ck.in.g.main.Root.Macros[p.Segments[0].Name] == nil {
+			for i, t := range n.Tokens {
+				if t.Kind == syntax.Ident && unstableMacros[t.Text] && i+1 < len(n.Tokens) && n.Tokens[i+1].Is("!") && (i == 0 || !n.Tokens[i-1].Is("$")) && g.ck.in.g.main.Root.Macros[t.Text] == nil {
+					g.report(t.Pos, "`%s` is not stable enough for use and is subject to change", t.Text)
+				}
+			}
+		}
 	}
 	return false
 }
@@ -336,17 +344,30 @@ func fnFamilyAngle(p *syntax.Path) bool {
 }
 
 func (g *gateWalker) abi(abi string, pos syntax.Pos) {
-	if gatedABIs[abi] {
+	switch {
+	case abi == "llvm-intrinsic":
+		g.report(pos, "the extern %q ABI is an implementation detail and perma-unstable", abi)
+	case gatedABIs[abi]:
 		g.report(pos, "the extern %q ABI is experimental and subject to change", abi)
 	}
 }
 
 func (g *gateWalker) attr(a syntax.Attr) {
 	switch {
-	case strings.HasPrefix(a.Path, "rustc_"):
+	case strings.HasPrefix(a.Path, "rustc_") || a.Path == "pattern_complexity_limit":
 		g.report(attrNamePos(a), "use of an internal attribute")
+	case a.Path == "may_dangle":
+		g.report(attrNamePos(a), "the `may_dangle` attribute has unstable semantics and may be removed in the future")
 	case gatedAttrs[a.Path]:
 		g.report(a.Pos, "the `%s` attribute is an experimental feature", a.Path)
+	case a.Path == "derive":
+		for i, t := range a.Tokens {
+			// A bare name only: `derive_more::From` is another crate's.
+			qualified := i > 0 && a.Tokens[i-1].Is("::") || i+1 < len(a.Tokens) && a.Tokens[i+1].Is("::")
+			if f := unstableDerives[t.Text]; t.Kind == syntax.Ident && f != "" && !qualified && !g.ck.importsName(t.Text) {
+				g.report(t.Pos, "use of unstable library feature `%s`", f)
+			}
+		}
 	case unstableAttrs[a.Path] != "":
 		pos := attrNamePos(a)
 		g.report(pos, "use of unstable library feature `%s`", unstableAttrs[a.Path])

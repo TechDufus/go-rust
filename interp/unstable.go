@@ -24,6 +24,22 @@ var unstableStd = map[string]string{
 	"mem::type_info":        "type_info",
 	"clone::UseCloned":      "ergonomic_clones",
 	"clone::Share":          "share_trait",
+	"ops::FnPtr":            "fn_static",
+	"field":                 "field_representing_type_raw",
+	"from":                  "derive_from",
+	"marker::CoercePointee": "derive_coerce_pointee",
+	// Crate-qualified: std's module of the same name is stable.
+	"core::io": "core_io",
+}
+
+// unstableDerives are std derive macros of unstable library features.
+var unstableDerives = map[string]string{"From": "derive_from", "CoercePointee": "derive_coerce_pointee"}
+
+// stdArgMacros are std macros whose arguments are expressions.
+var stdArgMacros = map[string]bool{
+	"print": true, "println": true, "eprint": true, "eprintln": true, "format": true,
+	"write": true, "writeln": true, "panic": true, "assert": true, "assert_eq": true,
+	"assert_ne": true, "vec": true, "dbg": true,
 }
 
 // unstableAttrs are attributes of unstable library features.
@@ -46,9 +62,10 @@ var fnTraitCalls = map[string]bool{"call": true, "call_mut": true, "call_once": 
 // `intrinsics` module, which may be named through it.
 var stableIntrinsics = map[string]bool{"copy": true, "copy_nonoverlapping": true, "write_bytes": true, "transmute": true}
 
-// unstableStdPath reports E0658 at pos when segs (a path) names, or passes
-// through, an unstable std item.
-func (ck *checker) unstableStdPath(segs []string, pos syntax.Pos) {
+// unstableStdPath reports E0658 when segs (a path) names, or passes
+// through, an unstable std item: at pos, or at the segment of an unstable
+// module the path passes through when segPos gives segment positions.
+func (ck *checker) unstableStdPath(segs []string, pos syntax.Pos, segPos []syntax.Pos) {
 	if len(segs) < 2 {
 		return
 	}
@@ -61,8 +78,16 @@ func (ck *checker) unstableStdPath(segs []string, pos syntax.Pos) {
 			return
 		}
 		for i := 2; i <= len(segs); i++ {
-			if f := unstableStd[strings.Join(segs[1:i], "::")]; f != "" {
-				ck.errorf(pos, "E0658", "use of unstable library feature `%s`", f)
+			f := unstableStd[strings.Join(segs[1:i], "::")]
+			if f == "" {
+				f = unstableStd[strings.Join(segs[:i], "::")]
+			}
+			if f != "" {
+				at := pos
+				if i < len(segs) && i-1 < len(segPos) && segPos[i-1].Line > 0 && strings.Join(segs[:i], "::") == "core::io" {
+					at = segPos[i-1]
+				}
+				ck.errorf(at, "E0658", "use of unstable library feature `%s`", f)
 				return
 			}
 		}
@@ -93,7 +118,7 @@ func (ck *checker) userNamed(name string) bool {
 func (ck *checker) unstableImports() {
 	for _, u := range ck.in.g.uses {
 		if u.mod != nil && u.mod.Crate == ck.in.g.main && u.leaf.Line > 0 {
-			ck.unstableStdPath(u.path, u.leaf)
+			ck.unstableStdPath(u.path, u.leaf, u.segPos)
 		}
 	}
 }
@@ -110,6 +135,46 @@ func (ck *checker) blanketProvides(name string) bool {
 		}
 		if bi.Trait != nil && ck.in.traitDefaultFn(bi.Trait, name) != nil {
 			return true
+		}
+	}
+	return false
+}
+
+// importsName reports whether a use of the user crate binds name to an
+// item outside std (`use derive_more::From;` shadows std's derive).
+func (ck *checker) importsName(name string) bool {
+	for _, u := range ck.in.g.uses {
+		if u.mod == nil || u.mod.Crate != ck.in.g.main || u.glob || len(u.path) == 0 {
+			continue
+		}
+		bound := u.rename
+		if bound == "" {
+			bound = u.path[len(u.path)-1]
+		}
+		if bound == name && u.path[0] != "std" && u.path[0] != "core" && u.path[0] != "alloc" {
+			return true
+		}
+	}
+	return false
+}
+
+// fnBoundParam reports whether t is a type parameter in scope bounded by
+// a std Fn trait.
+func (ck *checker) fnBoundParam(t *Ty) bool {
+	if t == nil || t.K != TyParam {
+		return false
+	}
+	for _, g := range ck.genericDecls {
+		for _, b := range paramBounds(g, t.Name) {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			switch n := b.Trait.Segments[len(b.Trait.Segments)-1].Name; n {
+			case "Fn", "FnMut", "FnOnce":
+				if len(b.Trait.Segments) > 1 || !ck.userNamed(n) {
+					return true
+				}
+			}
 		}
 	}
 	return false
