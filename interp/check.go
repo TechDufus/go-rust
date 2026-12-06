@@ -291,9 +291,12 @@ type checker struct {
 	lenSeen   map[syntax.Expr]bool
 	rawBorrow bool
 	rawDeref  *syntax.UnaryExpr
-	// noWF is set inside type alias definitions, whose types rustc does
-	// not check for well-formedness.
-	noWF bool
+	// noWF is set inside type alias definitions and where-clause/default types,
+	// where rustc skips most well-formedness checks; inTypeAlias also skips
+	// dyn-compatibility (E0038).
+	noWF         bool
+	inTypeAlias  bool
+	whereTypePos syntax.Pos
 	// inVec is set while checking the arguments of vec!: its repeat form
 	// clones the element, so the element need not be Copy.
 	inVec bool
@@ -779,12 +782,14 @@ func (ck *checker) item(it syntax.Item) {
 		})
 	case *syntax.TypeAliasItem:
 		ck.noWF = true
+		ck.inTypeAlias = true
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
 			ck.checkFieldLifetimes(it.Type, it.Pos)
 		})
+		ck.inTypeAlias = false
 		ck.noWF = false
 	case *syntax.ImplItem:
 		ck.selfScope++
@@ -1253,11 +1258,12 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 	for _, w := range g.Where {
 		ck.withBinder(w.ForLifetimes, func() {
 			ck.lifetime(w.Lifetime, w.LtPos)
-			savedWF := ck.noWF
+			savedWF, savedWP := ck.noWF, ck.whereTypePos
 			ck.noWF = true
+			ck.whereTypePos = typePos(w.Type)
 			ck.inBounds++
 			ck.ty(w.Type)
-			ck.noWF = savedWF
+			ck.noWF, ck.whereTypePos = savedWF, savedWP
 			ck.bounds(w.Bounds)
 			ck.inBounds--
 		})
@@ -1311,7 +1317,7 @@ func (ck *checker) ty(t syntax.Type) {
 	case nil:
 	case *syntax.PathType:
 		ck.typePath(t.Path, false)
-		ck.bareTrait(t.Path, t.Path.Pos)
+		ck.bareTrait(t.Path, t.Path.Pos, true)
 		ck.checkTypeArgCount(t.Path)
 		ck.argOrder(t.Path)
 		ck.ambiguousAssoc(t.Path, false)
@@ -1365,16 +1371,18 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.DynTraitType:
 		ck.bounds(t.Bounds)
 		if t.Bare && len(t.Bounds) > 0 && t.Bounds[0].Trait != nil {
-			ck.bareTrait(t.Bounds[0].Trait, t.Pos)
+			ck.bareTrait(t.Bounds[0].Trait, t.Pos, false)
 		}
 		ck.dynCheck(t)
 	}
 }
 
 // bareTrait reports E0782 at pos when path, written as a type, names a
-// trait: since edition 2021 a trait object needs `dyn`.
-func (ck *checker) bareTrait(path *syntax.Path, pos syntax.Pos) {
-	if ed := ck.in.g.edition; ed != 0 && ed < syntax.Edition2021 || pos.Line == 0 || path == nil || path.QSelf != nil {
+// trait: since edition 2021 a trait object needs `dyn`. In earlier editions
+// a bare trait is a trait object and must still be dyn compatible (E0038;
+// checkDyn is false when the caller will invoke dynCheck itself).
+func (ck *checker) bareTrait(path *syntax.Path, pos syntax.Pos, checkDyn bool) {
+	if pos.Line == 0 || path == nil || path.QSelf != nil {
 		return
 	}
 	if len(path.Segments) == 1 && !path.Global {
@@ -1387,9 +1395,17 @@ func (ck *checker) bareTrait(path *syntax.Path, pos syntax.Pos) {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsType, ck.mod, nil) })
-	if _, ok := ent.(*TraitDef); ok {
-		ck.errorf(pos, "E0782", "expected a type, found a trait")
+	td, ok := ent.(*TraitDef)
+	if !ok {
+		return
 	}
+	if ed := ck.in.g.edition; ed != 0 && ed < syntax.Edition2021 {
+		if checkDyn {
+			ck.dynCheckTrait(td, path, pos)
+		}
+		return
+	}
+	ck.errorf(pos, "E0782", "expected a type, found a trait")
 }
 
 // typePath checks a path in type (or trait, when trait is set) position:

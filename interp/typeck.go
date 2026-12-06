@@ -2009,6 +2009,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+	if tr, ok := ent.(*traitItemRef); ok && path.QSelf == nil {
+		ck.bareTraitValuePath(path, tr)
+	}
 	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil && path.QSelf == nil {
 		if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
 			at := path.Segments[len(path.Segments)-1].Pos // rustc points at the name

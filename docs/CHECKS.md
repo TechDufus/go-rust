@@ -87,7 +87,11 @@ twice in one scope's namespace or enum (E0428), imported twice into it (E0252) o
 and declared (E0255), generic parameters (E0403), fields (E0124) and impl items (E0592, E0201)
 declared twice, a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
 alternatives not binding the same names (E0408), type and lifetime parameters a struct, enum or
-union never uses (E0392), trait objects of traits that are not dyn compatible (E0038) or that
+union never uses (E0392), trait objects of traits that are not dyn compatible (E0038, including
+`dyn AsyncFn`/`AsyncFnMut`, C-variadic methods, non-dispatchable `self` receivers, method and
+associated-type bounds or non-supertrait trait `where` clauses mentioning `Self`, supertrait
+arguments or defaults mentioning `Self`, non-supertrait `<Self as Tr>::Assoc` projections, `dyn`
+types in `where` clauses, and bare trait objects in editions 2015/2018) or that
 leave associated types unspecified (E0191), calls of functions not declared `const` in
 constants, statics, const blocks and `const fn` bodies (E0015), constants, statics, enum
 discriminants and array lengths whose evaluation panics or recurses without end (E0080),
