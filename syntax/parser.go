@@ -1320,6 +1320,12 @@ func (p *Parser) parseNamedFields() []Field {
 		if CfgTrue(f.Attrs) {
 			fs = append(fs, f)
 		}
+		if p.recovering && p.is(";") {
+			// `foo: i32;`: rustc reports the separator and keeps the item.
+			p.noteErr(&Error{File: p.file, Pos: p.tok().Pos, Msg: "struct fields are separated by `,`"})
+			p.next()
+			continue
+		}
 		if !p.eat(",") {
 			break
 		}
@@ -2202,8 +2208,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 			}
 			switch {
 			case p.is("..=") || p.is("..."):
-				p.next()
-				return &RangePat{Lo: lo, Hi: p.parseRangeEnd(), Inclusive: true}
+				return p.inclusiveRangePat(lo)
 			case p.is(".."):
 				p.next()
 				r := &RangePat{Lo: lo}
@@ -2296,8 +2301,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 	case t.IsLiteral() || t.Is("-") || t.Is("true") || t.Is("false"):
 		lit := p.parseLitPatExpr()
 		if p.is("..=") || p.is("...") {
-			p.next()
-			return &RangePat{Lo: lit, Hi: p.parseRangeEnd(), Inclusive: true}
+			return p.inclusiveRangePat(lit)
 		}
 		if p.is("..") {
 			p.next()
@@ -2345,9 +2349,7 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 		case p.is("{"):
 			return p.parseStructPat(path)
 		case p.is("..=") || p.is("..."):
-			p.next()
-			lo := &PathExpr{ExprBase: ExprBase{path.Pos}, Path: path}
-			return &RangePat{Lo: lo, Hi: p.parseRangeEnd(), Inclusive: true}
+			return p.inclusiveRangePat(&PathExpr{ExprBase: ExprBase{path.Pos}, Path: path})
 		case p.is(".."):
 			p.next()
 			lo := &PathExpr{ExprBase: ExprBase{path.Pos}, Path: path}
@@ -2361,6 +2363,18 @@ func (p *Parser) parsePatNoTopAlt() Pat {
 	}
 	p.fail("expected pattern, found `%s`", t.String())
 	return nil
+}
+
+// inclusiveRangePat parses `lo..=hi` (or `lo...hi`) after lo. Without an
+// end, rustc reports E0586 and reads it as the half-open `lo..`.
+func (p *Parser) inclusiveRangePat(lo Expr) Pat {
+	op := p.next()
+	// `X..=>` is read by rustc as `X..` followed by `=>`, with its own error.
+	if p.recovering && !p.canStartRangeEnd() && !(op.Is("..=") && op.Joint && p.is(">")) {
+		p.noteErr(&Error{File: p.file, Pos: op.Pos, Code: "E0586", Msg: "inclusive range with no end"})
+		return &RangePat{Lo: lo}
+	}
+	return &RangePat{Lo: lo, Hi: p.parseRangeEnd(), Inclusive: true}
 }
 
 func (p *Parser) parseRefPatTail(pos Pos) Pat {
