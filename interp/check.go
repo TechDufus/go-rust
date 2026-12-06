@@ -138,6 +138,10 @@ type checker struct {
 	// selfScope counts the enclosing impls, traits and type definitions,
 	// where `Self` names a type; outside them `Self::X` is E0433.
 	selfScope int
+	// selfGeneric is set while checking an impl, struct, enum or trait
+	// whose `Self` depends on generic parameters (anonymous constants may
+	// not name it).
+	selfGeneric bool
 	// closed caches closedCrate (0 unknown, 1 yes, -1 no).
 	closed int8
 	// sigStatic is set while checking a function body whose signature
@@ -710,7 +714,9 @@ func (ck *checker) item(it syntax.Item) {
 		ck.fn(&it.Sig, it.Body)
 	case *syntax.StructItem:
 		ck.selfScope++
-		defer func() { ck.selfScope-- }()
+		savedSG := ck.selfGeneric
+		ck.selfGeneric = len(it.Generics.Params) > 0
+		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			ck.fields(it.Fields, !it.Union, it.Pos)
@@ -724,7 +730,9 @@ func (ck *checker) item(it syntax.Item) {
 		})
 	case *syntax.EnumItem:
 		ck.selfScope++
-		defer func() { ck.selfScope-- }()
+		savedSG := ck.selfGeneric
+		ck.selfGeneric = len(it.Generics.Params) > 0
+		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.withGenerics(&it.Generics, func() {
 			ck.genericsDecl(&it.Generics)
 			for _, v := range it.Variants {
@@ -758,7 +766,9 @@ func (ck *checker) item(it syntax.Item) {
 		ck.noWF = false
 	case *syntax.ImplItem:
 		ck.selfScope++
-		defer func() { ck.selfScope-- }()
+		savedSG := ck.selfGeneric
+		ck.selfGeneric = len(it.Generics.Params) > 0 || mentionsAnonLifetime(it.SelfTy)
+		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		ck.dupImplItems(it)
 		saved := ck.scopeTrait
 		defer func() { ck.scopeTrait = saved }()
@@ -788,7 +798,9 @@ func (ck *checker) item(it syntax.Item) {
 		})
 	case *syntax.TraitItem:
 		ck.selfScope++
-		defer func() { ck.selfScope-- }()
+		savedSG := ck.selfGeneric
+		ck.selfGeneric = true
+		defer func() { ck.selfScope--; ck.selfGeneric = savedSG }()
 		saved := ck.scopeTrait
 		defer func() { ck.scopeTrait = saved }()
 		ck.scopeTrait, _ = ck.in.lookupName(ck.mod, it.Name, nsType).(*TraitDef)

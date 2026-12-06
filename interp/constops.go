@@ -16,15 +16,22 @@ func (ck *checker) constOperand(e syntax.Expr, inType bool) {
 	if e == nil || ck.anyFeature() {
 		return
 	}
+	if inType {
+		ck.anonConstNames(e) // a repeat expression's length may (`[0; Self::N]`)
+	}
+	braces := 0
 	for {
 		switch x := e.(type) {
 		case *syntax.ParenExpr:
 			e = x.X
 			continue
 		case *syntax.BlockExpr:
-			if len(x.Stmts) == 1 && !x.Unsafe && !x.Async && !x.Const {
+			// One level of braces keeps a bare parameter trivial (`{ N }`),
+			// a second does not (`{ { N } }`).
+			if braces == 0 && len(x.Stmts) == 1 && !x.Unsafe && !x.Async && !x.Const && x.Label == "" {
 				if es, ok := x.Stmts[0].(*syntax.ExprStmt); ok && !es.Semi {
 					e = es.Expr
+					braces++
 					continue
 				}
 			}
@@ -34,7 +41,7 @@ func (ck *checker) constOperand(e syntax.Expr, inType bool) {
 	if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
 		return // a bare parameter or constant
 	}
-	if _, ok := e.(*syntax.BlockExpr); ok {
+	if b, ok := e.(*syntax.BlockExpr); ok && (braces == 0 || len(b.Stmts) != 1) {
 		return // statements (e.g. macros expanding to nothing) are not judged
 	}
 	macro := false
@@ -81,6 +88,43 @@ func (ck *checker) constOperand(e syntax.Expr, inType bool) {
 	}
 }
 
+// anonConstNames reports, in the anonymous constant e, a generic `Self`
+// (in an impl, struct, enum or trait with generic parameters) and named
+// lifetime parameters, which no anonymous constant may use.
+func (ck *checker) anonConstNames(e syntax.Expr) {
+	visitSyntax(e, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.ClosureExpr, *syntax.ItemStmt, *syntax.MacroCall:
+			return false
+		case *syntax.PathExpr:
+			if ck.selfGeneric && n.Path.QSelf == nil && !n.Path.Global && len(n.Path.Segments) > 0 && n.Path.Segments[0].Name == "Self" {
+				ck.errorf(n.Path.Pos, "", "generic `Self` types are currently not permitted in anonymous constants")
+				return false
+			}
+		case *syntax.PathType:
+			if ck.selfGeneric && n.Path.QSelf == nil && !n.Path.Global && len(n.Path.Segments) > 0 && n.Path.Segments[0].Name == "Self" {
+				ck.errorf(n.Path.Pos, "", "generic `Self` types are currently not permitted in anonymous constants")
+				return false
+			}
+		case *syntax.RefType:
+			if lt := n.Lifetime; lt != "" && lt != "'static" && lt != "'_" && n.LtPos.Line > 0 && ck.lifetimeInScope(lt) {
+				ck.errorf(n.LtPos, "", "generic parameters may not be used in const operations: cannot perform const operation using `%s`", lt)
+			}
+		}
+		return true
+	})
+}
+
+// lifetimeInScope reports whether lt is a lifetime parameter in scope.
+func (ck *checker) lifetimeInScope(lt string) bool {
+	for _, l := range ck.ltScope {
+		if l == lt {
+			return true
+		}
+	}
+	return false
+}
+
 // isConstParam reports whether name is a const generic parameter in scope.
 func (ck *checker) isConstParam(name string) bool {
 	for _, g := range ck.genericDecls {
@@ -91,6 +135,28 @@ func (ck *checker) isConstParam(name string) bool {
 		}
 	}
 	return false
+}
+
+// mentionsAnonLifetime reports whether type t names the anonymous lifetime
+// `'_` (an impl over `Foo<'_>` is generic over it).
+func mentionsAnonLifetime(t syntax.Type) bool {
+	found := false
+	visitSyntax(t, func(n any) bool {
+		switch n := n.(type) {
+		case *syntax.GenericArgs:
+			for _, a := range n.Args {
+				if a.Lifetime == "'_" {
+					found = true
+				}
+			}
+		case *syntax.RefType:
+			if n.Lifetime == "" || n.Lifetime == "'_" {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // anyFeature reports whether the crate enables any unstable feature.

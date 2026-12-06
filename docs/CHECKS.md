@@ -336,7 +336,9 @@ type-check.
 
 ## Constants, patterns and attributes
 
-Generic parameters in const operations (`[u8; N + 1]`), constants used as patterns whose value is
+Generic parameters in const operations (`[u8; N + 1]`, a parameter in two levels of braces, a
+named lifetime in a const argument), a generic `Self` in an array length or const argument of
+a type, constants used as patterns whose value is
 not structural-match (a type without derived `PartialEq`, also nested in a derived one, or a
 `Vec`/`String` built in it) or whose type has no `PartialEq` at all (`const N: Option<Bare> =
 None`), lifetime parameters declared after type parameters, unknown attributes, malformed
