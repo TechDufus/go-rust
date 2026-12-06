@@ -85,11 +85,11 @@ func (ck *checker) finishInfer(in *inferer, body *syntax.BlockExpr, errsBefore i
 	// has other errors.
 	if len(ck.errs) == errsBefore {
 		for _, a := range in.ambigs {
-			if a.used || !unresolved(a.t, 0) || (a.name != "" && mentionedInMacros(body, a.name)) {
+			if (a.used && !a.eager) || !a.eager && !unresolved(a.t, 0) || (a.name != "" && mentionedInMacros(body, a.name)) {
 				continue
 			}
 			code := "E0282"
-			if v := find(a.t); v.k == tVar && v.bounded {
+			if v := find(a.t); v.k == tVar && v.bounded && !a.eager {
 				code = "E0283"
 			}
 			switch {
@@ -132,6 +132,12 @@ type ambig struct {
 	name string // binding name; "" for `_` and expression statements
 	wild bool   // `let _ = ...`
 	used bool
+	// eager is set when the first use needs the type already known (see
+	// eagerUse): reported even though it was used.
+	eager bool
+	// defaultInit marks a binding initialized by `Default::default()`,
+	// whose type the inferer leaves unknown (an error term).
+	defaultInit bool
 }
 
 // ambigInit reports whether e takes no input that could fix its type.
@@ -140,7 +146,30 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 	case *syntax.ParenExpr:
 		return in.ambigInit(e.X)
 	case *syntax.CallExpr:
-		return len(e.Args) == 0 && in.ambigInit(e.Fn)
+		// `Vec::new()`, also `B(PhantomData)`: every argument is itself
+		// ambiguous, so none can fix the result's type parameters.
+		for _, a := range e.Args {
+			if !in.ambigArg(a) {
+				return false
+			}
+		}
+		return in.ambigInit(e.Fn)
+	case *syntax.StructExpr:
+		// `S { o: &None }`
+		if e.Base != nil || e.Path == nil || len(e.Fields) == 0 {
+			return false
+		}
+		for _, s := range e.Path.Segments {
+			if s.Args != nil {
+				return false
+			}
+		}
+		for _, f := range e.Fields {
+			if f.Value == nil || !in.ambigArg(f.Value) {
+				return false
+			}
+		}
+		return true
 	case *syntax.PathExpr:
 		p := e.Path
 		if p == nil || len(p.Segments) == 0 || p.QSelf != nil {
@@ -182,6 +211,41 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 			!in.ck.macroDefined(in.ck.mod.Crate.Root, "vec")
 	}
 	return false
+}
+
+// ambigArg reports whether an argument (or field value) gives no input
+// that could fix a generic result: an ambiguous expression whose paths are
+// generic unit values (`None`, `PhantomData`), not unit structs or
+// constants of a known type (`Box::new(F)` may fix T through `F`'s impls).
+func (in *inferer) ambigArg(e syntax.Expr) bool {
+	switch x := unparenExpr(e).(type) {
+	case *syntax.PathExpr:
+		if x.Path == nil || len(x.Path.Segments) == 0 {
+			return false
+		}
+		switch x.Path.Segments[len(x.Path.Segments)-1].Name {
+		case "None", "PhantomData":
+			return in.ambigInit(x)
+		}
+		return false
+	case *syntax.RefExpr:
+		return !x.Raw && in.ambigArg(x.X)
+	case *syntax.TupleExpr:
+		for _, y := range x.Elems {
+			if !in.ambigArg(y) {
+				return false
+			}
+		}
+		return len(x.Elems) > 0
+	case *syntax.ArrayExpr:
+		for _, y := range x.Elems {
+			if !in.ambigArg(y) {
+				return false
+			}
+		}
+		return true
+	}
+	return in.ambigInit(e)
 }
 
 // unresolved reports whether t contains an unbound variable instantiating
@@ -268,6 +332,51 @@ func (in *inferer) lookup(name string, mark uint32) *term {
 		}
 	}
 	return nil
+}
+
+// eagerUse marks an ambiguous `Default::default()` binding (see ambig)
+// whose first use is as the base of a method call, field access or index
+// while its type is still unknown (`let x = Default::default(); x.0;`):
+// rustc must know the type there and reports E0282 at the binding,
+// whatever later uses fix. Bindings of other calls are left alone: the
+// inferer may not know a function's result type (another file, a macro).
+func (in *inferer) eagerUse(base syntax.Expr) {
+	pe, ok := unparenExpr(base).(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 {
+		return
+	}
+	seg := pe.Path.Segments[0]
+	for i := len(in.locals) - 1; i >= 0; i-- {
+		l := in.locals[i]
+		if l.name != seg.Name || l.mark != seg.Mark {
+			continue
+		}
+		if l.amb != nil && !l.amb.used {
+			v := find(l.t)
+			if l.amb.defaultInit && (v.k == tVar && v.lit == litNone || v.k == tErr) {
+				l.amb.eager = true
+			}
+		}
+		return
+	}
+}
+
+// isDefaultCall reports whether e is a call `Default::default()` (also
+// `std::default::Default::default()`) with no type given.
+func isDefaultCall(e syntax.Expr) bool {
+	c, ok := unparenExpr(e).(*syntax.CallExpr)
+	if !ok || len(c.Args) != 0 {
+		return false
+	}
+	pe, ok := c.Fn.(*syntax.PathExpr)
+	if !ok || pe.Path.QSelf != nil {
+		return false
+	}
+	s := pe.Path.Segments
+	if n := len(s); n < 2 || s[n-1].Name != "default" || s[n-2].Name != "Default" || s[n-1].Args != nil || s[n-2].Args != nil {
+		return false
+	}
+	return true
 }
 
 // declaresTypes reports a body that declares types or imports locally:
@@ -531,7 +640,7 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 				switch p := s.Pat.(type) {
 				case *syntax.IdentPat:
 					if p.Sub == nil && !p.ByRef && len(in.locals) > mark {
-						a = &ambig{pos: p.Pos, t: t, name: p.Name}
+						a = &ambig{pos: p.Pos, t: t, name: p.Name, defaultInit: isDefaultCall(s.Init)}
 						if placeholder && s.Init != nil {
 							a.pos = startPos(s.Init)
 							markGen(t, 0)
@@ -876,10 +985,13 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 	case *syntax.CallExpr:
 		return in.call(e, exp)
 	case *syntax.MethodCallExpr:
+		in.eagerUse(e.Recv)
 		return in.method(e, exp)
 	case *syntax.FieldExpr:
+		in.eagerUse(e.X)
 		return in.field(e)
 	case *syntax.IndexExpr:
+		in.eagerUse(e.X)
 		x := find(in.autoderef(in.expr(e.X)))
 		_, isRange := e.Index.(*syntax.RangeExpr)
 		in.expr(e.Index)
