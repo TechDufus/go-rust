@@ -34,3 +34,26 @@ func (p *Parser) checkLabel(t Token) {
 		p.softErr(t.Pos, "labels cannot use keyword names")
 	}
 }
+
+// checkLifetime reports a lifetime named by a keyword of the edition
+// (`'let`, `'ref`, `'self`), excluding `'static` and `'_`. Raw lifetimes
+// (`'r#ref`) are fine.
+func (p *Parser) checkLifetime(t Token) {
+	if t.Raw || t.Kind != Lifetime {
+		return
+	}
+	name := strings.TrimPrefix(t.Text, "'")
+	if name == "static" || name == "_" {
+		return
+	}
+	kw := strictKeywords[name]
+	switch name {
+	case "async", "await", "dyn", "try":
+		kw = p.edition != Edition2015
+	case "gen":
+		kw = p.edition >= Edition2024
+	}
+	if kw {
+		p.softErr(t.Pos, "lifetimes cannot use keyword names")
+	}
+}

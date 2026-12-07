@@ -26,9 +26,24 @@ two, like in rustc, without dropping the item. A `?` bound on a trait other than
 `ref`/`mut` binding (`struct S { let: i32 }`, also `_` as a struct field's name; a failed
 last statement leaves the block's value unknown). Foreign functions cannot have a body, `const`,
 `async`, or a safety qualifier outside `unsafe extern`, and only associated functions take
-`self`. Labels cannot be keywords (`'break`, `'static`, `'_`, at the label and at each
-`break`/`continue`), and literals are checked as they are lexed: each digit invalid for a binary
-or octal literal (`0o18`), and integers past 128 bits.
+`self`. Labels and lifetimes cannot be keywords (`'break`, `'static`, `'_` as labels at the label
+and at each `break`/`continue`, edition-gated keyword lifetimes), and literals are checked as they
+are lexed: each digit invalid for a binary or octal literal (`0o18`), digitless `0x`/`0o`/`0b`
+(E0768), non-decimal float literals, integers past 128 bits, edition >= 2021 reserved prefixes
+(`foo#`, `foo"`, `foo'`), invalid raw idents/lifetimes (`r#_`, `r#self`), >255 `#` on raw strings,
+bare CR in doc comments, NUL bytes in C strings, invalid Unicode escapes, invalid literal suffixes
+(including `_`), char literal errors (E0762), and confusable punctuation (`·`, `＆`). Additional
+syntax/AST validation checks cover disallowed visibility qualifiers (E0449), invalid ABIs (E0703),
+inclusive ranges without an end in expressions (E0586), bare trait-object `+` precedence (E0178),
+`typeof(...)` (E0516), `async fn` in edition 2015 (E0670), never patterns (`!`) and
+`macro_rules!` `attr()`/`derive()` feature gates (E0658), `extern { const }` / initialized
+`extern` statics, `const async fn`, bodyless free/impl functions and constants, empty
+`macro_rules! {}`, `pub macro_rules!`, non-first `self`, `for<'a: 'b>` bounds, disallowed/non-trailing
+generic defaults (skipped under proc-macro attributes), generic args after constraints, `Item = 'a`,
+`impl 'static`, `use<...>` in APITs, post-`=` `where` on free type aliases, `let mut _`/`let ref _`,
+duplicate `..` in patterns, tuple-index shorthand in struct pats/exprs, `const { ... }` patterns,
+`let ... else` trailing `}` / top-level `&&`/`||`, misplaced `_` expressions, and built-in
+attribute meta-list syntax.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay

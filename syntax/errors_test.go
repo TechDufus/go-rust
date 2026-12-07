@@ -14,6 +14,32 @@ func TestParseErrors(t *testing.T) {
 		{"fn main() { let x = 2; if x<-1 {} }", "unexpected token: `<-`"},
 		{"fn main() { let y = 2.0E; }", "expected at least one digit in exponent"},
 		{"fn main() { let y = 1e+; }", "expected at least one digit in exponent"},
+		{"fn main() { let r#self = 1; }", "`self` cannot be a raw identifier"},
+		{"fn main() { let r#_ = 1; }", "`_` cannot be a raw identifier"},
+		{"fn f<'r#_>() {}", "`_` cannot be a raw lifetime"},
+		{"fn f<'r#self>() {}", "`self` cannot be a raw lifetime"},
+		{"fn f<'let>() {}", "lifetimes cannot use keyword names"},
+		{"macro_rules! m { ($($t:tt)*) => {}; } fn main() { m!(foo#bar); }", "prefix `foo` is unknown"},
+		{"macro_rules! m { ($($t:tt)*) => {}; } fn main() { m!('foo#bar); }", "prefix `'foo` is unknown"},
+		{"fn main() { let _ = \"hi\"_; }", "underscore literal suffix is not allowed"},
+		{"fn main() { let _ = c\"\\0\"; }", "null characters in C string literals are not supported"},
+		{"fn main() { let _ = '\\u{_10FFFF}'; }", "invalid start of unicode escape"},
+		{"/// doc\rwith cr\nfn main() {}", "bare CR not allowed in doc-comment"},
+		{"fn main() { let _ = 1_is; }", "invalid suffix `is` for number literal"},
+		{"fn main() { let _ = 0X10; }", "invalid suffix `X10` for number literal"},
+		{"extern \"C\" { const A: u8; }", "extern items cannot be `const`"},
+		{"fn main() { let mut _ = 0; }", "`mut` must be followed by a named binding"},
+		{"fn main() { let _ = S { 0, 1 }; }", "expected identifier, found `0`"},
+		{"fn main() { let Some(x) = { Some(1) } else { return }; }", "right curly brace `}` before `else`"},
+		{"fn main() { let true = true && false else { return }; }", "a `&&` expression cannot be directly assigned in `let...else`"},
+		{"fn f(x: i32, self: i32) {}", "unexpected `self` parameter in function"},
+		{"type F = for<'a, 'b: 'a> fn(&'a i32, &'b i32);", "bounds cannot be used in this context"},
+		{"fn f() -> impl 'static {}", "at least one trait must be specified"},
+		{"fn f(_: impl Sized + use<>) {}", "`use<...>` precise capturing syntax not allowed"},
+		{"#[allow[foo]] fn main() {}", "wrong meta list delimiters"},
+		{"#[cfg(target-os = \"linux\")] fn main() {}", "expected one of `(`, `,`, `::`, or `=`, found `-`"},
+		{"fn main() { m::for(); }", "expected identifier, found keyword `for`"},
+		{"fn main() { foo::<T>!(); }", "generic arguments in macro path"},
 	}
 	for _, c := range bad {
 		_, err := ParseFile("t.rs", c.src, Edition2021)
@@ -27,6 +53,8 @@ func TestParseErrors(t *testing.T) {
 		"fn main() { let y = 2.0e3; let z = 1e10; }",
 		"fn main() { let self_ = 1; let r#extern = 2; }",
 		"fn f(x: Option<u8>) { match x { Some(v) => {}, None => {} } }",
+		"fn f() { let _ = [0; _]; (_, _) = (1, 2); }",
+		"macro_rules! sink { ($tt:tt) => {()}; } fn main() { sink!(\"Foo\"__); }",
 	}
 	for _, src := range good {
 		if _, err := ParseFile("t.rs", src, Edition2021); err != nil {
@@ -35,6 +63,9 @@ func TestParseErrors(t *testing.T) {
 	}
 	if _, err := ParseFile("t.rs", "fn main() { let async = 1; }", Edition2015); err != nil {
 		t.Errorf("2015 `async` binding: %v", err)
+	}
+	if _, err := ParseFile("t.rs", "macro_rules! m { ($($t:tt)*) => {}; } fn main() { m!(foo#bar); }", Edition2018); err != nil {
+		t.Errorf("2018 prefix: %v", err)
 	}
 }
 
@@ -56,6 +87,10 @@ func TestCodedParseErrors(t *testing.T) {
 		{"fn main() {\n    let _ = b'ab;\n}\n", "E0763", Pos{2, 14}},
 		{"fn main() {}\n/* open\n", "E0758", Pos{2, 1}},
 		{"fn main() {}\n/** open\n", "E0758", Pos{2, 1}},
+		{"fn main() {\n    let _ = 0b;\n}\n", "E0768", Pos{2, 13}},
+		{"fn main() {\n    let _ = 1..=;\n}\n", "E0586", Pos{2, 14}},
+		{"fn main() {\n    let _: &Copy + 'static;\n}\n", "E0178", Pos{2, 12}},
+		{"fn main() {\n    let _: typeof(1) = 1;\n}\n", "E0516", Pos{2, 12}},
 	}
 	for _, c := range cases {
 		_, err := ParseFile("t.rs", c.src, Edition2021)
@@ -63,6 +98,9 @@ func TestCodedParseErrors(t *testing.T) {
 		if !ok || se.Code != c.code || se.Pos != c.pos {
 			t.Errorf("%q: got %#v, want %s at %v", c.src, err, c.code, c.pos)
 		}
+	}
+	if _, err := ParseFile("t.rs", "async fn f() {}\n", Edition2015); err == nil || err.(*Error).Code != "E0670" {
+		t.Errorf("2015 async fn: got %#v, want E0670", err)
 	}
 	// A documented item after a doc comment is fine.
 	if _, err := ParseFile("t.rs", "struct S {\n    /// doc\n    a: u8,\n}\n/// doc\nfn f() {}\n", Edition2021); err != nil {

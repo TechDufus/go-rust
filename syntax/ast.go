@@ -463,7 +463,7 @@ func (*ParenType) typeNode()     {}
 type Pat interface{ patNode() }
 
 type WildPat struct{ Pos Pos }
-type RestPat struct{}
+type RestPat struct{ Pos Pos }
 type IdentPat struct {
 	ByRef bool
 	Mut   bool // `mut x` or `ref mut x`
