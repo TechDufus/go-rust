@@ -1013,7 +1013,20 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 		p := syntax.NewParser(in.g.file, toks)
 		stmts, err := p.ParseStmtsAll()
 		if err != nil {
-			failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+			if in.g.recoverParse && in.g.recoverItemMacros {
+				p2 := syntax.NewParser(in.g.file, toks)
+				if stmts2, softErrs, err2 := p2.ParseStmtsAllRecover(); err2 == nil && len(softErrs) > 0 {
+					for _, se := range softErrs {
+						in.recordLoadErr(se.Pos, se.Code, se.Msg)
+					}
+					in.g.syntaxErrs += len(softErrs)
+					stmts = stmts2
+					err = nil
+				}
+			}
+			if err != nil {
+				failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+			}
 		}
 		// Items produced by the expansion are registered in a scope module.
 		var items []syntax.Item
@@ -1186,6 +1199,16 @@ func (in *Interp) parseExprToks(toks []syntax.Token, pos syntax.Pos) syntax.Expr
 	p := syntax.NewParser(in.g.file, toks)
 	e, err := p.ParseExprAll()
 	if err != nil {
+		if in.g.recoverParse && in.g.recoverItemMacros {
+			p2 := syntax.NewParser(in.g.file, toks)
+			if e2, softErrs, err2 := p2.ParseExprAllRecover(); err2 == nil && e2 != nil && len(softErrs) > 0 {
+				for _, se := range softErrs {
+					in.recordLoadErr(se.Pos, se.Code, se.Msg)
+				}
+				in.g.syntaxErrs += len(softErrs)
+				return e2
+			}
+		}
 		fail(pos, "%v", err)
 	}
 	return e

@@ -374,6 +374,9 @@ type File struct {
 	// written before them where rustc does not allow one on stable
 	// (`let x = #[a] e;`): not a statement, list element, arm or field.
 	ExprAttrs map[Expr]Pos
+	// ExprAttrList records outer attributes attached to expressions (outside
+	// `#[cfg(false)]` regions) so attribute-shape checks can validate them.
+	ExprAttrList []Attr
 	// Gates are unstable syntax rustc rejects before cfg-stripping.
 	Gates []Gate
 }

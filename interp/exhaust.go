@@ -271,6 +271,9 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 			return &dpat{k: cOpaque, text: ".."}
 		}
 		dom := ex.domOf(t)
+		if dom == nil && !t.known() && rangePatDefinitelyRefutableInt(p) {
+			dom = ex.domOf(defTy(intDefs[I32]))
+		}
 		if dom == nil {
 			abortExh()
 		}

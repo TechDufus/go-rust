@@ -634,7 +634,23 @@ func hasRestExpr(es []syntax.Expr) bool {
 // for ordering ops) and the RHS certainly mismatches it.
 func (in *inferer) checkCmpMismatch(op string, l, r *term, pos syntax.Pos) {
 	a, b := find(l), find(r)
-	if a.k == tErr || b.k == tErr || a.k == tNever || b.k == tNever || a.k == tVar || b.k == tVar {
+	if a.k == tErr || b.k == tErr || a.k == tNever || b.k == tNever {
+		return
+	}
+	// Unit `()` compared against a numeric literal or primitive scalar: coherence
+	// forbids implementing PartialEq/PartialOrd between `()` and primitives.
+	isUnit := func(t *term) bool { return t.k == tTuple && len(t.args) == 0 }
+	isLitOrPrim := func(t *term) bool {
+		if t.k == tVar {
+			return t.lit == litInt || t.lit == litFloat
+		}
+		return t.k == tCon && (isIntDef(t.def) || isFloatDef(t.def) || t.def == boolDef || t.def == charDef)
+	}
+	if (isUnit(a) && isLitOrPrim(b)) || (isLitOrPrim(a) && isUnit(b)) {
+		in.mismatch(pos, a, b)
+		return
+	}
+	if a.k == tVar || b.k == tVar {
 		return
 	}
 	// Primitive scalar compared with a rigid user ADT/tuple/array/slice.

@@ -891,9 +891,10 @@ func (ck *checker) noteAssignLoans(lhs, rhs syntax.Expr) {
 	}
 	t := ck.vars[li].ty
 	if !t.known() {
-		return
-	}
-	if t.Def != refDef && (t.Def == nil || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main) && t.K != TyParam {
+		if !ck.rhsCallReturnsLifetimeAssoc(rhs) {
+			return
+		}
+	} else if t.Def != refDef && (t.Def == nil || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main) && t.K != TyParam {
 		return
 	}
 	loans := ck.loansOf(rhs, 0)
@@ -916,6 +917,32 @@ func (ck *checker) noteAssignLoans(lhs, rhs syntax.Expr) {
 			ref: li, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin,
 		})
 	}
+}
+
+// rhsCallReturnsLifetimeAssoc reports whether rhs is a call to a user function
+// whose declared return type is a qualified associated type mentioning a
+// lifetime (e.g. `<T as Foo<'a>>::Bar`), so an unannotated local receiving it
+// still carries the returned loans even though its resolved *Ty is unknown.
+func (ck *checker) rhsCallReturnsLifetimeAssoc(rhs syntax.Expr) bool {
+	ce, ok := unparenExpr(rhs).(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	pe, ok := unparenExpr(ce.Fn).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || pe.Path.QSelf != nil || len(pe.Path.Segments) == 0 {
+		return false
+	}
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+	fd, ok := ent.(*FnDef)
+	if !ok || fd.Item == nil || fd.Item.Sig.Ret == nil || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main {
+		return false
+	}
+	pt, ok := unparenType(fd.Item.Sig.Ret).(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf == nil {
+		return false
+	}
+	return len(typeLifetimes(fd.Item.Sig.Ret)) > 0
 }
 
 // noteLetBorrowExtra2 supplements noteBorrow for:

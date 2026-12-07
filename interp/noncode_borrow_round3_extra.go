@@ -10,12 +10,15 @@ import (
 // structural, async, visibility, shadowing, borrow/move, and remaining noncode
 // diagnostics.
 func (ck *checker) checkNoncodeBorrowRound3Extra(f *syntax.File) {
-	if f == nil || ck.in.g.syntaxErrs > 0 {
+	if f == nil {
+		return
+	}
+	ck.r3CheckSelfValueScope(f)
+	if ck.in.g.syntaxErrs > 0 {
 		return
 	}
 	idx := buildNCCrateIndex(ck, f)
 	ck.r3CheckSelfParamTypes(f, idx)
-	ck.r3CheckSelfValueScope(f)
 	ck.r3CheckPrivateInPublicAssocType(f)
 	ck.r3CheckLifetimeShadowing(f)
 	ck.r3CheckReturnOutsideFn(f)

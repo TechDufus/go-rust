@@ -628,6 +628,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkMacroWcodeExtra(c, f)
 	ck.checkFinalAcceptExtra(c, f)
 	ck.checkSemanticWCodeExtra(c, f)
+	ck.checkRecoverSemanticExtra(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -2007,7 +2008,7 @@ func (ck *checker) typeOnlyName(name string) string {
 			return "trait"
 		}
 	case *Module:
-		if d.Crate == in.g.main {
+		if d.Crate == in.g.main || (d.Crate == in.g.std && (name == "std" || name == "core")) {
 			return "module"
 		}
 	case *TypeAlias:

@@ -18,7 +18,8 @@ type Parser struct {
 	noStruct bool // struct literals forbidden (if/while/match/for heads)
 	guard    bool // parsing a match guard: `let` scrutinees may be struct literals
 	// exprAttrs records attributes in gated expression positions (File.ExprAttrs).
-	exprAttrs map[Expr]Pos
+	exprAttrs    map[Expr]Pos
+	exprAttrList []Attr
 	// docEnd is the token index right after the last outer attribute list
 	// that held a doc comment, docPos that comment's position: a parse
 	// error there is a doc comment documenting nothing (E0584/E0585).
@@ -114,6 +115,7 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 		f.Items = append(f.Items, p.parseItem())
 	}
 	f.ExprAttrs = p.exprAttrs
+	f.ExprAttrList = p.exprAttrList
 	f.Gates = p.gates
 	if errs := p.misplacedLets(); len(errs) > 0 {
 		return f, errs[0]
@@ -163,6 +165,7 @@ func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err
 		f.Items = append(f.Items, it)
 	}
 	f.ExprAttrs = p.exprAttrs
+	f.ExprAttrList = p.exprAttrList
 	f.Gates = p.gates
 	p.errs = append(p.errs, p.misplacedLets()...)
 	p.errs = append(p.errs, p.misplacedUnderscores()...)
@@ -319,6 +322,17 @@ func (p *Parser) ParseExprAll() (e Expr, err error) {
 	return
 }
 
+// ParseExprAllRecover parses an expression with soft-error recovery enabled.
+func (p *Parser) ParseExprAllRecover() (e Expr, errs []*Error, err error) {
+	p.recovering = true
+	defer p.recover(&err)
+	e = p.parseExpr()
+	if !p.atEOF() {
+		p.expectEOF()
+	}
+	return e, p.errs, nil
+}
+
 func (p *Parser) ParseTypeAll() (t Type, err error) {
 	defer p.recover(&err)
 	t = p.parseType()
@@ -347,6 +361,14 @@ func (p *Parser) ParseStmtsAll() (stmts []Stmt, err error) {
 	defer p.recover(&err)
 	stmts = p.parseStmtsUntil(EOF, "")
 	return
+}
+
+// ParseStmtsAllRecover parses a statement list with soft-error recovery enabled.
+func (p *Parser) ParseStmtsAllRecover() (stmts []Stmt, errs []*Error, err error) {
+	p.recovering = true
+	defer p.recover(&err)
+	stmts = p.parseStmtsUntil(EOF, "")
+	return stmts, p.errs, nil
 }
 
 // ParseExprPrefix parses one expression at the start of the stream and
@@ -1327,7 +1349,18 @@ func (p *Parser) parseFn(base ItemBase) *FnItem {
 	}
 	p.parseFnParams(&f.Sig)
 	if p.eat("->") {
-		f.Sig.Ret = p.parseTypeNoBoundsPlus()
+		if p.recovering && (p.isKw("return") || p.isKw("break") || p.isKw("yield")) {
+			t := p.next()
+			p.softErr(t.Pos, fmt.Sprintf("expected type, found keyword `%s`", t.Text))
+			if inImpl {
+				p.skipToDelim("}", "}")
+				f.Sig.Ret = &InferType{}
+				return f
+			}
+			f.Sig.Ret = &InferType{}
+		} else {
+			f.Sig.Ret = p.parseTypeNoBoundsPlus()
+		}
 	}
 	p.parseWhere(&f.Sig.Generics)
 	if p.eat(";") {
@@ -1467,8 +1500,12 @@ func (p *Parser) parseFnParams(sig *FnSig) {
 			// Anonymous parameter (2015 trait methods): the "pattern" was a type.
 			if !anonOK {
 				if p.recovering {
-					p.softErr(p.tok().Pos, fmt.Sprintf("expected one of `:`, `@`, or `|`, found `%s`", p.tok().Text))
-					if !p.is(",") && !p.is(")") {
+					t := *p.tok()
+					p.softErr(t.Pos, fmt.Sprintf("expected one of `:`, `@`, or `|`, found `%s`", t.Text))
+					if t.Is("Self") && (p.isAt(1, ")") || p.isAt(1, ",")) {
+						p.next()
+						prm.Pat = &PathPat{Path: &Path{Pos: t.Pos, Segments: []PathSegment{{Pos: t.Pos, Name: "Self"}}}}
+					} else if !p.is(",") && !p.is(")") {
 						p.skipToDelim(",", ")")
 					}
 				} else {
@@ -3523,6 +3560,13 @@ func (p *Parser) parseStmt(kind Kind, closer string) Stmt {
 		return &EmptyStmt{}
 	}
 	attrs := p.parseOuterAttrs()
+	if len(attrs) > 0 && !p.cfgDisabled {
+		for _, a := range attrs {
+			if a.Path == "cfg" || a.Path == "cfg_attr" {
+				p.exprAttrList = append(p.exprAttrList, a)
+			}
+		}
+	}
 	savedCfg := p.cfgDisabled
 	if !CfgTrue(attrs) {
 		p.cfgDisabled = true
@@ -4085,6 +4129,10 @@ func (p *Parser) parsePostfix(e Expr) Expr {
 					e = &FieldExpr{ExprBase: ExprBase{n.Pos}, X: e, Name: n.Text}
 				}
 			default:
+				if p.recovering && n.Kind == EOF {
+					p.softErr(n.Pos, fmt.Sprintf("unexpected token `%s` after `.`", n.String()))
+					return e
+				}
 				p.fail("unexpected token `%s` after `.`", n.String())
 			}
 		default:
@@ -4316,6 +4364,13 @@ func (p *Parser) parsePrimary() Expr {
 			attrs := p.parseOuterAttrs()
 			e := p.parsePrimary()
 			if len(attrs) > 0 {
+				if !p.cfgDisabled {
+					for _, a := range attrs {
+						if a.Path == "cfg" || a.Path == "cfg_attr" {
+							p.exprAttrList = append(p.exprAttrList, a)
+						}
+					}
+				}
 				if p.exprAttrs == nil {
 					p.exprAttrs = map[Expr]Pos{}
 				}

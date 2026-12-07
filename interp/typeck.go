@@ -1240,7 +1240,20 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			}
 		})
 		if ent == nil {
-			ck.patAssocMissing(p.Path, true)
+			if p.Path != nil && len(p.Path.Segments) == 1 && !p.Path.Global && p.Path.QSelf == nil {
+				name := p.Path.Segments[0].Name
+				if name != "Self" && !ck.typeNameKnown(name) {
+					var mdef *MacroDef
+					ck.quiet(func() { mdef = ck.in.findMacro(p.Path, ck.mod) })
+					if mdef != nil {
+						ck.errorf(p.Path.Pos, "E0574", "cannot find struct, variant or union type `%s` in this scope", name)
+					} else if (ck.hasRootMain() || ck.selfContainedFile()) && !ck.scopeHasUnresolvedGlob() {
+						ck.errorf(p.Path.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", name)
+					}
+				}
+			} else {
+				ck.patAssocMissing(p.Path, true)
+			}
 		}
 		ck.checkStructPatPrivacy(p, ent)
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
@@ -3119,7 +3132,13 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	if p := e.Path; p != nil && len(p.Segments) == 1 && !p.Global && p.QSelf == nil {
 		ck.genericArgs(p.Segments[0].Args)
 		if !ck.typeNameKnown(p.Segments[0].Name) {
-			ck.errorf(p.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
+			var mdef *MacroDef
+			ck.quiet(func() { mdef = ck.in.findMacro(p, ck.mod) })
+			if mdef != nil {
+				ck.errorf(p.Pos, "E0574", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
+			} else {
+				ck.errorf(p.Pos, "E0422", "cannot find struct, variant or union type `%s` in this scope", p.Segments[0].Name)
+			}
 		}
 	} else {
 		ck.typePath(p, false)

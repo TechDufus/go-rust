@@ -718,8 +718,13 @@ semantic error-code alignment across `@`-pattern bindings (E0382, E0499), static
 outlives (E0521, E0621, E0623), deref/reassignment/inline-const/dropck borrows (E0499, E0505,
 E0597), GAT/edition-2015/const-array/recursive-impl/inference/coercion diagnostics (E0106, E0191,
 E0277, E0282, E0283, E0308, E0637), standalone missing const parameters (E0425), `std::vec`
-imports (E0432), empty-crate missing `main` with attribute errors (E0601), and non-generic
-recursive RPIT defining uses (E0792). `unknown_lints`:
+imports (E0432), empty-crate missing `main` with attribute errors (E0601), non-generic
+recursive RPIT defining uses (E0792), and post-recovery semantic diagnostics across macro-expanded
+statements/expressions, tuple-variant arity (E0023), builtin `PathPat` generics (E0109),
+unit-iterator `Vec::collect` (E0277), unconstrained closures/`let x @ ..` (E0282), scalar/range
+comparisons (E0308), `std`/`core` module values (E0423), edition-2018+ `use ::local` (E0432),
+non-unit `Self` patterns (E0533), macro-in-struct-literal/pattern (E0574), qualified slice/tuple/array
+associated patterns (E0599), and malformed expression `#[cfg]`/`#[cfg_attr]` (E0539). `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
