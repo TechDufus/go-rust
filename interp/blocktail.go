@@ -44,17 +44,21 @@ func (ck *checker) blockTailEscape(e syntax.Expr, mark int) {
 		return -1
 	}
 	report := func(pos syntax.Pos, i int) {
+		if ck.flow.moved == nil {
+			ck.errorf(pos, "E0597", "`%s` does not live long enough", ck.vars[i].name)
+			return
+		}
 		ck.deferErr(CheckError{Pos: pos, Code: "E0597", Msg: "`" + ck.vars[i].name + "` does not live long enough"})
 	}
 	switch x := unparenExpr(e).(type) {
 	case *syntax.RefExpr:
 		v := ck.escapingLocal(x)
 		if v == nil {
-			return
+			break
 		}
 		i := own(v)
 		if i < 0 {
-			return
+			break
 		}
 		pos := x.Pos
 		// Overloaded indexing borrows the collection itself: rustc points
@@ -65,31 +69,37 @@ func (ck *checker) blockTailEscape(e syntax.Expr, mark int) {
 			}
 		}
 		report(pos, i)
+		return
 	case *syntax.MethodCallExpr:
 		if !ck.borrowsRecv(x) {
-			return
+			break
 		}
 		i := ck.varIdx(unparenExpr(x.Recv))
 		if i < mark || ck.flow.closure > 0 {
-			return
+			break
 		}
 		if t := ck.vars[i].ty; !t.known() || t.Def == refDef || t.Def == ptrDef {
-			return
+			break
 		}
 		report(startPos(x.Recv), i)
+		return
 	case *syntax.RangeExpr:
 		for _, y := range []syntax.Expr{x.Lo, x.Hi} {
 			if y != nil {
 				ck.blockTailEscape(y, mark)
 			}
 		}
+		return
 	case *syntax.TupleExpr:
 		for _, y := range x.Elems {
 			ck.blockTailEscape(y, mark)
 		}
+		return
 	case *syntax.ArrayExpr:
 		for _, y := range x.Elems {
 			ck.blockTailEscape(y, mark)
 		}
+		return
 	}
+	ck.blockTailEscapeExtra(e, mark)
 }

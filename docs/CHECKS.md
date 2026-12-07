@@ -384,24 +384,38 @@ borrowing methods, monomorphic closures, `format_args!`, immediate async closure
 `Drop`-implementing field paths as E0713) and temporaries rustc does not promote: `&id(3)`,
 `&mut 4`, `&DropUnit`, `&[x]` with `x` a local, `&T { s }`,
 E0597, also borrows of a block's locals stored in an outer local (`r = &x`, `r = Some(&x)`,
-`f = Foo { x: &a }`, through a holder `let t = &y; r = t`, or a borrowing method chain
-`s = line.split(' ').next().unwrap()`) or pushed into an outer collection (`v.push(&x)`) and
-used after the block, `&local` given to a field declared `&'static T` (`Foo { x: &a }`, `T(&s)`),
-a used block (`let` initializer, call argument, assignment, `match` scrutinee, also each branch
+`x.f = Some(&y)`, `*p = Some(&mut z.1)` into `&mut` with `'static` pointee or `Mutex`/`RwLock`
+guards, `f = Foo { x: &a }`, through a holder `let t = &y; r = t`, `RefCell`/`Mutex`/`RwLock`
+guards, `.await`, `.into()`, `move` closures, or a borrowing method chain
+`s = line.split(' ').next().unwrap()`), overwritten across repeating loop back-edges, or pushed
+into an outer collection (`v.push(&x)`, `v.extend(...)`) and
+used after the block, self-referential/cyclic `Cell::set` on `Drop` types (E0597/E0713),
+`&local` given to a field declared `&'static T` (`Foo { x: &a }`, `T(&s)`),
+a used block (`let` initializer, call argument, assignment, `match` scrutinee, const/static
+initializer, also each branch
 of a used `if`/`match` and a nested tail block) ending in a borrow of its own local
-(`let r = { let v = 1; &v };`, `&v[0]`, `v.as_str()`, `&a..&b`, `(&a, &b)`), `&local` given to a
-parameter that only accepts 'static values (`&'static T`, `&'a T` with `'a: 'static`,
-`T: 'static`), a local
+(`let r = { let v = 1; &v };`, `&v[0]`, `v.as_str()`, `&a..&b`, `(&a, &b)`, `Mutex::new`/`mpsc::channel`
+with `tx.send`), `static mut` reference assignments and calls to const/static `fn(&'static ...)`
+items, `&local` or locals holding borrows given to a
+parameter that only accepts `'static`/outer-lifetime values (`&'static T`, `&'a T` with `'a: 'static`,
+`T: 'static`, `Box<dyn Trait>`, implied `'static` bounds from return-type WF / HRTB where-clauses /
+blanket impls), returning locals or non-move closures from `-> impl Trait`, closures returning local
+borrows to higher-ranked `Fn(&T) -> &U`, conditional `Copy` impls for `'static` types, a local
 holding a borrow of another local matched by a pattern written with `'static`
-(`let Foo::<'static>(z) = foo;`, also in match arms),
+(`let Foo::<'static>(z) = foo;`, `<() as Foo<'static>>::C`, also in match arms),
 and `&local` forced to `&'static` or to a lifetime parameter of the function or impl,
-including through explicit generic arguments (`take::<&'static u32>(&c)`, `S::<&'static u32> {
+including through explicit generic arguments (`take::<&'static u32>(&c)`, `A::<'a>::new(...)`,
+`<A<'a>>::new::<&'a u32>(...)`, `drop::<&'a T>`, `S::<&'static u32> {
 t: &c }`, `a.method::<&'a u32>(b, &c)`, `<&'a u32 as Tr<_>>::method(&a, ..)`, `<_ as Tr<&'a
 u32>>::method(a, &b, ..)`, also called through a local bound to the path, `let f =
 S::<&'static u32>; f(&c)`, and for locals of an enclosing function inside a closure) and
 `Self(&c)` in an impl of `A<&'static u8>`, `A<&'a u8>` or `A<&u8>`), block tail expressions
 whose temporaries outlive the block's locals before edition 2024 (a `RefCell` guard
-`c.borrow().len()`, or a `Drop` value `D(&t).end()`), and holders
+`c.borrow().len()`, a `Drop` value `D(&t).end()`, `rows.map(...).next()`, or `write!`/`writeln!`),
+edition 2024 block-tail temporaries, `pin!(...)`, `std::convert::identity`, `vec![&unpromotable]`,
+`match` scrutinee `ref` bindings escaping the match, unpromotable `&'static` rvalues (raw/fn-ptr
+comparisons and casts, raw-ptr derefs, union reads, interior-mutability consts, `&(&local)`),
+and holders
 dropped after the local they borrow whose destructor can see it (`let (h, x); x = ..; h =
 Foo(&x);` with `Foo: Drop`, also inside `Rc`/`Arc`/`Box`/`Option`/`Vec`, a holder in an outer
 block, or a user `Drop` collection's `push(&x)`)), following loans

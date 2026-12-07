@@ -110,6 +110,27 @@ type checkVar struct {
 	closureTuple []*syntax.ClosureExpr
 	// isCow marks a local bound to `Cow::from(..)` / `Cow::Borrowed(..)`.
 	isCow bool
+	// guardedArm marks a binding from a `match` arm with a guard (its drop
+	// order differs from unguarded arms).
+	guardedArm bool
+	// staticPointee marks a `&mut` variable/param whose pointee type mentions
+	// `'static` (e.g. `x: &mut Option<&'static mut isize>`).
+	staticPointee bool
+	// hasStaticArg marks a variable/param whose written type mentions `'static`.
+	hasStaticArg bool
+	// hasStaticDynBox marks a local declared with a `'static` `Box<dyn ...>` type.
+	hasStaticDynBox bool
+	// matchTempAt is the position of a temporary match scrutinee borrowed by
+	// this `ref` binding (`match Some(String::new()) { Some(ref m) => ... }`).
+	matchTempAt syntax.Pos
+	// pinTempAt is the position of a `pin!(...)` temporary bound to this local.
+	pinTempAt syntax.Pos
+	// isRefGuard marks a local bound to `RefCell::borrow()` / `borrow_mut()`
+	// or a `Mutex`/`RwLock` guard, or a `Box` returned from a `FnMut() -> Box<T>`.
+	isRefGuard bool
+	// closureCapturesDrop marks a local holding a `move` closure that captured
+	// a Drop value, so dropck sees its borrows when this local is dropped.
+	closureCapturesDrop bool
 }
 
 // closureOf returns the closure expression e is, directly or through a
@@ -427,6 +448,10 @@ type flowState struct {
 	// borrows are the live `let r = &[mut] x;` borrows; frames the
 	// statement lists being checked (innermost last).
 	borrows []borrowRec
+	// heldLoans records borrows stored inside non-reference locals (e.g.
+	// `let a = Foo(&s);`, `let rows = Rows(&stmt);`) for E0597 checks without
+	// affecting E0499/E0502/E0505/E0506 conflict checking.
+	heldLoans []borrowRec
 	// origins numbers the loans created so far (borrowRec.origin).
 	origins int
 	// calls numbers the calls whose argument loans are being tracked.
@@ -446,6 +471,17 @@ type flowState struct {
 	closure int
 	// escapes are `r = &x;` assignments to outer references (E0597).
 	escapes []escapeRec
+	// matchTempEscapes are assignments of temporary match-scrutinee `ref`
+	// bindings or let-extended temporaries to outer variables (E0716).
+	matchTempEscapes []matchTempEscape
+	// staticCopyUsed tracks locals/fields of types with `impl Copy for Foo<'static>`
+	// used by value more than once (E0597).
+	staticCopyUsed map[staticCopyKey]bool
+	// loopBodyBlock/loopCond/loopBodyMark track the active loop body for
+	// back-edge escape checking in endLoopBodyEscapes.
+	loopBodyBlock *syntax.BlockExpr
+	loopCond      syntax.Expr
+	loopBodyMark  int
 	// cond counts enclosing conditionally evaluated parts (cut).
 	cond int
 	// unreachable is set after a diverging statement of the current block.
@@ -456,6 +492,7 @@ type flowState struct {
 func (ck *checker) popVars(mark int) {
 	ck.unusedMut(mark)
 	ck.endScope(mark)
+	ck.endMatchTempEscapes(mark)
 	for i := range ck.flow.partMoved {
 		if i >= mark {
 			delete(ck.flow.partMoved, i)
@@ -500,6 +537,13 @@ func (ck *checker) popVars(mark int) {
 		}
 	}
 	ck.flow.borrows = kept
+	keptHeld := ck.flow.heldLoans[:0]
+	for _, b := range ck.flow.heldLoans {
+		if b.ref < mark && b.target < mark {
+			keptHeld = append(keptHeld, b)
+		}
+	}
+	ck.flow.heldLoans = keptHeld
 	ck.vars = ck.vars[:mark]
 }
 
@@ -1289,6 +1333,16 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.refPatOn = false
 			ck.patSource = ""
 			ck.noteParamRefs(p.Pat, pTy, pMark)
+			if syntaxTypeHasStaticInPointee(p.Type) {
+				for i := pMark; i < len(ck.vars); i++ {
+					ck.vars[i].staticPointee = true
+				}
+			}
+			if syntaxTypeMentionsStatic(p.Type) {
+				for i := pMark; i < len(ck.vars); i++ {
+					ck.vars[i].hasStaticArg = true
+				}
+			}
 			ck.refutable(p.Pat, pTy, "function argument")
 			pats = append(pats, p.Pat)
 		}

@@ -396,6 +396,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		}
 	}
 	ck.moveOutOfBorrow(e)
+	ck.checkStaticCopyUse(e)
 	if ck.flow.moved == nil {
 		return
 	}
@@ -806,6 +807,7 @@ func (ck *checker) initExpr(e syntax.Expr, t syntax.Type) {
 	if e == nil {
 		return
 	}
+	ck.markValueBlock(e)
 	got := ck.expr(e)
 	ck.expect(startPos(e), got, ck.resolve(t), "E0308")
 }
@@ -1340,6 +1342,9 @@ func (ck *checker) block(b *syntax.BlockExpr) *Ty {
 		ck.exitUnsafe()
 	}
 	ck.flow.unreachable = savedUnreachable
+	if b == ck.flow.loopBodyBlock {
+		ck.endLoopBodyEscapes(ck.flow.loopBodyMark, b, ck.flow.loopCond)
+	}
 	ck.popVars(mark)
 	ck.mod = saved
 	ck.retTy = savedRet
@@ -1431,6 +1436,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.accessParts(parts, s.Pat)
 				}
 				ck.checkStaticBorrow(s.Type, s.Init)
+				ck.checkLetStaticExtra(s.Type, s.Init)
 				ck.letClosureEscape(s)
 				ck.closureSiteKind(s.Type, s.Init)
 				ck.checkBoxDynFnRet(s.Type, s.Init)
@@ -1489,6 +1495,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			ck.immutScrut, ck.scrutVar = ck.immutPlaceName(s.Init), ck.mutRoot(s.Init)+1
 			ck.patT(s.Pat, bt)
+			if s.Else != nil {
+				ck.fillLetElseTupleTypes(s.Pat, got, mark)
+			}
 			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
 			ck.noteMatchRefLoans(s.Pat, s.Init, mark)
@@ -1533,6 +1542,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			if s.Init != nil {
 				ck.noteBorrow(s)
+				ck.noteLetBorrowExtra(s, mark)
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && ip.Sub == nil && len(ck.vars) == mark+1 {
 					ck.tempChecks(s.Init, mark, true, ip.ByRef)
 				} else if rp, ok := s.Pat.(*syntax.RefPat); ok && len(ck.vars) == mark+1 {
@@ -1564,7 +1574,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if last && !s.Semi {
 				tail, hasTail = t, true
 				ck.tailTemps(s.Expr, mark)
-				if esc && ck.flow.moved != nil {
+				if esc {
 					ck.blockTailEscape(s.Expr, mark)
 				}
 				ck.div = false // the tail's own type stands for the block
@@ -1609,6 +1619,9 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			if last && !s.Semi {
 				tail, hasTail = t, true
+				if ex.expr != nil {
+					ck.tailTemps(ex.expr, mark)
+				}
 				ck.div = false
 			}
 		}
@@ -2374,6 +2387,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	ck.callSized(pe.Path)
 	args := make([]*Ty, len(e.Args))
 	ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(i int, a syntax.Expr) {
+		ck.markValueBlock(a)
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
 	})
@@ -2383,6 +2397,8 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		ck.noteMove(e.Fn)
 	}
 	p := pe.Path
+	ck.checkStaticItemCall(p, e)
+	ck.checkInherentUfcsForced(p, e)
 	if p.QSelf != nil {
 		ck.qselfForced(p, e)
 		qpos := typePos(p.QSelf)
@@ -2393,6 +2409,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	} else if i := ck.varIdx(pe); i >= 0 && ck.vars[i].callPath != nil {
 		// `let f = SomeStruct::<&'static u32>; f(&c)`
 		cp := ck.vars[i].callPath
+		ck.checkInherentUfcsForced(cp, e)
 		if cp.QSelf != nil {
 			ck.qselfForced(cp, e)
 		} else {
@@ -2449,6 +2466,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.expect(startPos(e.Args[i]), args[i], params[i], "E0308")
 		}
 		ck.callBounds(d, e, args)
+		ck.checkCallExtra(d, e)
 		if sig.SelfParam == nil {
 			for _, i := range staticParams(d) {
 				if i < len(e.Args) {
@@ -3457,6 +3475,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if i, _ := ck.placePath(e.Recv); i >= 0 {
 		ck.flow.borrowRead = borrowUnlessScalar // autoref; Copy scalars are used by value
 	}
+	ck.markValueBlock(e.Recv)
 	recv := ck.expr(e.Recv)
 	ck.danglingTemp(e, recv, ck.argDepth > 0)
 	ck.checkMethodClosureNeverRet(e, recv)
@@ -3515,6 +3534,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	})
 	ck.patternArgs(e, recv)
 	ck.turboForced(e)
+	ck.noteCellSetEscape(e)
+	ck.noteChannelSendEscape(e)
+	ck.checkMethodImpliedStatic(e)
 	ck.elemBounds(e, recv)
 	ck.stdClosureArgs(e, recv)
 	ck.stdUnsafeMethod(e, recv)
@@ -4148,6 +4170,13 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
 		ck.noteMatchRefLoans(arm.Pat, e.X, mark)
+		ck.noteMatchArrayElemLoans(e.X, arm.Pat, mark)
+		ck.noteMatchTempRefBindings(e.X, arm.Pat, mark)
+		if arm.Guard != nil {
+			for i := mark; i < len(ck.vars); i++ {
+				ck.vars[i].guardedArm = true
+			}
+		}
 		ck.staticPatLoans(e.X, arm.Pat)
 		if !reportedRefMove {
 			reportedRefMove = ck.patMoveOutOfRef(e.X, arm.Pat, mark)
@@ -4199,6 +4228,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			armMaybe = append(armMaybe, maybe)
 		}
 		ck.recordExprLoans(e, arm.Body, mark)
+		if !ck.unitCtx[e] && ck.flow.moved != nil {
+			ck.blockTailEscape(arm.Body, mark)
+		}
 		ck.popVars(mark)
 		if res != nil && ck.strictMismatch(t, res) {
 			ck.errorf(arm.Body.ExprPos(), "E0308", "`match` arms have incompatible types: `%s` and `%s`", res, t)
@@ -4448,6 +4480,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		from := ck.expr(e.X)
 		ck.checkStaticBorrow(e.Type, e.X)
 		ck.checkBoxDynFnRet(e.Type, e.X)
+		ck.checkCastStaticDyn(e)
 		ck.noImplTrait(e.Type, "cast expression types")
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)
@@ -4624,7 +4657,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.loopMoves(ck.cut(func() {
 				mark := len(ck.vars)
 				ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
+				savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
+				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = e.Body, e.Cond, mark
 				ck.inLoop(func() { ck.loopBody(e.Body) })
+				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = savedLB, savedLC, savedLM
 				if !ck.div {
 					end = ck.maybeAssigned()
 				}
@@ -4640,7 +4676,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		fr := ck.breakTarget(e.Label, true, func() {
 			ck.restoreInits(func() {
 				ck.loopMoves(ck.cut(func() {
+					savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
+					ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = e.Body, nil, len(ck.vars)
 					ck.inLoop(func() { ck.loopBody(e.Body) })
+					ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = savedLB, savedLC, savedLM
 					if !ck.div {
 						end = ck.maybeAssigned()
 					}
@@ -4680,13 +4719,17 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.refPatOn, ck.refPatSite = true, startPos(e.Iter)
 			ck.patT(e.Pat, item)
 			ck.noteForRefTemp(e.Pat, item, e.Iter, mark)
+			ck.noteForStaticPointee(e.Iter, e.Pat, mark)
 			ck.mutUnderImplicitRef(e.Iter, ck.forItemTy(it, e.Iter), e.Pat, mark)
 			ck.refPatOn, ck.refPatSite = false, syntax.Pos{}
 			ck.patNames(e.Pat)
 			ck.refutable(e.Pat, nil, "`for` loop binding")
 			var end map[int]bool
 			fr := ck.breakTarget(e.Label, true, func() {
+				savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
+				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = e.Body, nil, mark
 				ck.inLoop(func() { ck.loopBody(e.Body) })
+				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = savedLB, savedLC, savedLM
 				if !ck.div {
 					end = ck.maybeAssigned()
 				}

@@ -121,6 +121,7 @@ func (ck *checker) checkEscape(e syntax.Expr) {
 	}
 	if !inClosure {
 		if it, ok := unparenType(ck.retSyntax).(*syntax.ImplTraitType); ok && !implTraitHasNamedLifetime(it) {
+			ck.checkImplTraitReturnEscape(e)
 			return // `-> impl Trait` without a named lifetime reports E0597, not E0515
 		}
 	}

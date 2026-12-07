@@ -56,6 +56,7 @@ func (ck *checker) tailTemps(e syntax.Expr, mark int) {
 		}
 		return true
 	})
+	ck.tailTempsExtra(e, mark)
 }
 
 // refReceiver reports whether the method call m certainly calls a method,

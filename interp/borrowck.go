@@ -347,13 +347,15 @@ func (ck *checker) borrowedOwnedVar(e syntax.Expr) *checkVar {
 // escapeRec is a borrow of local target stored in the outer local ref
 // (`r = &x;`, `r = Some(&x);`, `v.push(&x);`), reported at pos.
 type escapeRec struct {
-	ref, target int
-	pos         syntax.Pos
+	ref, target  int
+	pos          syntax.Pos
+	viaMutMethod bool
 }
 
 // noteEscape records the borrows of locals declared after r that the
 // value assigned by `r = value` stores.
 func (ck *checker) noteEscape(l, r syntax.Expr) {
+	ck.noteEscapeExtra(l, r)
 	if ref := ck.varIdx(l); ref >= 0 {
 		// A whole reassignment replaces what ref held. Unless the old value
 		// is dropped by user Drop code (which still uses its borrows), the
@@ -376,14 +378,14 @@ func (ck *checker) noteEscape(l, r syntax.Expr) {
 func (ck *checker) noteStored(ref int, value syntax.Expr) {
 	for _, s := range ck.storedLoans(value, nil, 0) {
 		if s.target > ref {
-			ck.flow.escapes = append(ck.flow.escapes, escapeRec{ref, s.target, s.pos})
+			ck.flow.escapes = append(ck.flow.escapes, escapeRec{ref: ref, target: s.target, pos: s.pos})
 		}
 	}
 }
 
 // storeMethods store their arguments in a std collection receiver.
 var storeMethods = map[string]bool{
-	"push": true, "push_back": true, "push_front": true, "insert": true,
+	"push": true, "push_back": true, "push_front": true, "insert": true, "extend": true,
 }
 
 // noteStoreCall records `v.push(&x)`: a std collection local v storing a
@@ -405,7 +407,11 @@ func (ck *checker) noteStoreCall(e *syntax.MethodCallExpr) {
 		return
 	}
 	for _, a := range e.Args {
+		before := len(ck.flow.escapes)
 		ck.noteStored(i, a)
+		for k := before; k < len(ck.flow.escapes); k++ {
+			ck.flow.escapes[k].viaMutMethod = true
+		}
 	}
 }
 
@@ -432,11 +438,13 @@ func (ck *checker) storedLoans(e syntax.Expr, out []storedLoan, depth int) []sto
 	}
 	switch x := unparenExpr(e).(type) {
 	case *syntax.PathExpr:
-		// A holder (`let t = &y;`) stores the borrows it was bound to.
+		// A holder (`let t = &y;`, `let a = Foo(&y);`) stores the borrows it was bound to.
 		if i := ck.varIdx(x); i >= 0 {
-			for _, b := range ck.flow.borrows {
-				if b.ref == i && b.pos.Line > 0 {
-					out = append(out, storedLoan{b.target, b.pos})
+			for _, list := range [][]borrowRec{ck.flow.borrows, ck.flow.heldLoans} {
+				for _, b := range list {
+					if b.ref == i && b.pos.Line > 0 {
+						out = append(out, storedLoan{b.target, b.pos})
+					}
 				}
 			}
 		}
@@ -479,7 +487,7 @@ func (ck *checker) storedLoans(e syntax.Expr, out []storedLoan, depth int) []sto
 			out = append(out, storedLoan{i, startPos(x)})
 		}
 	}
-	return out
+	return ck.storedLoansExtra(e, out, depth)
 }
 
 // refItemMethods are borrowing std methods whose result's items (or
@@ -557,12 +565,13 @@ func (ck *checker) endScope(mark int) {
 		case es.ref >= mark:
 			// Both die here, the later-declared target first: a holder
 			// whose destructor sees its contents still borrows it.
-			if es.ref < es.target && ck.dropSees(es.ref) {
+			if es.ref < es.target && (ck.dropSees(es.ref) || ck.vars[es.ref].closureCapturesDrop) &&
+				!(ck.vars[es.ref].guardedArm && ck.vars[es.target].guardedArm) {
 				dropReport(es)
 			}
 			continue
 		case es.target >= mark:
-			if ck.dropSees(es.ref) {
+			if ck.dropSees(es.ref) || ck.vars[es.ref].closureCapturesDrop {
 				// The outer holder's destructor uses the borrow later.
 				dropReport(es)
 				continue
@@ -1749,7 +1758,9 @@ func (ck *checker) forcedBorrow(forced map[string]bool, declared syntax.Type, va
 	}
 	if v != nil {
 		ck.errorf(ck.outlivedPos(value), "E0597", "`%s` does not live long enough", v.name)
+		return
 	}
+	ck.checkVarBorrowForOuter(value)
 }
 
 // typeParamNames lists the type parameters of g in order.

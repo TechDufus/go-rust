@@ -58,6 +58,18 @@ func (ck *checker) tempsOf(e syntax.Expr, depth int) []syntax.Expr {
 		}
 		return nil
 	}
+	if b, ok := e.(*syntax.BlockExpr); ok && len(b.Stmts) > 0 {
+		if es, ok := b.Stmts[len(b.Stmts)-1].(*syntax.ExprStmt); ok && !es.Semi {
+			if r, ok := unparenExpr(es.Expr).(*syntax.RefExpr); ok && !r.Raw {
+				if t := ck.tempOperand(r.X); t != nil {
+					return []syntax.Expr{t}
+				}
+				if ck.escapingLocal(r) == nil && (ck.returnedTemp(r) || blockTailBuildsLocalTemp(b, r.X)) {
+					return []syntax.Expr{r.X}
+				}
+			}
+		}
+	}
 	return ck.heldTemps(e, depth)
 }
 
@@ -70,13 +82,11 @@ func (ck *checker) heldTemps(e syntax.Expr, depth int) []syntax.Expr {
 	var out []syntax.Expr
 	switch x := e.(type) {
 	case *syntax.CallExpr:
-		fd := ck.calledFn(x)
-		if fd == nil {
-			return nil
-		}
-		for _, i := range valueSources(&fd.Item.Sig) {
-			if i < len(x.Args) {
-				out = append(out, ck.tempsOf(x.Args[i], depth+1)...)
+		if fd := ck.calledFn(x); fd != nil {
+			for _, i := range valueSources(&fd.Item.Sig) {
+				if i < len(x.Args) {
+					out = append(out, ck.tempsOf(x.Args[i], depth+1)...)
+				}
 			}
 		}
 	case *syntax.MethodCallExpr:
@@ -99,7 +109,7 @@ func (ck *checker) heldTemps(e syntax.Expr, depth int) []syntax.Expr {
 			}
 		}
 	}
-	return out
+	return append(out, ck.heldTempsExtra(e, depth)...)
 }
 
 // calledFn returns the free function a call names (nil for closures,
@@ -185,6 +195,29 @@ func namedLifetimes(t syntax.Type, out []string) []string {
 	case *syntax.TupleType:
 		for _, e := range t.Elems {
 			out = namedLifetimes(e, out)
+		}
+	case *syntax.FnPtrType:
+		for _, p := range t.Params {
+			out = namedLifetimes(p, out)
+		}
+		if t.Ret != nil {
+			out = namedLifetimes(t.Ret, out)
+		}
+	case *syntax.DynTraitType:
+		for _, b := range t.Bounds {
+			add(b.Lifetime)
+			if b.Trait != nil {
+				for _, s := range b.Trait.Segments {
+					if s.Args != nil && !s.Args.Paren {
+						for _, a := range s.Args.Args {
+							add(a.Lifetime)
+							if a.Type != nil {
+								out = namedLifetimes(a.Type, out)
+							}
+						}
+					}
+				}
+			}
 		}
 	case *syntax.PathType:
 		if t.Path == nil {

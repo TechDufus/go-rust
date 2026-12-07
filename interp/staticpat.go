@@ -15,11 +15,13 @@ func (ck *checker) staticPatLoans(scrut syntax.Expr, pat syntax.Pat) {
 	if x < 0 {
 		return
 	}
-	for _, b := range ck.flow.borrows {
-		if b.ref != x || b.call != 0 || b.pos.Line == 0 || b.target < 0 || b.target >= len(ck.vars) {
-			continue
+	for _, list := range [][]borrowRec{ck.flow.borrows, ck.flow.heldLoans} {
+		for _, b := range list {
+			if b.ref != x || b.call != 0 || b.pos.Line == 0 || b.target < 0 || b.target >= len(ck.vars) {
+				continue
+			}
+			ck.deferErr(CheckError{Pos: b.pos, Code: "E0597", Msg: "`" + ck.vars[b.target].name + "` does not live long enough"})
 		}
-		ck.deferErr(CheckError{Pos: b.pos, Code: "E0597", Msg: "`" + ck.vars[b.target].name + "` does not live long enough"})
 	}
 }
 
@@ -28,6 +30,8 @@ func (ck *checker) staticPatLoans(scrut syntax.Expr, pat syntax.Pat) {
 func staticPatPath(p syntax.Pat) bool {
 	var path *syntax.Path
 	switch q := p.(type) {
+	case *syntax.PathPat:
+		path = q.Path
 	case *syntax.TupleStructPat:
 		path = q.Path
 	case *syntax.StructPat:
@@ -38,15 +42,24 @@ func staticPatPath(p syntax.Pat) bool {
 	if path == nil {
 		return false
 	}
-	for _, s := range path.Segments {
-		if s.Args == nil || s.Args.Paren {
-			continue
-		}
-		for _, a := range s.Args.Args {
-			if a.Lifetime == "'static" {
-				return true
+	checkSegs := func(segs []syntax.PathSegment) bool {
+		for _, s := range segs {
+			if s.Args == nil || s.Args.Paren {
+				continue
+			}
+			for _, a := range s.Args.Args {
+				if a.Lifetime == "'static" {
+					return true
+				}
 			}
 		}
+		return false
+	}
+	if checkSegs(path.Segments) {
+		return true
+	}
+	if path.QTrait != nil && checkSegs(path.QTrait.Segments) {
+		return true
 	}
 	return false
 }
