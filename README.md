@@ -86,6 +86,38 @@ inference, trait solving, borrows, lifetimes, const evaluation, feature gates, a
 that print addresses or `HashMap` iteration order can't match `rustc` byte for byte, and a
 tree-walking interpreter is far slower than compiled Rust.
 
+## Benchmarks
+
+<p align="center">
+  <img src="docs/assets/benchmarks.svg" alt="gorust vs rustc 1.100.1 benchmarks" width="820">
+</p>
+
+Measured on Linux `x86_64` (AMD Ryzen 9 5950X, `rustc 1.100.1`, Go 1.27) via [`scripts/bench.py`](scripts/bench.py).
+Because `gorust` skips LLVM codegen and system linking, it wins decisively on **cold edit → run
+turnaround**, **static checking**, **memory**, and **install size** — while compiled native `rustc`
+binaries win decisively on **CPU-bound execution** once built:
+
+| Workload | `gorust` | `rustc` (debug) | `rustc -O` | Prebuilt `-O` binary |
+|---|---:|---:|---:|---:|
+| Cold run: `hello.rs` (1L) | **7.2 ms** | 206.5 ms (28.8×) | 207.9 ms (29.0×) | 0.49 ms |
+| Cold run: [`examples/shapes.rs`](examples/shapes.rs) (44L) | **24.2 ms** | 238.5 ms (9.8×) | 322.9 ms (13.3×) | 0.51 ms |
+| Cold run: `let_else_drop_order.rs` (270L) | **86.3 ms** | 256.1 ms (3.0×) | 358.2 ms (4.2×) | 0.54 ms |
+| Cold run: `str_algos.rs` (221L) | **109.3 ms** | 287.4 ms (2.6×) | 502.4 ms (4.6×) | 0.61 ms |
+| Check: [`examples/borrow_error.rs`](examples/borrow_error.rs) (6L, fail) | **13.7 ms** | 187.1 ms (13.7×) | — | — |
+| Check: 50 `tests/ui` files (sequential) | **0.88 s** (17.6 ms/file) | 9.36 s (10.6×) | — | — |
+| Compute crossover: `fib(20)` (~22k calls) | **22.6 ms** | 212.1 ms (9.4×) | — | 0.55 ms |
+| Compute crossover: `fib(26)` (~393k calls) | **205.9 ms** | 209.4 ms (1.0×) | — | 0.78 ms |
+| Compute crossover: `fib(28)` (~1.03M calls) | 510.9 ms | **210.8 ms** (0.4×) | — | 1.06 ms |
+| Peak RSS (`shapes.rs`) | **32.0 MB** (30.2 check) | 154.4 MB (112.3 check) | 155.6 MB | — |
+| Toolchain footprint on disk | **19.3 MB** | 1.7 GB (~88×) | 1.7 GB | — |
+
+Reproduce on your own machine:
+
+```sh
+go build -trimpath -o bin/gorust ./cmd/gorust
+python3 scripts/bench.py
+```
+
 ## Development
 
 ```sh

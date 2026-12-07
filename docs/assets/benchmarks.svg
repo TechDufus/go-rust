@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 548" width="900" height="548" role="img" aria-label="Benchmarks comparing gorust against rustc 1.100.1: cold edit-run turnaround up to 28.8x faster, static checking up to 13.7x faster, 4.8x lower peak RSS, 19.3 MB binary vs 1.7 GB toolchain, with compute crossover at fib(26)">
+  <rect width="900" height="548" rx="16" fill="#14161b"/>
+  <g font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+    <!-- Header -->
+    <text x="30" y="38" font-size="18" font-weight="700" fill="#e6e9ef">gorust vs rustc 1.100.1 · Performance &amp; Footprint</text>
+    <text x="870" y="38" font-size="12" text-anchor="end" fill="#8b93a7">Ryzen 9 5950X · Linux x86_64 · median ms (lower is better)</text>
+
+    <!-- Legend -->
+    <rect x="30" y="52" width="10" height="10" rx="3" fill="#00add8"/>
+    <text x="46" y="61" font-size="12" fill="#d7dbe4">gorust (parse + check + run / check)</text>
+    <rect x="275" y="52" width="10" height="10" rx="3" fill="#f74c00"/>
+    <text x="291" y="61" font-size="12" fill="#d7dbe4">rustc (debug compile + run / --emit=metadata)</text>
+
+    <!-- Section 1: Cold Edit-Compile-Run (scale: 480px = 300ms -> 1.6 px/ms) -->
+    <text x="30" y="92" font-size="14" font-weight="600" fill="#e6e9ef">Cold edit → run turnaround (zero LLVM / zero linker)</text>
+    <line x1="30" y1="100" x2="870" y2="100" stroke="#262b38" stroke-width="1"/>
+
+    <!-- Row 1: hello.rs -->
+    <g transform="translate(30 112)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">hello.rs (1L)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="12" height="10" rx="5" fill="#00add8"/>
+      <text x="228" y="9" font-size="11" fill="#00add8">7.2 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="330" height="10" rx="5" fill="#f74c00"/>
+      <text x="546" y="23" font-size="11" fill="#f7966e">206.5 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">28.8× faster</text>
+    </g>
+
+    <!-- Row 2: shapes.rs -->
+    <g transform="translate(30 148)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">shapes.rs (44L)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="39" height="10" rx="5" fill="#00add8"/>
+      <text x="255" y="9" font-size="11" fill="#00add8">24.2 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="382" height="10" rx="5" fill="#f74c00"/>
+      <text x="598" y="23" font-size="11" fill="#f7966e">238.5 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">9.8× faster</text>
+    </g>
+
+    <!-- Row 3: let_else_drop_order.rs -->
+    <g transform="translate(30 184)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">let_else_drop_order (270L)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="138" height="10" rx="5" fill="#00add8"/>
+      <text x="354" y="9" font-size="11" fill="#00add8">86.3 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="410" height="10" rx="5" fill="#f74c00"/>
+      <text x="626" y="23" font-size="11" fill="#f7966e">256.1 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">3.0× faster</text>
+    </g>
+
+    <!-- Row 4: str_algos.rs -->
+    <g transform="translate(30 220)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">str_algos.rs (221L)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="175" height="10" rx="5" fill="#00add8"/>
+      <text x="391" y="9" font-size="11" fill="#00add8">109.3 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="460" height="10" rx="5" fill="#f74c00"/>
+      <text x="676" y="23" font-size="11" fill="#f7966e">287.4 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">2.6× faster</text>
+    </g>
+
+    <!-- Section 2: Static Check (scale: 480px = 240ms -> 2.0 px/ms) -->
+    <text x="30" y="274" font-size="14" font-weight="600" fill="#e6e9ef">Static checking (gorust check vs rustc --emit=metadata)</text>
+    <line x1="30" y1="282" x2="870" y2="282" stroke="#262b38" stroke-width="1"/>
+
+    <!-- Row 1: borrow_error.rs -->
+    <g transform="translate(30 294)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">borrow_error.rs (6L, fail)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="27" height="10" rx="5" fill="#00add8"/>
+      <text x="243" y="9" font-size="11" fill="#00add8">13.7 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="374" height="10" rx="5" fill="#f74c00"/>
+      <text x="590" y="23" font-size="11" fill="#f7966e">187.1 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">13.7× faster</text>
+    </g>
+
+    <!-- Row 2: 50-file UI batch -->
+    <g transform="translate(30 330)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">50-file UI batch (avg/file)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="35" height="10" rx="5" fill="#00add8"/>
+      <text x="251" y="9" font-size="11" fill="#00add8">17.6 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="374" height="10" rx="5" fill="#f74c00"/>
+      <text x="590" y="23" font-size="11" fill="#f7966e">187.2 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">10.6× faster</text>
+    </g>
+
+    <!-- Row 3: shapes.rs -->
+    <g transform="translate(30 366)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">shapes.rs (44L, pass)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="53" height="10" rx="5" fill="#00add8"/>
+      <text x="269" y="9" font-size="11" fill="#00add8">26.3 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="385" height="10" rx="5" fill="#f74c00"/>
+      <text x="601" y="23" font-size="11" fill="#f7966e">192.6 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">7.3× faster</text>
+    </g>
+
+    <!-- Row 4: borrow_conflicts_extra.rs -->
+    <g transform="translate(30 402)">
+      <text x="0" y="13" font-size="13" fill="#d7dbe4">borrow_conflicts (425L)</text>
+      <rect x="210" y="0" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="0" width="294" height="10" rx="5" fill="#00add8"/>
+      <text x="510" y="9" font-size="11" fill="#00add8">147.0 ms</text>
+      <rect x="210" y="14" width="480" height="10" rx="5" fill="#262b38"/>
+      <rect x="210" y="14" width="425" height="10" rx="5" fill="#f74c00"/>
+      <text x="641" y="23" font-size="11" fill="#f7966e">212.6 ms</text>
+      <text x="840" y="16" font-size="13" font-weight="700" text-anchor="end" fill="#28c840">1.4× faster</text>
+    </g>
+
+    <!-- Section 3: KPI Cards -->
+    <g transform="translate(30 448)">
+      <!-- Card 1: Footprint -->
+      <rect x="0" y="0" width="268" height="76" rx="10" fill="#1c202a" stroke="#262b38" stroke-width="1"/>
+      <text x="16" y="22" font-size="11" font-weight="600" fill="#8b93a7">TOOLCHAIN FOOTPRINT</text>
+      <text x="16" y="47" font-size="18" font-weight="700" fill="#00add8">19.3 MB <tspan font-size="13" font-weight="400" fill="#8b93a7">vs</tspan> <tspan fill="#f74c00">1.7 GB</tspan></text>
+      <text x="16" y="65" font-size="11" fill="#28c840">~88× smaller · single static Go binary</text>
+
+      <!-- Card 2: Peak Memory -->
+      <rect x="286" y="0" width="268" height="76" rx="10" fill="#1c202a" stroke="#262b38" stroke-width="1"/>
+      <text x="302" y="22" font-size="11" font-weight="600" fill="#8b93a7">PEAK RSS (shapes.rs)</text>
+      <text x="302" y="47" font-size="18" font-weight="700" fill="#00add8">32 MB <tspan font-size="13" font-weight="400" fill="#8b93a7">vs</tspan> <tspan fill="#f74c00">154 MB</tspan></text>
+      <text x="302" y="65" font-size="11" fill="#28c840">4.8× less RAM · 30 vs 112 MB check-only</text>
+
+      <!-- Card 3: Compute Crossover -->
+      <rect x="572" y="0" width="268" height="76" rx="10" fill="#1c202a" stroke="#262b38" stroke-width="1"/>
+      <text x="588" y="22" font-size="11" font-weight="600" fill="#8b93a7">COMPUTE CROSSOVER (cold run)</text>
+      <text x="588" y="47" font-size="18" font-weight="700" fill="#e6e9ef">fib(26) <tspan font-size="13" font-weight="400" fill="#8b93a7">~393k calls</tspan></text>
+      <text x="588" y="65" font-size="11" fill="#8b93a7">Prebuilt -O native binary runs in 0.5–1.1 ms</text>
+    </g>
+  </g>
+</svg>
