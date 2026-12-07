@@ -1865,6 +1865,9 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 		if name == "default" && len(args) == 0 {
 			return nativeV(&LazyDefault{})
 		}
+		if t := in.boundParamTy(fr, tr); t != nil {
+			return in.callAssocValues(&assocItem{Ty: t, Name: name, Trait: tr}, args, fr, w, pos)
+		}
 		if (name == "deref" || name == "deref_mut") && len(args) == 1 && args[0].T == VRef && tr.Mod.Crate == in.g.std {
 			// `.map(Deref::deref)` on std smart pointers and containers.
 			mut := name == "deref_mut"
@@ -2223,6 +2226,17 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			if m := in.methodOf(def, name, v); m != nil && in.methodVisible(m) {
 				return m, p
 			}
+			// OsString and OsStr share VString/VStr runtime values on Linux;
+			// check user extension-trait impls on OsString/OsStr too.
+			if def == stringDef || def == strDef {
+				for _, alias := range []*TypeDef{nativeDefs["OsString"], nativeDefs["OsStr"]} {
+					if alias != nil {
+						if m := in.userMethodOn(alias, name, v); m != nil && in.methodVisible(m) {
+							return m, p
+						}
+					}
+				}
+			}
 		}
 		switch v.T {
 		case VInt:
@@ -2282,10 +2296,17 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 			p = v.Ref()
 			continue
 		case VBox:
-			// Box<T>: Clone clones the box, not the pointee.
+			// Box<T>: Clone clones the box, not the pointee; Box<str>::into_string returns String.
 			if name == "clone" {
 				if m := universalMethod(in, name, v); m != nil {
 					return m, p
+				}
+			}
+			if name == "into_string" {
+				if bv := v.R.(*Box).V; bv.T == VStr || bv.T == VString {
+					return &methodRef{native: func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+						return strOwned(recv.R.(*Box).V.Str())
+					}}, p
 				}
 			}
 			p = &v.R.(*Box).V

@@ -902,7 +902,13 @@ func init() {
 			return strOwned(recv.Str())
 		},
 		"into_string": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return strOwned(recv.Str())
+			return okV(strOwned(recv.Str()))
+		},
+		"into_vec": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strBytesToVec([]byte(recv.Str()))
+		},
+		"into_encoded_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strBytesToVec([]byte(recv.Str()))
 		},
 		"chars": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return strNewChars(recv.Str()) },
 		"char_indices": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {

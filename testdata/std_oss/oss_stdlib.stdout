@@ -19,3 +19,4 @@ iter: rc_direct=10 rc_coerce=10 arc=60 box=18
 wrap=[([47, 117, 115, 101, 114, 115, 47, 123, 105, 100, 125], 7)] v=[1, 9, 8, 5] removed=[2, 3, 4]
 os: Some("unix") "hello_world" 11 [98, 121, 116, 101, 115]
 ptr: count=5 tail_len=0 tail_off=5 arr=[10, 25, 30, 40]
+ext: n=42 bs=boxed up=HELLO

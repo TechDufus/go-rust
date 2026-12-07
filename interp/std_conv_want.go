@@ -10,8 +10,7 @@ func convResultWant(e *syntax.MethodCallExpr, want *Ty) *Ty {
 	if !want.known() {
 		return nil
 	}
-	inner, ok := e.Recv.(*syntax.MethodCallExpr)
-	if !ok || (inner.Method != "parse" && inner.Method != "try_into") {
+	if _, ok := e.Recv.(*syntax.MethodCallExpr); !ok {
 		return nil
 	}
 	switch e.Method {

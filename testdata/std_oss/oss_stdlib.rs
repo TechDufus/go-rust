@@ -224,6 +224,45 @@ fn test_raw_ptr_bounds() {
     println!("ptr: count={} tail_len={} tail_off={} arr={:?}", count, tail.len(), tail_off, arr);
 }
 
+// 9. Generic Result<T, E> unwrap propagation into FromStr::from_str fn value,
+//    Box<str>::into_string vs OsString::into_string, and extension traits on OsString.
+struct MiniArgs(Vec<OsString>);
+impl MiniArgs {
+    fn value_from_fn<T, E>(&self, f: fn(&str) -> Result<T, E>) -> Result<T, String>
+    where
+        E: std::fmt::Display,
+    {
+        f(self.0[0].to_str().unwrap()).map_err(|e| e.to_string())
+    }
+    fn value_from_str<T: std::str::FromStr>(&self) -> Result<T, String>
+    where
+        <T as std::str::FromStr>::Err: std::fmt::Display,
+    {
+        self.value_from_fn(std::str::FromStr::from_str)
+    }
+}
+
+trait MyOsExt {
+    fn upper_string(self) -> Result<String, String>;
+}
+impl MyOsExt for OsString {
+    fn upper_string(self) -> Result<String, String> {
+        self.into_string()
+            .map(|s| s.to_uppercase())
+            .map_err(|_| "bad utf8".to_string())
+    }
+}
+
+fn test_from_str_fn_value_and_os_ext() {
+    let args = MiniArgs(vec![OsString::from("42")]);
+    let n: u32 = args.value_from_str().unwrap();
+    let boxed: Box<str> = "boxed".into();
+    let bs: String = boxed.into_string();
+    let v: Vec<OsString> = ["hello"].into_iter().map(Into::into).collect();
+    let up = v.into_iter().next().unwrap().upper_string().unwrap();
+    println!("ext: n={} bs={} up={}", n, bs, up);
+}
+
 fn main() {
     test_char_assoc();
     test_range_bounds();
@@ -233,4 +272,5 @@ fn main() {
     test_generic_into_and_splice();
     test_os_str();
     test_raw_ptr_bounds();
+    test_from_str_fn_value_and_os_ext();
 }
