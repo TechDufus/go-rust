@@ -51,14 +51,18 @@ func (ck *checker) patKindErr(path *syntax.Path, ent any, tuple bool) bool {
 	}
 	desc, unitLike, tupleLike, structVariant := entKind(ent)
 	if desc == "" {
-		return false
+		return ck.patKindExtra(path, ent, tuple)
 	}
 	name := pathText(path)
 	switch {
-	case tuple && structVariant:
+	case tuple && structVariant && (len(path.Segments) > 1 || path.Global):
 		ck.errorf(path.Pos, "E0164", "expected tuple struct or tuple variant, found struct variant `%s`", name)
 	case tuple && !tupleLike:
-		ck.errorf(path.Pos, "E0532", "expected tuple struct or tuple variant, found %s `%s`", desc, name)
+		if structVariant {
+			ck.errorf(path.Pos, "E0532", "cannot find tuple struct or tuple variant `%s` in this scope", name)
+		} else {
+			ck.errorf(path.Pos, "E0532", "expected tuple struct or tuple variant, found %s `%s`", desc, name)
+		}
 	case !tuple && structVariant:
 		ck.errorf(path.Pos, "E0533", "expected unit struct, unit variant or constant, found struct variant `%s`", name)
 	case !tuple && !unitLike:

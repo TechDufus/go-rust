@@ -143,7 +143,12 @@ leave associated types unspecified (E0191, including inside `type` aliases, std 
 `Iterator`/`Deref`/operator traits, shadowed or ambiguous supertrait associated types, distinct
 generic supertrait instantiations, and supertrait bindings mentioning `Self`), unboxed `dyn Trait` return types on functions with a
 body and closures (E0746), calls of functions not declared `const` in
-constants, statics, const blocks and `const fn` bodies (E0015), constants, statics, enum
+constants, statics, const blocks and `const fn` bodies (E0015, including closures, function
+pointers, non-const trait associated functions, `for` loops, formatting macros, and non-const
+deref coercions), `const fn` in traits and trait impls (E0379), compile-time destructors in
+constants, statics, and `const fn`s (E0493), interior-mutable constant references (E0492),
+recursive opaque `impl Trait` return types (E0720), lifetime inference failures across `for<'a>`
+bounds (E0803), malformed built-in attribute argument counts (E0805), constants, statics, enum
 discriminants and array lengths whose evaluation panics, recurses without end, or hits const-eval
 UB (E0080: `assert_unchecked`/`unreachable_unchecked`, out-of-range integer/char radices,
 uninhabited values, dangling/out-of-bounds/freed/unaligned/immutable-provenance pointer accesses,
@@ -295,8 +300,12 @@ start), `.await` on `()` or a shared reference, arithmetic with a `()` operand (
 counts (E0061), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
 on a type that has values, such as `bool`, `()`, `Option` or any reference, and a match on an
 untyped integer literal, which is `i32`) and refutable bindings
-(E0005), patterns naming an item of the wrong kind (`C(_)` on a constant, `E::B` on a tuple
-variant, a struct variant as a tuple: E0532, E0164, E0533) or a plain binding named like a
+(E0005, including `let` bindings, function/closure parameters, and `for`-loop patterns), slice and
+array pattern mismatches against non-slice types or wrong lengths (E0529), invalid pattern item kinds
+(`C(_)` on a constant, `E::B` on a tuple variant, a struct variant as a tuple, or non-struct/variant
+tuple patterns: E0532, E0164, E0533), invalid assignment targets (E0070) and compound-assignment
+left-hand sides (E0067), mutating match-bound values in match guards (E0510), moving out of fixed
+arrays by index (E0508), unsafe operations outside `unsafe` blocks/functions (E0133), or a plain binding named like a
 static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, E0606, E0604,
 E0054: non-primitive casts including `()`, `!`, non-unit-only enums, casts to references or
 function pointers, capturing closures or mismatched `fn` items cast to `fn` pointers; invalid casts

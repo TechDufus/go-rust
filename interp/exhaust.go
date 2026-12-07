@@ -45,20 +45,21 @@ type intDom struct {
 }
 
 type dpat struct {
-	k      ctorK
-	idx    int // variant index; bool value
-	def    *TypeDef
-	r      rng
-	dom    *intDom
-	fields []*dpat // cVar, cSingle subpatterns; cOr alternatives
-	shape  string  // cSingle: "tuple", "ref", "array", or a struct name
-	pre    []*dpat // cSlice (a split slice constructor: pre holds its length)
-	suf    []*dpat
-	rest   bool
-	inf    bool   // cRange of a usize/isize: an open upper end (`x..`), as a constructor the values past MAX
-	tuple  bool   // cSingle of a tuple struct
-	args   []*Ty  // cVar: the enum's type arguments, when known
-	text   string // cOpaque
+	k         ctorK
+	idx       int // variant index; bool value
+	def       *TypeDef
+	r         rng
+	dom       *intDom
+	fields    []*dpat // cVar, cSingle subpatterns; cOr alternatives
+	shape     string  // cSingle: "tuple", "ref", "array", or a struct name
+	pre       []*dpat // cSlice (a split slice constructor: pre holds its length)
+	suf       []*dpat
+	rest      bool
+	inf       bool   // cRange of a usize/isize: an open upper end (`x..`), as a constructor the values past MAX
+	tuple     bool   // cSingle of a tuple struct
+	args      []*Ty  // cVar: the enum's type arguments, when known
+	text      string // cOpaque
+	behindRef bool   // cVar lowered behind a `&`/`&mut` reference
 }
 
 var wildP = &dpat{k: cWild}
@@ -73,7 +74,8 @@ type exh struct {
 	// litOpen lowers integer patterns against an unsuffixed integer type
 	// (`[{integer}; 3]`) in an open domain no ranges exhaust: enough to find
 	// arms earlier ones shadow, never to claim a match exhaustive.
-	litOpen bool
+	litOpen   bool
+	behindRef bool
 }
 
 // catchAbort runs f, reporting false when the analysis gave up.
@@ -152,7 +154,11 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 			wrap = !ck.in.identIsBinding(q, ck.frame())
 		}
 		if wrap {
-			return &dpat{k: cSingle, shape: "ref", fields: []*dpat{ex.lower(p, t.arg(0))}}
+			saved := ex.behindRef
+			ex.behindRef = true
+			sub := ex.lower(p, t.arg(0))
+			ex.behindRef = saved
+			return &dpat{k: cSingle, shape: "ref", fields: []*dpat{sub}}
 		}
 	}
 	switch p := p.(type) {
@@ -173,6 +179,11 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 	case *syntax.PathPat:
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		if _, ai := ent.(*assocItem); ent == nil || ai {
+			if ac := ck.resolveAssocConst(p.Path); ac != nil {
+				ent = ac
+			}
+		}
 		return ex.entity(ent, nil, nil, t)
 	case *syntax.TupleStructPat:
 		var ent any
@@ -201,7 +212,11 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 		if t.known() && t.Def == refDef {
 			inner = t.arg(0)
 		}
-		return &dpat{k: cSingle, shape: "ref", fields: []*dpat{ex.lower(p.Elem, inner)}}
+		saved := ex.behindRef
+		ex.behindRef = true
+		sub := ex.lower(p.Elem, inner)
+		ex.behindRef = saved
+		return &dpat{k: cSingle, shape: "ref", fields: []*dpat{sub}}
 	case *syntax.TuplePat:
 		n := len(p.Elems)
 		if hasRest(p.Elems) {
@@ -252,6 +267,9 @@ func (ex *exh) lower(p syntax.Pat, t *Ty) *dpat {
 	case *syntax.LitPat:
 		return ex.lit(p.Lit, t)
 	case *syntax.RangePat:
+		if t.known() && isFloatDef(t.Def) {
+			return &dpat{k: cOpaque, text: ".."}
+		}
 		dom := ex.domOf(t)
 		if dom == nil {
 			abortExh()
@@ -339,18 +357,22 @@ func (ex *exh) entity(ent any, elems []syntax.Pat, named map[string]syntax.Pat, 
 		if def.Mod == nil || (def.Mod.Crate != ck.in.g.main && !(def.Mod.Crate == ck.in.g.std && exhaustiveStd[def.Name])) {
 			abortExh()
 		}
-		p.k, p.idx, p.def = cVar, e.Idx, def
+		p.k, p.idx, p.def, p.behindRef = cVar, e.Idx, def, ex.behindRef
 	case *TypeDef:
-		if e.Kind != TDStruct {
+		if e.Kind != TDStruct && (e.Kind != TDUnion || len(e.Fields) == 0) {
 			abortExh()
 		}
 		def, fields = e, e.Fields
 		p.k, p.shape, p.tuple = cSingle, e.Name, e.SKind == syntax.TupleFields
 	case *ConstDef:
-		// A constant whose initializer is built from literals matches
+		// A constant whose initializer is built from literals/constructors matches
 		// that value.
 		if !e.Static && e.Expr != nil {
-			return ex.constValue(e.Expr, t)
+			ct := t
+			if (!ct.known() || ct.Def == litIntDef) && e.Type != nil {
+				ck.quiet(func() { ct = ck.in.resolveTyIn(e.Type, e.Mod, nil, nil) })
+			}
+			return ex.constValueExtra(e.Expr, ct, e.Mod, 0)
 		}
 		abortExh()
 	default:
@@ -405,6 +427,9 @@ func (ex *exh) lit(e syntax.Expr, t *Ty) *dpat {
 	}
 	dom := ex.domOf(t)
 	if dom == nil {
+		if !t.known() || t.Def == litIntDef {
+			return &dpat{k: cOpaque, text: "_"}
+		}
 		abortExh()
 	}
 	v := ex.value(e, dom)
@@ -732,7 +757,7 @@ func (ex *exh) split(heads []*dpat) ([]*dpat, string) {
 		for i := range def.Variants {
 			c := &dpat{k: cVar, idx: i, def: def}
 			if !seen[i] {
-				if ex.uninhabitedVariant(def, i, heads[0].args) {
+				if !heads[0].behindRef && ex.uninhabitedVariant(def, i, heads[0].args) {
 					continue // no value to match (`Some(v)` of an empty enum)
 				}
 				return nil, witness(c, nil)

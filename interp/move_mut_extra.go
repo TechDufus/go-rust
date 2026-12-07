@@ -143,21 +143,28 @@ func (ck *checker) patRefChecks(pat syntax.Pat, t *Ty, site syntax.Pos, initBehi
 						et = inner.Args[idx]
 					}
 				}
-				walk(el, et, m, br, bs, false, refPos)
+				walk(el, et, m, br, bs, inSlice, refPos)
 			}
 		case *syntax.SlicePat:
 			inner, m, br, bs := peelPatRefs(ty, mode, behindRef, behindShared)
 			var et *Ty
-			isSl := false
+			isSl := inSlice
 			if inner.known() && (inner.Def == arrayDef || inner.Def == sliceDef) {
 				et = inner.arg(0)
-				isSl = inner.Def == sliceDef
+				isSl = true
 			}
 			for _, el := range q.Elems {
 				if ip, ok := el.(*syntax.IdentPat); ok && ip.Sub != nil {
 					if _, r := ip.Sub.(*syntax.RestPat); r {
 						if ip.ByRef && ip.Mut && bs {
 							ck.errorf(ip.Pos, "E0596", "cannot borrow data in a `&` reference as mutable")
+						} else if !ip.ByRef && br && (m == patBMValue || ip.Mut) && ck.movesTy(et) && !reportedMove {
+							at := ip.Pos
+							if site.Line > 0 {
+								at = site
+							}
+							ck.errorf(at, "E0508", "cannot move out of type `%s`, a non-copy array", diagTypeName(inner))
+							reportedMove = true
 						}
 						continue
 					}
@@ -196,7 +203,7 @@ func (ck *checker) patRefChecks(pat syntax.Pat, t *Ty, site syntax.Pos, initBehi
 						ck.quiet(func() { ft = ck.fieldTy(def, &fields[fi], inner.Args) })
 					}
 				}
-				walk(el, ft, m, br, bs, false, refPos)
+				walk(el, ft, m, br, bs, inSlice, refPos)
 			}
 		case *syntax.StructPat:
 			inner, m, br, bs := peelPatRefs(ty, mode, behindRef, behindShared)
@@ -221,7 +228,7 @@ func (ck *checker) patRefChecks(pat syntax.Pat, t *Ty, site syntax.Pos, initBehi
 						}
 					}
 				}
-				walk(f.Pat, ft, m, br, bs, false, refPos)
+				walk(f.Pat, ft, m, br, bs, inSlice, refPos)
 			}
 		}
 	}

@@ -255,6 +255,9 @@ func (ck *checker) attrShape(a syntax.Attr) {
 			code = cfgPredShape(list[0])
 		}
 	}
+	if c := attrE0805Code(a.Path, list, isList); c != "" {
+		code = c
+	}
 	if code == "" {
 		return
 	}
@@ -387,6 +390,9 @@ func cfgPredShape(p []syntax.Token) string {
 		case "any", "all", "not":
 			if !p[len(p)-1].Is(")") {
 				return ""
+			}
+			if c := cfgNotE0805(p); c != "" {
+				return c
 			}
 			for _, sub := range splitTopCommas(p[2 : len(p)-1]) {
 				if c := cfgPredShape(sub); c != "" {

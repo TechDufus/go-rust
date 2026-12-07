@@ -16,7 +16,7 @@ func (ck *checker) certainlyInhabited(t *Ty, depth int) bool {
 	switch {
 	case isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef:
 		return true
-	case d == refDef || d == ptrDef || d == fnPtrDef || d == stringDef || d == vecDef || d == optionDef:
+	case d == refDef || d == ptrDef || d == fnPtrDef || d == stringDef || d == vecDef || d == optionDef || (d.Kind == TDNative && d.Name == "Pin"):
 		return true
 	case d == tupleDef || d == arrayDef:
 		for _, a := range t.Args {

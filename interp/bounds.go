@@ -356,6 +356,7 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 		}
 	}
 	ck.checkCallWhereAssoc(fd, site, bound, at, litArg)
+	ck.checkCallClosureKindExtra(sig, argExprs)
 }
 
 // closureKindErr reports E0525 when closure cl, passed (by value, or by
@@ -380,6 +381,7 @@ func (ck *checker) closureKindErr(cl *syntax.ClosureExpr, want string, viaRef bo
 // `Box<dyn FnMut..>`. Written there, the closure takes that kind, so a
 // move of a captured local in its body is an error at the move.
 func (ck *checker) closureSiteKind(t syntax.Type, e syntax.Expr) {
+	ck.checkSiteClosureKindExtra(t, e, nil)
 	if t == nil || e == nil {
 		return
 	}

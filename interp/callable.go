@@ -38,6 +38,7 @@ func (ck *checker) certainlyNotCallable(t *Ty, depth int) bool {
 // bounded by an Fn trait in every one of them), and is certainly not
 // callable: `x.or_else(4)`, `it.map(3)`.
 func (ck *checker) stdClosureArgs(e *syntax.MethodCallExpr, recv *Ty) {
+	ck.checkStdClosureKindExtra(e, recv)
 	b := derefBase(recv)
 	if !b.known() || ck.in.g.userMethods[e.Method] {
 		return

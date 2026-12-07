@@ -610,6 +610,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkHRTB(f)
 	ck.checkFnMutEscapes(f)
 	ck.checkResolveExtra(c, f)
+	ck.checkConstPatExtra(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -1125,6 +1126,9 @@ func (ck *checker) item(it syntax.Item) {
 			ck.noImplTrait(it.Type, "const types")
 			ck.requireSized(it.Type, it.Pos)
 			ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
+			ck.checkConstDerefCoerce(it.Value, it.Type, "constants")
+			ck.checkConstExprDrops(it.Value, nil)
+			ck.checkConstInteriorMut(it.Value)
 			var cd *ConstDef
 			if it.Name != "_" {
 				if c, ok := ck.mod.Values[it.Name].(*ConstDef); ok && c.Expr == it.Value {
@@ -1148,6 +1152,9 @@ func (ck *checker) item(it syntax.Item) {
 			ck.initExpr(it.Value, it.Type) // thread_local! initializers run lazily
 		} else {
 			ck.inConst("statics", func() { ck.initExpr(it.Value, it.Type) })
+			ck.checkConstDerefCoerce(it.Value, it.Type, "statics")
+			ck.checkConstExprDrops(it.Value, nil)
+			ck.checkConstInteriorMut(it.Value)
 			var cd *ConstDef
 			if c, ok := ck.mod.Values[it.Name].(*ConstDef); ok && c.Expr == it.Value {
 				cd = c
@@ -1247,6 +1254,8 @@ func (ck *checker) assocItem(it syntax.Item) {
 		ck.requireSized(it.Type, it.Pos)
 		ck.constBoundary++
 		ck.inConst("constants", func() { ck.initExpr(it.Value, it.Type) })
+		ck.checkConstExprDrops(it.Value, nil)
+		ck.checkConstInteriorMut(it.Value)
 		ck.constBoundary--
 		ck.assocConstCycle(it)
 	case *syntax.TypeAliasItem:
@@ -1454,6 +1463,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		}
 		inf := ck.preInfer(sig, body)
 		got := ck.block(body)
+		if sig.Const {
+			ck.checkConstFnDrops(sig, body)
+		}
 		ck.constCtx = savedConst
 		if sig.Unsafe {
 			ck.unsafeCtx--
@@ -1477,6 +1489,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 					at = startPos(es.Expr) // the whole call, from its receiver
 				}
 				ck.closureSiteKind(sig.Ret, es.Expr)
+				ck.checkSiteClosureKindExtra(sig.Ret, es.Expr, body)
 			}
 			if ms, ok := body.Stmts[n-1].(*syntax.MacroStmt); ok && !ms.Semi && ms.Mac != nil && ms.Mac.Path != nil {
 				at = ms.Mac.Path.Pos // a tail macro call (`writeln!(w, ..)`)
@@ -1701,7 +1714,7 @@ func (ck *checker) ty(t syntax.Type) {
 		}
 		ck.ty(t.Elem)
 		ck.constOperand(t.Len, true)
-		ck.withOuterVars(true, func() { ck.arrayLen(t.Len) })
+		ck.withOuterVars(true, func() { ck.inConst("constants", func() { ck.arrayLen(t.Len) }) })
 	case *syntax.ParenType:
 		switch t.Elem.(type) {
 		case *syntax.DynTraitType, *syntax.ImplTraitType:

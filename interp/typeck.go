@@ -501,6 +501,9 @@ func (ck *checker) moveOutOfBorrow(e syntax.Expr) {
 // a Vec or slice by an integer, a std map, or a user type through its
 // Index impl yields a place behind a reference.
 func (ck *checker) indexMove(ix *syntax.IndexExpr) {
+	if ck.indexMoveArray(ix) {
+		return
+	}
 	xt := stripRefs(ck.exprTys[ix.X])
 	if !xt.known() {
 		return
@@ -1168,6 +1171,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			}
 		}
 	case *syntax.SlicePat:
+		ck.checkSlicePatTy(p, t)
 		// Elements of an array or slice matched directly have its element
 		// type (a rest binding `r @ ..` is a subslice: left untyped).
 		var elem *Ty
@@ -1180,7 +1184,11 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 					if t.known() && t.Def == sliceDef && !ip.ByRef {
 						ck.errorf(ip.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(t))
 					}
-					ck.patT(e, nil)
+					var restTy *Ty
+					if ip.ByRef && t.known() && t.Def == sliceDef {
+						restTy = defTy(sliceDef, t.arg(0))
+					}
+					ck.patT(e, restTy)
 					continue
 				}
 			}
@@ -1298,6 +1306,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 			ck.popVars(mark)
 		}
 	case *syntax.MacroPat:
+		if ck.checkPatMacroExtra(p) {
+			return
+		}
 		var q syntax.Pat
 		ck.guard(func() { q = ck.in.expandPatMacro(p.Mac, ck.frame()) })
 		if q != nil {
@@ -1552,6 +1563,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				}
 				if _, whole := s.Pat.(*syntax.IdentPat); !whole {
 					ck.patPartMoves(s.Init, got, s.Pat)
+					ck.checkClosureDestructMove(s.Pat, s.Init, got)
 				}
 				ck.expectValue(s.Init, got, want)
 				ck.intoLet(s.Init, want)
@@ -1584,6 +1596,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.patSource = "let bindings"
 			ck.immutScrut, ck.scrutVar = ck.immutPlaceName(s.Init), ck.mutRoot(s.Init)+1
 			ck.patT(s.Pat, bt)
+			ck.checkSlicePatTree(s.Pat, scrutTy)
 			if s.Else != nil {
 				ck.fillLetElseTupleTypes(s.Pat, got, mark)
 			}
@@ -1594,7 +1607,13 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.noteMatchRefLoans(s.Pat, s.Init, mark)
 			ck.staticPatLoans(s.Init, s.Pat)
 			if s.Init != nil {
-				reported := ck.patMoveOutOfRef(s.Init, s.Pat, mark)
+				reported := ck.checkPatIndexArrayMove(s.Pat, s.Init, scrutTy)
+				if !reported && isSlicePatOrRef(s.Pat) {
+					reported = ck.patRefChecks(s.Pat, scrutTy, startPos(s.Init), ck.behindRef(s.Init), ck.placeBehindShared(s.Init))
+				}
+				if !reported {
+					reported = ck.patMoveOutOfRef(s.Init, s.Pat, mark)
+				}
 				if !reported {
 					reported = ck.patRefChecks(s.Pat, scrutTy, startPos(s.Init), ck.behindRef(s.Init), ck.placeBehindShared(s.Init))
 				}
@@ -1622,12 +1641,19 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 					ck.vars[mark].closure = cl
 					ck.vars[mark].closureLet = s.Type == nil && unparenExpr(s.Init) == syntax.Expr(cl)
 				}
+			} else if re, ok := unparenExpr(s.Init).(*syntax.RefExpr); ok && !re.Raw && len(ck.vars) == mark+1 {
+				if cl := closureArg(re.X); cl != nil {
+					if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil {
+						ck.vars[mark].closure = cl
+					}
+				}
 			}
 			if pe, ok := unparenExpr(s.Init).(*syntax.PathExpr); ok && len(ck.vars) == mark+1 {
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && !ip.Mut && ip.Sub == nil {
 					ck.vars[mark].callPath = pe.Path
 				}
 			}
+			ck.noteUnsafeFnLocal(s, mark)
 			if s.Init == nil {
 				for i := mark; i < len(ck.vars); i++ {
 					ck.vars[i].lateInit = true
@@ -1688,6 +1714,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if !ck.in.cfgAttrs(s.Attrs) {
 				break
 			}
+			ck.checkConstMacroExtra(s.Mac)
 			var ex stmtExpansion
 			ok := false
 			ck.guard(func() {
@@ -1770,9 +1797,13 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		mark := len(ck.vars)
 		ck.immutScrut, ck.scrutVar = ck.immutPlaceName(c.X), ck.mutRoot(c.X)+1
 		ck.patT(c.Pat, x)
+		ck.checkSlicePatTree(c.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.patNames(c.Pat)
-		reported := ck.patMoveOutOfRef(c.X, c.Pat, mark)
+		reported := ck.checkPatIndexArrayMove(c.Pat, c.X, x)
+		if !reported {
+			reported = ck.patMoveOutOfRef(c.X, c.Pat, mark)
+		}
 		if !reported {
 			reported = ck.patRefChecks(c.Pat, x, startPos(c.X), ck.behindRef(c.X), ck.placeBehindShared(c.X))
 		}
@@ -2508,6 +2539,8 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	pe, isPath := e.Fn.(*syntax.PathExpr)
 	if !isPath {
 		ft := ck.expr(e.Fn)
+		ck.checkUnsafeCallExtra(e)
+		ck.checkConstCallExtra(e, ft)
 		ck.notCallableErr(e.Fn, ft)
 		fnLoanID := ck.holdCallLoans(ck.loansOf(e.Fn, 0))
 		ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(_ int, a syntax.Expr) {
@@ -2520,6 +2553,8 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		return nil
 	}
 	ft := ck.valuePath(pe.Path)
+	ck.checkUnsafeCallExtra(e)
+	ck.checkConstCallExtra(e, ft)
 	ck.fnMutCall(pe)
 	ck.checkFnPtrStaticParamE0521(pe, e.Args)
 	ck.typeIDOf(pe.Path, startPos(e.Fn))
@@ -2725,14 +2760,26 @@ func (ck *checker) inConst(kind string, f func()) {
 // const, in a constant context: a free function or an inherent associated
 // function (trait methods and foreign functions are not judged).
 func (ck *checker) constCall(fd *FnDef, pos syntax.Pos) {
-	if ck.constCtx == "" || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main || fd.Item.Sig.Const || fd.Foreign || fd.Trait != nil {
+	if ck.constCtx == "" || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main || fd.Item.Sig.Const || fd.Foreign {
+		return
+	}
+	if fd.Trait != nil {
+		if !ck.anyFeature() {
+			ck.errorf(pos, "E0015", "cannot call non-const fn `%s` in %s", fd.Name, ck.constCtx)
+		}
 		return
 	}
 	if fd.Impl == nil {
 		ck.errorf(pos, "E0015", "cannot call non-const function `%s` in %s", fd.Name, ck.constCtx)
 		return
 	}
-	if fd.Impl.Trait != nil || fd.Impl.SelfDef == nil {
+	if fd.Impl.Trait != nil {
+		if !ck.anyFeature() {
+			ck.errorf(pos, "E0015", "cannot call non-const associated function `%s` in %s", fd.Name, ck.constCtx)
+		}
+		return
+	}
+	if fd.Impl.SelfDef == nil {
 		return
 	}
 	ck.errorf(pos, "E0015", "cannot call non-const associated function `%s::%s` in %s", fd.Impl.SelfDef.Name, fd.Name, ck.constCtx)
@@ -3193,10 +3240,15 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 	// raw borrow is safe; any other deref (inner, projected) still reads.
 	exempt := ck.rawDeref == e
 	ck.rawDeref = nil
+	savedRaw := ck.rawBorrow
+	if e.Op == "*" {
+		ck.rawBorrow = false
+	}
 	if e.Op == "!" || e.Op == "-" {
 		ck.checkMoveAccess(e.X)
 	}
 	x := ck.expr(e.X)
+	ck.rawBorrow = savedRaw
 	if e.Op == "!" || e.Op == "-" {
 		ck.noteMove(e.X)
 	}
@@ -3820,6 +3872,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.elemBounds(e, recv)
 	ck.stdClosureArgs(e, recv)
 	ck.stdUnsafeMethod(e, recv)
+	ck.checkUnsafeMethodExtra(e, recv, derefBase(recv))
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
 		ck.recvConflicts(e, recvMut, !recvMut && (ck.refSelfMethod(rb, e.Method) || ck.stdSharedSelfMethod(rb, e.Method)))
@@ -4254,6 +4307,7 @@ func (ck *checker) traitInScope(td *TraitDef) bool {
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 	ck.checkMoveAccess(e.Index)
 	x, i := derefBase(ck.projBase(e, e.X)), ck.expr(e.Index)
+	ck.checkSliceIndexInvalidation(e)
 	ck.noteMove(e.Index)
 	if _, ok := unparenExpr(e.Index).(*syntax.RangeExpr); ok && x.known() {
 		// `v[a..b]` is the unsized `[T]` (or `str`) the range selects.
@@ -4480,7 +4534,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	var armJoin branchJoin
 	var armInits []map[int]bool
 	var armMaybe []map[int]bool
-	for _, arm := range e.Arms {
+	for armIdx, arm := range e.Arms {
 		if !ck.in.cfgAttrs(arm.Attrs) {
 			continue
 		}
@@ -4500,6 +4554,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		}
 		ck.immutScrut, ck.scrutVar = ck.immutPlaceName(e.X), ck.mutRoot(e.X)+1
 		ck.patT(arm.Pat, x)
+		ck.checkSlicePatTree(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
 		ck.notePatBorrowExtra(arm.Pat, e.X, mark, false)
@@ -4513,6 +4568,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 			}
 		}
 		ck.staticPatLoans(e.X, arm.Pat)
+		if !reportedRefMove {
+			reportedRefMove = ck.checkPatIndexArrayMove(arm.Pat, e.X, x)
+		}
 		if !reportedRefMove {
 			reportedRefMove = ck.patMoveOutOfRef(e.X, arm.Pat, mark)
 		}
@@ -4537,6 +4595,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		_, inits, maybe, all := ck.branchInits(func() {
 			ck.flow.pending = append(ck.flow.pending, moves...)
 			if arm.Guard != nil {
+				ck.checkMatchGuardMut(e, armIdx)
 				// A guard may not move the arm's bindings or the scrutinee.
 				saved := ck.guardVars
 				ck.guardVars = [2]int{mark, len(ck.vars)}
@@ -4791,6 +4850,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BinaryExpr:
 		return ck.binary(e)
 	case *syntax.AssignExpr:
+		badLHS := ck.checkAssignLHS(e)
 		var compLoanID int
 		if e.Op != "=" {
 			compLoanID = ck.holdCompoundIndexAssignLoan(e.L)
@@ -4849,7 +4909,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				}
 			}
 		}
-		ck.assignTarget(e.L, e.Op)
+		if !badLHS {
+			ck.assignTarget(e.L, e.Op)
+		}
 		// `x = v` writes x without reading it (compound `x += v` reads).
 		savedPlace := ck.flow.placeOnly
 		if _, bare := unparenExpr(e.L).(*syntax.PathExpr); bare && e.Op == "=" {
@@ -4875,6 +4937,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.checkAssignBoxDyn(e)
 		} else if e.Op != "<<=" && e.Op != ">>=" && scalarTy(l) && scalarTy(r) && ck.strictMismatch(l, r) {
 			ck.errorf(e.R.ExprPos(), "E0308", "mismatched types: expected `%s`, found `%s`", l, r)
+		}
+		if e.Op == "=" && !badLHS {
+			ck.checkDestructAssignRefutable(e.L, r)
 		}
 		return unitTy
 	case *syntax.CastExpr:
@@ -5109,6 +5174,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return nil
 	case *syntax.ForExpr:
+		ck.checkConstForExtra(e)
 		ck.checkMoveAccess(e.Iter)
 		ck.checkForIterMoveAccess(e.Iter, e.Body)
 		it := ck.expr(e.Iter)
@@ -5141,10 +5207,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			if forTy == nil {
 				forTy = item
 			}
+			if forTy == nil {
+				forTy = ck.forItemTyExtra(e.Iter)
+			}
 			reported := ck.patRefChecks(e.Pat, forTy, startPos(e.Iter), false, false)
 			ck.mutUnderImplicitRef(e.Iter, forTy, e.Pat, mark, reported)
 			ck.patNames(e.Pat)
-			ck.refutable(e.Pat, nil, "`for` loop binding")
+			ck.refutable(e.Pat, forTy, "`for` loop binding")
 			var end map[int]bool
 			fr := ck.breakTarget(e.Label, true, func() {
 				savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
@@ -5196,6 +5265,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 					pTy = paramHints[idx]
 				}
 				ck.patT(p.Pat, pTy)
+				ck.refutable(p.Pat, pTy, "closure argument")
 				ck.patRefChecks(p.Pat, pTy, patStart(p.Pat), false, false)
 				ck.noteParamRefs(p.Pat, pTy, pMark)
 				if p.Type != nil {
@@ -5371,6 +5441,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BoxExpr:
 		return defTy(boxDef, ck.expr(e.X))
 	case *syntax.MacroExpr:
+		ck.checkConstMacroExtra(e.Mac)
 		var x syntax.Expr
 		ck.guard(func() { x = ck.in.expandExprMacro(e.Mac, ck.frame()) })
 		if x == nil {
