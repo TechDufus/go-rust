@@ -140,7 +140,7 @@ func DynStartsType(toks []Token, i int) bool {
 	}
 	n := toks[i+1]
 	switch {
-	case n.Kind == Ident && n.Text != "as" && n.Text != "in", n.Kind == Lifetime, n.Is("::"), n.Is("?"):
+	case n.Kind == Ident && (!n.IsKeyword() || n.Is("for") || n.Is("const") || n.Is("async") || n.Is("self") || n.Is("Self") || n.Is("super") || n.Is("crate")), n.Kind == Lifetime, n.Is("::"), n.Is("?"):
 		return true
 	case n.Is("("):
 		return i == 0 || !toks[i-1].Is("fn")

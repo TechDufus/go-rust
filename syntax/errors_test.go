@@ -119,8 +119,11 @@ func TestParseRecovery(t *testing.T) {
 	if len(errs) != 2 || errs[0].Pos != (Pos{2, 20}) || errs[1].Pos != (Pos{5, 10}) {
 		t.Fatalf("errors: %v", errs)
 	}
-	if len(f.Items) != 2 {
-		t.Fatalf("%d items kept, want broken and main", len(f.Items))
+	if len(f.Items) != 3 {
+		t.Fatalf("%d items kept, want broken, impl S, and main", len(f.Items))
+	}
+	if imp, ok := f.Items[1].(*ImplItem); !ok || len(imp.Items) != 0 {
+		t.Errorf("impl S keeps %T with %d items, want empty ImplItem", f.Items[1], len(imp.Items))
 	}
 	if body := f.Items[0].(*FnItem).Body; len(body.Stmts) != 1 {
 		t.Errorf("broken keeps %d statements, want the one after the error", len(body.Stmts))

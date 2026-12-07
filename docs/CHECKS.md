@@ -43,7 +43,9 @@ generic defaults (skipped under proc-macro attributes), generic args after const
 `impl 'static`, `use<...>` in APITs, post-`=` `where` on free type aliases, `let mut _`/`let ref _`,
 duplicate `..` in patterns, tuple-index shorthand in struct pats/exprs, `const { ... }` patterns,
 `let ... else` trailing `}` / top-level `&&`/`||`, misplaced `_` expressions, and built-in
-attribute meta-list syntax.
+attribute meta-list syntax, with expanded per-member recovery inside `impl`/`trait`/`mod`/`struct`/`enum`
+bodies, parameter/closure/pattern/bound/generic-arg lists, `pub(path)` (E0704), and parenthesized
+type arguments (E0214) so downstream semantic diagnostics still fire.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay
