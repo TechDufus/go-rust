@@ -1326,6 +1326,9 @@ func (ck *checker) checkMainTermination(fn *syntax.FnItem) {
 	if fn == nil || fn.Name != "main" || fn.Sig.Ret == nil || ck.mod != ck.in.g.main.Root {
 		return
 	}
+	if ck.in.g.crateType != "" && ck.in.g.crateType != "bin" {
+		return
+	}
 	for _, a := range ck.crateAttrs {
 		if a.Path == "no_main" || a.Path == "crate_type" {
 			return

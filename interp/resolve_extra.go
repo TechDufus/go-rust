@@ -1775,7 +1775,7 @@ func dedupTraits(ts []*TraitDef) []*TraitDef {
 // E0601: `main` function not found in crate (and E0659 for ambiguous `main`)
 
 func (ck *checker) checkMainEntry(c *Crate, f *syntax.File) {
-	if c == nil || c.Root == nil || f == nil || ck.in.g.syntaxErrs > 0 {
+	if c == nil || c.Root == nil || f == nil || ck.in.g.syntaxErrs > 0 || !ck.isBinCrate(f) {
 		return
 	}
 	explicitBin := false

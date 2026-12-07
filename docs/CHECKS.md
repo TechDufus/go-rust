@@ -45,7 +45,10 @@ duplicate `..` in patterns, tuple-index shorthand in struct pats/exprs, `const {
 `let ... else` trailing `}` / top-level `&&`/`||`, misplaced `_` expressions, and built-in
 attribute meta-list syntax, with expanded per-member recovery inside `impl`/`trait`/`mod`/`struct`/`enum`
 bodies, parameter/closure/pattern/bound/generic-arg lists, `pub(path)` (E0704), and parenthesized
-type arguments (E0214) so downstream semantic diagnostics still fire.
+type arguments (E0214) so downstream semantic diagnostics still fire. `gorust check` defaults to
+`--crate-type bin` (requiring a `main` entry point unless `#![no_main]` or a library `#![crate_type]`
+is declared, reporting E0601 at the end of the last token) and accepts `--crate-type lib` (or `rlib`,
+`dylib`, `cdylib`, `staticlib`, `proc-macro`) to check library crates without entry-point requirements.
 
 Every check has a test under `testdata/check_fail/` whose errors must match rustc's codes, lines
 and columns exactly (recorded in `<name>.errors`), together with valid look-alikes that must stay

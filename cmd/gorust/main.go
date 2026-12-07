@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
 	"github.com/TechDufus/go-rust/syntax"
@@ -27,8 +28,16 @@ func buildVersion() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>\n       gorust version")
+	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] [--crate-type bin|lib] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>\n       gorust version")
 	os.Exit(2)
+}
+
+func validCrateType(s string) bool {
+	switch s {
+	case "bin", "lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro":
+		return true
+	}
+	return false
 }
 
 func main() {
@@ -41,15 +50,45 @@ func main() {
 	}
 	cmd, rest := os.Args[1], os.Args[2:]
 	ed := syntax.Edition2021
-	if rest[0] == "--edition" {
-		if len(rest) < 3 {
+	crateType := ""
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
+		arg := rest[0]
+		switch {
+		case arg == "--edition" || strings.HasPrefix(arg, "--edition="):
+			var val string
+			if strings.HasPrefix(arg, "--edition=") {
+				val, rest = strings.TrimPrefix(arg, "--edition="), rest[1:]
+			} else {
+				if len(rest) < 3 {
+					usage()
+				}
+				val, rest = rest[1], rest[2:]
+			}
+			n, err := strconv.Atoi(val)
+			if err != nil || (n != 2015 && n != 2018 && n != 2021 && n != 2024) {
+				usage()
+			}
+			ed = syntax.Edition(n)
+		case arg == "--crate-type" || strings.HasPrefix(arg, "--crate-type="):
+			var val string
+			if strings.HasPrefix(arg, "--crate-type=") {
+				val, rest = strings.TrimPrefix(arg, "--crate-type="), rest[1:]
+			} else {
+				if len(rest) < 3 {
+					usage()
+				}
+				val, rest = rest[1], rest[2:]
+			}
+			if !validCrateType(val) {
+				usage()
+			}
+			crateType = val
+		default:
 			usage()
 		}
-		n, err := strconv.Atoi(rest[1])
-		if err != nil || (n != 2015 && n != 2018 && n != 2021 && n != 2024) {
-			usage()
-		}
-		ed, rest = syntax.Edition(n), rest[2:]
+	}
+	if len(rest) == 0 {
+		usage()
 	}
 	file := rest[0]
 	src, err := os.ReadFile(file)
@@ -64,7 +103,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "check":
-		os.Exit(interp.Check(file, string(src), ed, os.Stderr))
+		os.Exit(interp.CheckCrateType(file, string(src), ed, crateType, os.Stderr))
 	case "run":
 		if path := os.Getenv("GORUST_CPUPROFILE"); path != "" {
 			f, err := os.Create(path)

@@ -33,9 +33,18 @@ func (e CheckError) String() string {
 // prints the errors found to stderr and returns rustc's compile-failure
 // exit status (1) when there are any, else 0.
 func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
+	return CheckCrateType(file, src, ed, "", stderr)
+}
+
+// CheckCrateType is like Check with an optional CLI --crate-type override
+// ("bin", "lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro").
+// When crateType is empty, the crate defaults to a binary crate unless the
+// source declares a non-bin `#![crate_type = ...]` or `#![no_main]`.
+func CheckCrateType(file, src string, ed syntax.Edition, crateType string, stderr io.Writer) int {
 	runMu.Lock()
 	defer runMu.Unlock()
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
+	in.g.crateType = crateType
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()
@@ -56,6 +65,22 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 		}
 		return 0
 	})
+}
+
+// isBinCrate reports whether the crate being checked requires a `main` entry
+// point, honoring `#![no_main]`/`#![rustc_main]`, CLI `--crate-type`, and
+// `#![crate_type = ...]`, matching rustc's precedence.
+func (ck *checker) isBinCrate(f *syntax.File) bool {
+	if f != nil && (hasAttr(f.Attrs, "no_main") || hasAttr(f.Attrs, "rustc_main")) {
+		return false
+	}
+	if ck.in.g.crateType != "" {
+		return ck.in.g.crateType == "bin"
+	}
+	if f == nil {
+		return true
+	}
+	return ltIsBinCrate(f)
 }
 
 type checkVar struct {

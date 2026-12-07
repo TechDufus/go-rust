@@ -371,7 +371,7 @@ func hasElidedLifetime(t syntax.Type) bool {
 // opaque HRTB return, and body expressions.
 func (ck *checker) hrtbCheckFn(fn *syntax.FnItem, mod *Module, envPreds []syntax.WherePredicate, implSelf syntax.Type) {
 	// `fn main() -> RetTy`: check user `impl Termination for RetTy` HRTB where-clauses.
-	if fn.Name == "main" && implSelf == nil && fn.Sig.Ret != nil {
+	if fn.Name == "main" && implSelf == nil && fn.Sig.Ret != nil && (ck.in.g.crateType == "" || ck.in.g.crateType == "bin") {
 		ck.hrtbCheckMainTermination(fn, mod, envPreds)
 	}
 	if fn.Body == nil {

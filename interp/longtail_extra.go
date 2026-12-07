@@ -61,7 +61,7 @@ func ltIsBinCrate(f *syntax.File) bool {
 }
 
 func (ck *checker) ltCheckMainEntry(f *syntax.File) {
-	if !ltIsBinCrate(f) || !ck.selfContainedFile() {
+	if !ck.isBinCrate(f) || !ck.selfContainedFile() {
 		return
 	}
 	for _, it := range f.Items {

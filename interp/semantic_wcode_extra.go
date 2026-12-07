@@ -2175,8 +2175,13 @@ func (ck *checker) swCheckStdVecImportsE0432() {
 // or non-bin `#![crate_type = ...]`. Guarded by `len(ck.errs) > 0` and
 // `ck.selfContainedFile()` so valid crates.io library files are never flagged.
 func (ck *checker) swCheckEmptyCrateMainE0601(f *syntax.File) {
-	if !ck.selfContainedFile() || len(f.Items) != 0 || len(f.Attrs) == 0 || len(ck.errs) == 0 {
+	if !ck.isBinCrate(f) || !ck.selfContainedFile() || len(f.Items) != 0 || len(f.Attrs) == 0 || len(ck.errs) == 0 {
 		return
+	}
+	for _, e := range ck.errs {
+		if e.Code == "E0601" {
+			return
+		}
 	}
 	for _, a := range f.Attrs {
 		if a.Path == "no_main" || a.Path == "rustc_main" {

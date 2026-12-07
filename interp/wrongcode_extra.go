@@ -542,7 +542,7 @@ func (ck *checker) wcCheckCopyWithDrop(f *syntax.File) {
 // 3. E0131: `main` function is not allowed to have generic parameters or parameters
 
 func (ck *checker) wcCheckMainSignature(f *syntax.File) {
-	if !ck.selfContainedFile() {
+	if !ck.isBinCrate(f) || !ck.selfContainedFile() {
 		return
 	}
 	for _, a := range f.Attrs {

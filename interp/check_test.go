@@ -76,3 +76,84 @@ func TestCheckFail(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckCrateType(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		crateType string
+		wantCode  int
+		wantErr   string
+	}{
+		{
+			name:      "default_bin_missing_main",
+			src:       "fn mian() {}\n",
+			crateType: "",
+			wantCode:  1,
+			wantErr:   "error[E0601]: `main` function not found in crate (at 1:13)",
+		},
+		{
+			name:      "default_bin_pub_fn_missing_main",
+			src:       "pub fn helper(x: u8) {}\n",
+			crateType: "",
+			wantCode:  1,
+			wantErr:   "error[E0601]: `main` function not found in crate (at 1:24)",
+		},
+		{
+			name:      "default_bin_syntax_recovery_missing_main",
+			src:       "#![allow(unused_variables)];\nfn foo() {}\n",
+			crateType: "",
+			wantCode:  1,
+			wantErr:   "error[E0601]: `main` function not found in crate (at 2:12)",
+		},
+		{
+			name:      "lib_accepts_no_main",
+			src:       "pub fn helper(x: u8) {}\n",
+			crateType: "lib",
+			wantCode:  0,
+		},
+		{
+			name:      "lib_overrides_crate_type_bin_attr",
+			src:       "#![crate_type = \"bin\"]\nfn foo() {}\n",
+			crateType: "lib",
+			wantCode:  0,
+		},
+		{
+			name:      "bin_overrides_crate_type_lib_attr",
+			src:       "#![crate_type = \"lib\"]\nfn foo() {}\n",
+			crateType: "bin",
+			wantCode:  1,
+			wantErr:   "error[E0601]: `main` function not found in crate (at 2:12)",
+		},
+		{
+			name:      "default_respects_crate_type_lib_attr",
+			src:       "#![crate_type = \"lib\"]\nfn foo() {}\n",
+			crateType: "",
+			wantCode:  0,
+		},
+		{
+			name:      "bin_respects_no_main_attr",
+			src:       "#![no_main]\nfn foo() {}\n",
+			crateType: "bin",
+			wantCode:  0,
+		},
+		{
+			name:      "lib_allows_fn_main_with_params",
+			src:       "pub fn main(x: i32) -> i32 { x }\n",
+			crateType: "lib",
+			wantCode:  0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			code := CheckCrateType("test.rs", tc.src, syntax.Edition2021, tc.crateType, &out)
+			if code != tc.wantCode {
+				t.Fatalf("exit code %d, want %d; output:\n%s", code, tc.wantCode, out.String())
+			}
+			if tc.wantErr != "" && !strings.Contains(out.String(), tc.wantErr) {
+				t.Fatalf("missing %q in output:\n%s", tc.wantErr, out.String())
+			}
+		})
+	}
+}

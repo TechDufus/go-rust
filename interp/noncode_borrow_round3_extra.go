@@ -1630,6 +1630,9 @@ func (ck *checker) r3CheckReturnOutsideFn(f *syntax.File) {
 //    (b) `#[test] fn main() {}` at crate root with no non-lib crate_type and no other main
 
 func (ck *checker) r3CheckElidedMainE0601(f *syntax.File) {
+	if !ck.isBinCrate(f) {
+		return
+	}
 	isNonBin := false
 	hasCfgFalse := false
 	for _, a := range f.Attrs {

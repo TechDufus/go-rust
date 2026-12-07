@@ -2,6 +2,7 @@ package interp
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -11,11 +12,14 @@ import (
 // const-eval provenance, borrowck, lifetimes, coercions, type inference,
 // coherence, and layout.
 func (ck *checker) checkFinalAcceptExtra(c *Crate, f *syntax.File) {
-	if f == nil || ck.in.g.syntaxErrs > 0 {
+	if f == nil {
 		return
 	}
-	// Batch 1: entry points, imports/paths, attributes, macros, where-clauses.
 	ck.faCheckMissingMain(c, f)
+	if ck.in.g.syntaxErrs > 0 {
+		return
+	}
+	// Batch 1: imports/paths, attributes, macros, where-clauses.
 	ck.faCheckNoStdAllocUse(f)
 	ck.faCheckGlobalExternPath(f)
 	ck.faCheckAttrMacroOrder(f)
@@ -77,29 +81,13 @@ func (ck *checker) checkFinalAcceptExtra(c *Crate, f *syntax.File) {
 // ---------------------------------------------------------------------------
 
 func (ck *checker) faCheckMissingMain(c *Crate, f *syntax.File) {
-	if c == nil || c.Root == nil || !ck.selfContainedFile() {
+	if c == nil || c.Root == nil || !ck.isBinCrate(f) || !ck.selfContainedFile() {
 		return
 	}
-	// Only report missing `main` when the file explicitly declares `#![crate_type = "bin"]`,
-	// because `gorust check` also checks standalone library modules that have no `main`.
-	explicitBin := false
-	for _, a := range f.Attrs {
-		if a.Path == "no_main" || a.Path == "rustc_main" {
+	for _, e := range ck.errs {
+		if e.Code == "E0601" {
 			return
 		}
-		if a.Path == "crate_type" {
-			if attrString([]syntax.Attr{a}, "crate_type") == "bin" {
-				explicitBin = true
-			}
-			for _, tok := range a.Tokens {
-				if tok.Kind == syntax.Str && tok.Val == "bin" {
-					explicitBin = true
-				}
-			}
-		}
-	}
-	if !explicitBin {
-		return
 	}
 	root := c.Root
 	// If `main` is already defined or imported at root (including via macro/include!),
@@ -142,7 +130,27 @@ func (ck *checker) faCheckMissingMain(c *Crate, f *syntax.File) {
 			}
 		}
 	}
-	ck.errorf(eofPosOf(ck.in.g.src), "E0601", "`main` function not found in crate")
+	toks, _, _ := syntax.LexRecover(ck.in.g.file, ck.in.g.src, ck.in.g.edition)
+	// When syntax errors occurred, don't report E0601 if a `fn main` token
+	// sequence exists in the raw source (its item may have failed to parse).
+	if ck.in.g.syntaxErrs > 0 {
+		for i := 0; i+1 < len(toks); i++ {
+			if toks[i].Text == "fn" && toks[i+1].Text == "main" {
+				return
+			}
+		}
+	}
+	pos := eofPosOf(ck.in.g.src)
+	for i := len(toks) - 1; i >= 0; i-- {
+		if toks[i].Kind != syntax.EOF && toks[i].Pos.Line > 0 {
+			pos = syntax.Pos{
+				Line: toks[i].Pos.Line,
+				Col:  toks[i].Pos.Col + int32(utf8.RuneCountInString(toks[i].Text)),
+			}
+			break
+		}
+	}
+	ck.errorf(pos, "E0601", "`main` function not found in crate")
 }
 
 // ---------------------------------------------------------------------------

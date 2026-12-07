@@ -192,6 +192,7 @@ type Global struct {
 	statics    map[*ConstDef]*Value
 	// recoverParse (set by Check) parses the user file with syntax error
 	// recovery; syntaxErrs counts the errors recovered from.
+	crateType         string // optional CLI --crate-type override ("bin", "lib", ...)
 	recoverParse      bool
 	recoverItemMacros bool
 	syntaxErrs        int

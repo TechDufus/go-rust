@@ -37,6 +37,7 @@ go build -o bin/gorust ./cmd/gorust
 ```sh
 gorust run main.rs [args...]       # check, then run: stdout, stderr and exit code as rustc's binary
 gorust check main.rs               # compile errors only, with rustc's error codes and positions
+gorust check --crate-type lib lib.rs # check a library crate (no `main` required)
 gorust parse main.rs               # syntax check only
 gorust run --edition 2018 main.rs  # 2015, 2018, 2021 (default) or 2024
 gorust version

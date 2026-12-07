@@ -4268,7 +4268,7 @@ func (ck *checker) checkMiscHardErrorsExtra(f *syntax.File, idx *ncCrateIndex) {
 				for _, ei := range x.Items {
 					switch ex := ei.(type) {
 					case *syntax.FnItem:
-						if ex.Name == "main" && !isLibOrNoMain {
+						if ex.Name == "main" && !isLibOrNoMain && (ck.in.g.crateType == "" || ck.in.g.crateType == "bin") {
 							ck.errorf(ex.Pos, "", "the `main` function cannot be declared in an `extern` block")
 						}
 					case *syntax.StaticItem:
@@ -5347,7 +5347,7 @@ func (ck *checker) checkWarnByDefaultLintsExtra(f *syntax.File, idx *ncCrateInde
 				})
 			case *syntax.FnItem:
 				ck.withLintAttrs(x.Attrs, func() {
-					if x.Name == "main" && ncHasAttr(x.Attrs, "track_caller") {
+					if x.Name == "main" && ncHasAttr(x.Attrs, "track_caller") && (ck.in.g.crateType == "" || ck.in.g.crateType == "bin") {
 						ck.errorf(x.Pos, "", "`main` function is not allowed to be `#[track_caller]`")
 					}
 					checkDropBoundsInGenerics(&x.Sig.Generics, x.Attrs)
