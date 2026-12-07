@@ -250,7 +250,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 				m.Values[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m, Foreign: true}
 			case *syntax.StaticItem:
 				// Foreign statics have no initializer; reading one fails.
-				m.Values[f.Name] = &ConstDef{Name: f.Name, Type: f.Type, Mod: m, Static: true}
+				m.Values[f.Name] = &ConstDef{Name: f.Name, Type: f.Type, Mod: m, Static: true, Mut: f.Mut}
 			}
 		}
 	case *syntax.MacroRulesItem:

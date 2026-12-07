@@ -842,6 +842,16 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			// local's own loans stay alive.
 			return held
 		}
+		// Reborrowing through a shared reference stored behind `&mut` (e.g.
+		// `lits: &mut &[T]`, `&lits[0]` / `&**lits`) copies the inner `&`
+		// pointer out and does not keep `*lits` borrowed.
+		if !x.Mut && len(path) >= 2 {
+			if tt := ck.vars[t].ty; tt.known() && tt.Def == refDef && tt.Mut {
+				if in := tt.arg(0); in.known() && in.Def == refDef && !in.Mut {
+					return held
+				}
+			}
+		}
 		ck.flow.origins++
 		return append([]loan{{target: t, path: path, mut: x.Mut, origin: ck.flow.origins}}, held...)
 	case *syntax.PathExpr:
@@ -1984,6 +1994,9 @@ func (ck *checker) fnMutCall(callee *syntax.PathExpr) {
 	}
 	v := &ck.vars[i]
 	v.mutUsed = true // calling a closure local may need `mut` (FnMut)
+	if ck.fnMutCallRefCheck(callee, v) {
+		return
+	}
 	if !ck.mutClosures[v.ty] && !ck.fnMutParam(v.ty) {
 		return
 	}

@@ -388,6 +388,9 @@ func (ck *checker) stmtTemps(e syntax.Expr) {
 // when it is certain: a reference to a Vec, slice or array yields
 // references to its elements, as do `.iter()` / `.iter_mut()` on them.
 func (ck *checker) forItemTy(it *Ty, iter syntax.Expr) *Ty {
+	if it.known() && it.Def == iterDef && len(it.Args) == 1 && it.Args[0] != nil {
+		return it.Args[0]
+	}
 	elem := func(t *Ty) *Ty {
 		for range 8 {
 			if !t.known() || t.Def != refDef {

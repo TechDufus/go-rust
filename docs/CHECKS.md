@@ -347,23 +347,34 @@ the moved scrutinee, and by an or-pattern's later alternatives), uses of a field
 local or of the partially moved local itself in straight-line code (`let y = x.0; x.0`,
 `take(s.name); &s`; also the parts a destructuring `let` binds by value, array elements by
 constant index, `let [x, ..] = a; let z = a;`; moving a union field moves the whole union), moving
-out of a borrow, an index (of a `Vec` or slice, a std map, or a user type's `Index::Output`; also
-destructured by value, `let (a, b) = v[0];`), an `Rc`/`Arc` through a `self` method of its contents
-(`Rc::new(v).into_iter()`), a static item (`test(BAR)`), a `&x` pattern binding
-a non-`Copy` referent (`for &a in v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy`
-part out of a place behind a reference (`match *s { S(v) => v }`, `let X(t) = *s;`), a `mut`
+out of a borrow, raw pointer (`*const T`/`*mut T`), an index (of a `Vec` or slice, a std map, or a
+user type's `Index::Output`; also destructured by value, `let (a, b) = v[0];`), an `Rc`/`Arc`/
+`Ref`/`RefMut`/`MutexGuard`/`RwLock*Guard`/`LazyLock`/`Pin` or user `Deref` wrapper through a
+`self` method of its contents (`Rc::new(v).into_iter()`, `Ref::map(..)`), a static item
+(`test(BAR)`), `#[repr(packed)]` derives, a `&x` / `&mut x` (including nested `&Some(y)`,
+`&(X(a), X(b))`) or slice (`&[hd, ..]`, E0508) pattern binding a non-`Copy` referent (`for &a in
+v.iter()`, `fn f(&s: &String)`), a pattern binding a non-`Copy` part out of a place behind a
+reference or overloaded `Deref` (`match *s { S(v) => v }`, `let X(t) = *s;`), a `mut`
 binding under default binding modes (`let (a, mut b) = p;` with `p: &(String, String)`; from
-edition 2024 any such `mut` is an error), a match guard's bindings (`A(v) if { drop(v); false }`)
-or a captured local in a closure written where `Fn`/`FnMut` is required (a bounded argument,
+edition 2024 any such `mut` is an error), a match guard's bindings (including `ref mut` bindings
+and closures in guards: `A(v) if { drop(v); false }`)
+or a captured local (including partial field moves and nested `move ||` captures) in a closure
+written where `Fn`/`FnMut`/`AsyncFn`/`AsyncFnMut` is required (a bounded argument,
 `impl Fn`, `Box<dyn FnMut>`; also its value, `move || x`) (E0507), moving a field out of a type
 implementing `Drop` (E0509), mutability (E0384, also an immutable `let x;` assigned where an
 earlier assignment may have run, on one path or in a loop body that runs again; E0596, E0594
-including writes and `&mut` borrows through an index of a `HashMap` or `BTreeMap`, assignments
-through `&` references and `*const` pointers and to immutable statics, E0596 including `&mut
-self` methods through a `&` reference (also to a trait object, or to a `&mut` field reached
-through `&`, which stays shared), on a `Box` bound without `mut`, and calls of `FnMut` closures
-or parameters through a binding not declared `mut`, `ref mut` bindings in a pattern matching a
-local not declared `mut`, and data in an `Rc`/`Arc`), uninitialized use (E0381: a `let x;`
+including writes and `&mut` borrows through an index of a `HashMap`, `BTreeMap`, or `Index`-only
+user type, overloaded `IndexMut`/`DerefMut`/compound-op assignments, assignments
+through `&` references and `*const` pointers and to immutable statics (without inner `&mut`
+upgrading immutability), `&raw mut` of immutable/`&`/`*const` places, `&mut &T` / `&mut Pin<&T>`
+deref coercions to `&mut T`, E0596 including `&mut self` methods through a `&` reference (also to a
+trait object, non-place `&T` receivers, `Pin` over `!Unpin`, or to a `&mut` field reached
+through `&`, which stays shared; respecting `&File`'s `io::Write` impl and `Pin::get_mut(self)`),
+on a `Box` bound without `mut`, calls of `FnMut`/`dyn FnMut` closures or parameters through an
+immutable binding or `&`, mutable borrows of `ref mut` bindings themselves (`&mut key`) or of
+match-arm bindings in match guards, `ref mut` bindings behind `&` references or matching an
+immutable local, implicit `&mut` argument reborrows, edition 2021 closure assignments behind `&`,
+and data in an `Rc`/`Arc` or `Deref`-only wrapper), uninitialized use (E0381: a `let x;`
 local used where some path leaves it unassigned, through `if`/`else` and `match` branches, the
 right side of `&&`/`||`, `for` bodies and the `break`s leaving a `loop` or labeled block; a local
 named in a macro call the checker cannot expand, such as `asm!`, counts as assigned), and borrow

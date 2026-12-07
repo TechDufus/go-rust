@@ -185,6 +185,60 @@ impl<T> Arc<T> {
     fn new(data: T) -> Arc<T>;
 }
 
+impl<T> RefCell<T> {
+    fn new(value: T) -> RefCell<T>;
+    fn borrow(&self) -> Ref<T>;
+    fn borrow_mut(&self) -> RefMut<T>;
+}
+
+impl AtomicBool {
+    fn new(v: bool) -> AtomicBool;
+}
+
+impl AtomicIsize {
+    fn new(v: isize) -> AtomicIsize;
+}
+
+impl AtomicUsize {
+    fn new(v: usize) -> AtomicUsize;
+}
+
+impl AtomicI32 {
+    fn new(v: i32) -> AtomicI32;
+}
+
+impl AtomicU32 {
+    fn new(v: u32) -> AtomicU32;
+}
+
+impl AtomicI64 {
+    fn new(v: i64) -> AtomicI64;
+}
+
+impl AtomicU64 {
+    fn new(v: u64) -> AtomicU64;
+}
+
+impl AtomicI16 {
+    fn new(v: i16) -> AtomicI16;
+}
+
+impl AtomicU16 {
+    fn new(v: u16) -> AtomicU16;
+}
+
+impl AtomicI8 {
+    fn new(v: i8) -> AtomicI8;
+}
+
+impl AtomicU8 {
+    fn new(v: u8) -> AtomicU8;
+}
+
+impl<T> AtomicPtr<T> {
+    fn new(p: *mut T) -> AtomicPtr<T>;
+}
+
 impl<K, V> HashMap<K, V> {
     fn new() -> HashMap<K, V>;
     fn with_capacity(capacity: usize) -> HashMap<K, V>;
@@ -273,6 +327,8 @@ impl<K, V> HashMap<K, V> {
     fn keys(&self) -> Iter<&K>;
     fn values(&self) -> Iter<&V>;
     fn values_mut(&mut self) -> Iter<&mut V>;
+    fn into_keys(self) -> Iter<K>;
+    fn into_values(self) -> Iter<V>;
 }
 
 impl<K, V> BTreeMap<K, V> {

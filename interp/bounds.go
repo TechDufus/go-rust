@@ -247,6 +247,17 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 			if b.Maybe || b.Trait == nil {
 				continue
 			}
+			if cl := litArg[name]; cl != nil && isStdAsyncFnTrait(b.Trait) {
+				trName := b.Trait.Segments[len(b.Trait.Segments)-1].Name
+				if mv, ok := ck.closureMoves[cl]; ok {
+					ck.errorf(mv.moveAt, "E0507", "cannot move out of `%s`, a captured variable in an `%s` closure", mv.moveVar, trName)
+				}
+				if trName == "AsyncFn" {
+					if mb, ok := ck.closureMutBorrows[cl]; ok && (mb.mutBorrow || cl.Async) {
+						ck.errorf(mb.mutAt, "E0596", "cannot borrow `%s` as mutable, as it is a captured variable in a `Fn` closure", mb.mutVar)
+					}
+				}
+			}
 			var tr *TraitDef
 			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
 			if tr == nil {
@@ -269,6 +280,11 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				// (deferred like borrowck so type/trait errors take precedence).
 				if mv, ok := ck.closureMoves[cl]; ok {
 					ck.deferErr(CheckError{Pos: mv.moveAt, Code: "E0507", Msg: "cannot move out of `" + mv.moveVar + "`, a captured variable in an `" + tr.Name + "` closure"})
+				}
+				if tr.Name == "Fn" {
+					if mb, ok := ck.closureMutBorrows[cl]; ok && (mb.mutBorrow || cl.Async) {
+						ck.errorf(mb.mutAt, "E0596", "cannot borrow `%s` as mutable, as it is a captured variable in a `Fn` closure", mb.mutVar)
+					}
 				}
 			}
 			lacks := false

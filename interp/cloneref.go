@@ -57,6 +57,16 @@ func (ck *checker) cloneOfRef(e *syntax.MethodCallExpr) *Ty {
 	case !inner.known():
 	case inner.Def == sliceDef || inner.Def == strDef:
 		return recv
+	case inner.Def == vecDef || inner.Def == optionDef || inner.Def == resultDef ||
+		(inner.Def.Kind == TDNative && (inner.Def.Name == "HashMap" || inner.Def.Name == "BTreeMap" || inner.Def.Name == "HashSet" || inner.Def.Name == "BTreeSet" || inner.Def.Name == "VecDeque")):
+		for _, a := range inner.Args {
+			if a != nil && a.K == TyParam && ck.isGeneric(a.Name) && !ck.paramBoundsMay(a.Name, clone) {
+				return recv
+			}
+			if a.known() && a.Def.Mod != nil && a.Def.Mod.Crate == ck.in.g.main && ck.lacksTrait(a, clone) {
+				return recv
+			}
+		}
 	case inner.Def.Mod != nil && inner.Def.Mod.Crate == ck.in.g.main:
 		for _, im := range inner.Def.Impls {
 			if _, ok := im.Fns["clone"]; ok && im.Trait == nil {

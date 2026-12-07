@@ -293,6 +293,9 @@ type checker struct {
 	// closureMoves holds the first move of a captured local in the body of
 	// each closure that moves one (see closureScope.moveAt).
 	closureMoves map[*syntax.ClosureExpr]closureScope
+	// closureMutBorrows holds the first mutable borrow/write of a captured
+	// local in the body of each closure that mutates one.
+	closureMutBorrows map[*syntax.ClosureExpr]closureScope
 	// selfTy is the type `Self` names (nil outside impls and traits);
 	// retTy is the declared return type of the innermost function or
 	// closure body (nil when unknown).
@@ -312,9 +315,9 @@ type checker struct {
 	// closureNoCoerce is set when checking an unannotated closure in a
 	// context that does not coerce its return value (e.g. `.map`, unannotated
 	// `let`); closureRetRaw when the context expects a raw pointer return.
-	closureNoCoerce  bool
-	closureRetRaw    bool
-	closureParamHint *Ty
+	closureNoCoerce   bool
+	closureRetRaw     bool
+	closureParamHints []*Ty
 	// valueBlocks are blocks whose value is used, marked just before they
 	// are checked; escTail holds the statements of the one being checked
 	// while its tail is pending (see blockTailEscape).
@@ -407,6 +410,11 @@ type closureScope struct {
 	// body (E0507 when the closure must be Fn or FnMut).
 	moveAt  syntax.Pos
 	moveVar string
+	// mutAt, mutVar and mutBorrow record the first mutable borrow or write
+	// of a captured local in the body (E0596 when the closure must be Fn/AsyncFn).
+	mutAt     syntax.Pos
+	mutVar    string
+	mutBorrow bool
 }
 
 // flowState is the move-tracking state of one function body.
@@ -1328,9 +1336,8 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			pMark := len(ck.vars)
 			pTy := ck.resolve(p.Type)
 			ck.patSource = "function parameters"
-			ck.refPatOn = true
 			ck.patT(p.Pat, pTy)
-			ck.refPatOn = false
+			ck.patRefChecks(p.Pat, pTy, syntax.Pos{}, false, false)
 			ck.patSource = ""
 			ck.noteParamRefs(p.Pat, pTy, pMark)
 			if syntaxTypeHasStaticInPointee(p.Type) {
@@ -1405,7 +1412,8 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			}
 		}
 		errsAtRet := len(ck.errs)
-		if ck.refIntoOwnParam(got, ck.retTy) {
+		if ck.mutRefCoerceCheck(at, got, ck.retTy) {
+		} else if ck.refIntoOwnParam(got, ck.retTy) {
 			ck.errorf(at, "E0308", "mismatched types: expected `%s`, found `%s`", ck.retTy, got)
 		} else {
 			ck.expect(at, got, ck.retTy, "E0308")
