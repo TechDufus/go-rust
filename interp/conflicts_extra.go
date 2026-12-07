@@ -787,18 +787,18 @@ const unionSeg = "\x00union"
 // expression that certainly moves a non-Copy local (or `*box_local`), so an
 // active mutable borrow is reported as a move conflict rather than a read.
 func (ck *checker) checkMoveAccess(e syntax.Expr) {
-	if ck.flow.moved == nil || !ck.condAllowsMoveConflict() || e == nil {
+	if ck.flow.moved == nil || e == nil {
 		return
 	}
 	u := unparenExpr(e)
 	if i := ck.varIdx(u); i >= 0 {
-		if ck.movesTy(ck.vars[i].ty) {
+		if ck.condAllowsMoveConflict(i) && ck.movesTy(ck.vars[i].ty) {
 			ck.access(i, nil, accMove, u.ExprPos())
 		}
 		return
 	}
 	if un, ok := u.(*syntax.UnaryExpr); ok && un.Op == "*" {
-		if i := ck.varIdx(unparenExpr(un.X)); i >= 0 {
+		if i := ck.varIdx(unparenExpr(un.X)); i >= 0 && ck.condAllowsMoveConflict(i) {
 			vt := ck.vars[i].ty
 			if vt.known() && vt.Def == boxDef && len(vt.Args) == 1 && (ck.movesTy(vt.Args[0]) || isMutRefTy(vt.Args[0])) {
 				ck.access(i, []string{"*"}, accMove, startPos(u))
@@ -863,7 +863,10 @@ func (ck *checker) clearRefReassignLoans(li int) {
 		return
 	}
 	t := ck.vars[li].ty
-	if !t.known() || t.Def != refDef {
+	if !t.known() {
+		return
+	}
+	if t.Def != refDef && (t.Def == nil || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main) && t.K != TyParam {
 		return
 	}
 	kept := ck.flow.borrows[:0]
@@ -887,7 +890,10 @@ func (ck *checker) noteAssignLoans(lhs, rhs syntax.Expr) {
 		return
 	}
 	t := ck.vars[li].ty
-	if !t.known() || t.Def != refDef {
+	if !t.known() {
+		return
+	}
+	if t.Def != refDef && (t.Def == nil || t.Def.Mod == nil || t.Def.Mod.Crate != ck.in.g.main) && t.K != TyParam {
 		return
 	}
 	loans := ck.loansOf(rhs, 0)
@@ -2325,7 +2331,7 @@ func isSlicePatOrRef(p syntax.Pat) bool {
 // condAllowsMoveConflict reports whether a move inside a branch (`ck.flow.cond > 0`)
 // can certainly conflict with an active borrow (either the borrow was created
 // inside the current branch, or the rest of the current block does not diverge).
-func (ck *checker) condAllowsMoveConflict() bool {
+func (ck *checker) condAllowsMoveConflict(movedIdx int) bool {
 	if ck.flow.cond == 0 {
 		return true
 	}
@@ -2337,10 +2343,34 @@ func (ck *checker) condAllowsMoveConflict() bool {
 	if fr.i+1 >= len(fr.stmts) {
 		return true
 	}
+	// Helper: reports whether expr e mentions any local holding a borrow of movedIdx.
+	mentionsBorrower := func(e syntax.Expr) bool {
+		if e == nil || movedIdx < 0 {
+			return false
+		}
+		for _, b := range ck.flow.borrows {
+			if b.target == movedIdx && b.ref >= 0 && b.ref < len(ck.vars) {
+				if mentions(e, ck.vars[b.ref].name) == mentionYes {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	for _, s := range fr.stmts[fr.i+1:] {
 		if es, ok := s.(*syntax.ExprStmt); ok {
-			switch unparenExpr(es.Expr).(type) {
-			case *syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr:
+			switch x := unparenExpr(es.Expr).(type) {
+			case *syntax.ReturnExpr:
+				if mentionsBorrower(x.X) {
+					return true
+				}
+				return false
+			case *syntax.BreakExpr:
+				if mentionsBorrower(x.X) {
+					return true
+				}
+				return false
+			case *syntax.ContinueExpr:
 				return false
 			}
 		}
@@ -2393,23 +2423,31 @@ func (ck *checker) checkMethodImplicitMutReborrowAccess(e *syntax.MethodCallExpr
 		return
 	}
 	var fd *FnDef
-	var m *methodRef
-	ck.quiet(func() { m = ck.in.staticMethodOf(rb.Def, e.Method) })
-	if m != nil && m.fn != nil && len(m.alts) == 0 {
-		fd = m.fn
-	}
-	if fd == nil {
-		for _, im := range rb.Def.Impls {
+	lookupOn := func(d *TypeDef) *FnDef {
+		if d == nil {
+			return nil
+		}
+		var m *methodRef
+		ck.quiet(func() { m = ck.in.staticMethodOf(d, e.Method) })
+		if m != nil && m.fn != nil && len(m.alts) == 0 {
+			return m.fn
+		}
+		for _, im := range d.Impls {
 			if im.Trait != nil {
 				if f, ok := im.Fns[e.Method]; ok {
-					fd = f
-					break
+					return f
 				}
 				if f, ok := im.Trait.Fns[e.Method]; ok {
-					fd = f
-					break
+					return f
 				}
 			}
+		}
+		return nil
+	}
+	fd = lookupOn(rb.Def)
+	if fd == nil {
+		if dt := ck.userDerefTarget(rb); dt.known() {
+			fd = lookupOn(dt.Def)
 		}
 	}
 	if fd != nil {
@@ -3947,9 +3985,46 @@ func (ck *checker) checkCallStaticEscapeE0521(fd *FnDef, e *syntax.CallExpr) {
 		}
 	}
 	// 2. Parameter typed directly as `&'static ...` receiving a non-'static param,
-	//    or `&'static &'a ...` implying `'a: 'static` while another arg is a non-'static param
-	//    (`f(&self, x)` in `ice-on-non-ref-sig-ty.rs`).
-	staticLts := map[string]bool{}
+	//    or `&'static &'a ...` implying `'a: 'static`, or explicit `where 'a: 'static`
+	//    (directly or transitively `'a: 'b, 'b: 'static`), or `*const/*mut dyn Trait<'static>`
+	//    or `&Wrapper<dyn Trait>` (implicit `+'static` object-lifetime default).
+	staticLts := map[string]bool{"'static": true}
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind == syntax.LifetimeParam {
+			for _, b := range gp.Bounds {
+				if b.Trait == nil && b.Lifetime == "'static" {
+					staticLts[gp.Name] = true
+				}
+			}
+		}
+	}
+	// Propagate transitive lifetime outlives bounds to `'static` (`'a: 'b, 'b: 'static`).
+	ltChanged := true
+	for ltChanged {
+		ltChanged = false
+		for _, gp := range sig.Generics.Params {
+			if gp.Kind != syntax.LifetimeParam || staticLts[gp.Name] {
+				continue
+			}
+			for _, b := range gp.Bounds {
+				if b.Trait == nil && staticLts[b.Lifetime] {
+					staticLts[gp.Name] = true
+					ltChanged = true
+				}
+			}
+		}
+		for _, wp := range sig.Generics.Where {
+			if wp.Lifetime == "" || staticLts[wp.Lifetime] {
+				continue
+			}
+			for _, b := range wp.Bounds {
+				if b.Trait == nil && staticLts[b.Lifetime] {
+					staticLts[wp.Lifetime] = true
+					ltChanged = true
+				}
+			}
+		}
+	}
 	for i, p := range sig.Params {
 		if i >= len(e.Args) {
 			break
@@ -3963,15 +4038,28 @@ func (ck *checker) checkCallStaticEscapeE0521(fd *FnDef, e *syntax.CallExpr) {
 				staticLts[lt] = true
 			}
 		}
+		// Raw pointer to `dyn Trait<'static>` (e.g. `require_static(ptr as _)`).
+		if pt, ok := unparenType(p.Type).(*syntax.PtrType); ok && typeMentionsStaticDyn(pt.Elem) {
+			if ck.argHasNonStaticLifetime(e.Args[i]) {
+				ck.errorf(startPos(e), "E0521", "borrowed data escapes outside of function")
+				return
+			}
+		}
+		// `&Wrapper<dyn Trait>` where `Wrapper<T>` has no lifetime parameters so
+		// `dyn Trait` defaults to `'static`, called with `&Wrapper<dyn Trait + 'a>`.
+		if ck.paramHasImplicitStaticDyn(p.Type, fd.Mod) && ck.argHasNonStaticExplicitDyn(e.Args[i]) {
+			ck.errorf(startPos(e), "E0521", "borrowed data escapes outside of function")
+			return
+		}
 	}
-	if len(staticLts) > 0 {
+	if len(staticLts) > 1 {
 		for i, p := range sig.Params {
 			if i >= len(e.Args) {
 				break
 			}
 			for lt := range typeLifetimes(p.Type) {
 				if staticLts[lt] && ck.exprCapturesNonStaticParam(e.Args[i], 0) {
-					ck.errorf(startPos(e.Args[i]), "E0521", "borrowed data escapes outside of function")
+					ck.errorf(startPos(e), "E0521", "borrowed data escapes outside of function")
 					return
 				}
 			}
@@ -4096,6 +4184,10 @@ func (ck *checker) exprCapturesNonStaticParam(e syntax.Expr, depth int) bool {
 			return ck.exprCapturesNonStaticParam(ck.vars[i].closure, depth+1)
 		}
 		return false
+	case *syntax.RefExpr:
+		if !x.Raw {
+			return ck.exprCapturesNonStaticParam(x.X, depth+1)
+		}
 	case *syntax.ClosureExpr:
 		return ck.bodyCapturesNonStaticParam(x.Body, x.Params)
 	case *syntax.BlockExpr:

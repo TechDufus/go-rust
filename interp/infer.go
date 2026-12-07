@@ -356,6 +356,12 @@ func (in *inferer) derefTo(from *term) bool {
 		if isIntDef(from.def) || isFloatDef(from.def) || from.def == boolDef || from.def == charDef || from.def == strDef {
 			return false
 		}
+		if from.def.Kind == TDNative {
+			switch from.def.Name {
+			case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "LinkedList":
+				return false // these std collections do not implement Deref
+			}
+		}
 		if from.def.Mod == nil || from.def.Kind == TDNative || from.def == stringDef || from.def == vecDef || from.def == boxDef {
 			return true
 		}
@@ -641,7 +647,7 @@ func (in *inferer) unsizes(from, to *term, depth int) bool {
 		return true
 	}
 	f, t := find(from), find(to)
-	if f == t || f.k == tErr || t.k == tErr || f.k == tVar || t.k == tVar {
+	if f == t || f.k == tErr || t.k == tErr || (f.k == tVar && f.lit == litNone) || (t.k == tVar && t.lit == litNone) {
 		return true
 	}
 	switch {

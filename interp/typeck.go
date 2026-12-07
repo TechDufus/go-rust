@@ -412,7 +412,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		}
 		ck.closureUnique(i, false)
 		ck.noteClosureMove(i, e.ExprPos())
-		if ck.condAllowsMoveConflict() {
+		if ck.condAllowsMoveConflict(i) {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})

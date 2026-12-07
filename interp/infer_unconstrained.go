@@ -72,9 +72,75 @@ func (in *inferer) unconstrainedMethodParams(fd *FnDef, turbo *syntax.GenericArg
 		if !ok {
 			continue
 		}
-		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v, constParam: gp.Kind == syntax.ConstParam})
+		forceCode := ""
+		if gp.Kind == syntax.TypeParam && methodParamHasTraitBound(fd, gp.Name) {
+			forceCode = "E0283"
+		}
+		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v, constParam: gp.Kind == syntax.ConstParam, forceCode: forceCode})
 		return
 	}
+}
+
+func methodParamHasTraitBound(fd *FnDef, name string) bool {
+	hasNonSized := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Maybe || b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			if b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	checkSig := func(sig *syntax.FnSig, paramIdx int) bool {
+		if sig == nil {
+			return false
+		}
+		pname := name
+		if paramIdx >= 0 {
+			k := 0
+			for _, gp := range sig.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					if k == paramIdx {
+						pname = gp.Name
+						break
+					}
+					k++
+				}
+			}
+		}
+		for _, gp := range sig.Generics.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == pname && hasNonSized(gp.Bounds) {
+				return true
+			}
+		}
+		for _, wp := range sig.Generics.Where {
+			if ltSimpleTypeName(wp.Type) == pname && hasNonSized(wp.Bounds) {
+				return true
+			}
+		}
+		return false
+	}
+	if checkSig(&fd.Item.Sig, -1) {
+		return true
+	}
+	// If fd is a trait impl method, also check the corresponding trait method's bounds.
+	if fd.Impl != nil && fd.Impl.Trait != nil {
+		if tf, ok := fd.Impl.Trait.Fns[fd.Name]; ok && tf != nil && tf.Item != nil {
+			idx := 0
+			for _, gp := range fd.Item.Sig.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					if gp.Name == name {
+						return checkSig(&tf.Item.Sig, idx)
+					}
+					idx++
+				}
+			}
+		}
+	}
+	return false
 }
 
 // unconstrainedImplParams records an ambiguity for a type parameter of

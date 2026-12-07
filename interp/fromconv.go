@@ -151,6 +151,19 @@ func (ck *checker) fromCall(e *syntax.CallExpr, args []*Ty) {
 	}
 	target := defTy(d)
 	if ck.fromMissing(target, args[0]) {
-		ck.errorf(startPos(e.Fn), "E0277", "the trait bound `%s: From<%s>` is not satisfied", d.Name, diagTypeName(args[0]))
+		// When `d` has no user `impl From<...> for d`, rustc selects the unique
+		// blanket `impl<T> From<T> for T` and reports E0308 on the argument.
+		hasUserFrom := false
+		for _, im := range d.Impls {
+			if im.Trait != nil && isStdConvTrait(ck, im.Trait, "From") {
+				hasUserFrom = true
+				break
+			}
+		}
+		if !hasUserFrom {
+			ck.errorf(startPos(e.Args[0]), "E0308", "mismatched types: expected `%s`, found `%s`", d.Name, diagTypeName(args[0]))
+		} else {
+			ck.errorf(startPos(e.Fn), "E0277", "the trait bound `%s: From<%s>` is not satisfied", d.Name, diagTypeName(args[0]))
+		}
 	}
 }

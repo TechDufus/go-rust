@@ -713,7 +713,13 @@ block-tail/subtyping/closure/const-arg/assoc-bound mismatches (E0308), closure/p
 outlives and lifetime bounds (E0309, E0373, E0478, E0621, E0700, E0713, E0716, E0803),
 `HashSet` operator/method bounds (E0369, E0599), `no_std` `alloc` imports & edition-2018+
 unresolved global crate paths (E0432, E0433), uninhabited/cfg/HRTB borrowck and indexing
-(E0503, E0506, E0507, E0608), and macro-in-attribute/lifetime/normalization non-code errors. `unknown_lints`:
+(E0503, E0506, E0507, E0608), macro-in-attribute/lifetime/normalization non-code errors, and
+semantic error-code alignment across `@`-pattern bindings (E0382, E0499), static/HRTB/region
+outlives (E0521, E0621, E0623), deref/reassignment/inline-const/dropck borrows (E0499, E0505,
+E0597), GAT/edition-2015/const-array/recursive-impl/inference/coercion diagnostics (E0106, E0191,
+E0277, E0282, E0283, E0308, E0637), standalone missing const parameters (E0425), `std::vec`
+imports (E0432), empty-crate missing `main` with attribute errors (E0601), and non-generic
+recursive RPIT defining uses (E0792). `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.

@@ -991,7 +991,25 @@ func (ck *checker) hrtbCheckCall(call *syntax.CallExpr, mod *Module, envPreds []
 			}
 			res := ck.checkHRTBGoal(bound, subj, tr, targs, mod, envPreds, 0)
 			if res.status == hrtbNotGeneral {
-				ck.errorf(startPos(call), "", "implementation of `%s` is not general enough", res.trait)
+				// When the subject is an unconstrained type parameter with a
+				// non-HRTB where-bound (e.g. `F: Foo<'x>` failing `for<'a> Foo<'a>`),
+				// rustc reports E0277 ("the trait bound `for<...> F: Foo<...>` is not satisfied")
+				// rather than noncode "implementation is not general enough".
+				isEnvTypeParam := false
+				if spt, ok := unparenType(subj).(*syntax.PathType); ok && spt.Path != nil && spt.Path.QSelf == nil && !spt.Path.Global && len(spt.Path.Segments) == 1 && spt.Path.Segments[0].Args == nil {
+					sn := spt.Path.Segments[0].Name
+					for _, ep := range envPreds {
+						if ept, ok := unparenType(ep.Type).(*syntax.PathType); ok && ept.Path != nil && len(ept.Path.Segments) == 1 && ept.Path.Segments[0].Name == sn {
+							isEnvTypeParam = true
+							break
+						}
+					}
+				}
+				if isEnvTypeParam {
+					ck.errorf(startPos(call), "E0277", "the trait bound `for<...> %s: %s` is not satisfied", ltSimpleTypeName(subj), res.trait)
+				} else {
+					ck.errorf(startPos(call), "", "implementation of `%s` is not general enough", res.trait)
+				}
 				return
 			}
 		}

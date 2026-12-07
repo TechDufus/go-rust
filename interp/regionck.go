@@ -2271,6 +2271,23 @@ func (rc *regionCk) flowMode(e syntax.Expr, to *rty, mode variance, what string,
 		}
 		if sub, sup, ok := rc.within(v.t, to, mode); !ok {
 			rc.regionErr(pos, what, sub, sup)
+			// If the outer reference mismatched on two named lifetimes (non-E0621),
+			// still check inner lifetimes for an anonymous parameter lifetime (E0621),
+			// e.g. `fn mk<'a, 'b>(x: &'a Ast, y: &'b Ast) -> Ast<'a>` where `y`'s
+			// elided inner lifetime requires `'a`.
+			if v.t.ref && to.ref && !rc.noE0621 && !rc.anon[sub] && !rc.anon[sup] {
+				innerMode := mode
+				if to.mut {
+					innerMode = mode.xform(vInv)
+				}
+				if isub, isup, iok := rc.within(v.t.elem, to.elem, innerMode); !iok {
+					_, subP := rc.paramOf[isub]
+					_, supP := rc.paramOf[isup]
+					if (subP && !rc.anon[isup] && isup != "'static") || (supP && !rc.anon[isub] && isub != "'static") {
+						rc.regionErr(pos, what, isub, isup)
+					}
+				}
+			}
 		}
 	}
 }

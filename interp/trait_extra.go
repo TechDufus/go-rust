@@ -262,6 +262,10 @@ func (ck *checker) implTraitArgsDiffer(im *Impl, want []*Ty) bool {
 // certainlyNotImplArgs is certainlyNotImpl that also rejects impls whose trait
 // type arguments certainly differ from traitArgs.
 func (ck *checker) certainlyNotImplArgs(t *Ty, tr *TraitDef, traitArgs []*Ty) bool {
+	return ck.certainlyNotImplDepth(t, tr, traitArgs, 0)
+}
+
+func (ck *checker) certainlyNotImplDepth(t *Ty, tr *TraitDef, traitArgs []*Ty, depth int) bool {
 	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
 		return false
 	}
@@ -287,10 +291,145 @@ func (ck *checker) certainlyNotImplArgs(t *Ty, tr *TraitDef, traitArgs []*Ty) bo
 			if ck.implTraitArgsDiffer(im, traitArgs) {
 				continue
 			}
+			if depth < 6 && ck.implBoundsCertainlyUnmet(im, t, depth) {
+				continue
+			}
 			return false
 		}
 	}
 	return true
+}
+
+// implBoundsCertainlyUnmet reports whether impl `im` for `t` has a user-trait
+// bound on one of its type parameters (e.g. `impl<B: T2> T1 for Wrapper<B>`)
+// that the corresponding concrete/type-param argument of `t` certainly fails.
+func (ck *checker) implBoundsCertainlyUnmet(im *Impl, t *Ty, depth int) bool {
+	if im == nil || im.Item == nil || t == nil || !t.known() {
+		return false
+	}
+	g := &im.Item.Generics
+	if len(g.Params) == 0 {
+		return false
+	}
+	implParams := map[string]bool{}
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.TypeParam {
+			implParams[gp.Name] = true
+		}
+	}
+	if len(implParams) == 0 {
+		return false
+	}
+	subst := map[string]*Ty{}
+	var matchTy func(pat syntax.Type, val *Ty) bool
+	matchTy = func(pat syntax.Type, val *Ty) bool {
+		if pat == nil || val == nil {
+			return true
+		}
+		switch p := unparenType(pat).(type) {
+		case *syntax.PathType:
+			if p.Path == nil || len(p.Path.Segments) == 0 {
+				return true
+			}
+			if p.Path.QSelf == nil && !p.Path.Global && len(p.Path.Segments) == 1 && p.Path.Segments[0].Args == nil {
+				nm := p.Path.Segments[0].Name
+				if implParams[nm] {
+					if prev, ok := subst[nm]; ok && prev != val {
+						return true
+					}
+					subst[nm] = val
+					return true
+				}
+			}
+			if !val.known() {
+				return true
+			}
+			last := p.Path.Segments[len(p.Path.Segments)-1]
+			if last.Args == nil || last.Args.Paren {
+				return true
+			}
+			k := 0
+			for _, a := range last.Args.Args {
+				if a.Lifetime != "" || a.AssocName != "" {
+					continue
+				}
+				if a.Type != nil && k < len(val.Args) {
+					matchTy(a.Type, val.Args[k])
+				}
+				k++
+			}
+		case *syntax.TupleType:
+			if !val.known() || val.Def != tupleDef || len(p.Elems) != len(val.Args) {
+				return false
+			}
+			for i, el := range p.Elems {
+				if !matchTy(el, val.Args[i]) {
+					return false
+				}
+			}
+		case *syntax.RefType:
+			if !val.known() || val.Def != refDef || len(val.Args) != 1 {
+				return false
+			}
+			return matchTy(p.Elem, val.Args[0])
+		}
+		return true
+	}
+	if !matchTy(im.Item.SelfTy, t) || len(subst) == 0 {
+		return false
+	}
+	checkBounds := func(pname string, bs []syntax.Bound) bool {
+		at := subst[pname]
+		if at == nil {
+			return false
+		}
+		for _, b := range bs {
+			if b.Maybe || b.Trait == nil || len(b.ForLifetimes) > 0 {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if last.Args != nil {
+				continue
+			}
+			var btr *TraitDef
+			ck.quiet(func() { btr, _ = ck.in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef) })
+			if btr == nil || btr.Mod == nil || btr.Mod.Crate != ck.in.g.main || btr.Item == nil || btr.Item.Auto {
+				continue
+			}
+			if ck.whereNames(btr) {
+				continue
+			}
+			if at.K == TyParam {
+				if !ck.paramMayHave(at.Name, btr) {
+					return true
+				}
+			} else if at.known() {
+				if at.Def == litIntDef || at.Def == litFloatDef {
+					if ck.lacksTraitArgs(at, btr, nil) {
+						return true
+					}
+				} else if at.Def == refDef || at.Def == boxDef || at.Def == ptrDef {
+					if ck.noWrapperImplArgs(at, btr, nil) {
+						return true
+					}
+				} else if ck.certainlyNotImplDepth(at, btr, nil, depth+1) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.TypeParam && checkBounds(gp.Name, gp.Bounds) {
+			return true
+		}
+	}
+	for _, wp := range g.Where {
+		if nm := ltSimpleTypeName(wp.Type); implParams[nm] && checkBounds(nm, wp.Bounds) {
+			return true
+		}
+	}
+	return false
 }
 
 // noWrapperImplArgs is noWrapperImpl that also rejects impls whose trait type

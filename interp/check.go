@@ -42,6 +42,9 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 	return in.protect(func() int {
 		crate, f, code := in.loadProgram(file, src)
 		if crate == nil {
+			if code == 1 && in.g.syntaxErrs == 0 {
+				in.checkLoadFailConstParamE0425(file, src, stderr)
+			}
 			return code
 		}
 		errs := in.checkCrate(crate, f)
@@ -624,6 +627,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkWrongCodeExtra(c, f)
 	ck.checkMacroWcodeExtra(c, f)
 	ck.checkFinalAcceptExtra(c, f)
+	ck.checkSemanticWCodeExtra(c, f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col

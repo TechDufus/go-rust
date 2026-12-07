@@ -472,7 +472,26 @@ func (ck *checker) valuePathTypeArgs(path *syntax.Path, ent any) {
 	segs := path.Segments
 	n := len(segs)
 	if n >= 2 && segs[n-2].Args != nil && !segs[n-2].Args.Paren {
-		ck.checkTypeArgCount(&syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:n-1]})
+		prefix := &syntax.Path{Pos: path.Pos, Global: path.Global, Segments: segs[:n-1]}
+		if suppliedArgs(segs[n-2].Args) == 0 && suppliedLifetimes(segs[n-2].Args) > 0 {
+			// In a value path (`Type::<'a>::ASSOC`), type arguments may be
+			// omitted for inference when only lifetime arguments are written;
+			// still validate the lifetime argument count.
+			kind, _, g := ck.userDecl(prefix)
+			var lifetimes int
+			if g != nil {
+				_, _, lifetimes = genericCounts(g)
+			} else if _, sg, ok := ck.stdDecl(prefix); ok {
+				kind, lifetimes = sg.kind, sg.lifetimes
+			} else {
+				return
+			}
+			if lts := suppliedLifetimes(segs[n-2].Args); lts > lifetimes || (lts > 0 && lts < lifetimes) {
+				ck.errorf(prefix.Pos, "E0107", "%s takes %s but %s supplied", kind, plural(lifetimes, "lifetime argument"), strings.Replace(suppliedWord(lts), "generic", "lifetime", 1))
+			}
+			return
+		}
+		ck.checkTypeArgCount(prefix)
 		return
 	}
 	// A tuple struct constructor is itself the type: `L::<'static>(..)`.

@@ -1048,8 +1048,26 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 			}
 			return errT
 		case "!":
-			if r := find(x); r.k == tCon && r.def == boolDef || isIntCon(r) || r.k == tVar && r.lit == litInt {
+			r := find(x)
+			if r.k == tCon && r.def == boolDef || isIntCon(r) || r.k == tVar && r.lit == litInt {
 				return x
+			}
+			// `!x` on an unconstrained type variable cannot infer `x`'s type
+			// (since `Not::Output` need not equal `Self`).
+			if r.k == tVar && r.lit == litNone {
+				if p, ok := unparenExpr(e.X).(*syntax.PathExpr); ok && p.Path != nil && !p.Path.Global && p.Path.QSelf == nil && len(p.Path.Segments) == 1 {
+					seg := p.Path.Segments[0]
+					for i := len(in.locals) - 1; i >= 0; i-- {
+						l := in.locals[i]
+						if l.name == seg.Name && l.mark == seg.Mark {
+							if l.amb != nil {
+								l.amb.used = false
+								l.amb.forceCode = "E0282"
+							}
+							break
+						}
+					}
+				}
 			}
 			return errT
 		case "-":

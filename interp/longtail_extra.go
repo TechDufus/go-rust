@@ -4355,10 +4355,12 @@ func ltTypeMentionsLifetime(t syntax.Type, lt string) bool {
 				found = true
 				return false
 			}
-		case *syntax.GenericArg:
-			if x.Lifetime == lt {
-				found = true
-				return false
+		case *syntax.GenericArgs:
+			for _, a := range x.Args {
+				if a.Lifetime == lt {
+					found = true
+					return false
+				}
 			}
 		case *syntax.Bound:
 			if x.Lifetime == lt {
@@ -5068,6 +5070,17 @@ func ltHasLateBoundLifetime(fn *syntax.FnItem) bool {
 		for _, b := range wp.Bounds {
 			if b.Lifetime != "" {
 				early[b.Lifetime] = true
+			}
+		}
+	}
+	for _, p := range fn.Sig.Params {
+		if _, isAPIT := unparenType(p.Type).(*syntax.ImplTraitType); isAPIT {
+			// Lifetimes mentioned inside an `impl Trait` parameter (APIT) are
+			// early-bound (the APIT desugars to a bounded generic type parameter).
+			for _, lt := range lts {
+				if ltTypeMentionsLifetime(p.Type, lt) {
+					early[lt] = true
+				}
 			}
 		}
 	}
