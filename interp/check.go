@@ -87,6 +87,15 @@ type checkVar struct {
 	// closureLet is set when closure is the whole initializer of an
 	// unannotated `let`: its signature is inferred, not higher-ranked.
 	closureLet bool
+	// hrtbParam marks a closure parameter with a higher-ranked lifetime (`|x: &T|`,
+	// or inferred from `Fn(&T)` / `for<'r> Fn(&'r T)`): escaping it outside the
+	// closure is E0521.
+	hrtbParam bool
+	// nonStaticParam marks a function/method parameter carrying a non-'static
+	// lifetime (`&self`, `x: &'a T`, `Box<dyn Trait + 'a>`, `&dyn Error`).
+	nonStaticParam bool
+	// paramSyn stores the written syntax type of a parameter for E0521 checks.
+	paramSyn syntax.Type
 	// callPath is the path a local was bound to (`let f = S::<&'static
 	// u32>;`), whose calls through the local are judged like direct ones.
 	callPath *syntax.Path
@@ -495,6 +504,15 @@ type flowState struct {
 	cond int
 	// unreachable is set after a diverging statement of the current block.
 	unreachable bool
+	// currentArgs holds the arguments of a method call (or LHS of assignment)
+	// while checking borrow conflicts (`v.push(tail[0])`, `y.a = x`).
+	currentArgs    []syntax.Expr
+	currentArgsAll bool
+	// inReturnExpr is set to `e.X` while checking `return e.X`: non-Drop
+	// borrows and iterators cannot be used after the return executes.
+	inReturnExpr syntax.Expr
+	// inMacro counts enclosing expanded statement/expression macros.
+	inMacro int
 }
 
 // popVars ends the scope of the locals from index mark on.
@@ -1348,6 +1366,9 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				st = ck.selfTy
 			}
 			ck.bindVar("self", 0, st, sp.Ref || !sp.Mut)
+			if sp.Ref && sp.Lifetime != "'static" {
+				ck.vars[len(ck.vars)-1].nonStaticParam = true
+			}
 			if sp.Mut && !sp.Ref && sp.Pos.Line > 0 {
 				ck.vars[len(ck.vars)-1].mutPos = sp.Pos
 			}
@@ -1372,6 +1393,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 					ck.vars[i].hasStaticArg = true
 				}
 			}
+			ck.markParamNonStatic(p.Type, pMark)
 			ck.refutable(p.Pat, pTy, "function argument")
 			pats = append(pats, p.Pat)
 		}

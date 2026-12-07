@@ -388,10 +388,17 @@ in a previous loop iteration (also a move followed by `continue`, which also lea
 moved; reported once, at a use after the loop, else an earlier use in it, else the move), by an
 earlier operand of the same expression (`(x, x)`,
 `f(s, s.len())`, `take(g) + take(g)`, `[u, u]`; a `move` closure capturing a moved value is
-reported at the closure), by an earlier call of an `FnOnce` closure or as the value of a block
-(`{x} + &x`; a borrow of a moved value is reported at the `&`), by a closure written earlier (a
-`move` closure moves the non-`Copy` locals it mentions, unless captured through a field; a plain
-closure those it uses by value, `|| x`, `|| drop(s)`), by a by-value `name @ sub` binding whose
+reported at the closure), by an earlier call of an `FnOnce` closure (including closures returned from `FnOnce`-only generic
+functions and `FnOnce`-bounded type parameters) or as the value of a block
+(`{x} + &x`, `x;`, `{x};`, `&{x}`; a borrow of a moved value is reported at the `&`), moves of
+`&mut T` locals in non-reborrowing positions (statement values, untyped `let r2 = r;`, `for _ in r`,
+`.await`, generic `T` call arguments, and `drop`/`forget`), moves of `Range`/`Sender`/`Receiver`/
+`Pin<&mut T>` and `#[derive(Copy)]` user types with non-`Copy` type arguments, by a closure written
+earlier (a `move` closure moves the non-`Copy` or `&mut` locals it mentions, including in macros
+and pre-2021 field projections; a plain closure those it uses by value, `|| x`, `|| drop(s)`,
+`|| { x; }`, or by-value slice patterns), by struct record update (`Foo { a, ..f }`) moving
+unmentioned fields, by single-arm irrefutable `match` patterns (including array/slice and or-patterns),
+by a by-value `name @ sub` binding whose
 `sub` binds a non-`Copy` part by value (`let a @ (b, c) = (U, U);`; with a `ref` binding in `sub`,
 or `ref name @ sub` moving or conflicting in `sub`, rustc reports errors without a code, as gorust
 does), by `dbg!(x)`, by a `for` loop over the
@@ -431,15 +438,28 @@ and data in an `Rc`/`Arc` or `Deref`-only wrapper), uninitialized use (E0381: a 
 local used where some path leaves it unassigned, through `if`/`else` and `match` branches, the
 right side of `&&`/`||`, `for` bodies and the `break`s leaving a `loop` or labeled block; a local
 named in a macro call the checker cannot expand, such as `asm!`, counts as assigned), and borrow
-conflicts within straight-line code (also a `&mut self` call whose argument borrows its receiver,
-`self.foo(self.bar())`, one `&mut` local passed as both `&mut` and `&`, a field or method reached
-through a user `Deref` impl, which borrows the whole base, and a reference a `&self` method returns
+conflicts within straight-line code (also a `&mut self` call whose argument or non-`move` closure
+argument borrows its receiver, `self.foo(self.bar())`, `Self::foo(self, Self::bar(self))`, one
+`&mut` local passed as both `&mut` and `&`, union fields aliasing each other, a field or method
+reached through a user `Deref` impl, which borrows the whole base, overloaded `IndexMut`
+assignments and compound assignments `v[0] += ...`, explicit `&mut T`/`&T` reborrows, output
+parameter lifetime propagation (`&mut`/`&RefCell`), `async {}` block loans, `for`-loop iterator
+move conflicts, `match`/`if let`/`while let` scrutinee `Drop` temporaries and `if let` guard
+borrow conflicts, precise slice/array pattern `ref`/`ref mut` element/subslice loans, per-field
+match ergonomics on `&mut Struct`/`&Struct`, loop-carried mutable borrows pushed into outer
+containers, and a reference a `&self` method returns
 through `c: &mut C`, which reborrows `*c`; destructuring `let`/`match`/`if let` patterns borrow
-or use only the parts their bindings name; closures capture what closures nested in them do, and
-a function returning its argument's type passes its loans on) and with the loans a `for` loop's
+or use only the parts their bindings name; closures capture precisely the fields and places they
+read or write, and what closures nested in them do; and
+a function or method returning a lifetime-bearing type passes its loans on, including `dyn Trait`,
+`Option`/`Result`/structs, edition 2024 `-> impl Trait`, and `Deref::deref`) and with the loans a `for` loop's
 iterator holds for its body (`for x in v.iter() { v.push(*x) }`, also through lazy adapters; a
-conflict followed by `break` or `return` is accepted, as the iterator is not used again) (E0499,
-E0502, E0505, E0506, E0515 / E0713 for references or lifetime-bearing values returned (directly,
+conflict followed by `break` or `return` is accepted unless the iterator implements `Drop`, as the
+iterator is not used again) (E0499, E0502, E0503, E0505, E0506, E0521 for borrowed data escaping
+outside a function, method, or closure via higher-ranked `Fn*` closure arguments, explicit `&T`
+closure parameters pushed/assigned to outer variables or passed to `fn(&'static T)`, `move ||`
+upvar cross-borrows, `'static`-requiring calls/casts/`Box<dyn Trait>` impls, and non-`'static`
+`&dyn Error`/`&dyn Trait` method calls, E0515 / E0713 for references or lifetime-bearing values returned (directly,
 via `?`, or from closures) borrowing locals, `ref`/`ref mut` parameter bindings, `for ref`
 bindings, by-value parameters (also through an owned `Box`, `&*v`, `Self::Assoc` return types,
 slice/ref match patterns, `match`/`if`/block loans, `Box`/`Rc`/`Arc`/`Pin`/`Cow::Borrowed`,

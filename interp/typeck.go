@@ -412,7 +412,7 @@ func (ck *checker) noteMove(e syntax.Expr) {
 		}
 		ck.closureUnique(i, false)
 		ck.noteClosureMove(i, e.ExprPos())
-		if ck.flow.cond == 0 {
+		if ck.condAllowsMoveConflict() {
 			ck.access(i, nil, accMove, e.ExprPos())
 		}
 		ck.flow.pending = append(ck.flow.pending, moveAt{i, e.ExprPos()})
@@ -704,6 +704,9 @@ func (ck *checker) movesTy(t *Ty) bool {
 	}
 	if !t.known() {
 		return false
+	}
+	if ck.movesTyExtra(t) {
+		return true
 	}
 	d := t.Def
 	switch {
@@ -1496,12 +1499,17 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.flow.scrutRead = bare && !whole
 				ck.flow.scrutAt = ck.lastBindPos(s.Pat)
 				parts := ck.scrutParts(s.Init, s.Pat)
-				ck.flow.partsRead = parts >= 0
+				ck.flow.partsRead = parts >= 0 || isSlicePatOrRef(s.Pat)
 				ck.markValueBlock(s.Init)
 				savedNoCoerce, savedRetRaw := ck.closureNoCoerce, ck.closureRetRaw
 				if _, isCl := unparenExpr(s.Init).(*syntax.ClosureExpr); isCl {
 					ck.closureNoCoerce = s.Type == nil
 					ck.closureRetRaw = syntaxTyHasRawPtr(s.Type)
+				}
+				if ck.bindsByValue(s.Pat) {
+					if _, whole := s.Pat.(*syntax.IdentPat); whole {
+						ck.checkMoveAccess(s.Init)
+					}
 				}
 				got = ck.expr(s.Init)
 				ck.closureNoCoerce, ck.closureRetRaw = savedNoCoerce, savedRetRaw
@@ -1521,9 +1529,12 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.flow.placeOnly = false
 				if ck.bindsByValue(s.Pat) {
 					// A destructuring pattern moves only the fields it binds.
-					_, whole := s.Pat.(*syntax.IdentPat)
+					ip, whole := s.Pat.(*syntax.IdentPat)
 					ck.flow.partial = !whole
 					ck.noteMove(s.Init)
+					if whole && !ip.ByRef && (s.Type == nil || isInferType(s.Type)) {
+						ck.noteMutRefMove(s.Init)
+					}
 					ck.flow.partial = false
 				}
 				if ix, ok := unparenExpr(s.Init).(*syntax.IndexExpr); ok && !whole && ck.flow.moved != nil && ck.partsPat(s.Pat, got, 0) {
@@ -1576,6 +1587,8 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			}
 			ck.immutScrut, ck.scrutVar = "", 0
 			ck.noteRefBindings(s.Pat, s.Init, mark)
+			ck.notePatBorrowExtra(s.Pat, s.Init, mark, true)
+			ck.notePatRefMutClosure(s.Pat, s.Init)
 			ck.noteMatchRefLoans(s.Pat, s.Init, mark)
 			ck.staticPatLoans(s.Init, s.Pat)
 			if s.Init != nil {
@@ -1622,6 +1635,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Init != nil {
 				ck.noteBorrow(s)
 				ck.noteLetBorrowExtra(s, mark)
+				ck.noteLetBorrowExtra2(s, mark)
 				if ip, ok := s.Pat.(*syntax.IdentPat); ok && ip.Sub == nil && len(ck.vars) == mark+1 {
 					ck.tempChecks(s.Init, mark, true, ip.ByRef)
 				} else if rp, ok := s.Pat.(*syntax.RefPat); ok && len(ck.vars) == mark+1 {
@@ -1664,6 +1678,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			} else if s.Semi {
 				ck.moveOutOfBorrow(s.Expr)
 				ck.noteClosureFieldStmtMove(s.Expr)
+				ck.noteStmtValueMove(s.Expr)
 			}
 		case *syntax.ItemStmt:
 			ck.item(s.Item)
@@ -1686,6 +1701,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				}
 				break
 			}
+			ck.flow.inMacro++
 			tl := isThreadLocal(s.Mac)
 			if tl {
 				ck.threadLocal++
@@ -1699,6 +1715,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if tl {
 				ck.threadLocal--
 			}
+			ck.flow.inMacro--
 			if last && !s.Semi {
 				tail, hasTail = t, true
 				if ex.expr != nil {
@@ -1740,7 +1757,7 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 		ck.flow.scrutRead = bare
 		ck.flow.scrutAt = ck.lastBindPos(c.Pat)
 		parts := ck.scrutParts(c.X, c.Pat)
-		ck.flow.partsRead = parts >= 0
+		ck.flow.partsRead = parts >= 0 || isSlicePatOrRef(c.Pat)
 		x := ck.expr(c.X)
 		ck.flow.partsRead = false
 		if parts >= 0 {
@@ -1758,6 +1775,9 @@ func (ck *checker) cond(e syntax.Expr) []moveAt {
 			reported = ck.patRefChecks(c.Pat, x, startPos(c.X), ck.behindRef(c.X), ck.placeBehindShared(c.X))
 		}
 		ck.mutUnderImplicitRef(c.X, x, c.Pat, mark, reported)
+		ck.noteRefBindings(c.Pat, c.X, mark)
+		ck.notePatBorrowExtra(c.Pat, c.X, mark, false)
+		ck.notePatRefMutClosure(c.Pat, c.X)
 		return ck.patternMove(c.X, x, c.Pat, mark)
 	case *syntax.BinaryExpr:
 		if c.Op == "&&" {
@@ -1789,7 +1809,7 @@ func (ck *checker) patternMove(x syntax.Expr, xt *Ty, pat syntax.Pat, mark int) 
 	}
 	for j := mark; j < len(ck.vars); j++ {
 		v := ck.vars[j]
-		if !ck.movesTy(v.ty) {
+		if !ck.movesTy(v.ty) && (!isMutRefTy(v.ty) || patBindsByRef(pat, v.name)) {
 			continue
 		}
 		if i < 0 {
@@ -2481,25 +2501,39 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	if !isPath {
 		ft := ck.expr(e.Fn)
 		ck.notCallableErr(e.Fn, ft)
+		fnLoanID := ck.holdCallLoans(ck.loansOf(e.Fn, 0))
 		ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(_ int, a syntax.Expr) {
+			ck.checkMoveAccess(a)
 			ck.expr(a)
 			ck.noteMove(a)
 		})
+		ck.releaseLoans(fnLoanID)
+		ck.checkLoopInvariantMutCall(e, nil)
 		return nil
 	}
 	ft := ck.valuePath(pe.Path)
 	ck.fnMutCall(pe)
+	ck.checkFnPtrStaticParamE0521(pe, e.Args)
 	ck.typeIDOf(pe.Path, startPos(e.Fn))
 	ck.callSized(pe.Path)
+	var calleeLoanID int
+	if i := ck.varIdx(pe); i >= 0 {
+		calleeLoanID = ck.holdCallLoans(ck.heldLoans(i))
+	}
 	args := make([]*Ty, len(e.Args))
-	ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(i int, a syntax.Expr) {
+	evalArg := func(i int, a syntax.Expr) {
 		ck.markValueBlock(a)
+		ck.checkMoveAccess(a)
 		args[i] = ck.expr(a)
 		ck.noteMove(a)
-	})
+	}
+	if !ck.checkCallArgReborrows(e, evalArg) {
+		ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, evalArg)
+	}
+	ck.releaseLoans(calleeLoanID)
 	ck.fromCall(e, args)
-	// Calling an FnOnce closure moves it: a second call is E0382.
-	if i := ck.varIdx(pe); i >= 0 && ck.onceClosures[ck.vars[i].ty] {
+	// Calling an FnOnce closure or FnOnce-bounded param moves it: a second call is E0382.
+	if i := ck.varIdx(pe); i >= 0 && (ck.onceClosures[ck.vars[i].ty] || ck.fnOnceParam(ck.vars[i].ty)) {
 		ck.noteMove(e.Fn)
 	}
 	p := pe.Path
@@ -2572,7 +2606,12 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.dropForgetLint(e, ne.Name, args[0])
 		}
 	}
+	if chTy := ck.mpscChannelTy(ent); chTy != nil && len(args) == 0 {
+		return chTy
+	}
 	ck.stdUnsafeAssoc(e)
+	ck.noteCallGenericMutRefMoves(ent, e)
+	ck.checkUfcsMutSelfAccess(ent, e)
 	ck.forcedCall(ent, p, e)
 	switch d := ent.(type) {
 	case *FnDef:
@@ -2582,7 +2621,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		ck.constCall(d, startPos(e.Fn))
 		params, ret, ok := ck.sigTypes(d, p.Segments[len(p.Segments)-1].Args)
 		if !ok {
-			return nil
+			ck.checkCallHrtbClosureArgs(d, p, e)
+			ck.checkCallStaticEscapeE0521(d, e)
+			return ck.fnOnceRetClosure(d, e, args, nil)
 		}
 		sig := &d.Item.Sig
 		if len(params) != len(args) && !sig.Variadic && sig.VarArgs == nil {
@@ -2593,8 +2634,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			ck.expect(startPos(e.Args[i]), args[i], params[i], "E0308")
 		}
 		ck.checkImplicitMutReborrow(d, e.Args, args)
+		ck.checkCallImplicitMutReborrowAccess(d, e.Args)
 		ck.callBounds(d, e, args)
 		ck.checkCallExtra(d, e)
+		ck.noteCallOutParamLoans(d, e)
+		ck.checkLoopInvariantMutCall(e, d)
+		ck.checkCallHrtbClosureArgs(d, p, e)
+		ck.checkCallStaticEscapeE0521(d, e)
 		if sig.SelfParam == nil {
 			for _, i := range staticParams(d) {
 				if i < len(e.Args) {
@@ -2608,7 +2654,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if sig.Async || isImplFutureRet(sig.Ret) {
 			return defTy(futureDef)
 		}
-		return ret
+		return ck.fnOnceRetClosure(d, e, args, ret)
 	case *VariantDef:
 		if d.Kind == syntax.UnitStruct {
 			ck.errorf(startPos(e.Fn), "E0618", "expected function, found enum variant `%s::%s`", d.Def.Name, d.Name)
@@ -3049,8 +3095,11 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		ck.forcedBorrow(forced, fields[j].Type, f.Value)
 	}
 	ck.checkStructFnFields(def, e)
-	if e.Base != nil && variant == nil && def.Kind == TDStruct && baseTy != nil {
-		ck.expect(startPos(e.Base), baseTy, defTy(def), "E0308")
+	if e.Base != nil {
+		if variant == nil && def.Kind == TDStruct && baseTy != nil {
+			ck.expect(startPos(e.Base), baseTy, defTy(def), "E0308")
+		}
+		ck.fruPartMoves(e, def, fields, seen)
 	}
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {
@@ -3134,7 +3183,13 @@ func (ck *checker) unary(e *syntax.UnaryExpr) *Ty {
 	// raw borrow is safe; any other deref (inner, projected) still reads.
 	exempt := ck.rawDeref == e
 	ck.rawDeref = nil
+	if e.Op == "!" || e.Op == "-" {
+		ck.checkMoveAccess(e.X)
+	}
 	x := ck.expr(e.X)
+	if e.Op == "!" || e.Op == "-" {
+		ck.noteMove(e.X)
+	}
 	if !x.known() {
 		return nil
 	}
@@ -3674,7 +3729,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		if !viaRef && !ck.certainlySharedSelf(rt, e.Method) {
 			ck.noteMutUse(e.Recv)
 		}
-		if ck.needsMutSelf(rt, e.Method) {
+		if ck.needsMutSelf(rt, e.Method) || optionNeedsMutSelf(rt, e.Method) {
 			if m == 0 {
 				if viaRef {
 					ck.errorf(startPos(e.Recv), "E0596", "cannot borrow `*%s` as mutable, as it is behind a `&` reference", exprText(e.Recv))
@@ -3682,11 +3737,19 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 					ck.errorf(startPos(e.Recv), "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", exprText(e.Recv))
 				}
 			}
+			savedCurArgs := ck.flow.currentArgs
+			ck.flow.currentArgs = e.Args
 			if owned {
 				i, p := ck.placePath(e.Recv)
 				ck.access(i, p, accMut, startPos(e.Recv))
 				ck.noteClosureMut(i, startPos(e.Recv), true)
+			} else if viaRef && m == 1 {
+				if i, p := ck.placePath(e.Recv); i >= 0 {
+					ck.access(i, append(slices.Clone(p), "*"), accMut, startPos(e.Recv))
+					ck.noteClosureMut(i, startPos(e.Recv), true)
+				}
 			}
+			ck.flow.currentArgs = savedCurArgs
 		}
 	}
 	if i, _ := ck.placePath(e.Recv); i >= 0 {
@@ -3710,12 +3773,14 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if fnTraitCalls[e.Method] && ck.fnBoundParam(stripRefs(recv)) && !ck.in.g.userMethods[e.Method] && !ck.blanketProvides(e.Method) && !ck.anyFeature() {
 		ck.errorf(e.Pos, "E0658", "use of unstable library feature `fn_traits`")
 	}
-	if ck.consumesSelf(recv, e.Method) {
+	if ck.consumesSelf(recv, e.Method) || ck.consumesSelfExtra(recv, e.Method) {
 		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
 	} else {
 		ck.checkDerefConsumesSelf(e, recv)
 	}
 	ck.genericArgs(e.Turbo)
+	recvLoanID := ck.holdMethodRecvLoans(e, recv)
+	ck.checkMethodImplicitMutReborrowAccess(e, recv)
 	ck.reachOperands(e.Pos, "unreachable call", e.Args, func(argIdx int, a syntax.Expr) {
 		savedNoCoerce, savedHints := ck.closureNoCoerce, ck.closureParamHints
 		if cl, ok := unparenExpr(a).(*syntax.ClosureExpr); ok {
@@ -3730,6 +3795,12 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		ck.closureNoCoerce, ck.closureParamHints = savedNoCoerce, savedHints
 		ck.noteMove(a)
 	})
+	ck.releaseLoans(recvLoanID)
+	ck.noteMethodOutParamLoans(e, recv)
+	ck.checkLoopStoredMutBorrow(e)
+	ck.checkSelfLifetimeLockMethod(e, recv)
+	ck.checkClosureMethodPushE0521(e)
+	ck.checkMethodStaticDynE0521(e, recv)
 	ck.patternArgs(e, recv)
 	ck.turboForced(e)
 	ck.noteCellSetEscape(e)
@@ -3740,7 +3811,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.stdUnsafeMethod(e, recv)
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)
-		ck.recvConflicts(e, recvMut, !recvMut && ck.refSelfMethod(rb, e.Method))
+		ck.recvConflicts(e, recvMut, !recvMut && (ck.refSelfMethod(rb, e.Method) || ck.stdSharedSelfMethod(rb, e.Method)))
 		if recvMut || e.Method == "clone_from" {
 			ck.indexMutConflicts(e.Recv)
 		}
@@ -3778,7 +3849,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	ck.ambiguousMethod(e, recv)
 	if !b.known() {
-		return nil
+		return ck.collectTurboTy(e)
 	}
 	if b.Def == tupleDef && len(b.Args) == 0 && !unitMethods[e.Method] && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.userMayProvide([]*TypeDef{tupleDef}, e.Method) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for unit type `()` in the current scope", e.Method)
@@ -4170,7 +4241,9 @@ func (ck *checker) traitInScope(td *TraitDef) bool {
 }
 
 func (ck *checker) index(e *syntax.IndexExpr) *Ty {
+	ck.checkMoveAccess(e.Index)
 	x, i := derefBase(ck.projBase(e, e.X)), ck.expr(e.Index)
+	ck.noteMove(e.Index)
 	if _, ok := unparenExpr(e.Index).(*syntax.RangeExpr); ok && x.known() {
 		// `v[a..b]` is the unsized `[T]` (or `str`) the range selects.
 		switch x.Def {
@@ -4289,7 +4362,12 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 	_, thInits, thMaybe, thAll := ck.branchInits(func() {
 		ck.flow.pending = append(ck.flow.pending, moves...)
 		assume(facts[0]) // the condition held: its true-outcome assignments ran
+		var scrutLoanID int
+		if le, ok := unparenExpr(e.Cond).(*syntax.LetExpr); ok {
+			scrutLoanID = ck.holdScrutDropLoans(le.X)
+		}
 		th = ck.block(e.Then)
+		ck.releaseLoans(scrutLoanID)
 	})
 	ck.popVars(mark)
 	if e.Else == nil {
@@ -4404,6 +4482,8 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 				ck.patBinds(arm.Pat, &bs)
 				if len(bs) > 0 {
 					ck.errorf(bs[0].pos, "E0382", "use of moved value: `%s`", ck.vars[si].name)
+				} else if isMutRefTy(ck.vars[si].ty) && patHasRefPat(arm.Pat) {
+					ck.errorf(startPos(e.X), "E0382", "use of moved value: `%s`", ck.vars[si].name)
 				}
 			}
 		}
@@ -4411,6 +4491,8 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 		ck.patT(arm.Pat, x)
 		ck.immutScrut, ck.scrutVar = "", 0
 		ck.noteRefBindings(arm.Pat, e.X, mark)
+		ck.notePatBorrowExtra(arm.Pat, e.X, mark, false)
+		ck.notePatRefMutClosure(arm.Pat, e.X)
 		ck.noteMatchRefLoans(arm.Pat, e.X, mark)
 		ck.noteMatchArrayElemLoans(e.X, arm.Pat, mark)
 		ck.noteMatchTempRefBindings(e.X, arm.Pat, mark)
@@ -4449,6 +4531,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 				ck.guardVars = [2]int{mark, len(ck.vars)}
 				ck.guardScrut = ck.varIdx(unparenExpr(e.X)) + 1
 				guardMoves = ck.cut(func() { ck.cond(arm.Guard) })
+				ck.checkIfLetGuardRefEscape(arm, mark, ck.guardVars[1])
 				ck.guardVars, ck.guardScrut = saved, 0
 				if ck.flow.moved != nil {
 					markMoved()
@@ -4462,7 +4545,9 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 					}
 				}
 			}
+			scrutLoanID := ck.holdScrutDropLoans(e.X)
 			t = ck.expr(arm.Body)
+			ck.releaseLoans(scrutLoanID)
 		})
 		if ck.flow.moved != nil {
 			markMoved()
@@ -4488,6 +4573,7 @@ func (ck *checker) match(e *syntax.MatchExpr) *Ty {
 	}
 	ck.applyInits(&armJoin, armInits)
 	ck.setMaybe(armMaybe...)
+	ck.matchPartMoves(e, x)
 	if len(ck.errs) == errs { // ill-typed arms are not judged for coverage
 		ck.exhaustive(e, x)
 		ck.unreachableAlts(e, x)
@@ -4678,6 +4764,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		x := ck.expr(e.X)
 		ck.refAt = savedRefAt
+		if !e.Raw {
+			ck.noteValueBlockBorrowMove(e.X)
+		}
 		if e.Mut && !e.Raw {
 			ck.indexMutConflicts(e.X)
 		}
@@ -4691,8 +4780,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BinaryExpr:
 		return ck.binary(e)
 	case *syntax.AssignExpr:
+		var compLoanID int
+		if e.Op != "=" {
+			compLoanID = ck.holdCompoundIndexAssignLoan(e.L)
+		}
 		ck.markValueBlock(e.R)
 		r := ck.expr(e.R)
+		ck.releaseLoans(compLoanID)
 		if lt, ok := unparenExpr(e.L).(*syntax.TupleExpr); ok && e.Op == "=" && r.known() && r.Def == tupleDef && len(r.Args) != len(lt.Elems) {
 			rest := false
 			for _, x := range lt.Elems {
@@ -4705,15 +4799,25 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 		}
 		if e.Op == "=" {
+			savedArgs, savedAll := ck.flow.currentArgs, ck.flow.currentArgsAll
+			ck.flow.currentArgs, ck.flow.currentArgsAll = []syntax.Expr{e.L}, true
 			ck.noteMove(e.R)
+			ck.flow.currentArgs, ck.flow.currentArgsAll = savedArgs, savedAll
 			ck.noteEscape(e.L, e.R)
+			ck.checkClosureAssignE0521(e)
 		}
 		li, lp := ck.placePath(e.L)
 		wk := accWrite
 		if e.Op != "=" {
 			wk = accUpdate
+		} else if ck.isOverloadedIndexAssign(e.L) {
+			wk = accMut
 		}
 		ck.access(li, lp, wk, startPos(e.L))
+		if e.Op == "=" && len(lp) == 0 {
+			ck.clearRefReassignLoans(li)
+			ck.noteAssignLoans(e.L, e.R)
+		}
 		ck.noteClosureMut(li, startPos(e.L), false)
 		if e.Op == "=" && li >= 0 && ck.flow.closure > 1 && (ck.movesTy(ck.vars[li].ty) || ck.movesTy(r)) {
 			for k := len(ck.closureMarks) - 1; k >= 1; k-- {
@@ -4768,6 +4872,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.checkStaticBorrow(e.Type, e.X)
 		ck.checkBoxDynFnRet(e.Type, e.X)
 		ck.checkCastStaticDyn(e)
+		ck.checkCastStaticDynE0521(e)
 		ck.noImplTrait(e.Type, "cast expression types")
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)
@@ -4808,6 +4913,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.index(e)
 	case *syntax.TryExpr:
 		x := ck.expr(e.X)
+		ck.noteMove(e.X)
 		ck.checkTryEscape(e)
 		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
 			if r := ck.retTy; r.known() && (scalarTy(r) || r.Def == tupleDef || r.Def == stringDef) {
@@ -4825,6 +4931,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return nil
 	case *syntax.AwaitExpr:
 		x := ck.expr(e.X)
+		ck.noteMove(e.X)
+		ck.noteMutRefMove(e.X)
 		if x != nil && (x.known() && (x.Def == tupleDef && len(x.Args) == 0 || x.Def == refDef && !x.Mut) || ck.lacksStdTrait(x, ck.stdTrait("future", "Future"))) {
 			ck.errorf(syntax.Pos{Line: e.Pos.Line, Col: e.Pos.Col + 1}, "E0277", "`%s` is not a future", diagTypeName(x))
 		}
@@ -4950,7 +5058,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
 				savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
 				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = e.Body, e.Cond, mark
+				var scrutLoanID int
+				if le, ok := unparenExpr(e.Cond).(*syntax.LetExpr); ok {
+					scrutLoanID = ck.holdScrutDropLoans(le.X)
+				}
 				ck.inLoop(func() { ck.loopBody(e.Body) })
+				ck.releaseLoans(scrutLoanID)
 				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = savedLB, savedLC, savedLM
 				if !ck.div {
 					end = ck.maybeAssigned()
@@ -4985,6 +5098,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return nil
 	case *syntax.ForExpr:
+		ck.checkMoveAccess(e.Iter)
+		ck.checkForIterMoveAccess(e.Iter, e.Body)
 		it := ck.expr(e.Iter)
 		if ck.notIterable(it) {
 			ck.errorf(startPos(e.Iter), "E0277", "`%s` is not an iterator", diagTypeName(it))
@@ -4993,6 +5108,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.errorf(startPos(e.Iter), "E0277", "range without a start is not an iterator")
 		}
 		ck.noteMove(e.Iter)
+		ck.noteMutRefMove(e.Iter)
 		ck.commitMoves() // the iterator is moved before the body runs
 		var item *Ty
 		if _, ok := e.Pat.(*syntax.IdentPat); ok {
@@ -5002,7 +5118,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				item = ck.forItemTy(it, e.Iter)
 			}
 		}
-		id := ck.holdLoans(ck.iterLoans(e.Iter))
+		id := ck.holdLoansDrop(ck.iterLoans(e.Iter), ck.exprHasDropTemp(e.Iter))
 		var forFrame *breakFrame
 		forMark := len(ck.vars)                           // the loop pattern's bindings are fresh each iteration
 		moves, _, bodyMaybe, _ := ck.branchInits(func() { // the body may not run
@@ -5042,8 +5158,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.MatchExpr:
 		return ck.match(e)
 	case *syntax.ClosureExpr:
-		ck.captureAccess(e)
+		ck.captureAccessExtra(e)
 		ck.captureMoves(e)
+		ck.captureMovesExtra(e)
 		mark := len(ck.vars)
 		savedLoop := ck.loop
 		ck.loop = loopState{ctx: "closure"}
@@ -5064,6 +5181,15 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.patT(p.Pat, pTy)
 				ck.patRefChecks(p.Pat, pTy, patStart(p.Pat), false, false)
 				ck.noteParamRefs(p.Pat, pTy, pMark)
+				if p.Type != nil {
+					isHrtb := ck.isHrtbClosureParamType(p.Type)
+					for vi := pMark; vi < len(ck.vars); vi++ {
+						ck.vars[vi].paramSyn = p.Type
+						if isHrtb {
+							ck.vars[vi].hrtbParam = true
+						}
+					}
+				}
 				pats = append(pats, p.Pat)
 			}
 			ck.paramNames(pats)
@@ -5185,11 +5311,14 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		t := unitTy
 		if e.X != nil {
 			divBefore := ck.div
+			savedRetExpr := ck.flow.inReturnExpr
+			ck.flow.inReturnExpr = e.X
 			t = ck.expr(e.X)
 			if !divBefore && ck.div {
 				ck.unreachableExpr(e.Pos, "unreachable expression")
 			}
 			ck.noteMove(e.X)
+			ck.flow.inReturnExpr = savedRetExpr
 			ck.closureEscape(e.X)
 			if ck.flow.moved != nil {
 				ck.checkEscape(e.X)

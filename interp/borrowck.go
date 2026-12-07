@@ -622,6 +622,9 @@ type borrowRec struct {
 	// decl is set when the current statement is the `let` declaring ref:
 	// its later mentions are of ref itself, not of a rebinding.
 	decl bool
+	// dropLive is set for an iterator temporary implementing Drop: `break`
+	// does not shorten its borrow.
+	dropLive bool
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
@@ -659,7 +662,20 @@ func (ck *checker) placePath(e syntax.Expr) (int, []string) {
 		case *syntax.ParenExpr:
 			e = x.X
 		case *syntax.FieldExpr:
-			if bt := derefBase(ck.exprTys[x.X]); bt.known() && bt.Def.Kind == TDStruct && bt.Def.Mod != nil && bt.Def.Mod.Crate == ck.in.g.main {
+			bt := derefBase(ck.exprTys[x.X])
+			if !bt.known() {
+				if pt, _ := ck.placeMut(x.X); pt.known() {
+					bt = derefBase(pt)
+				}
+			}
+			if bt.known() && bt.Def.Kind == TDUnion {
+				// All fields of a union occupy the same storage and alias.
+				rev = append(rev[:0], unionSeg)
+				projected = true
+				e = x.X
+				continue
+			}
+			if bt.known() && bt.Def.Kind == TDStruct && bt.Def.Mod != nil && bt.Def.Mod.Crate == ck.in.g.main {
 				if _, own := bt.Def.FieldIdx[x.Name]; !own {
 					// A field of the Deref target: `deref(&self)` borrows
 					// the whole base, like an overloaded index.
@@ -711,7 +727,7 @@ func (ck *checker) placePath(e syntax.Expr) (int, []string) {
 func overlaps(a, b []string) bool {
 	n := min(len(a), len(b))
 	for k := range n {
-		if a[k] != b[k] {
+		if !segOverlaps(a[k], b[k]) {
 			return false
 		}
 	}
@@ -725,7 +741,7 @@ func placeName(root string, path []string) string {
 	name := root
 	for k, s := range path {
 		switch s {
-		case fruRead:
+		case fruRead, unionSeg:
 		case "*":
 			if k+1 < len(path) && path[k+1] != "*" && path[k+1] != fruRead {
 				continue // auto-deref before a field or index
@@ -771,7 +787,7 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	if !ok || ip.ByRef || ip.Sub != nil {
 		return
 	}
-	if _, isRef := s.Type.(*syntax.RefType); s.Type != nil && !isRef {
+	if isPtrType(s.Type) {
 		return // e.g. `let p: *mut T = &mut x;` coerces to a raw pointer
 	}
 	ref := len(ck.vars) - 1
@@ -784,6 +800,12 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 	ck.vars = ck.vars[:ref]
 	loans := ck.loansOf(s.Init, 0)
 	stored := ck.storedLoans(s.Init, nil, 0)
+	dropLive := ck.exprHasDropTemp(s.Init)
+	if !dropLive {
+		if b, ok := unparenExpr(s.Init).(*syntax.BlockExpr); ok && b.Async {
+			_, dropLive = ck.asyncBlockLoans(b)
+		}
+	}
 	ck.vars = saved
 	frame := len(ck.flow.frames) - 1
 	for _, l := range loans {
@@ -793,7 +815,7 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 				pos = st.pos
 			}
 		}
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin, pos: pos})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin, pos: pos, dropLive: dropLive})
 	}
 }
 
@@ -843,13 +865,17 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			return held
 		}
 		// Reborrowing through a shared reference stored behind `&mut` (e.g.
-		// `lits: &mut &[T]`, `&lits[0]` / `&**lits`) copies the inner `&`
-		// pointer out and does not keep `*lits` borrowed.
+		// `lits: &mut &[T]`, `&lits[0]` / `&**lits`) or through a Copy shared
+		// reference field (`&self.aux.import_map[&adapter]` where `self.aux: &Aux`)
+		// copies the inner `&` pointer out and does not keep the outer place borrowed.
 		if !x.Mut && len(path) >= 2 {
 			if tt := ck.vars[t].ty; tt.known() && tt.Def == refDef && tt.Mut {
 				if in := tt.arg(0); in.known() && in.Def == refDef && !in.Mut {
 					return held
 				}
+			}
+			if ck.pathCrossesSharedRefField(t, path) {
+				return held
 			}
 		}
 		ck.flow.origins++
@@ -859,28 +885,29 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			return ck.heldLoans(i)
 		}
 	case *syntax.CallExpr:
-		return ck.callLoans(x, depth)
+		if ls := ck.callLoans(x, depth); len(ls) > 0 {
+			return ls
+		}
+		return ck.callLoansExtra(x, depth)
 	case *syntax.MethodCallExpr:
-		return ck.methodLoans(x, depth)
+		if ls := ck.methodLoans(x, depth); len(ls) > 0 {
+			return ls
+		}
+		return ck.methodLoansExtra(x, depth)
 	case *syntax.ClosureExpr:
-		// A non-move closure holds loans of the locals it certainly
+		// A non-move closure holds loans of the locals/fields it certainly
 		// captures by reference (mutable when it writes them).
 		if x.Move || x.Async || x.Pos.Line == 0 {
 			return nil
 		}
-		names, muts := ck.captureBorrows(x, len(ck.vars))
+		return ck.preciseCaptureLoans(x, len(ck.vars))
+	case *syntax.TupleExpr:
 		var out []loan
-		for _, n := range names {
-			for i := len(ck.vars) - 1; i >= 0; i-- {
-				if ck.vars[i].name == n {
-					ck.flow.origins++
-					out = append(out, loan{target: i, mut: muts[n], origin: ck.flow.origins})
-					break
-				}
-			}
+		for _, a := range x.Elems {
+			out = append(out, ck.loansOf(a, depth+1)...)
 		}
 		return out
-	case *syntax.TupleExpr:
+	case *syntax.ArrayExpr:
 		var out []loan
 		for _, a := range x.Elems {
 			out = append(out, ck.loansOf(a, depth+1)...)
@@ -909,7 +936,13 @@ func (ck *checker) loansOf(e syntax.Expr, depth int) []loan {
 			}
 		}
 		return out
-	case *syntax.MatchExpr, *syntax.IfExpr, *syntax.BlockExpr:
+	case *syntax.MatchExpr, *syntax.IfExpr:
+		return ck.exprLoans[x]
+	case *syntax.BlockExpr:
+		if x.Async {
+			ls, _ := ck.asyncBlockLoans(x)
+			return ls
+		}
 		return ck.exprLoans[x]
 	}
 	return nil
@@ -934,7 +967,16 @@ func (ck *checker) ctorLoans(e *syntax.CallExpr, fields []FieldDef, depth int) [
 	var out []loan
 	for i, a := range e.Args {
 		if i < len(fields) && !isPtrType(fields[i].Type) {
-			out = append(out, ck.loansOf(a, depth+1)...)
+			ls := ck.loansOf(a, depth+1)
+			if len(ls) == 0 {
+				if rt, ok := unparenType(fields[i].Type).(*syntax.RefType); ok {
+					if vi := ck.varIdx(unparenExpr(a)); vi >= 0 && isMutRefTy(ck.vars[vi].ty) {
+						ck.flow.origins++
+						ls = []loan{{target: vi, path: []string{"*"}, mut: rt.Mut, origin: ck.flow.origins}}
+					}
+				}
+			}
+			out = append(out, ls...)
 		}
 	}
 	return out
@@ -980,13 +1022,17 @@ func (ck *checker) iterLoans(e syntax.Expr) []loan {
 // holdLoans keeps loans live (as call-held loans) until releaseLoans is
 // called with the returned id; 0 when nothing is held.
 func (ck *checker) holdLoans(loans []loan) int {
+	return ck.holdLoansDrop(loans, false)
+}
+
+func (ck *checker) holdLoansDrop(loans []loan, dropLive bool) int {
 	if ck.flow.moved == nil || len(loans) == 0 {
 		return 0
 	}
 	ck.flow.calls++
 	id := ck.flow.calls
 	for _, l := range loans {
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id, iter: true, frame: len(ck.flow.frames)})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id, iter: true, dropLive: dropLive, frame: len(ck.flow.frames)})
 	}
 	return id
 }
@@ -1458,27 +1504,67 @@ func (ck *checker) dynSized(t *Ty, depth int) bool {
 // statement after the current one (up to the block that declared it).
 func (ck *checker) borrowLive(b borrowRec) bool {
 	if b.iter {
+		if ck.flow.inReturnExpr != nil && !b.dropLive {
+			return false
+		}
 		return ck.iterLoanLive(b)
 	}
 	if b.call != 0 {
 		return true
 	}
+	if b.dropLive {
+		if b.ref < 0 || b.ref >= len(ck.vars) {
+			return true
+		}
+		if _, moved := ck.flow.moved[b.ref]; !moved {
+			return true
+		}
+	}
 	if ck.dropHolder(b.ref) {
 		return true // the holder's Drop impl uses it at the end of its scope
 	}
 	name := ck.vars[b.ref].name
+	if ck.flow.inReturnExpr != nil {
+		return mentions(ck.flow.inReturnExpr, name) == mentionYes
+	}
+	shadowed := false
+	for j := b.ref + 1; j < len(ck.vars); j++ {
+		if ck.vars[j].name == name {
+			shadowed = true
+			break
+		}
+	}
+	if !shadowed && len(ck.flow.currentArgs) > 0 && (b.mut || ck.flow.currentArgsAll) && methodArgsMentionVar(ck.flow.currentArgs, name) {
+		return true
+	}
 	if n := len(ck.flow.frames); n > 0 {
-		// A `let` rebinding the name in the current statement: later
-		// mentions are of the new binding.
+		// A `let` rebinding or plain `name = rhs` (not reading `name`) in the
+		// current statement ends the old borrow before `rhs` / later statements.
 		fr := ck.flow.frames[n-1]
 		if fr.i < len(fr.stmts) && !b.decl {
 			if ls, ok := fr.stmts[fr.i].(*syntax.LetStmt); ok && patBinds(ls.Pat, name) {
 				return false
 			}
+			if b.origin > 0 {
+				if es, ok := fr.stmts[fr.i].(*syntax.ExprStmt); ok {
+					if a, ok := unparenExpr(es.Expr).(*syntax.AssignExpr); ok && a.Op == "=" {
+						if p, ok := unparenExpr(a.L).(*syntax.PathExpr); ok && p.Path.QSelf == nil && !p.Path.Global && len(p.Path.Segments) == 1 && p.Path.Segments[0].Name == name {
+							if mentions(a.R, name) != mentionYes {
+								return false
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	for f := len(ck.flow.frames) - 1; f >= b.frame && f >= 0; f-- {
 		fr := ck.flow.frames[f]
+		// If the current statement itself is a `return` / `break` / `continue`,
+		// execution will not reach later statements in this frame or outer frames.
+		if fr.i < len(fr.stmts) && stmtUncondDiverges(fr.stmts[fr.i]) {
+			return false
+		}
 		if fr.i+1 > len(fr.stmts) {
 			continue
 		}
@@ -1486,6 +1572,9 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 		case mentionYes:
 			return true
 		case mentionShadowed:
+			return false
+		}
+		if stmtsUncondDiverge(fr.stmts[fr.i+1:]) {
 			return false
 		}
 	}
@@ -1601,7 +1690,7 @@ func (ck *checker) dropHolder(i int) bool {
 	if _, moved := ck.flow.moved[i]; moved {
 		return false
 	}
-	return ck.userDropGlue(ck.vars[i].ty, 0)
+	return ck.userDropGlue(ck.vars[i].ty, 0) || ck.userDropGlueExtra(ck.vars[i].ty, 0)
 }
 
 // userDropGlue reports whether t is a user type implementing Drop, or a
@@ -1631,6 +1720,9 @@ func (ck *checker) userDropGlue(t *Ty, depth int) bool {
 // the loop body, the next iteration uses it (NLL: `v.push(2); break;` in
 // the body is fine). A `continue` keeps it live.
 func (ck *checker) iterLoanLive(b borrowRec) bool {
+	if b.dropLive {
+		return true
+	}
 	for f := len(ck.flow.frames) - 1; f >= b.frame && f >= 0; f-- {
 		fr := ck.flow.frames[f]
 		if fr.i+1 > len(fr.stmts) {
@@ -1695,8 +1787,8 @@ func mentions(node any, name string) mention {
 					return
 				}
 			case *syntax.MacroCall:
-				for _, t := range n.Tokens {
-					if t.Kind == syntax.Ident && t.Text == name ||
+				for ti, t := range n.Tokens {
+					if t.Kind == syntax.Ident && t.Text == name && (ti == 0 || n.Tokens[ti-1].Text != ".") ||
 						t.Kind == syntax.Str && (strings.Contains(t.Val, "{"+name+"}") || strings.Contains(t.Val, "{"+name+":")) {
 						res = mentionYes
 					}
@@ -2059,6 +2151,18 @@ func (ck *checker) recvConflicts(e *syntax.MethodCallExpr, recvMut, recvShared b
 			if mc, ok := unparenExpr(a).(*syntax.MethodCallExpr); ok && ck.sharedBorrowCall(mc, ri, rp) {
 				ck.errorf(startPos(e.Recv), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
 				return
+			}
+			if cl, ok := unparenExpr(a).(*syntax.ClosureExpr); ok && !cl.Move && !cl.Async {
+				for _, l := range ck.preciseCaptureLoans(cl, len(ck.vars)) {
+					if l.target == ri && overlaps(l.path, rp) {
+						if l.mut {
+							ck.errorf(cl.Pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
+						} else {
+							ck.errorf(startPos(e.Recv), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
+						}
+						return
+					}
+				}
 			}
 		}
 	}
