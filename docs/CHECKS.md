@@ -706,7 +706,14 @@ E0726), HRTB/lifetime/generic constraints (E0109, E0128, E0212, E0582, E0637, E0
 struct/variant patterns & destructuring (E0023, E0026, E0027, E0029, E0030, E0158, E0170, E0559,
 E0769), enum discriminants (E0081, E0600), attributes & lint overrides (E0452, E0453, E0518, E0539,
 E0589), `assert!`/raw-pointer methods/compound-assign/casts/frontmatter (E0368, E0600, E0605, E0615,
-E0658), and bare `use {self}`/restricted module re-exports (E0365, E0431). `unknown_lints`:
+E0658), bare `use {self}`/restricted module re-exports (E0365, E0431), and final-sweep checks
+covering trait-object destructuring (E0033), partial-pointer const reads (E0080), coherence
+overlaps (E0119), trait-upcasting/inference/dropck ambiguity (E0282, E0283, E0284),
+block-tail/subtyping/closure/const-arg/assoc-bound mismatches (E0308), closure/projection/HRTB
+outlives and lifetime bounds (E0309, E0373, E0478, E0621, E0700, E0713, E0716, E0803),
+`HashSet` operator/method bounds (E0369, E0599), `no_std` `alloc` imports & edition-2018+
+unresolved global crate paths (E0432, E0433), uninhabited/cfg/HRTB borrowck and indexing
+(E0503, E0506, E0507, E0608), and macro-in-attribute/lifetime/normalization non-code errors. `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
