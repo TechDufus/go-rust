@@ -398,6 +398,12 @@ type checker struct {
 	exprTys map[syntax.Expr]*Ty
 	// flow tracks moves within the current function body.
 	flow flowState
+	// macroLabels maps local macro_rules! definitions to labels in scope there.
+	macroLabels map[*syntax.MacroRulesItem][]string
+	// sigParamNames holds parameter names of the current fn/closure signature.
+	sigParamNames []string
+	// inGenericArg counts enclosing generic argument lists (where const params are valid).
+	inGenericArg int
 }
 
 // closureScope is a closure body being checked.
@@ -603,6 +609,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.sourceLints(f)
 	ck.checkHRTB(f)
 	ck.checkFnMutEscapes(f)
+	ck.checkResolveExtra(c, f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -671,7 +678,7 @@ func (ck *checker) imports() {
 				in.resolveMacroDef(&MacroDef{Name: u.path[len(u.path)-1], importPath: u.path, importFrom: u.mod}) != nil
 		})
 		last := u.path[len(u.path)-1]
-		if !found && (len(u.path) > 1 && u.path[0] == last || ck.macroDefined(u.mod.Crate.Root, last)) {
+		if !found && (len(u.path) > 1 && u.path[0] == last && (!ck.closedCrate() || ck.in.lookupName(u.mod, last, nsType) != nil) || len(u.path) == 1 && ck.macroDefined(u.mod.Crate.Root, last)) {
 			// `use Same::Same` (an import naming its own prefix) and macros
 			// defined by expansions are resolved by rustc in ways the
 			// loader does not model.
@@ -726,9 +733,10 @@ func (ck *checker) importPrefixes(u useRecord, empty bool) bool {
 	in := ck.in
 	n := len(u.path)
 	if n > 1 && u.path[0] == u.path[n-1] {
-		// `use Same::Same`: the name the import defines also takes part in
-		// resolving its own prefix (see imports()); not judged.
-		return false
+		// `use Same::Same`: skip only when the prefix does not directly resolve to a non-module trait/struct.
+		if _, isTr := in.lookupName(u.mod, u.path[0], nsType).(*TraitDef); !isTr {
+			return false
+		}
 	}
 	must := n - 1
 	if u.glob || u.self {
@@ -842,7 +850,14 @@ func (ck *checker) importPrefixes(u useRecord, empty bool) bool {
 				return true
 			}
 		case *TraitDef:
+			if k < n-1 && e.Mod != nil && e.Mod.Crate == in.g.main {
+				return report(k, "`"+name+"` is a trait, not a module")
+			}
 		case *TypeDef:
+			if k >= 2 && ck.importAmbiguous(&importRef{Path: u.path[:k], From: u.mod}, nsType) {
+				ck.errorf(u.segAt(k-1), "E0659", "`%s` is ambiguous", name)
+				return markBad()
+			}
 			if e.Kind == TDEnum {
 				continue
 			}
@@ -972,7 +987,7 @@ func (ck *checker) item(it syntax.Item) {
 	ck.outerGenerics = append(append([]string(nil), savedOuter...), ck.generics...)
 	ck.generics = nil
 	savedLoop := ck.loop
-	ck.loop = loopState{}
+	ck.loop = loopState{outerLabels: ck.collectLabels()}
 	defer func() { ck.loop = savedLoop }()
 	defer func() {
 		ck.unsafeCtx, ck.implSelf, ck.unsafeBlocks, ck.outerGenerics = savedUnsafe, savedImpl, savedBlocks, savedOuter
@@ -1172,6 +1187,8 @@ func (ck *checker) item(it syntax.Item) {
 		ck.mod = child
 		ck.items(it.Items)
 		ck.mod = saved
+	case *syntax.MacroRulesItem:
+		ck.recordMacroLabels(it)
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
@@ -1240,6 +1257,8 @@ func (ck *checker) assocItem(it syntax.Item) {
 			ck.checkFieldLifetimes(it.Type, it.Pos)
 			ck.checkImplAssocOutlives(it)
 		})
+	case *syntax.MacroRulesItem:
+		ck.recordMacroLabels(it)
 	case *syntax.MacroItem:
 		var items []syntax.Item
 		ck.guard(func() { items = ck.in.expandItemMacro(it.Mac, ck.mod) })
@@ -1307,6 +1326,13 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	defer func() { ck.macroNames = savedMacroNames }()
 	ck.withGenerics(&sig.Generics, func() {
 		ck.genericsDecl(&sig.Generics)
+		savedSigParams := ck.sigParamNames
+		ck.sigParamNames = nil
+		if body != nil {
+			for _, p := range sig.Params {
+				ck.sigParamNames = collectPatIdentNames(p.Pat, ck.sigParamNames)
+			}
+		}
 		if sig.SelfParam != nil {
 			ck.lifetime(sig.SelfParam.Lifetime, sig.SelfParam.LtPos)
 			ck.ty(sig.SelfParam.Type)
@@ -1315,6 +1341,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 			ck.ty(p.Type)
 		}
 		ck.ty(sig.Ret)
+		ck.sigParamNames = savedSigParams
 		ck.checkAsyncTraitRetRefImpl(sig)
 		ck.checkFnLifetimes(sig, syntax.Pos{})
 		ck.lifetimeSyntaxes(sig)
@@ -1563,6 +1590,9 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		ck.ty(p.Default)
 		ck.noWF = savedWF
 		ck.ty(p.Type)
+		if p.ConstDefault != nil {
+			ck.withOuterVars(true, func() { ck.inConst("constants", func() { ck.expr(p.ConstDefault) }) })
+		}
 		if p.Kind == syntax.ConstParam && p.Type != nil && !ck.anyFeature() {
 			// Without adt_const_params only integers, bool and char.
 			if t := ck.resolve(p.Type); isNever(t) || t.known() && t.K != TyParam && !isIntDef(t.Def) && t.Def != boolDef && t.Def != charDef {
@@ -1639,7 +1669,9 @@ func (ck *checker) ty(t syntax.Type) {
 	switch t := t.(type) {
 	case nil:
 	case *syntax.PathType:
-		ck.typePath(t.Path, false)
+		if !ck.checkTypeOrTraitPathExtra(t.Path, false) {
+			ck.typePath(t.Path, false)
+		}
 		ck.bareTrait(t.Path, t.Path.Pos, true)
 		ck.checkTypeArgCount(t.Path)
 		ck.argOrder(t.Path)
@@ -1777,6 +1809,12 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	if path.QSelf != nil || len(path.Segments) == 0 {
 		return
 	}
+	if ck.checkPrivateStdPath(path) {
+		return
+	}
+	if trait && ck.checkTypeOrTraitPathExtra(path, true) {
+		return
+	}
 	if len(path.Segments) > 1 || path.Global {
 		ck.pathPrefix(path)
 		ck.checkPathPrivacy(ck.mod, pathSegNames(path), pathSegPos(path), path.Global, nsType, path.Pos)
@@ -1802,7 +1840,9 @@ func (ck *checker) genericArgs(a *syntax.GenericArgs) {
 	}
 	for _, g := range a.Args {
 		ck.lifetime(g.Lifetime, g.LtPos)
+		ck.inGenericArg++
 		ck.ty(g.Type)
+		ck.inGenericArg--
 		ck.genericArgs(g.AssocArgs)
 		ck.bounds(g.AssocBound)
 		if g.AssocName == "" {
@@ -1856,7 +1896,9 @@ func (ck *checker) typeNameKnown(name string) bool {
 			if len(g.Path) > 0 {
 				switch g.Path[0] {
 				case "std", "core", "alloc", "":
-					return true
+					if !ck.isKnownFiniteStdGlob(g.Path, name) {
+						return true
+					}
 				}
 			}
 		}

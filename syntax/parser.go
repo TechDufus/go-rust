@@ -1927,6 +1927,11 @@ func (p *Parser) parseBound() Bound {
 	if p.isKw("for") {
 		b.ForLifetimes, b.ForTyPos = p.parseForLifetimes()
 	}
+	if p.tok().Kind == Interp {
+		if _, isTy := p.tok().Node.(*PathType); isTy {
+			p.fail("expected a trait, found type")
+		}
+	}
 	b.Trait = p.parsePath(pathType)
 	if paren {
 		p.expect(")")

@@ -68,7 +68,17 @@ definition, a variant followed by more segments, attribute paths whose head is n
 `#[derive(Tr::Anything)]`), derive macros not in scope (`#[derive(Sync)]`, `#[derive(Eqr)]`; names a
 `use` imports count, and a file with another `extern crate` or a glob import is not judged),
 `macro_rules!` macros used before their definition (textual scope; not for `#[macro_export]`
-ones), types used as values (E0423), private items (E0603), generic parameters of an enclosing
+ones), types used as values (E0423), private items (E0603, including `std::sys` private std modules, empty brace imports
+`use m::priv_mod::{};`, `Self(...)` tuple-struct constructors with private fields, and private
+re-exports / restricted `pub(in ...)` visibilities: E0364, E0365, E0603), private struct/union
+fields in literals, record updates, and patterns (E0451, including `Box { 0 }`), private inherent
+methods and associated constants/functions (E0624), item-kind and namespace resolution mismatches
+in trait, type, and value positions (E0404, E0573, E0423, E0425, including `expected trait/type/value`,
+tool modules, `alloc::...` without `extern crate alloc`, edition-2015 `core::...`, edition <2021
+`TryFrom`/`TryInto`/`FromIterator`, `std::f32`/`f64` constants, `::local_mod::...` in edition 2018+,
+cyclic imports, invalid macro path imports, single-segment `#[derive(::Unknown)]`, and private items
+filtered from glob re-exports), undeclared and unreachable loop/block labels with macro hygiene
+(E0426, E0767), edition-2024 `panic!`/`unreachable!` ambiguity, generic parameters of an enclosing
 item used in a nested one (E0401), local variables, parameters, or `self` of an enclosing function
 or block captured by a nested `fn` or `impl` method (E0434) or used in a `const`, `static`,
 `const { ... }` block, array length, repeat count, or enum discriminant (E0435), traits written as types without
@@ -122,7 +132,7 @@ upstream foreign traits, std auto traits, associated-type projections and equali
 bound cycles, and impls overlapping core's `From<T> for T`, `Into<U> for T`, or `DerefMut for Pin<P>`), names defined
 twice in one scope's namespace or enum (E0428), imported twice into it (E0252) or both imported
 and declared (E0255), generic parameters (E0403), fields (E0124) and impl items (E0592, E0201)
-declared twice, a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
+declared twice (E0592 including overlapping generic/concrete inherent impls, E0201), a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
 alternatives not binding the same names (E0408), type and lifetime parameters a struct, enum or
 union never uses (E0392), trait objects of traits that are not dyn compatible (E0038, including
 `dyn AsyncFn`/`AsyncFnMut`, C-variadic methods, non-dispatchable `self` receivers, method and

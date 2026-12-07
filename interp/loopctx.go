@@ -9,10 +9,11 @@ import "github.com/TechDufus/go-rust/syntax"
 
 // loopState is where a body is with respect to loops.
 type loopState struct {
-	loops   int    // enclosing loops in the current body
-	labeled int    // enclosing labeled blocks in the current body
-	ctx     string // "": function, "closure", "async block", "const": a body boundary
-	frames  []*breakFrame
+	loops       int    // enclosing loops in the current body
+	labeled     int    // enclosing labeled blocks in the current body
+	ctx         string // "": function, "closure", "async block", "const": a body boundary
+	frames      []*breakFrame
+	outerLabels []string // labels from enclosing bodies (E0767)
 }
 
 // breakFrame is a target of `break` (a loop or labeled block) in the
@@ -264,7 +265,7 @@ func (ck *checker) applyBreakInits(fr *breakFrame, mark int, end map[int]bool) {
 // around it do not count.
 func (ck *checker) inBody(ctx string, f func()) {
 	saved := ck.loop
-	ck.loop = loopState{ctx: ctx}
+	ck.loop = loopState{ctx: ctx, outerLabels: ck.collectLabels()}
 	defer func() { ck.loop = saved }()
 	f()
 }
@@ -279,7 +280,11 @@ func (ck *checker) inLoop(f func()) {
 // jumpOutside reports an unlabeled break (kw "break") or continue at pos
 // that has no loop to jump to.
 func (ck *checker) jumpOutside(pos syntax.Pos, kw, label string) {
-	if label != "" || ck.loop.loops > 0 || ck.loop.labeled > 0 || pos.Line == 0 {
+	if label != "" {
+		ck.checkLabelJump(pos, kw, label)
+		return
+	}
+	if ck.loop.loops > 0 || ck.loop.labeled > 0 || pos.Line == 0 {
 		return
 	}
 	switch ck.loop.ctx {

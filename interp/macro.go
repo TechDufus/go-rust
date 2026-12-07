@@ -778,7 +778,9 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 	case "std", "core", "alloc":
 		return in.g.std.Root.Macros[name]
 	case "crate":
-		target = md.importFrom.Crate.Root
+		if len(path) == 2 {
+			target = md.importFrom.Crate.Root
+		}
 	}
 	if target == nil {
 		mp := &importRef{Path: path[:len(path)-1], From: md.importFrom}

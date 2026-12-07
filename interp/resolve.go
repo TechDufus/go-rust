@@ -88,6 +88,9 @@ func (in *Interp) lookupInModule(m *Module, name string, ns int, seen map[*Modul
 	}
 	if e, ok := table[name]; ok {
 		if ir, ok := e.(*importRef); ok {
+			if ir.busy && len(ir.Path) >= 2 && ir.Path[0] != name {
+				return nil
+			}
 			r := in.resolveImport(ir, ns)
 			if r != nil {
 				return r
@@ -100,6 +103,9 @@ func (in *Interp) lookupInModule(m *Module, name string, ns int, seen map[*Modul
 		target := in.resolveImport(g, nsType)
 		switch t := target.(type) {
 		case *Module:
+			if t.isPrivate(name, ns) && !realModule(g.From).within(realModule(t)) {
+				continue
+			}
 			if e := in.lookupInModule(t, name, ns, seen); e != nil {
 				return e
 			}

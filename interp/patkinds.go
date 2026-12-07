@@ -106,16 +106,7 @@ func (ck *checker) shadowErr(p *syntax.IdentPat) bool {
 func (ck *checker) ctorPrivacy(path *syntax.Path, ent any, pattern bool) bool {
 	d, ok := ent.(*TypeDef)
 	if !ok || path == nil || path.QSelf != nil || d.Kind != TDStruct || d.SKind != syntax.TupleFields ||
-		d.Mod == nil || d.Mod.Crate != ck.in.g.main || ck.mod.within(d.Mod) {
-		return false
-	}
-	private := false
-	for _, f := range d.Fields {
-		if f.Private {
-			private = true
-		}
-	}
-	if !private {
+		d.Mod == nil || d.Mod.Crate != ck.in.g.main || !ck.hasInaccessibleField(d, ck.mod) {
 		return false
 	}
 	segs := path.Segments

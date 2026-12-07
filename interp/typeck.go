@@ -1128,6 +1128,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 						ck.errorf(pe.Path.Pos, "E0158", "statics cannot be referenced in patterns")
 						continue
 					}
+					ck.checkRangePatEndpoint(pe)
 				}
 				ck.litPat(&syntax.LitPat{Lit: x}, t)
 			}
@@ -1190,7 +1191,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
-		if ck.patKindErr(p.Path, ent, true) || ck.ctorPrivacy(p.Path, ent, true) {
+		if ck.patKindErr(p.Path, ent, true) || ck.ctorPrivacy(p.Path, ent, true) || ck.checkTupleStructPatPrivacy(p, ent) {
 			ent = nil
 		} else if _, ai := ent.(*assocItem); (ent == nil || ai) && ck.patAssocMissing(p.Path, false) {
 			ent = nil
@@ -1227,6 +1228,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		if ent == nil {
 			ck.patAssocMissing(p.Path, true)
 		}
+		ck.checkStructPatPrivacy(p, ent)
 		def, fields := ck.patEntity(p.Path.Pos, ent, t)
 		typed := def != nil && t.known() && t.Def == def
 		for _, f := range p.Fields {
@@ -2122,6 +2124,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 		}
 	}
 	if len(path.Segments) == 1 && !path.Global {
+		if ck.checkValuePathSingleExtra(path) {
+			return nil
+		}
 		if first.Mark != 0 && first.Name != "self" && ck.hasVar(first.Name) && !ck.hasMarkedVar(first.Name, first.Mark) && ck.moduleMacroMark(first.Mark) {
 			// A local named in a module-level macro_rules! body sees only
 			// the locals of its own expansion (mixed-site hygiene).
@@ -2249,6 +2254,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(path, nsValue, ck.mod, nil) })
+	if ck.checkValuePathMultiExtra(path, ent) {
+		return nil
+	}
 	if tr, ok := ent.(*traitItemRef); ok && path.QSelf == nil {
 		ck.bareTraitValuePath(path, tr)
 	}
@@ -3005,7 +3013,7 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 	if d.Kind == TDUnion && !ck.rawBorrow && !ck.unionWrite {
 		ck.unionAccess(startPos(e))
 	}
-	if f := &d.Fields[i]; f.Private && user && !ck.mod.within(d.Mod) {
+	if user && !ck.fieldVisAllows(d, i) {
 		if ck.hasDeref(d) {
 			return nil // autoderef goes on to the Deref target's field
 		}
@@ -3069,8 +3077,10 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	if variant != nil {
 		fields, idx = variant.Fields, variant.FieldIdx
 	} else if def.Kind != TDStruct && def.Kind != TDUnion {
+		ck.checkStructLitPrivacy(e, def, variant)
 		return nil
 	}
+	ck.checkStructLitPrivacy(e, def, variant)
 	var forced map[string]bool
 	if p := e.Path; p != nil && len(p.Segments) > 0 {
 		ga := p.Segments[len(p.Segments)-1].Args
@@ -3757,6 +3767,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	ck.markValueBlock(e.Recv)
 	recv := ck.expr(e.Recv)
+	ck.checkMethodPrivacy(e, recv)
 	if !placeMutFound {
 		ck.checkRvalueMutMethod(e, recv)
 	}
@@ -5163,11 +5174,17 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.captureMovesExtra(e)
 		mark := len(ck.vars)
 		savedLoop := ck.loop
-		ck.loop = loopState{ctx: "closure"}
+		ck.loop = loopState{ctx: "closure", outerLabels: ck.collectLabels()}
 		defer func() { ck.loop = savedLoop }()
 		paramHints := ck.closureParamHints
 		ck.closureParamHints = nil
 		ck.withBinder(e.BinderNames, func() {
+			savedSigParams := ck.sigParamNames
+			ck.sigParamNames = nil
+			for _, p := range e.Params {
+				ck.sigParamNames = collectPatIdentNames(p.Pat, ck.sigParamNames)
+			}
+			defer func() { ck.sigParamNames = savedSigParams }()
 			pats := make([]syntax.Pat, 0, len(e.Params))
 			for idx, p := range e.Params {
 				pMark := len(ck.vars)
