@@ -348,6 +348,27 @@ func init() {
 			l.E = append(l.E[:lo], l.E[hi:]...)
 			return iterV(newSliceIter(out, iterValue))
 		},
+		"splice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			lo, hi := in.rangeBounds(args[0], len(l.E), c.pos)
+			in.checkSliceRange(lo, hi, len(l.E), c.pos)
+			var repl []Value
+			it := in.intoIter(args[1], c.pos)
+			for {
+				v, ok := it.Next(in, l.Elem)
+				if !ok {
+					break
+				}
+				repl = append(repl, in.coerce(v, l.Elem))
+			}
+			out := append([]Value(nil), l.E[lo:hi]...)
+			next := make([]Value, 0, lo+len(repl)+(len(l.E)-hi))
+			next = append(next, l.E[:lo]...)
+			next = append(next, repl...)
+			next = append(next, l.E[hi:]...)
+			l.E = next
+			return iterV(newSliceIter(out, iterValue))
+		},
 		"split_off": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			l := listOf(recv)
 			at := args[0].Int()
@@ -551,7 +572,22 @@ func init() {
 			return someV(refV(&e[i], true))
 		},
 		"get_unchecked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return refV(&listOf(recv).E[args[0].Int()], false)
+			e := listOf(recv).E
+			if isRangeValue(deref(args[0])) {
+				lo, hi := in.rangeBounds(args[0], len(e), c.pos)
+				in.checkSliceRange(lo, hi, len(e), c.pos)
+				return sliceV(e[lo:hi:hi], false)
+			}
+			return refV(&e[args[0].Int()], false)
+		},
+		"get_unchecked_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if isRangeValue(deref(args[0])) {
+				lo, hi := in.rangeBounds(args[0], len(e), c.pos)
+				in.checkSliceRange(lo, hi, len(e), c.pos)
+				return sliceV(e[lo:hi:hi], true)
+			}
+			return refV(&e[args[0].Int()], true)
 		},
 		"first": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
@@ -828,26 +864,110 @@ func init() {
 			return iterV(newSliceIter(out, iterValue))
 		},
 		"chunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), false, false), iterValue))
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			return iterV(newSliceIter(chunkSlices(listOf(recv).E, n, false, false), iterValue))
 		},
 		"chunks_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), true, false), iterValue))
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			return iterV(newSliceIter(chunkSlices(listOf(recv).E, n, true, false), iterValue))
 		},
 		"chunks_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(chunkSlices(listOf(recv).E, args[0].Int(), false, true), iterValue))
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			e := listOf(recv).E
+			rem := e[len(e)-len(e)%n:]
+			return iterV(&chunksExactIter{sliceIter: newSliceIter(chunkSlices(e, n, false, true), iterValue), rem: rem})
+		},
+		"chunks_exact_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			e := listOf(recv).E
+			rem := e[len(e)-len(e)%n:]
+			return iterV(&chunksExactIter{sliceIter: newSliceIter(chunkSlices(e, n, true, true), iterValue), rem: rem, remMut: true})
 		},
 		"rchunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			e := listOf(recv).E
 			n := args[0].Int()
-			var out []Value
-			for hi := len(e); hi > 0; hi -= n {
-				lo := hi - n
-				if lo < 0 {
-					lo = 0
-				}
-				out = append(out, sliceV(e[lo:hi:hi], false))
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
 			}
-			return iterV(newSliceIter(out, iterValue))
+			return iterV(newSliceIter(rchunkSlices(listOf(recv).E, n, false, false), iterValue))
+		},
+		"rchunks_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			return iterV(newSliceIter(rchunkSlices(listOf(recv).E, n, true, false), iterValue))
+		},
+		"rchunks_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			e := listOf(recv).E
+			rem := e[:len(e)%n]
+			return iterV(&chunksExactIter{sliceIter: newSliceIter(rchunkSlices(e, n, false, true), iterValue), rem: rem})
+		},
+		"rchunks_exact_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n := args[0].Int()
+			if n == 0 {
+				in.panicf(c.pos, "chunk size must be non-zero")
+			}
+			e := listOf(recv).E
+			rem := e[:len(e)%n]
+			return iterV(&chunksExactIter{sliceIter: newSliceIter(rchunkSlices(e, n, true, true), iterValue), rem: rem, remMut: true})
+		},
+		"as_array": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsArray(in, recv, c, false)
+		},
+		"as_mut_array": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsArray(in, recv, c, true)
+		},
+		"first_chunk": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceChunkEnd(in, recv, c, true, false)
+		},
+		"first_chunk_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceChunkEnd(in, recv, c, true, true)
+		},
+		"last_chunk": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceChunkEnd(in, recv, c, false, false)
+		},
+		"last_chunk_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceChunkEnd(in, recv, c, false, true)
+		},
+		"split_first_chunk": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceSplitChunk(in, recv, c, true, false)
+		},
+		"split_first_chunk_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceSplitChunk(in, recv, c, true, true)
+		},
+		"split_last_chunk": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceSplitChunk(in, recv, c, false, false)
+		},
+		"split_last_chunk_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceSplitChunk(in, recv, c, false, true)
+		},
+		"as_chunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsChunks(in, recv, c, false, false)
+		},
+		"as_chunks_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsChunks(in, recv, c, false, true)
+		},
+		"as_rchunks": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsChunks(in, recv, c, true, false)
+		},
+		"as_rchunks_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceAsChunks(in, recv, c, true, true)
 		},
 		"split": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
@@ -945,6 +1065,122 @@ func chunkSlices(e []Value, n int, mut, exact bool) []Value {
 		out = append(out, sliceV(e[i:hi:hi], mut))
 	}
 	return out
+}
+
+func rchunkSlices(e []Value, n int, mut, exact bool) []Value {
+	var out []Value
+	for hi := len(e); hi > 0; hi -= n {
+		lo := hi - n
+		if lo < 0 {
+			if exact {
+				break
+			}
+			lo = 0
+		}
+		out = append(out, sliceV(e[lo:hi:hi], mut))
+	}
+	return out
+}
+
+func arrayRefV(e []Value, mut bool) Value {
+	cell := new(Value)
+	*cell = arrayV(e)
+	return refV(cell, mut)
+}
+
+func findArrayLenTy(t *Ty) (int, bool) {
+	if !t.known() {
+		return 0, false
+	}
+	if t.Def == arrayDef && t.Len >= 0 {
+		return t.Len, true
+	}
+	for _, a := range t.Args {
+		if n, ok := findArrayLenTy(a); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func chunkConstN(in *Interp, c *callCtx) (int, bool) {
+	if c != nil && c.turbo != nil {
+		for _, a := range c.turbo.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if a.Const != nil {
+				return in.eval(a.Const, c.fr, usizeTy).Int(), true
+			}
+			if pt, ok := a.Type.(*syntax.PathType); ok {
+				return in.eval(&syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pt.Path.Pos}, Path: pt.Path}, c.fr, usizeTy).Int(), true
+			}
+		}
+	}
+	if c != nil && c.want != nil {
+		return findArrayLenTy(c.want)
+	}
+	return 0, false
+}
+
+func sliceAsArray(in *Interp, recv *Value, c *callCtx, mut bool) Value {
+	e := listOf(recv).E
+	n, ok := chunkConstN(in, c)
+	if !ok {
+		return someV(arrayRefV(e, mut))
+	}
+	if len(e) != n {
+		return noneV()
+	}
+	return someV(arrayRefV(e[:n:n], mut))
+}
+
+func sliceChunkEnd(in *Interp, recv *Value, c *callCtx, first, mut bool) Value {
+	e := listOf(recv).E
+	n, ok := chunkConstN(in, c)
+	if !ok || len(e) < n {
+		return noneV()
+	}
+	if first {
+		return someV(arrayRefV(e[:n:n], mut))
+	}
+	return someV(arrayRefV(e[len(e)-n:len(e):len(e)], mut))
+}
+
+func sliceSplitChunk(in *Interp, recv *Value, c *callCtx, first, mut bool) Value {
+	e := listOf(recv).E
+	n, ok := chunkConstN(in, c)
+	if !ok || len(e) < n {
+		return noneV()
+	}
+	if first {
+		return someV(tupleV(arrayRefV(e[:n:n], mut), sliceV(e[n:], mut)))
+	}
+	mid := len(e) - n
+	return someV(tupleV(sliceV(e[:mid:mid], mut), arrayRefV(e[mid:len(e):len(e)], mut)))
+}
+
+func sliceAsChunks(in *Interp, recv *Value, c *callCtx, rev, mut bool) Value {
+	e := listOf(recv).E
+	n, ok := chunkConstN(in, c)
+	if !ok || n == 0 {
+		in.panicf(c.pos, "chunk size must be non-zero")
+	}
+	remLen := len(e) % n
+	count := len(e) / n
+	chunks := make([]Value, count)
+	if rev {
+		for i := 0; i < count; i++ {
+			lo := remLen + i*n
+			chunks[i] = arrayV(e[lo : lo+n : lo+n])
+		}
+		return tupleV(sliceV(e[:remLen:remLen], mut), sliceV(chunks, mut))
+	}
+	for i := 0; i < count; i++ {
+		lo := i * n
+		chunks[i] = arrayV(e[lo : lo+n : lo+n])
+	}
+	return tupleV(sliceV(chunks, mut), sliceV(e[count*n:], mut))
 }
 
 func (in *Interp) binarySearch(n int, cmp func(i int) int) Value {

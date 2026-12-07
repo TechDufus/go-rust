@@ -793,7 +793,25 @@ pub mod ops {
     pub trait Fn<Args> {}
     pub trait FnMut<Args> {}
     pub trait FnOnce<Args> {}
-    pub trait RangeBounds<T> {}
+    pub trait RangeBounds<T: ?Sized> {
+        fn start_bound(&self) -> Bound<&T>;
+        fn end_bound(&self) -> Bound<&T>;
+        fn contains<U>(&self, item: &U) -> bool
+        where
+            T: crate::cmp::PartialOrd<U>,
+            U: ?Sized + crate::cmp::PartialOrd<T>,
+        {
+            (match self.start_bound() {
+                Bound::Included(start) => start <= item,
+                Bound::Excluded(start) => start < item,
+                Bound::Unbounded => true,
+            }) && (match self.end_bound() {
+                Bound::Included(end) => item <= end,
+                Bound::Excluded(end) => item < end,
+                Bound::Unbounded => true,
+            })
+        }
+    }
 
     #[derive(Clone, PartialEq, Eq, Hash, Default)]
     pub struct Range<Idx> {
@@ -805,6 +823,11 @@ pub mod ops {
         pub start: Idx,
         pub end: Idx,
         pub exhausted: bool,
+    }
+    impl<Idx> RangeInclusive<Idx> {
+        pub const fn new(start: Idx, end: Idx) -> Self {
+            Self { start, end, exhausted: false }
+        }
     }
     #[derive(Clone, PartialEq, Eq, Hash)]
     pub struct RangeFrom<Idx> {
@@ -832,6 +855,89 @@ pub mod ops {
         Included(T),
         Excluded(T),
         Unbounded,
+    }
+
+    impl<T> Bound<T> {
+        pub fn as_ref(&self) -> Bound<&T> {
+            match self {
+                Bound::Included(x) => Bound::Included(x),
+                Bound::Excluded(x) => Bound::Excluded(x),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+        pub fn as_mut(&mut self) -> Bound<&mut T> {
+            match self {
+                Bound::Included(x) => Bound::Included(x),
+                Bound::Excluded(x) => Bound::Excluded(x),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+        pub fn map<U, F: FnOnce(T) -> U>(self, f: F) -> Bound<U> {
+            match self {
+                Bound::Included(x) => Bound::Included(f(x)),
+                Bound::Excluded(x) => Bound::Excluded(f(x)),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+    }
+
+    impl<T: Clone> Bound<&T> {
+        pub fn cloned(self) -> Bound<T> {
+            match self {
+                Bound::Included(x) => Bound::Included(x.clone()),
+                Bound::Excluded(x) => Bound::Excluded(x.clone()),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+    }
+
+    impl<T: Copy> Bound<&T> {
+        pub fn copied(self) -> Bound<T> {
+            match self {
+                Bound::Included(&x) => Bound::Included(x),
+                Bound::Excluded(&x) => Bound::Excluded(x),
+                Bound::Unbounded => Bound::Unbounded,
+            }
+        }
+    }
+
+    impl<T> RangeBounds<T> for Range<T> {
+        fn start_bound(&self) -> Bound<&T> { Bound::Included(&self.start) }
+        fn end_bound(&self) -> Bound<&T> { Bound::Excluded(&self.end) }
+    }
+    impl<T> RangeBounds<T> for RangeFrom<T> {
+        fn start_bound(&self) -> Bound<&T> { Bound::Included(&self.start) }
+        fn end_bound(&self) -> Bound<&T> { Bound::Unbounded }
+    }
+    impl<T> RangeBounds<T> for RangeTo<T> {
+        fn start_bound(&self) -> Bound<&T> { Bound::Unbounded }
+        fn end_bound(&self) -> Bound<&T> { Bound::Excluded(&self.end) }
+    }
+    impl<T: ?Sized> RangeBounds<T> for RangeFull {
+        fn start_bound(&self) -> Bound<&T> { Bound::Unbounded }
+        fn end_bound(&self) -> Bound<&T> { Bound::Unbounded }
+    }
+    impl<T> RangeBounds<T> for RangeInclusive<T> {
+        fn start_bound(&self) -> Bound<&T> { Bound::Included(&self.start) }
+        fn end_bound(&self) -> Bound<&T> {
+            if self.exhausted {
+                Bound::Excluded(&self.start)
+            } else {
+                Bound::Included(&self.end)
+            }
+        }
+    }
+    impl<T> RangeBounds<T> for RangeToInclusive<T> {
+        fn start_bound(&self) -> Bound<&T> { Bound::Unbounded }
+        fn end_bound(&self) -> Bound<&T> { Bound::Included(&self.end) }
+    }
+    impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
+        fn start_bound(&self) -> Bound<&T> { self.0.as_ref() }
+        fn end_bound(&self) -> Bound<&T> { self.1.as_ref() }
+    }
+    impl<'a, T: ?Sized + 'a> RangeBounds<T> for (Bound<&'a T>, Bound<&'a T>) {
+        fn start_bound(&self) -> Bound<&T> { self.0 }
+        fn end_bound(&self) -> Bound<&T> { self.1 }
     }
 }
 
@@ -1492,6 +1598,18 @@ pub mod os {
             c_char, c_double, c_float, c_int, c_long, c_longlong, c_schar, c_short, c_uchar, c_uint, c_ulong,
             c_ulonglong, c_ushort, c_void,
         };
+    }
+    pub mod unix {
+        pub mod ffi {
+            pub trait OsStrExt {
+                fn from_bytes(slice: &[u8]) -> &Self;
+                fn as_bytes(&self) -> &[u8];
+            }
+            pub trait OsStringExt {
+                fn from_vec(vec: crate::vec::Vec<u8>) -> Self;
+                fn into_vec(self) -> crate::vec::Vec<u8>;
+            }
+        }
     }
 }
 

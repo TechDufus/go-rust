@@ -894,7 +894,7 @@ func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 		return floatV(d.FloatK, v.Float())
 	case d == charDef && v.T == VInt:
 		return charV(rune(v.N))
-	case d == stringDef:
+	case d == stringDef || d == nativeDefs["OsString"]:
 		switch dv := deref(v); dv.T {
 		case VStr, VString:
 			return stringV(dv.Str())
@@ -902,6 +902,10 @@ func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 			return stringV(string(rune(dv.N)))
 		case VBox:
 			return stringV(dv.R.(*Box).V.Str())
+		default:
+			if p, ok := dv.R.(*PathObj); ok {
+				return stringV(p.S)
+			}
 		}
 	case d == boxDef:
 		if v.T == VBox {
@@ -954,6 +958,9 @@ func (in *Interp) findFromImpl(t *Ty, v Value) (*FnDef, *Impl) {
 		}
 		f := im.Fns["from"]
 		if f == nil {
+			continue
+		}
+		if !in.implMatchesTy(im, t) {
 			continue
 		}
 		segs := im.TraitPath.Segments
@@ -1011,6 +1018,56 @@ func (in *Interp) valueMatchesTy(v Value, t *Ty) bool {
 	return true
 }
 
+// findTryFromImpl selects the user `impl TryFrom<S> for T` matching (t, v).
+func (in *Interp) findTryFromImpl(t *Ty, v Value) (*FnDef, *Impl) {
+	var fallback *Impl
+	check := func(im *Impl) (*FnDef, *Impl, bool) {
+		if im.Trait == nil || im.Trait.Name != "TryFrom" {
+			return nil, nil, false
+		}
+		f := im.Fns["try_from"]
+		if f == nil {
+			return nil, nil, false
+		}
+		if !in.implMatchesTy(im, t) {
+			return nil, nil, false
+		}
+		segs := im.TraitPath.Segments
+		args := segs[len(segs)-1].Args
+		if args == nil || len(args.Args) == 0 || args.Args[0].Type == nil {
+			if fallback == nil {
+				fallback = im
+			}
+			return nil, nil, false
+		}
+		env := map[string]*Ty{}
+		for _, p := range im.Params {
+			env[p] = &Ty{K: TyParam, Name: p}
+		}
+		src := in.resolveTyIn(args.Args[0].Type, im.Mod, env, t)
+		if in.valueMatchesTy(v, src) {
+			return f, im, true
+		}
+		return nil, nil, false
+	}
+	for _, im := range t.Def.Impls {
+		if f, matched, ok := check(im); ok {
+			return f, matched
+		}
+	}
+	for _, im := range in.g.blanketImpls {
+		if im.Trait != nil && im.Trait.Name == "TryFrom" && in.blanketApplies(im, t) {
+			if f, matched, ok := check(im); ok {
+				return f, matched
+			}
+		}
+	}
+	if fallback != nil {
+		return fallback.Fns["try_from"], fallback
+	}
+	return nil, nil
+}
+
 // tryConvert implements TryInto/TryFrom for numeric types and user impls.
 func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
 	if t.known() && (t.Def == resultDef) {
@@ -1019,7 +1076,7 @@ func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
 	if !t.known() {
 		return okV(v)
 	}
-	if f, im, _, _ := in.findAssoc(t, "try_from", nil); f != nil {
+	if f, im := in.findTryFromImpl(t, v); f != nil {
 		return in.callUser(f, []Value{v}, in.implTyArgs(im, t, nil), t, nil, pos)
 	}
 	d := t.Def
@@ -1042,10 +1099,12 @@ func (in *Interp) tryConvert(v Value, t *Ty, pos syntax.Pos) Value {
 	}
 	if d == arrayDef && (v.T == VSlice || v.T == VVec || v.T == VRef) {
 		src := deref(v)
-		if t.Len > 0 && len(src.List().E) != t.Len {
-			return errV2(nativeV(&TryFromIntError{}))
+		if src.T == VSlice || src.T == VVec || src.T == VArray {
+			if t.Len > 0 && len(src.List().E) != t.Len {
+				return errV2(nativeV(&TryFromIntError{}))
+			}
+			return okV(arrayV(append([]Value(nil), src.List().E...)))
 		}
-		return okV(arrayV(append([]Value(nil), src.List().E...)))
 	}
 	return okV(in.convertFrom(v, t, pos))
 }

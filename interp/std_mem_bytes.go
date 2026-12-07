@@ -740,7 +740,7 @@ func (in *Interp) encPtrT(v Value, t *Ty, buf, tags []byte, off uint64) {
 func (v Value) Ref0() *Value {
 	switch v.T {
 	case VRef, VPtr:
-		return v.Ref()
+		return pointeeOrNil(v)
 	case VBox:
 		return &v.R.(*Box).V
 	}

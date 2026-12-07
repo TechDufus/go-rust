@@ -102,6 +102,21 @@ func (s *sliceIter) Len() int { return s.j - s.i }
 
 func (s *sliceIter) cloneIt() Iter { c := *s; return &c }
 
+// chunksExactIter wraps sliceIter for chunks_exact/rchunks_exact (and _mut),
+// carrying the unconsumed remainder slice for .remainder() / .into_remainder().
+type chunksExactIter struct {
+	*sliceIter
+	rem    []Value
+	remMut bool
+}
+
+func (c *chunksExactIter) cloneIt() Iter {
+	return &chunksExactIter{sliceIter: c.sliceIter.cloneIt().(*sliceIter), rem: c.rem, remMut: c.remMut}
+}
+
+func (c *chunksExactIter) remainder() Value     { return sliceV(c.rem, false) }
+func (c *chunksExactIter) intoRemainder() Value { return sliceV(c.rem, c.remMut) }
+
 // rangeIter iterates a Range/RangeInclusive/RangeFrom struct in place.
 type rangeIter struct {
 	r    *Struct
@@ -294,6 +309,10 @@ func (in *Interp) intoIter(v Value, pos syntax.Pos) Iter {
 			return n.it
 		case intoIterer:
 			return n.intoIter(in, mode, pos)
+		case derefer:
+			if mode != iterValue {
+				return in.intoIter(refV(n.derefPlace(), mode == iterMut), pos)
+			}
 		}
 	case VStruct:
 		s := v.Struct()
@@ -313,6 +332,9 @@ func (in *Interp) intoIter(v Value, pos syntax.Pos) Iter {
 			return it
 		}
 	case VBox:
+		if mode != iterValue {
+			return in.intoIter(refV(&v.R.(*Box).V, mode == iterMut), pos)
+		}
 		return in.intoIter(v.R.(*Box).V, pos)
 	}
 	fail(pos, "`%s` is not an iterator", in.typeName(orig))
@@ -1578,6 +1600,20 @@ func init() {
 				}
 				pk = k
 			}
+		},
+		"remainder": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			ce, ok := itOf(recv).(*chunksExactIter)
+			if !ok {
+				fail(c.pos, "no method named `remainder` found for `Iter` in the current scope")
+			}
+			return ce.remainder()
+		},
+		"into_remainder": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			ce, ok := itOf(recv).(*chunksExactIter)
+			if !ok {
+				fail(c.pos, "no method named `into_remainder` found for `Iter` in the current scope")
+			}
+			return ce.intoRemainder()
 		},
 		"sorted": nil,
 	}

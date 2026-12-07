@@ -916,6 +916,22 @@ func init() {
 		"as_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return sliceV(strBytesList(recv.Str()), false)
 		},
+		"as_encoded_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return sliceV(strBytesList(recv.Str()), false)
+		},
+		"to_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return someV(strV(recv.Str()))
+		},
+		"as_os_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strV(recv.Str())
+		},
+		"to_os_string": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strOwned(recv.Str())
+		},
+		"to_string_lossy": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			cowDef := in.stdType("borrow", "Cow")
+			return Value{T: VEnum, R: &Enum{Def: cowDef, V: 0, F: []Value{strV(recv.Str())}}}
+		},
 		"encode_utf16": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			var out []Value
 			for _, r := range recv.Str() {
@@ -1207,6 +1223,13 @@ func init() {
 	// ---- String
 	methods("String", map[string]NativeMethod{
 		"push": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if d := deref(args[0]); d.T == VStr || d.T == VString {
+				strAppend(strMut(recv), d.Str())
+				return unitV
+			} else if p, ok := d.R.(*PathObj); ok {
+				strAppend(strMut(recv), p.S)
+				return unitV
+			}
 			strAppendRune(strMut(recv), deref(args[0]).Char())
 			return unitV
 		},
@@ -1340,6 +1363,15 @@ func init() {
 		"into_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return strBytesToVec(strMut(recv).B)
 		},
+		"into_encoded_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strBytesToVec(strMut(recv).B)
+		},
+		"into_vec": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return strBytesToVec(strMut(recv).B)
+		},
+		"into_string": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return okV(strOwned(recv.Str()))
+		},
 		"as_mut_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return refV(recv, true)
 		},
@@ -1394,8 +1426,18 @@ func init() {
 				return strOwned(d.Str())
 			case VChar:
 				return strOwned(string(d.Char()))
+			default:
+				if p, ok := d.R.(*PathObj); ok {
+					return strOwned(p.S)
+				}
 			}
 			return in.convertFrom(args[0], stringTy, syntax.Pos{})
+		},
+		"from_vec": func(in *Interp, args []Value, want *Ty) Value {
+			return stringBV(in.bytesOf(args[0], syntax.Pos{}))
+		},
+		"from_encoded_bytes_unchecked": func(in *Interp, args []Value, want *Ty) Value {
+			return stringBV(in.bytesOf(args[0], syntax.Pos{}))
 		},
 		"from_str": func(in *Interp, args []Value, want *Ty) Value {
 			return okV(strOwned(strArg(args, 0)))
@@ -1459,6 +1501,19 @@ func init() {
 		return strV(string(in.bytesOf(args[0], syntax.Pos{})))
 	}
 	assocFns("str", map[string]NativeFn{
+		"new": func(in *Interp, args []Value, want *Ty) Value {
+			d := deref(args[0])
+			if p, ok := d.R.(*PathObj); ok {
+				return strV(p.S)
+			}
+			return strV(d.Str())
+		},
+		"from_bytes": func(in *Interp, args []Value, want *Ty) Value {
+			return strV(string(in.bytesOf(args[0], syntax.Pos{})))
+		},
+		"from_encoded_bytes_unchecked": func(in *Interp, args []Value, want *Ty) Value {
+			return strV(string(in.bytesOf(args[0], syntax.Pos{})))
+		},
 		"from_utf8": func(in *Interp, args []Value, want *Ty) Value {
 			return in.strFromUtf8(in.bytesOf(args[0], syntax.Pos{}))
 		},
@@ -1627,7 +1682,7 @@ func chDigitVal(r rune, radix uint64) (uint64, bool) {
 }
 
 func initCharMethods() {
-	methods("char", map[string]NativeMethod{
+	charMethods := map[string]NativeMethod{
 		"is_alphabetic":         chPred(chAlphabetic),
 		"is_numeric":            chPred(chNumeric),
 		"is_alphanumeric":       chPred(func(r rune) bool { return chAlphabetic(r) || chNumeric(r) }),
@@ -1638,6 +1693,7 @@ func initCharMethods() {
 		"is_ascii":              chPred(func(r rune) bool { return r < 128 }),
 		"is_ascii_alphabetic":   chAscii(func(b byte) bool { return b|0x20 >= 'a' && b|0x20 <= 'z' }),
 		"is_ascii_digit":        chAscii(func(b byte) bool { return b >= '0' && b <= '9' }),
+		"is_ascii_octdigit":     chAscii(func(b byte) bool { return b >= '0' && b <= '7' }),
 		"is_ascii_hexdigit":     chAscii(numAsciiHex),
 		"is_ascii_alphanumeric": chAscii(func(b byte) bool { return b >= '0' && b <= '9' || b|0x20 >= 'a' && b|0x20 <= 'z' }),
 		"is_ascii_uppercase":    chAscii(func(b byte) bool { return b >= 'A' && b <= 'Z' }),
@@ -1716,7 +1772,8 @@ func initCharMethods() {
 			}
 			return strV(enc)
 		},
-	})
+	}
+	methods("char", charMethods)
 	assocConstTables["char"] = func() map[string]Value {
 		return map[string]Value{
 			"MAX":                   charV(unicode.MaxRune),
@@ -1745,7 +1802,7 @@ func initCharMethods() {
 		}
 		return someV(charV(rune('a' + num - 10)))
 	}
-	assocFns("char", map[string]NativeFn{
+	charAssoc := map[string]NativeFn{
 		"from_u32":           fromU32,
 		"from_digit":         fromDigit,
 		"from_u32_unchecked": func(in *Interp, args []Value, want *Ty) Value { return charV(rune(deref(args[0]).N)) },
@@ -1764,7 +1821,23 @@ func initCharMethods() {
 			return okV(charV(rune(n)))
 		},
 		"from_str": func(in *Interp, args []Value, want *Ty) Value { return strParseCharResult(strArg(args, 0)) },
-	})
+	}
+	for name, m := range charMethods {
+		if _, exists := charAssoc[name]; !exists {
+			nm := m
+			charAssoc[name] = func(in *Interp, args []Value, want *Ty) Value {
+				if len(args) == 0 {
+					return unitV
+				}
+				if args[0].T == VRef && args[0].K == 1 {
+					return nm(in, args[0].Ref(), args[1:], &callCtx{want: want})
+				}
+				recv := deref(args[0])
+				return nm(in, &recv, args[1:], &callCtx{want: want})
+			}
+		}
+	}
+	assocFns("char", charAssoc)
 	freeFns["std::char::from_u32"] = fromU32
 	freeFns["std::char::from_digit"] = fromDigit
 	freeFns["std::char::from_u32_unchecked"] = func(in *Interp, args []Value, want *Ty) Value {

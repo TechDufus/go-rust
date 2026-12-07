@@ -1,0 +1,21 @@
+char: ["alpha", "beta", "gamma"] ["1", "2", "3"] "hello" "abc"
+r1: (Included(1), Excluded(10), true)
+r2: (Included(5), Unbounded, true)
+r3: (Unbounded, Excluded(5), false)
+r4: (Unbounded, Included(5), true)
+r5: (Unbounded, Unbounded, true)
+r6: (Included(1), Included(5), true)
+r7: (Excluded(5), Included(10), false)
+ce: [[1, 2, 3], [4, 5, 6]] rem=[7]
+rce: [[5, 6, 7], [2, 3, 4]] rrem=[1]
+cem: [11, 20, 31, 40, 55]
+rcem: [17, 20, 32, 40, 52]
+arr: Some([1, 2, 3, 4, 5]) None Some([1, 2]) Some([4, 5])
+split: Some(([1, 2], [3, 4, 5])) Some(([1, 2, 3], [4, 5]))
+chunks: ([[1, 2], [3, 4]], [5]) ([1], [[2, 3], [4, 5]])
+mut_arr: [99, 88, 30, 40, 77]
+try_from=[2, 3, 4, 5] cow_parse=42
+iter: rc_direct=10 rc_coerce=10 arc=60 box=18
+wrap=[([47, 117, 115, 101, 114, 115, 47, 123, 105, 100, 125], 7)] v=[1, 9, 8, 5] removed=[2, 3, 4]
+os: Some("unix") "hello_world" 11 [98, 121, 116, 101, 115]
+ptr: count=5 tail_len=0 tail_off=5 arr=[10, 25, 30, 40]

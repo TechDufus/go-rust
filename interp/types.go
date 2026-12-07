@@ -174,6 +174,8 @@ var nativeTypeSpecs = []struct {
 	{"hash", "RandomState", nil},
 	{"ffi", "CString", nil},
 	{"ffi", "CStr", nil},
+	{"ffi", "OsString", nil},
+	{"ffi", "OsStr", nil},
 	{"num", "Wrapping", []string{"T"}},
 	{"any", "TypeId", nil},
 	{"pin", "Pin", []string{"T"}},
@@ -282,8 +284,10 @@ func initDefs() {
 	attach(fnPtrDef, "fn")
 	attach(refDef, "ref")
 	attach(ptrDef, "ptr")
+	attach(nativeDefs["OsString"], "String", "str")
+	attach(nativeDefs["OsStr"], "str")
 	for name, d := range nativeDefs {
-		if d != stringDef && d != vecDef {
+		if d != stringDef && d != vecDef && name != "OsString" && name != "OsStr" {
 			attach(d, name)
 		}
 	}
@@ -436,9 +440,6 @@ func (in *Interp) loadStd() error {
 		m.Values[path[i+2:]] = &nativeConst{V: mk()}
 	}
 	in.stdModule("hash").Types["SipHasher"] = nativeDefs["DefaultHasher"]
-	// OsString/OsStr are UTF-8 on the emulated Linux target: String/str.
-	in.stdModule("ffi").Types["OsString"] = stringDef
-	in.stdModule("ffi").Types["OsStr"] = strDef
 	optionDef = in.stdType("option", "Option")
 	resultDef = in.stdType("result", "Result")
 	orderingDef = in.stdType("cmp", "Ordering")

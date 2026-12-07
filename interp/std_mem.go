@@ -180,6 +180,8 @@ func (in *Interp) elemStride(l *List) uint64 {
 		sz = in.layoutOf(l.Elem).size
 	} else if len(l.E) > 0 {
 		sz = in.layoutOfValue(l.E[0]).size
+	} else if l.Base != nil {
+		return in.elemStride(l.Base)
 	}
 	if sz == 0 {
 		sz = 1
@@ -1476,7 +1478,16 @@ func init() {
 			if p.T == VPtr && p.Ref0Nil() {
 				return sliceV(nil, mut)
 			}
-			return sliceV(in.ptrSlice(p, n, syntax.Pos{}), mut)
+			elems := in.ptrSlice(p, n, syntax.Pos{})
+			if ep, ok := p.R.(*ElemPtr); ok && ep.L != nil {
+				root, off := ep.L.root()
+				v := Value{T: VSlice, R: &List{E: elems, Elem: ep.L.Elem, Base: root, Off: off + ep.I}}
+				if mut {
+					v.K = 1
+				}
+				return v
+			}
+			return sliceV(elems, mut)
 		}
 	}
 	freeFns["std::slice::from_raw_parts"] = sliceFromRaw(false)
@@ -1726,7 +1737,7 @@ func init() {
 		switch recv.T {
 		case VVec, VArray, VSlice:
 			l := recv.List()
-			if cap(l.E) == 0 {
+			if cap(l.E) == 0 && l.Base == nil {
 				if recv.T != VArray && l.Elem.known() {
 					// An unallocated Vec or a promoted empty slice: rustc's
 					// pointer dangles at the alignment (a local array has a

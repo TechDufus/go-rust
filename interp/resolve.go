@@ -415,8 +415,16 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 		case *Ty:
 			return in.typeRelative(c, segs[i:]), false
 		}
+		prev := cur
 		cur = in.memberOf(cur, segs[i].Name, segNs)
 		if cur == nil {
+			if i == 1 && !path.Global {
+				if mod, ok := prev.(*Module); ok && mod.Crate == in.g.std {
+					if mk, ok := primNames[first]; ok {
+						return in.typeRelative(defTy(mk()), segs[1:]), cacheable
+					}
+				}
+			}
 			return nil, false
 		}
 	}

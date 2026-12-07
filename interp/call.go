@@ -1981,7 +1981,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		tyArgs = in.turbofish(fn.Item.Sig.Generics, e.Turbo, fr)
 	}
 	var wants []*Ty
-	if m.impl != nil && len(m.impl.Params) == 0 && fn.Trait == nil {
+	if m.impl != nil && fn.Trait == nil {
 		wants = in.paramWants(fn, fr, tyArgs)
 	}
 	args := in.evalArgs(e.Args, fr, wants)
@@ -2301,7 +2301,7 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 				p = d.derefPlace()
 				continue
 			}
-		case VStruct:
+		case VStruct, VEnum:
 			if q := in.userDeref(p, syntax.Pos{}); q != nil {
 				p = q
 				continue
