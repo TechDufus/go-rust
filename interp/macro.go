@@ -58,6 +58,7 @@ type mmatch struct {
 	toks  []syntax.Token
 	seq   []*mmatch
 	isSeq bool
+	frag  string
 }
 
 func (in *Interp) newMacroDef(name string, rules []syntax.MacroRule, m *Module) *MacroDef {
@@ -237,6 +238,7 @@ func (mm *macroMatcher) matchNodes(nodes []*mnode, toks []syntax.Token, pos, end
 			if np < 0 {
 				return -1
 			}
+			m.frag = n.frag
 			binds[n.name] = m
 			pos = np
 		case mRep:
@@ -406,10 +408,19 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 	mm.patParam = md.mod != nil && md.mod.Crate == in.g.main && in.g.edition < syntax.Edition2021
 	toks := mac.Tokens
 	for attempt := 0; attempt < 2; attempt++ {
-		for _, r := range md.rules {
+		for rIdx, r := range md.rules {
 			mm.gates = nil
 			binds := map[string]*mmatch{}
 			if mm.matchNodes(r.matcher, toks, 0, len(toks), binds) == len(toks) {
+				if md.item != nil {
+					if in.g.usedMacroRules == nil {
+						in.g.usedMacroRules = map[*syntax.MacroRulesItem]map[int]bool{}
+					}
+					if in.g.usedMacroRules[md.item] == nil {
+						in.g.usedMacroRules[md.item] = map[int]bool{}
+					}
+					in.g.usedMacroRules[md.item][rIdx] = true
+				}
 				if len(mm.gates) > 0 {
 					in.g.macroGates = append(in.g.macroGates, mm.gates...)
 				}
@@ -417,8 +428,12 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 				if segs := mac.Path.Segments; len(segs) > 0 {
 					depth = in.g.markDepth[segs[0].Mark] + 1
 				}
-				if depth > 128 {
-					panic(&CompileError{Pos: mac.Pos, Msg: fmt.Sprintf("recursion limit reached while expanding `%s!`", md.Name), Fatal: true})
+				limit := in.g.recursionLimit
+				if limit <= 0 {
+					limit = 128
+				}
+				if depth+in.g.eagerDepth > limit {
+					panic(&CompileError{Pos: mac.Pos, Msg: fmt.Sprintf("recursion limit reached while expanding `%s!`", md.Name), NoCode: true, Fatal: true})
 				}
 				in.g.nextMark++
 				if in.g.markDepth == nil {
@@ -514,8 +529,9 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 				}
 				if m, ok := binds[n.Text]; ok {
 					if m.isSeq {
-						fail(n.Pos, "variable `%s` is still repeating at this depth", n.Text)
+						failNoCode(n.Pos, "variable `%s` is still repeating at this depth", n.Text)
 					}
+					checkMetavarPlacement(out, body, i, n.Pos, m)
 					toks := m.toks
 					if len(toks) > 0 {
 						cp := append([]syntax.Token(nil), toks...)
@@ -549,7 +565,7 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 					}
 				}
 				if count < 0 {
-					fail(t.Pos, "attempted to repeat an expression containing no syntax variables matched as repeating at this depth")
+					failNoCode(t.Pos, "attempted to repeat an expression containing no syntax variables matched as repeating at this depth")
 				}
 				for k := 0; k < count; k++ {
 					if k > 0 && sep != nil {
@@ -595,6 +611,67 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 }
 
 // markFor is the mark a token carrying old gets in expansion mark.
+// checkMetavarPlacement rejects metavariables interpolated into syntactic
+// positions where rustc forbids that fragment kind: `:expr` as an attribute
+// path (`#[$e]`, `#[cfg_attr(pred, $e)]`), `:ty` as the trait of a qualified
+// path (`<$t as $tr>::Item`), and `:path` with generic args as an attribute
+// path (`#[$p]` where `$p` is `foo<T>`).
+func checkMetavarPlacement(out, body []syntax.Token, i int, pos syntax.Pos, m *mmatch) {
+	inAttrHead := len(out) >= 2 && out[len(out)-1].Is("[") &&
+		(out[len(out)-2].Is("#") || len(out) >= 3 && out[len(out)-2].Is("!") && out[len(out)-3].Is("#"))
+	switch m.frag {
+	case "expr", "expr_2021":
+		if inAttrHead || inCfgAttrItem(out) {
+			failNoCode(pos, "expected identifier, found metavariable")
+		}
+	case "ty":
+		if len(out) >= 1 && out[len(out)-1].Is("as") && i+3 < len(body) && body[i+2].Is(">") && body[i+3].Is("::") {
+			failNoCode(pos, "expected identifier, found metavariable")
+		}
+	case "path":
+		if inAttrHead && toksContainAngle(m.toks) {
+			failNoCode(pos, "unexpected generic arguments in path")
+		}
+	}
+}
+
+func inCfgAttrItem(out []syntax.Token) bool {
+	if len(out) < 5 || !out[len(out)-1].Is(",") {
+		return false
+	}
+	// Walk backward to the enclosing `(` at depth 0.
+	depth := 0
+	for k := len(out) - 2; k >= 0; k-- {
+		switch {
+		case out[k].Is(")") || out[k].Is("]") || out[k].Is("}"):
+			depth++
+		case out[k].Is("("):
+			if depth == 0 {
+				return k >= 2 && out[k-1].Is("cfg_attr") && out[k-2].Is("[")
+			}
+			depth--
+		case out[k].Is("[") || out[k].Is("{"):
+			if depth == 0 {
+				return false
+			}
+			depth--
+		}
+	}
+	return false
+}
+
+func toksContainAngle(toks []syntax.Token) bool {
+	for _, t := range toks {
+		if t.Is("<") {
+			return true
+		}
+		if t.Kind == syntax.Interp && toksContainAngle(t.Orig) {
+			return true
+		}
+	}
+	return false
+}
+
 func (in *Interp) markFor(old, mark uint32) uint32 {
 	if old != 0 && mark != 0 {
 		return in.composeMark(mark, old)
@@ -873,15 +950,35 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 		e = in.expandBuiltinIn(md.builtin, mac, fr)
 	} else {
 		toks := in.expandUser(md, mac)
+		if len(toks) == 0 {
+			failNoCode(mac.Pos, "macro expansion ends with an incomplete expression")
+		}
 		p := syntax.NewParser(in.g.file, toks)
 		var err error
 		e, err = p.ParseExprAll()
 		if err != nil {
-			// A statement-like expansion used in expression position.
+			// A statement-like expansion used in expression position: reject
+			// empty/item/multi-stmt expansions that rustc rejects in expr context
+			// (skip `{}`-delimited or macro-expanded calls which may appear in
+			// stmt position via `$s:stmt` or `$e:expr;`).
+			fromMacro := len(mac.Path.Segments) > 0 && mac.Path.Segments[0].Mark != 0
+			if mac.Delim != '{' && !fromMacro {
+				if toks[0].Is(";") || toks[0].Is("struct") || toks[0].Is("enum") || toks[0].Is("fn") || toks[0].Is("trait") || toks[0].Is("impl") || toks[0].Is("type") || toks[0].Is("mod") {
+					failNoCode(mac.Pos, "expected expression, found `%s`", toks[0].Text)
+				}
+				// Check if a single expression is followed by extra non-empty tokens.
+				pPre := syntax.NewParser(in.g.file, toks)
+				if _, consumed, perr := pPre.ParseExprPrefix(); perr == nil && consumed < len(toks) {
+					rest := toks[consumed:]
+					if !(len(rest) == 1 && rest[0].Is(";")) {
+						failNoCode(mac.Pos, "macro expansion ignores `%s` and any tokens following", rest[0].Text)
+					}
+				}
+			}
 			p2 := syntax.NewParser(in.g.file, toks)
 			stmts, err2 := p2.ParseStmtsAll()
 			if err2 != nil {
-				fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+				failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 			}
 			e = &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: stmts}
 		}
@@ -914,7 +1011,7 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 		p := syntax.NewParser(in.g.file, toks)
 		stmts, err := p.ParseStmtsAll()
 		if err != nil {
-			fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+			failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 		}
 		// Items produced by the expansion are registered in a scope module.
 		var items []syntax.Item
@@ -959,7 +1056,7 @@ func (in *Interp) expandItemMacro(mac *syntax.MacroCall, m *Module) []syntax.Ite
 		var err error
 		items, err = p.ParseItemsAll()
 		if err != nil {
-			fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+			failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 		}
 	}
 	in.g.macroCache[mac] = items
@@ -985,7 +1082,7 @@ func (in *Interp) expandPatMacro(mac *syntax.MacroCall, fr *Frame) syntax.Pat {
 	p := syntax.NewParser(in.g.file, toks)
 	pat, err := p.ParsePatAll()
 	if err != nil {
-		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+		failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 	}
 	in.g.macroCache[mac] = pat
 	return pat
@@ -1000,7 +1097,7 @@ func (in *Interp) expandTypeMacro(mac *syntax.MacroCall, m *Module) syntax.Type 
 	p := syntax.NewParser(in.g.file, toks)
 	t, err := p.ParseTypeAll()
 	if err != nil {
-		fail(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
+		failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 	}
 	in.g.macroCache[mac] = t
 	return t

@@ -72,6 +72,13 @@ func (ck *checker) unknownDerives(a syntax.Attr, ps attrParents) {
 		return
 	}
 	for _, h := range list {
+		// Derive trait paths cannot have arguments: `#[derive(Foo(bar))]` or `#[derive(Foo = 1)]`.
+		for _, t := range h {
+			if t.Is("(") || t.Is("[") || t.Is("{") || t.Is("=") {
+				ck.errorf(t.Pos, "", "traits in `#[derive(...)]` don't accept arguments")
+				break
+			}
+		}
 		if len(h) == 1 && h[0].Kind == syntax.Ident && !h[0].Raw {
 			if !ps.deriveOff {
 				if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && h[0].Pos.Line > 0 {

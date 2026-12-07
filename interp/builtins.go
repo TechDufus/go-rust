@@ -54,6 +54,9 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			rest = rest[1:]
 		}
 		if len(rest) == 0 {
+			if name == "write" {
+				failNoCode(pos, "requires a destination and format arguments, like `write!(dest, \"format string\", args...)`")
+			}
 			fa = &syntax.FormatArgsExpr{ExprBase: syntax.ExprBase{Pos: pos}}
 		} else {
 			fa = in.parseFormatArgs(rest, pos, m)
@@ -175,6 +178,15 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		}
 		return &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: pos}, Stmts: stmts}
 	case "concat":
+		limit := in.g.recursionLimit
+		if limit <= 0 {
+			limit = 128
+		}
+		in.g.eagerDepth++
+		defer func() { in.g.eagerDepth-- }()
+		if in.g.eagerDepth > limit {
+			panic(&CompileError{Pos: pos, Msg: "recursion limit reached while expanding `concat!`", NoCode: true, Fatal: true})
+		}
 		var sb strings.Builder
 		for _, a := range splitArgs(toks) {
 			sb.WriteString(in.literalText(a, pos, m))
@@ -204,10 +216,10 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: v}
 	case "env":
 		args := splitArgs(toks)
-		if len(args) == 0 {
-			fail(pos, "`env!()` takes 1 or 2 arguments")
+		if len(args) == 0 || len(args) > 2 {
+			failNoCode(pos, "`env!()` takes 1 or 2 arguments")
 		}
-		key := in.literalText(args[0], pos, m)
+		key := in.stringLiteralText(args[0], pos, m, "argument must be a string literal")
 		v, ok := os.LookupEnv(key)
 		if !ok {
 			fail(pos, "environment variable `%s` not defined at compile time", key)
@@ -215,10 +227,10 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return lit(pos, v)
 	case "option_env":
 		args := splitArgs(toks)
-		if len(args) == 0 {
-			fail(pos, "`option_env!()` takes 1 argument")
+		if len(args) != 1 {
+			failNoCode(pos, "option_env! takes 1 argument")
 		}
-		key := in.literalText(args[0], pos, m)
+		key := in.stringLiteralText(args[0], pos, m, "argument must be a string literal")
 		if v, ok := os.LookupEnv(key); ok {
 			return builtinExpr(pos, "some", lit(pos, v))
 		}
@@ -371,6 +383,94 @@ func (in *Interp) literalText(toks []syntax.Token, pos syntax.Pos, m *Module) st
 	return ""
 }
 
+// stringLiteralText evaluates a macro argument that must be a string literal
+// (or a macro expanding to a string literal, like concat!), rejecting non-str
+// literals (int, bool, char, byte string) with errMsg (no error code).
+func (in *Interp) stringLiteralText(toks []syntax.Token, pos syntax.Pos, m *Module, errMsg string) string {
+	if len(toks) == 0 {
+		failNoCode(pos, "%s", errMsg)
+	}
+	if len(toks) == 1 {
+		t := toks[0]
+		switch t.Kind {
+		case syntax.Str:
+			if t.Suffix != "" {
+				failNoCode(t.Pos, "suffixes on string literals are invalid")
+			}
+			return t.Val
+		case syntax.Interp:
+			if l, ok := t.Node.(*syntax.LitExpr); ok && l.Kind == syntax.LitStr {
+				return l.Val
+			}
+			if _, ok := t.Node.(*syntax.LitExpr); ok {
+				failNoCode(t.Pos, "%s", errMsg)
+			}
+		case syntax.Int, syntax.Float, syntax.Char, syntax.Byte, syntax.ByteStr:
+			failNoCode(t.Pos, "%s", errMsg)
+		case syntax.Ident:
+			if t.Text == "true" || t.Text == "false" {
+				failNoCode(t.Pos, "%s", errMsg)
+			}
+		}
+	}
+	// Allow nested macro calls (concat!, stringify!, ...).
+	p := syntax.NewParser(in.g.file, toks)
+	if e, err := p.ParseExprAll(); err == nil {
+		for depth := 0; depth < 64; depth++ {
+			me, ok := e.(*syntax.MacroExpr)
+			if !ok {
+				break
+			}
+			md := in.findMacro(me.Mac.Path, m)
+			if md == nil {
+				break
+			}
+			if md.builtin != "" {
+				e = in.expandBuiltin(md.builtin, me.Mac, m)
+			} else {
+				e = in.parseExprToks(in.expandUser(md, me.Mac), pos)
+			}
+			if l, ok := e.(*syntax.LitExpr); ok {
+				if l.Kind == syntax.LitStr {
+					return l.Val
+				}
+				failNoCode(toks[0].Pos, "%s", errMsg)
+			}
+		}
+		if l, ok := e.(*syntax.LitExpr); ok && l.Kind == syntax.LitStr {
+			return l.Val
+		}
+	}
+	failNoCode(toks[0].Pos, "%s", errMsg)
+	return ""
+}
+
+// findFmtCloseBrace finds the closing `}` for a format placeholder starting at
+// s[0] == '{', skipping a `}` used as a fill character right after `:` when
+// followed by an alignment character (`<`, `>`, `^`).
+func findFmtCloseBrace(s string) int {
+	for i := 1; i < len(s); i++ {
+		if s[i] == ':' {
+			// Check for `<fill><align>` immediately after `:`.
+			if i+2 < len(s) {
+				_, w := utf8.DecodeRuneInString(s[i+1:])
+				if i+1+w < len(s) {
+					al := s[i+1+w]
+					if al == '<' || al == '>' || al == '^' {
+						i += w + 1
+						continue
+					}
+				}
+			}
+			continue
+		}
+		if s[i] == '}' {
+			return i
+		}
+	}
+	return -1
+}
+
 // expandBuiltinItems expands builtin macros in item position.
 func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Module) []syntax.Item {
 	pos := mac.Pos
@@ -468,10 +568,13 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 	var fmtStr string
 	var mark uint32
 	if len(fmtToks) == 1 && fmtToks[0].Kind == syntax.Str {
+		if fmtToks[0].Suffix != "" {
+			failNoCode(fmtToks[0].Pos, "suffixes on string literals are invalid")
+		}
 		fmtStr = fmtToks[0].Val
 		mark = fmtToks[0].Mark
 	} else {
-		fmtStr = in.literalText(fmtToks, pos, m)
+		fmtStr = in.stringLiteralText(fmtToks, pos, m, "format argument must be a string literal")
 		if len(fmtToks) > 0 {
 			mark = fmtToks[0].Mark
 		}
@@ -529,6 +632,7 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 		captured[name] = i
 		return i
 	}
+	numExplicit := len(fa.Args)
 	next := 0
 	var litBuf strings.Builder
 	flush := func() {
@@ -546,9 +650,9 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 				i += 2
 				continue
 			}
-			end := strings.IndexByte(s[i:], '}')
+			end := findFmtCloseBrace(s[i:])
 			if end < 0 {
-				fail(pos, "invalid format string: expected `}` but string was terminated")
+				failNoCode(pos, "invalid format string: expected `}` but string was terminated")
 			}
 			spec := s[i+1 : i+end]
 			open := i
@@ -560,15 +664,21 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 			// Precision `.*` consumes a positional argument before the value.
 			if strings.Contains(fmtPart, ".*") {
 				fs.PrecArg = next
+				if fs.PrecArg >= numExplicit {
+					failNoCode(pos, "invalid reference to positional argument %d", fs.PrecArg)
+				}
 				next++
 			}
 			idx := -1
+			isPos := false
 			switch {
 			case argPart == "":
 				idx = next
 				next++
+				isPos = true
 			case isDigits(argPart):
 				idx, _ = strconv.Atoi(argPart)
+				isPos = true
 			default:
 				capAt = pos
 				if k := strings.Index(spec, argPart); k >= 0 {
@@ -578,8 +688,8 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 				capAt = pos
 			}
 			in.parseSpec(fmtPart, &fs, argIndex, pos)
-			if idx >= len(fa.Args) {
-				fail(pos, "invalid reference to positional argument %d", idx)
+			if isPos && idx >= numExplicit || idx >= len(fa.Args) {
+				failNoCode(pos, "invalid reference to positional argument %d", idx)
 			}
 			fa.Pieces = append(fa.Pieces, syntax.FmtPiece{IsArg: true, Arg: idx, Spec: fs})
 			continue
@@ -590,7 +700,7 @@ func (in *Interp) parseFormatArgs(toks []syntax.Token, pos syntax.Pos, m *Module
 				i += 2
 				continue
 			}
-			fail(pos, "invalid format string: unmatched `}` found")
+			failNoCode(pos, "invalid format string: unmatched `}` found")
 		}
 		litBuf.WriteByte(c)
 		i++

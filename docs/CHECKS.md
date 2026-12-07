@@ -475,7 +475,11 @@ value is not structural-match (a type without derived `PartialEq`, also nested i
 `Vec`/`String` built in it) or whose type has no `PartialEq` at all (`const N: Option<Bare> =
 None`), lifetime parameters declared after type parameters, unknown attributes, malformed
 input of built-in attributes (`repr`, `cfg`, `cfg_attr`, `inline`, `must_use`, `deprecated`,
-`link`, word-only attributes, ...) (E0539, E0565), and built-in attributes on items they do not
+`link`, `global_allocator`, `no_mangle`/`export_name` on consts or generic fns, `link_ordinal`,
+`debugger_visualizer`, `ignore(...)`, `doc(...)`/`doc(alias = ...)`, `diagnostic::*`,
+`macro_use(...)` on modules, wrong meta-list delimiters, duplicate `#[deprecated]`, empty
+`#![crate_name = ""]`, invalid `#![crate_type]`, empty `#[cfg_attr(pred,)]`, arguments on traits
+in `#[derive(...)]`, proc-macro crate export rules, word-only attributes, ...) (E0539, E0565), and built-in attributes on items they do not
 apply to (`#[inline] struct`, `#[used] fn`, `#[repr(u8)] struct`, `#[repr(packed)] enum`,
 `#![derive(..)]` at crate level, ...; `cold`, `must_use` on modules and `inline` on required
 trait methods under `unused_attributes`). Only unsafe attributes (`no_mangle`, `export_name`,
@@ -489,19 +493,25 @@ a bad `recursion_limit` stops checking, as it stops rustc.
 
 ## Lints
 
-`overflowing_literals`, an error by default: integer and float literals out of range for the type
-inference gives them (`let _: u8 = 256;`, `-129` as `i8`, `1e40_f32`).
+`overflowing_literals`, `unknown_crate_types`, `ill_formed_attribute_input`,
+`undropped_manually_drops`, `let_underscore_lock`, `deref_nullptr`, `invalid_null_arguments`,
+`invalid_reference_casting`, and edition-2024 `static_mut_refs` (deny by default): integer and
+float literals out of range (`let _: u8 = 256;`, `-129` as `i8`, `1e40_f32`), invalid crate types,
+malformed attribute inputs, un-dropped non-`Copy` `ManuallyDrop`, `let _ = lock.lock()`, null
+pointer derefs and invalid null/reference casts.
 
-Lints made errors by `#![deny]`/`forbid` (also through `unused` and `warnings`): `dead_code` for
+Lints made errors by `#![deny]`/`forbid` (also through `unused`, `warnings`, edition/compatibility
+groups, and allow-by-default lints when explicitly denied or warned+denied): `dead_code` for
 private items named only at their declaration and, in a crate whose modules are all inline, for
-items (also traits and inherent methods) no live code reaches from `main`, the crate's exported
+items (also traits, inherent methods, and `pub` items in binary crates) no live code reaches from `main`, the crate's exported
 items and allowed or `#[no_mangle]` items (a trait impl is live code only once its self type and
 its trait are; dead methods of one impl block are reported once), for variants no expression
-constructs and for named fields nothing reads (by name; derived `Debug`/`Clone` do not read,
+constructs and for named, tuple, and private-module `pub` fields nothing reads (by name; derived `Debug`/`Clone` do not read,
 other derives and `repr` types are not judged), `unused_variables`, `unused_mut` (`mut`
 bindings, parameters and `mut self` never mutated through their own mutability; mutations
 through a reference do not count, and anything the checker cannot see through counts as a
-mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, and calls of
+mutation), `unreachable_code` (after `return`, `break`, loops nothing breaks out of, diverging
+`while` conditions, and calls of
 `-> !` closures or awaits of `async fn -> !`; also an operand after a diverging one in a call,
 tuple or binary operation, and the call, tuple, binary operation or `return` whose last operand
 diverges; lint levels also apply from statement attributes),
@@ -513,12 +523,25 @@ in 2015 and `gen` before 2024, also in macro definitions and inputs, at the leve
 over each token give), `single_use_lifetimes` and `unused_lifetimes` (lifetime parameters of fns
 and impls used once where elision could replace them, or never used; not for lifetimes declared
 with bounds or used in generic bounds), `while_true`, `unsafe_op_in_unsafe_fn`, `unused_parens`
-(also around types and array lengths),
+(also around types, statements, and array lengths),
 `unused_unsafe` (unsafe blocks with no unsafe operation of their own, and blocks nested in a used
-one, a block where the lint is allowed counting as used), `unused_must_use` (Result,
-`#[must_use]` types and fns), the `nonstandard_style` naming lints and `unused_imports` (imports
-of the main file's modules named nowhere else, or, in a crate whose modules are all inline, not
-named by their own module's code; lint levels of enclosing modules apply; traits excepted),
+one, a block where the lint is allowed counting as used), `unused_must_use` (Result, borrows,
+logical ops, arrays, tuples, `Pin`, RPIT, `#[must_use]` types and fns), the `nonstandard_style`
+naming lints (including lifetimes and const patterns), `unused_imports` / `redundant_imports` /
+`unused_import_braces` (imports of the main file's modules named nowhere else, `pub(super) use`,
+empty `pub use mod::*`, anonymous non-trait `pub use T as _`, or, in a crate whose modules are all
+inline, not named by their own module's code; lint levels of enclosing modules apply; traits excepted),
+`unused_macros` / `unused_macro_rules`, `forbidden_lint_groups`, Unicode identifier lints
+(`non_ascii_idents`, `uncommon_codepoints`, `confusable_idents`, `mixed_script_confusables`),
+`missing_docs`, `missing_copy_implementations`, `c_void_returns`, `deprecated`,
+`absolute_paths_not_starting_with_crate`, `bare_trait_objects`, `dyn_drop`, `unsafe_code` on
+`unsafe extern`, `missing_unsafe_on_extern`, `internal_eq_trait_method_impls`,
+`rust_2021_incompatible_closure_captures`, `non_shorthand_field_patterns`, `redundant_semicolons`,
+`trivial_casts` / `trivial_numeric_casts`, `function_casts_as_integer`, `unconditional_recursion`,
+`ambiguous_negative_literals`, `for_loops_over_fallibles`, `map_unit_fn`,
+`irrefutable_let_patterns`, `overlapping_range_endpoints` / `non_contiguous_range_endpoints`,
+`meta_variable_misuse`, `unknown_diagnostic_attributes` / `malformed_diagnostic_format_literals`,
+`invalid_doc_attributes`,
 `dangling_pointers_from_temporaries` (`.as_ptr()`/`.as_mut_ptr()` on a temporary `String`, `Vec`,
 `CString`, `Cell`, ... outside a call argument of the same statement), `dropping_copy_types`,
 `forgetting_copy_types`, `dropping_references`, `forgetting_references` (`std::mem::drop`/`forget`
@@ -527,7 +550,8 @@ of a scalar, tuple, array, `Option` or derived-`Copy` value, or of a reference),
 blocks, with pointees checked, in `extern "C" fn` definitions and in the parameters of
 `extern "C" fn` pointer types of item signatures: `char`, tuples, slices and `str`, raw arrays
 by value, `String`/`Vec`/`CString`/`CStr`, Rust-ABI fn pointers, `Option` without the nullable
-pointer optimization, and user types without `repr(C)`/`repr(transparent)`), and
+pointer optimization, and user types without `repr(C)`/`repr(transparent)`; accepting `NonZero<T>`
+and `Result<NonZero<T>, ()>`), and
 `mismatched_lifetime_syntaxes` (functions whose output lifetime comes by elision from a `self`
 reference or single input lifetime, written by name on one side and elided, `'_` or hidden in a
 path on the other, or hidden in a path on one side and elided/`'_` on the other). `unknown_lints`:
@@ -569,10 +593,14 @@ that enables any feature is not judged). Default field values (`x: u8 = 3`) are 
 
 ## Macros
 
-Macro recursion limit and empty-matching repetitions. Format strings: arguments that no
-placeholder, width or precision refers to (`println!("Hello", "World")`: "argument never
-used", also for named arguments and several at once). `macro_rules!` matchers, checked where
-the macro is defined: unknown fragment specifiers (`$x:t_ty`), and fragments followed by a token
+Macro `#![recursion_limit]` (including eager `concat!` recursion) and empty-matching repetitions.
+Format strings and built-in macros: arguments that no placeholder, width or precision refers to
+(`println!("Hello", "World")`: "argument never used", also for named arguments and several at
+once), missing format string in `write!`, non-string/suffixed format literals, closing-brace fill
+chars, and `env!`/`option_env!` arity and string-literal validation. `macro_rules!` matchers and
+transcribers: empty `macro_rules!`, missing or unknown fragment specifiers (`$x:t_ty`), duplicate
+matcher bindings, malformed repetition operators, `$[...]` transcriber syntax, disallowed fragment
+placements (`#[$e]`, `<T as $tr>::Item`, generic args on `#[$p]`), and fragments followed by a token
 or fragment outside their FOLLOW set (`$e:expr +`, `$t:ty <`, `$a:expr $($b:tt)*`, `$p:pat |`
 in edition 2021), counting a repetition's separator and what follows it. Invocations of such
 a macro are not expanded.

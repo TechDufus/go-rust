@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -14,10 +15,13 @@ import (
 type memberUses struct {
 	constructed map[string]bool
 	read        map[string]bool
+	tupleRead   map[string]bool // numeric field index "0", "1", ... read via `.0`
+	tuplePat    map[string]bool // struct name destructured by a TupleStructPat
+	hasMacro    bool
 }
 
 func collectMemberUses(f *syntax.File) memberUses {
-	u := memberUses{constructed: map[string]bool{}, read: map[string]bool{}}
+	u := memberUses{constructed: map[string]bool{}, read: map[string]bool{}, tupleRead: map[string]bool{}, tuplePat: map[string]bool{}}
 	both := func(toks []syntax.Token) {
 		for _, t := range toks {
 			if t.Kind == syntax.Ident {
@@ -38,18 +42,28 @@ func collectMemberUses(f *syntax.File) memberUses {
 			}
 		case *syntax.FieldExpr:
 			u.read[n.Name] = true
+			if len(n.Name) > 0 && n.Name[0] >= '0' && n.Name[0] <= '9' {
+				u.tupleRead[n.Name] = true
+			}
 		case *syntax.StructPat:
 			for _, fp := range n.Fields {
 				u.read[fp.Name] = true
 			}
+		case *syntax.TupleStructPat:
+			if p := n.Path; p != nil && len(p.Segments) > 0 {
+				u.tuplePat[p.Segments[len(p.Segments)-1].Name] = true
+			}
 		case *syntax.MacroCall:
 			both(n.Tokens)
+			u.hasMacro = true
 		case *syntax.MacroRulesItem:
+			u.hasMacro = true
 			for _, r := range n.Rules {
 				both(r.Matcher)
 				both(r.Body)
 			}
 		case *syntax.Macro2Item:
+			u.hasMacro = true
 			for _, r := range n.Rules {
 				both(r.Matcher)
 				both(r.Body)
@@ -125,12 +139,12 @@ func (ck *checker) deadVariants(it *syntax.EnumItem, u memberUses) {
 	ck.memberReport("variant", "constructed", names, pos, attrs, func(i int) bool { return !u.constructed[names[i]] })
 }
 
-// deadFields reports the named fields of a struct or union that nothing
-// reads, unless the type is public with the field public, has a repr, or
-// derives a trait whose impl reads fields (rustc ignores derived Debug and
+// deadFields reports the named (and tuple) fields of a struct or union that
+// nothing reads, unless the type is exported with the field public, has a repr,
+// or derives a trait whose impl reads fields (rustc ignores derived Debug and
 // Clone, not PartialEq, Hash, ...).
-func (ck *checker) deadFields(it *syntax.StructItem, u memberUses) {
-	if it.Kind != syntax.NamedFields || hasAttr(it.Attrs, "repr") {
+func (ck *checker) deadFields(it *syntax.StructItem, u memberUses, exported bool) {
+	if hasAttr(it.Attrs, "repr") {
 		return
 	}
 	for _, d := range deriveNames(it.Attrs) {
@@ -140,16 +154,56 @@ func (ck *checker) deadFields(it *syntax.StructItem, u memberUses) {
 			return
 		}
 	}
+	if it.Kind == syntax.TupleFields {
+		if u.hasMacro || u.tuplePat[it.Name] {
+			return
+		}
+		var names []string
+		var pos []syntax.Pos
+		var attrs [][]syntax.Attr
+		for i, fl := range it.Fields {
+			if !ck.in.cfgAttrs(fl.Attrs) || exported && it.Vis.Pub && fl.Vis.Pub {
+				continue
+			}
+			// rustc never reports PhantomData or zero-sized unit fields as dead.
+			if isPhantomOrUnit(fl.Type) {
+				continue
+			}
+			idxName := strconv.Itoa(i)
+			p := fl.Pos
+			if p.Line == 0 {
+				p = it.Pos
+			}
+			names, pos, attrs = append(names, idxName), append(pos, p), append(attrs, fl.Attrs)
+		}
+		ck.memberReport("field", "read", names, pos, attrs, func(i int) bool { return !u.tupleRead[names[i]] })
+		return
+	}
+	if it.Kind != syntax.NamedFields {
+		return
+	}
 	var names []string
 	var pos []syntax.Pos
 	var attrs [][]syntax.Attr
 	for _, fl := range it.Fields {
-		if !ck.in.cfgAttrs(fl.Attrs) || it.Vis.Pub && fl.Vis.Pub {
+		if !ck.in.cfgAttrs(fl.Attrs) || exported && it.Vis.Pub && fl.Vis.Pub {
 			continue
 		}
 		names, pos, attrs = append(names, fl.Name), append(pos, fl.Pos), append(attrs, fl.Attrs)
 	}
 	ck.memberReport("field", "read", names, pos, attrs, func(i int) bool { return !u.read[names[i]] })
+}
+
+func isPhantomOrUnit(t syntax.Type) bool {
+	switch x := t.(type) {
+	case *syntax.TupleType:
+		return len(x.Elems) == 0
+	case *syntax.PathType:
+		if x.Path != nil && len(x.Path.Segments) > 0 && x.Path.Segments[len(x.Path.Segments)-1].Name == "PhantomData" {
+			return true
+		}
+	}
+	return false
 }
 
 // deriveNames returns the last path segment of every trait named in the

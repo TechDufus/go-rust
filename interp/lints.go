@@ -51,6 +51,35 @@ func (ck *checker) lintDenied(lint string, extra ...[]syntax.Attr) bool {
 	return ck.lintLevelDeny(lint, false, extra...)
 }
 
+// lintGroupContains reports whether lint group name includes lint.
+func lintGroupContains(group, lint string) bool {
+	switch group {
+	case "unused":
+		return unusedGroup[lint]
+	case "nonstandard_style":
+		return styleLints[lint]
+	case "rust_2024_compatibility":
+		return lint == "unsafe_attr_outside_unsafe" || lint == "tail_expr_drop_order" || lint == "rust_2024_prelude_collisions" || lint == "static_mut_refs" || lint == "unsafe_op_in_unsafe_fn" || lint == "missing_unsafe_on_extern"
+	case "rust_2021_compatibility":
+		return lint == "rust_2021_incompatible_closure_captures" || lint == "rust_2021_prelude_collisions" || lint == "rust_2021_prefixes_incompatible_syntax" || lint == "rust_2021_incompatible_or_patterns" || lint == "ellipsis_inclusive_range_patterns" || lint == "bare_trait_objects"
+	case "rust_2018_compatibility":
+		return lint == "absolute_paths_not_starting_with_crate" || lint == "anonymous_parameters" || lint == "bare_trait_objects" || lint == "ellipsis_inclusive_range_patterns" || lint == "keyword_idents" || lint == "keyword_idents_2018" || lint == "tyvar_behind_raw_pointer"
+	case "rust_2018_idioms":
+		return lint == "bare_trait_objects" || lint == "ellipsis_inclusive_range_patterns" || lint == "elided_lifetimes_in_paths" || lint == "explicit_outlives_requirements" || lint == "unused_extern_crates"
+	case "unknown_or_malformed_diagnostic_attributes":
+		return lint == "unknown_diagnostic_attributes" || lint == "malformed_diagnostic_attributes" || lint == "malformed_diagnostic_format_literals" || lint == "misplaced_diagnostic_attributes"
+	case "future_incompatible":
+		return lint == "ill_formed_attribute_input" || lint == "bare_trait_objects" || lint == "anonymous_parameters" || lint == "ellipsis_inclusive_range_patterns" || lint == "absolute_paths_not_starting_with_crate" || lint == "coherence_leak_check" || lint == "semicolon_in_expressions_from_macros" || lint == "invalid_doc_attributes"
+	case "rustdoc::all":
+		return strings.HasPrefix(lint, "rustdoc::")
+	case "temporary_cstring_as_ptr":
+		return lint == "dangling_pointers_from_temporaries"
+	case "let_underscore":
+		return lint == "let_underscore_drop" || lint == "let_underscore_lock"
+	}
+	return false
+}
+
 // lintLevelDeny is lintDenied for a lint whose default level is deny when
 // byDefault is set (overflowing_literals, ...).
 func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.Attr) bool {
@@ -66,7 +95,7 @@ func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.
 			for _, n := range lintNames(a) {
 				// The `warnings` group covers lints at warn level, not the
 				// deny-by-default ones.
-				if n != lint && (n != "warnings" || byDefault) && !(n == "unused" && unusedGroup[lint]) && !(n == "nonstandard_style" && styleLints[lint]) && !(n == "rust_2024_compatibility" && lint == "unsafe_attr_outside_unsafe") {
+				if n != lint && (n != "warnings" || byDefault) && !lintGroupContains(n, lint) {
 					continue
 				}
 				switch {
@@ -89,6 +118,45 @@ func (ck *checker) lintLevelDeny(lint string, byDefault bool, extra ...[]syntax.
 		apply(attrs)
 	}
 	return denied
+}
+
+// lintAllowByDefaultDenied reports whether an allow-by-default lint (such as
+// missing_copy_implementations) is denied. Unlike warn-by-default lints,
+// `deny(warnings)` only promotes it to an error if it was also set to `warn`.
+func (ck *checker) lintAllowByDefaultDenied(lint string, extra ...[]syntax.Attr) bool {
+	level := "allow"
+	warningsDenied := false
+	apply := func(attrs []syntax.Attr) {
+		for _, a := range attrs {
+			act := a.Path
+			switch act {
+			case "deny", "forbid", "allow", "warn", "expect":
+			default:
+				continue
+			}
+			for _, n := range lintNames(a) {
+				if n == "warnings" {
+					warningsDenied = act == "deny" || act == "forbid"
+					continue
+				}
+				if n != lint && !lintGroupContains(n, lint) {
+					continue
+				}
+				if level == "forbid" {
+					continue
+				}
+				level = act
+			}
+		}
+	}
+	apply(ck.crateAttrs)
+	for _, attrs := range ck.lintAttrs {
+		apply(attrs)
+	}
+	for _, attrs := range extra {
+		apply(attrs)
+	}
+	return level == "deny" || level == "forbid" || (level == "warn" && warningsDenied)
 }
 
 // lintAllowed reports whether lint is certainly allowed at the current
@@ -193,9 +261,7 @@ func (ck *checker) fnLints(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	if body == nil {
 		return
 	}
-	if ck.lintDenied("unused_parens") {
-		ck.parensLint(body)
-	}
+	ck.parensLint(body)
 	whileTrue := ck.lintDenied("while_true")
 	unusedVars := ck.lintDenied("unused_variables") && !ck.fnUnreachable
 	if !whileTrue && !unusedVars {
@@ -363,20 +429,49 @@ func (ck *checker) parensLint(body *syntax.BlockExpr) {
 				paren(n.Init, "assigned value", false)
 			}
 		case *syntax.IfExpr:
-			paren(n.Cond, "`if` condition", true)
+			if ck.lintDenied("unused_parens") {
+				paren(n.Cond, "`if` condition", true)
+			}
 		case *syntax.WhileExpr:
-			paren(n.Cond, "`while` condition", true)
+			if ck.lintDenied("unused_parens") {
+				paren(n.Cond, "`while` condition", true)
+			}
 		case *syntax.MatchExpr:
-			paren(n.X, "`match` scrutinee expression", true)
+			if ck.lintDenied("unused_parens") {
+				paren(n.X, "`match` scrutinee expression", true)
+				for _, arm := range n.Arms {
+					if ck.lintDenied("unused_parens", arm.Attrs) {
+						paren(arm.Body, "match arm expression", false)
+					}
+				}
+			}
 		case *syntax.ForExpr:
-			paren(n.Iter, "`for` iterator expression", true)
+			if ck.lintDenied("unused_parens") {
+				paren(n.Iter, "`for` iterator expression", true)
+			}
 		case *syntax.ReturnExpr:
-			if n.X != nil {
+			if n.X != nil && ck.lintDenied("unused_parens") {
 				paren(n.X, "`return` value", false)
 			}
 		case *syntax.CallExpr:
-			for _, a := range n.Args {
-				paren(a, "function argument", false)
+			if ck.lintDenied("unused_parens") {
+				for _, a := range n.Args {
+					paren(a, "function argument", false)
+				}
+			}
+		case *syntax.MethodCallExpr:
+			if ck.lintDenied("unused_parens") {
+				for _, a := range n.Args {
+					paren(a, "function argument", false)
+				}
+			}
+		case *syntax.IndexExpr:
+			if ck.lintDenied("unused_parens") {
+				paren(n.Index, "index expression", false)
+			}
+		case *syntax.ClosureExpr:
+			if ck.lintDenied("unused_parens") {
+				paren(n.Body, "closure body", false)
 			}
 		}
 		return true
@@ -484,14 +579,14 @@ func (ck *checker) sourceLints(f *syntax.File) {
 		return pos[name].Line > 0
 	}
 	members := collectMemberUses(f)
-	var items func(items []syntax.Item, root bool)
+	var items func(items []syntax.Item, root, exported bool)
 	var body func(b *syntax.BlockExpr)
 	report := func(kind, name, verb string) {
 		if ck.lintDenied("dead_code") {
 			ck.errorf(pos[name], "", "%s `%s` is never %s", kind, name, verb)
 		}
 	}
-	items = func(list []syntax.Item, root bool) {
+	items = func(list []syntax.Item, root, exported bool) {
 		for _, it := range list {
 			attrs := itemAttrs(it)
 			if !ck.in.cfgAttrs(attrs) || hasAttr(attrs, "test") || hasAttr(attrs, "bench") ||
@@ -513,7 +608,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 							report("struct", it.Name, "constructed")
 						}
 					} else {
-						ck.deadFields(it, members)
+						ck.deadFields(it, members, exported)
 					}
 				case *syntax.EnumItem:
 					if dead(it.Name, it.Vis) || unreached(it, it.Name) {
@@ -572,7 +667,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 					}
 				case *syntax.ModItem:
 					if it.Inline {
-						items(it.Items, false)
+						items(it.Items, false, exported && it.Vis.Pub && it.Vis.Scope == "")
 					}
 				}
 			})
@@ -584,7 +679,7 @@ func (ck *checker) sourceLints(f *syntax.File) {
 		visitSyntax(root, func(n any) bool {
 			switch n := n.(type) {
 			case *syntax.ItemStmt:
-				items([]syntax.Item{n.Item}, false)
+				items([]syntax.Item{n.Item}, false, false)
 				return false
 			case *syntax.LetStmt:
 				if len(n.Attrs) > 0 {
@@ -614,9 +709,10 @@ func (ck *checker) sourceLints(f *syntax.File) {
 			walk(b)
 		}
 	}
-	items(f.Items, true)
+	items(f.Items, true, true)
 	ck.unusedImports(f, count, strs)
 	ck.styleLints(f, toks)
+	ck.lintExtra(f, toks)
 }
 
 // namePosAfter returns the position of the first identifier token name at
@@ -640,7 +736,7 @@ func namePosAfter(toks []syntax.Token, pos syntax.Pos, name string) syntax.Pos {
 func (ck *checker) unusedImports(f *syntax.File, count map[string]int, strs []string) {
 	scopes := importScopes(f)
 	for _, u := range ck.in.g.uses {
-		if u.glob || u.item == nil || u.item.Vis.Pub || u.mod == nil || u.mod.Crate != ck.in.g.main || u.mod.File != ck.in.g.file || strings.HasPrefix(u.path[0], "$") {
+		if u.glob || u.item == nil || (u.item.Vis.Pub && u.item.Vis.Scope == "") || u.mod == nil || u.mod.Crate != ck.in.g.main || u.mod.File != ck.in.g.file || strings.HasPrefix(u.path[0], "$") {
 			continue
 		}
 		name := u.rename
@@ -963,8 +1059,20 @@ func patStart(p syntax.Pat) syntax.Pos {
 // unused_must_use requires to be used: a Result, a user type marked
 // #[must_use], or the result of a user fn marked #[must_use].
 func (ck *checker) mustUse(s *syntax.ExprStmt, t *Ty) {
+	if !ck.lintDenied("unused_must_use", s.Attrs) {
+		return
+	}
+	pos := startPos(s.Expr)
 	var fnPath *syntax.Path
 	switch e := s.Expr.(type) {
+	case *syntax.RefExpr:
+		ck.errorf(pos, "", "unused borrow that must be used")
+		return
+	case *syntax.BinaryExpr:
+		if e.Op == "&&" || e.Op == "||" {
+			ck.errorf(pos, "", "unused logical operation that must be used")
+		}
+		return
 	case *syntax.CallExpr:
 		if pe, ok := e.Fn.(*syntax.PathExpr); ok {
 			fnPath = pe.Path
@@ -973,27 +1081,76 @@ func (ck *checker) mustUse(s *syntax.ExprStmt, t *Ty) {
 	default:
 		return
 	}
-	if !ck.lintDenied("unused_must_use", s.Attrs) {
-		return
-	}
-	pos := startPos(s.Expr)
 	if fnPath != nil {
 		var fd *FnDef
 		ck.quiet(func() { fd, _ = ck.in.resolvePathIn(fnPath, nsValue, ck.mod, nil).(*FnDef) })
-		if fd != nil && fd.Item != nil && fd.Mod != nil && fd.Mod.Crate == ck.in.g.main && hasAttr(fd.Item.Attrs, "must_use") {
-			ck.errorf(pos, "", "unused return value of `%s` that must be used", fd.Name)
-			return
+		if fd != nil && fd.Item != nil && fd.Mod != nil && fd.Mod.Crate == ck.in.g.main {
+			if hasAttr(fd.Item.Attrs, "must_use") {
+				ck.errorf(pos, "", "unused return value of `%s` that must be used", fd.Name)
+				return
+			}
+			// RPIT returning `impl MustUseTrait` (e.g. Iterator or user #[must_use] trait).
+			if it, ok := fd.Item.Sig.Ret.(*syntax.ImplTraitType); ok {
+				if tn := ck.mustUseTraitInBounds(it.Bounds); tn != "" {
+					ck.errorf(pos, "", "unused implementer of `%s` that must be used", tn)
+					return
+				}
+			}
 		}
 	}
 	if !t.known() {
 		return
 	}
+	if msg := ck.mustUseTypeMsg(t); msg != "" {
+		ck.errorf(pos, "", "%s", msg)
+	}
+}
+
+func (ck *checker) mustUseTypeMsg(t *Ty) string {
+	if !t.known() {
+		return ""
+	}
 	switch {
 	case t.Def == resultDef:
-		ck.errorf(pos, "", "unused `Result` that must be used")
+		return "unused `Result` that must be used"
 	case t.Def.Mod != nil && t.Def.Mod.Crate == ck.in.g.main && t.Def.Item != nil && hasAttr(itemAttrs(t.Def.Item), "must_use"):
-		ck.errorf(pos, "", "unused `%s` that must be used", t.Def.Name)
+		return "unused `" + t.Def.Name + "` that must be used"
+	case t.Def == arrayDef && len(t.Args) >= 1 && ck.mustUseTypeMsg(t.Args[0]) != "":
+		return "unused array of `" + t.Args[0].Def.Name + "` that must be used"
+	case t.Def == tupleDef:
+		for i, a := range t.Args {
+			if a.known() && ck.mustUseTypeMsg(a) != "" {
+				return "unused `" + a.Def.Name + "` in tuple element " + string(rune('0'+i)) + " that must be used"
+			}
+		}
+	case t.Def.Name == "Pin" && len(t.Args) == 1 && t.Args[0].known() && ck.mustUseTypeMsg(t.Args[0]) != "":
+		return "unused pinned `" + t.Args[0].Def.Name + "` that must be used"
 	}
+	return ""
+}
+
+func (ck *checker) mustUseTraitInBounds(bounds []syntax.Bound) string {
+	for _, b := range bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		last := b.Trait.Segments[len(b.Trait.Segments)-1].Name
+		if last == "Iterator" || last == "Future" {
+			return last
+		}
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil) })
+		if td, ok := ent.(*TraitDef); ok && td.Item != nil {
+			if hasAttr(td.Item.Attrs, "must_use") {
+				return td.Name
+			}
+			// Check supertraits of user trait.
+			if sup := ck.mustUseTraitInBounds(td.Item.Supertraits); sup != "" {
+				return sup
+			}
+		}
+	}
+	return ""
 }
 
 // styleLints are the lints of rustc's nonstandard_style group.
@@ -1077,8 +1234,16 @@ func (ck *checker) styleLints(f *syntax.File, toks []syntax.Token) {
 	}
 	typeParams := func(g *syntax.Generics, from syntax.Pos) {
 		for _, p := range g.Params {
-			if p.Kind == syntax.TypeParam {
+			switch p.Kind {
+			case syntax.TypeParam:
 				camel("type parameter", p.Name, from)
+			case syntax.LifetimeParam:
+				if p.Name != "" && p.Name != "'static" && p.Name != "'_" {
+					ln := strings.TrimPrefix(p.Name, "'")
+					if !isSnakeCase(ln) {
+						report("non_snake_case", p.Pos, "lifetime `%s` should have a snake case name", p.Name)
+					}
+				}
 			}
 		}
 	}
@@ -1096,8 +1261,18 @@ func (ck *checker) styleLints(f *syntax.File, toks []syntax.Token) {
 			visitSyntax(p, func(n any) bool {
 				switch n := n.(type) {
 				case *syntax.IdentPat:
-					if n.Mark == 0 && !isSnakeCase(n.Name) && ck.in.identIsBinding(n, ck.frame()) {
-						ck.withLintAttrs(attrs, func() { snake("variable", n.Name, n.Pos) })
+					if n.Mark == 0 {
+						if ck.in.identIsBinding(n, ck.frame()) {
+							if !isSnakeCase(n.Name) {
+								ck.withLintAttrs(attrs, func() { snake("variable", n.Name, n.Pos) })
+							}
+						} else if hasLower(n.Name) && n.Name != "_" {
+							if _, isConst := ck.in.lookupName(ck.mod, n.Name, nsValue).(*ConstDef); isConst {
+								ck.withLintAttrs(attrs, func() {
+									report("non_upper_case_globals", n.Pos, "constant in pattern `%s` should have an upper case name", n.Name)
+								})
+							}
+						}
 					}
 				case *syntax.StructPat:
 					for _, fp := range n.Fields {

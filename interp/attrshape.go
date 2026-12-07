@@ -64,6 +64,7 @@ func (ck *checker) attrShapes(f *syntax.File) {
 		}
 		return true
 	})
+	ck.attrExtra(f)
 }
 
 // unsafeAttrs are the attributes that must be written `#[unsafe(..)]` in
@@ -274,6 +275,16 @@ func badLimit(a syntax.Attr) bool {
 	v := value[0].Val
 	_, err := strconv.ParseUint(v, 10, 64)
 	return err != nil || v == "" || v[0] == '+'
+}
+
+func limitValue(a syntax.Attr) int {
+	_, _, _, value, isValue := attrForm(a.Tokens)
+	if isValue && len(value) == 1 && value[0].Kind == syntax.Str {
+		if n, err := strconv.Atoi(value[0].Val); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // attrLitValue reports whether value may be the value of the built-in

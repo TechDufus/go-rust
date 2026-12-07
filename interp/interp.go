@@ -153,13 +153,17 @@ type Global struct {
 	// invalidMacros are the macro_rules! definitions the checker rejected
 	// (an invalid matcher): rustc does not expand their invocations.
 	invalidMacros map[*syntax.MacroRulesItem]bool
+	// usedMacroRules records, per macro_rules! item, which rule indices matched.
+	usedMacroRules map[*syntax.MacroRulesItem]map[int]bool
 	// markParent links a mark given to a token that already carried one
 	// (a macro defined by another macro's expansion) to that earlier mark;
 	// markPairs interns those composite marks.
 	markParent map[uint32]uint32
 	// markDepth is the macro-expansion nesting depth of each mark
-	// (rustc's recursion limit is 128).
-	markDepth map[uint32]int
+	// (rustc's recursion limit is 128, or `#![recursion_limit = "N"]`).
+	markDepth      map[uint32]int
+	recursionLimit int
+	eagerDepth     int
 	// recvMut records, per user method name, whether its impls take
 	// `&mut self` (1), another receiver (2), or both (3).
 	recvMut map[string]uint8

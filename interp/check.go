@@ -559,10 +559,15 @@ func (ck *checker) popVars(mark int) {
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
 	for _, a := range f.Attrs {
-		if a.Inner && a.Path == "recursion_limit" && badLimit(a) {
-			// rustc reads the limit before anything else and stops there.
-			ck.errorf(a.Pos, "", "`limit` must be a non-negative integer")
-			return ck.errs
+		if a.Inner && a.Path == "recursion_limit" {
+			if badLimit(a) {
+				// rustc reads the limit before anything else and stops there.
+				ck.errorf(a.Pos, "", "`limit` must be a non-negative integer")
+				return ck.errs
+			}
+			if n := limitValue(a); n > 0 {
+				in.g.recursionLimit = n
+			}
 		}
 	}
 	ck.macroMatchers(f)
@@ -1120,6 +1125,9 @@ func (ck *checker) item(it syntax.Item) {
 					ck.errorf(s.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
 				}
 			}
+			if mi, ok := sub.(*syntax.MacroItem); ok && ck.in.cfgAttrs(mi.Attrs) && ck.in.findMacro(mi.Mac.Path, ck.mod) != nil {
+				ck.guard(func() { ck.in.expandItemMacro(mi.Mac, ck.mod) })
+			}
 		}
 	case *syntax.ModItem:
 		if !it.Inline {
@@ -1593,6 +1601,14 @@ func (ck *checker) ty(t syntax.Type) {
 		ck.argOrder(t.Path)
 		ck.ambiguousAssoc(t.Path, false)
 		ck.wfPath(t)
+	case *syntax.MacroType:
+		if ck.in.findMacro(t.Mac.Path, ck.mod) != nil {
+			var exp syntax.Type
+			ck.guard(func() { exp = ck.in.expandTypeMacro(t.Mac, ck.mod) })
+			if exp != nil {
+				ck.ty(exp)
+			}
+		}
 	case *syntax.RefType:
 		if t.Lifetime == "" && ck.inBounds > 0 && t.Pos.Line > 0 {
 			ck.errorf(t.Pos, "E0637", "`&` without an explicit lifetime name cannot be used here")
@@ -1640,6 +1656,14 @@ func (ck *checker) ty(t syntax.Type) {
 	case *syntax.ImplTraitType:
 		ck.bounds(t.Bounds)
 	case *syntax.DynTraitType:
+		if ck.lintDenied("dyn_drop") {
+			for _, b := range t.Bounds {
+				if b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Drop" {
+					ck.errorf(b.Trait.Pos, "", "types that do not implement `Drop` can still have drop glue")
+					break
+				}
+			}
+		}
 		ck.bounds(t.Bounds)
 		if t.Bare && len(t.Bounds) > 0 && t.Bounds[0].Trait != nil {
 			ck.bareTrait(t.Bounds[0].Trait, t.Pos, false)
@@ -1673,6 +1697,9 @@ func (ck *checker) bareTrait(path *syntax.Path, pos syntax.Pos, checkDyn bool) {
 	if ed := ck.in.g.edition; ed != 0 && ed < syntax.Edition2021 {
 		if checkDyn {
 			ck.dynCheckTrait(td, path, pos)
+		}
+		if ck.lintDenied("bare_trait_objects") {
+			ck.errorf(pos, "", "trait objects without an explicit `dyn` are deprecated")
 		}
 		return
 	}

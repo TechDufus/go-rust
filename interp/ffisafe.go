@@ -149,10 +149,18 @@ func (f *ffiCk) path(p *syntax.Path, m *Module, ctx ffiCtx, depth int) bool {
 			return f.block
 		case d == optionDef:
 			return len(args) == 1 && f.optionBad(args[0], m, depth)
+		case d == resultDef:
+			if len(args) == 2 {
+				if tt, ok := args[1].(*syntax.TupleType); ok && len(tt.Elems) == 0 {
+					return f.bad(args[0], m, ctx, depth+1)
+				}
+			}
 		}
 		switch d.Name {
 		case "CString", "CStr":
 			return true
+		case "NonZero":
+			return len(args) == 1 && f.bad(args[0], m, ctx, depth+1)
 		case "PhantomData":
 			return ctx != ffiField
 		}
