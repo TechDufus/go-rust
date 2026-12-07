@@ -29,6 +29,12 @@ func (ck *checker) unusedParams(g *syntax.Generics, fieldLists [][]syntax.Field)
 					macro = true
 					return
 				}
+				if at, ok := v.Interface().(*syntax.ArrayType); ok {
+					// Array length is an anonymous constant; mentions of
+					// type/lifetime params or `Self` there do not count as uses.
+					walk(reflect.ValueOf(at.Elem))
+					return
+				}
 			}
 			walk(v.Elem())
 		case reflect.Struct:
@@ -71,7 +77,7 @@ func (ck *checker) unusedParams(g *syntax.Generics, fieldLists [][]syntax.Field)
 		return
 	}
 	for _, p := range g.Params {
-		if used[p.Name] || p.Pos.Line == 0 {
+		if used[p.Name] || p.Pos.Line == 0 || p.Name == "'_" {
 			continue
 		}
 		switch p.Kind {

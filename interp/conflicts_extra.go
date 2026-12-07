@@ -505,6 +505,9 @@ func (ck *checker) fruPartMoves(e *syntax.StructExpr, def *TypeDef, fields []Fie
 		}
 		ft := ck.fieldTy(def, fd, t.Args)
 		if ck.movesTy(ft) || isMutRefTy(ft) {
+			if ck.implementsDrop(def) {
+				ck.errorf(at, "E0509", "cannot move out of type `%s`, which implements the `Drop` trait", def.Name)
+			}
 			ck.flow.pendingParts = append(ck.flow.pendingParts, partMove{idx: i, path: proj, pos: at})
 		}
 	}
@@ -2794,13 +2797,32 @@ func (ck *checker) preciseCaptureLoans(cl *syntax.ClosureExpr, limit int) []loan
 			case *syntax.CallExpr:
 				// Calling an outer FnMut/Fn local captures it by `&mut` / `&`
 				// (`(|x| f(x))(call_rec(f))`).
-				if pe, ok := unparenExpr(x.Fn).(*syntax.PathExpr); ok && pe.Path != nil && !pe.Path.Global && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
-					if idx := lookupOuter(pe.Path.Segments[0].Name); idx >= 0 {
-						vt := ck.vars[idx].ty
-						if ck.mutClosures[vt] || ck.fnMutParam(vt) {
-							addCap(idx, nil, true)
-						} else if vt.known() && vt.Def == closureDef && !ck.onceClosures[vt] {
-							addCap(idx, nil, false)
+				if pe, ok := unparenExpr(x.Fn).(*syntax.PathExpr); ok && pe.Path != nil {
+					if !pe.Path.Global && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
+						if idx := lookupOuter(pe.Path.Segments[0].Name); idx >= 0 {
+							vt := ck.vars[idx].ty
+							if ck.mutClosures[vt] || ck.fnMutParam(vt) {
+								addCap(idx, nil, true)
+							} else if vt.known() && vt.Def == closureDef && !ck.onceClosures[vt] {
+								addCap(idx, nil, false)
+							}
+						}
+					}
+					// Passing an outer `&mut T` local `a` to a user fn parameter `x: &mut U`
+					// reborrows `*a` mutably (unique capture when `a` is immutable).
+					var ent any
+					ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+					if fd, ok := ent.(*FnDef); ok && fd.Item != nil {
+						for ai, arg := range x.Args {
+							if ai >= len(fd.Item.Sig.Params) {
+								break
+							}
+							if rt, ok := unparenType(fd.Item.Sig.Params[ai].Type).(*syntax.RefType); ok && rt.Mut {
+								if idx, path, ok := resolveCapturePlace(arg); ok && len(path) == 0 && isMutRefTy(ck.vars[idx].ty) {
+									addCap(idx, []string{"*"}, true)
+									markSubPlaces(arg)
+								}
+							}
 						}
 					}
 				}
@@ -2808,7 +2830,10 @@ func (ck *checker) preciseCaptureLoans(cl *syntax.ClosureExpr, limit int) []loan
 				if idx, path, ok := resolveCapturePlace(x.Recv); ok {
 					t := ck.vars[idx].ty
 					// Walk type along path to see receiver type.
-					rt := ck.placePathTy(idx, path)
+					rt := ck.exprTys[x.Recv]
+					if !rt.known() {
+						rt = ck.placePathTy(idx, path)
+					}
 					if rt == nil && len(path) == 0 {
 						rt = t
 					}
@@ -2910,7 +2935,8 @@ func (ck *checker) preciseCaptureLoans(cl *syntax.ClosureExpr, limit int) []loan
 	out := make([]loan, 0, len(final))
 	for _, c := range final {
 		ck.flow.origins++
-		out = append(out, loan{target: c.target, path: c.path, mut: c.mut, origin: ck.flow.origins})
+		clUniq := c.mut && isMutRefTy(ck.vars[c.target].ty) && ck.vars[c.target].immut
+		out = append(out, loan{target: c.target, path: c.path, mut: c.mut, origin: ck.flow.origins, closureUnique: clUniq})
 	}
 	return out
 }
@@ -3050,7 +3076,9 @@ func (ck *checker) captureAccessExtra(cl *syntax.ClosureExpr) {
 	}
 	for _, l := range ck.preciseCaptureLoans(cl, len(ck.vars)) {
 		kind := accShared
-		if l.mut {
+		if l.closureUnique {
+			kind = accClosureUnique
+		} else if l.mut {
 			kind = accMut
 		}
 		ck.access(l.target, l.path, kind, cl.Pos)

@@ -11,6 +11,7 @@ import "github.com/TechDufus/go-rust/syntax"
 type loopState struct {
 	loops       int    // enclosing loops in the current body
 	labeled     int    // enclosing labeled blocks in the current body
+	whileCond   bool   // inside the condition of a `while` / `while let` loop (E0590)
 	ctx         string // "": function, "closure", "async block", "const": a body boundary
 	frames      []*breakFrame
 	outerLabels []string // labels from enclosing bodies (E0767)
@@ -272,8 +273,13 @@ func (ck *checker) inBody(ctx string, f func()) {
 
 // inLoop runs f (a loop body) one loop deeper.
 func (ck *checker) inLoop(f func()) {
+	savedWC := ck.loop.whileCond
+	ck.loop.whileCond = false
 	ck.loop.loops++
-	defer func() { ck.loop.loops-- }()
+	defer func() {
+		ck.loop.loops--
+		ck.loop.whileCond = savedWC
+	}()
 	f()
 }
 
@@ -282,6 +288,10 @@ func (ck *checker) inLoop(f func()) {
 func (ck *checker) jumpOutside(pos syntax.Pos, kw, label string) {
 	if label != "" {
 		ck.checkLabelJump(pos, kw, label)
+		return
+	}
+	if ck.loop.whileCond && pos.Line > 0 {
+		ck.errorf(pos, "E0590", "`break` or `continue` with no label in the condition of a `while` loop")
 		return
 	}
 	if ck.loop.loops > 0 || ck.loop.labeled > 0 || pos.Line == 0 {

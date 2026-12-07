@@ -153,7 +153,13 @@ func (ck *checker) checkExtraAttrE0805(f *syntax.File) {
 				// Avoid flagging custom user-defined macros named cfg.
 				if len(x.Path.Segments) == 1 || (x.Path.Segments[0].Name == "std" || x.Path.Segments[0].Name == "core") {
 					subs := splitTopCommas(x.Tokens)
-					if len(subs) != 1 || checkCfgPred(subs[0]) {
+					if len(subs) == 1 {
+						if code := cfgPredShape(subs[0]); code != "" {
+							ck.errorf(x.Pos, code, "malformed `cfg` macro input")
+						} else if checkCfgPred(subs[0]) {
+							ck.errorf(x.Pos, "E0805", "malformed `cfg` macro input")
+						}
+					} else {
 						ck.errorf(x.Pos, "E0805", "malformed `cfg` macro input")
 					}
 				}

@@ -233,6 +233,8 @@ type checker struct {
 	// inBounds counts the generic bounds and where clauses being checked,
 	// where `'_` and `&` without a lifetime are not allowed (E0637).
 	inBounds int
+	// inAsync is true inside an `async fn`, `async` block, or `async` closure.
+	inAsync bool
 	// loop is the loop context of the current body (break/continue).
 	loop loopState
 	// outerGenerics are the generic parameters of the items enclosing the
@@ -619,6 +621,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkTypesRound3Extra(f)
 	ck.checkTraitsRound3Extra(f)
 	ck.checkNoncodeBorrowRound3Extra(f)
+	ck.checkWrongCodeExtra(c, f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -1273,6 +1276,7 @@ func (ck *checker) assocItem(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Bounds)
 			ck.ty(it.Type)
+			ck.checkAssocTypeUnderscoreLt(it.Type)
 			ck.checkFieldLifetimes(it.Type, it.Pos)
 			ck.checkImplAssocOutlives(it)
 		})
@@ -1389,10 +1393,17 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 	savedStatic := ck.sigStatic
 	savedCurSig := ck.curSig
 	savedExprAssoc := ck.exprAssoc
+	savedAsync := ck.inAsync
 	ck.curSig = sig
 	ck.exprAssoc = nil
+	ck.inAsync = sig.Async
 	ck.sigStatic = ck.sigImpliesStatic(sig) || ck.implSelf != nil && ck.impliesStatic(ck.implSelf)
-	defer func() { ck.sigStatic = savedStatic; ck.curSig = savedCurSig; ck.exprAssoc = savedExprAssoc }()
+	defer func() {
+		ck.sigStatic = savedStatic
+		ck.curSig = savedCurSig
+		ck.exprAssoc = savedExprAssoc
+		ck.inAsync = savedAsync
+	}()
 	ck.withGenerics(&sig.Generics, func() {
 		mark := len(ck.vars)
 		for _, p := range sig.Generics.Params {
@@ -1597,11 +1608,16 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 func (ck *checker) genericsDecl(g *syntax.Generics) {
 	ck.dupGenericParams(g)
 	nonLifetime := false
-	for _, p := range g.Params {
+	for i, p := range g.Params {
 		if p.Kind != syntax.LifetimeParam {
 			nonLifetime = true
-		} else if nonLifetime && p.Pos.Line > 0 {
-			ck.errorf(p.Pos, "", "lifetime parameters must be declared prior to type and const parameters")
+		} else {
+			if p.Name == "'_" && p.Pos.Line > 0 {
+				ck.errorf(p.Pos, "E0637", "`'_` cannot be used here")
+			}
+			if nonLifetime && p.Pos.Line > 0 {
+				ck.errorf(p.Pos, "", "lifetime parameters must be declared prior to type and const parameters")
+			}
 		}
 		ck.inBounds++
 		ck.bounds(p.Bounds)
@@ -1610,16 +1626,21 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 		// well-formedness here.
 		savedWF := ck.noWF
 		ck.noWF = true
+		ck.noImplTrait(p.Default, "generic parameter defaults")
 		ck.ty(p.Default)
+		ck.checkGenericDefaultForwardRef(g, i)
 		ck.noWF = savedWF
 		ck.ty(p.Type)
 		if p.ConstDefault != nil {
 			ck.withOuterVars(true, func() { ck.inConst("constants", func() { ck.expr(p.ConstDefault) }) })
 		}
-		if p.Kind == syntax.ConstParam && p.Type != nil && !ck.anyFeature() {
-			// Without adt_const_params only integers, bool and char.
-			if t := ck.resolve(p.Type); isNever(t) || t.known() && t.K != TyParam && !isIntDef(t.Def) && t.Def != boolDef && t.Def != charDef {
-				ck.errorf(typePos(p.Type), "", "`%s` is forbidden as the type of a const generic parameter", diagTypeName(t))
+		if p.Kind == syntax.ConstParam && p.Type != nil {
+			ck.checkConstParamTypeGenericDep(g, p)
+			if !ck.anyFeature() {
+				// Without adt_const_params only integers, bool and char.
+				if t := ck.resolve(p.Type); isNever(t) || t.known() && t.K != TyParam && !isIntDef(t.Def) && t.Def != boolDef && t.Def != charDef {
+					ck.errorf(typePos(p.Type), "", "`%s` is forbidden as the type of a const generic parameter", diagTypeName(t))
+				}
 			}
 		}
 	}
@@ -1641,11 +1662,27 @@ func (ck *checker) genericsDecl(g *syntax.Generics) {
 }
 
 func (ck *checker) bounds(bs []syntax.Bound) {
+	var seenMaybe map[string]syntax.Pos
 	for _, b := range bs {
 		ck.lifetime(b.Lifetime, b.LtPos)
-		if t := b.Trait; b.Maybe && t != nil && len(t.Segments) > 0 && len(b.ForLifetimes) == 0 && t.Segments[len(t.Segments)-1].Name != "Sized" && t.Pos.Col > 1 {
-			// rustc points at the `?`, just before the trait path.
-			ck.errorf(syntax.Pos{Line: t.Pos.Line, Col: t.Pos.Col - 1}, "", "bound modifier `?` can only be applied to `Sized`")
+		if t := b.Trait; b.Maybe && t != nil && len(t.Segments) > 0 {
+			tname := t.Segments[len(t.Segments)-1].Name
+			if seenMaybe == nil {
+				seenMaybe = map[string]syntax.Pos{}
+			}
+			if first, dup := seenMaybe[tname]; dup && first.Line > 0 {
+				p := first
+				if p.Col > 1 {
+					p.Col--
+				}
+				ck.errorf(p, "E0203", "duplicate relaxed `%s` bounds", tname)
+			} else {
+				seenMaybe[tname] = t.Pos
+			}
+			if len(b.ForLifetimes) == 0 && tname != "Sized" && t.Pos.Col > 1 {
+				// rustc points at the `?`, just before the trait path.
+				ck.errorf(syntax.Pos{Line: t.Pos.Line, Col: t.Pos.Col - 1}, "", "bound modifier `?` can only be applied to `Sized`")
+			}
 		}
 		if b.Trait != nil {
 			ck.withBinder(b.ForLifetimes, func() {
@@ -1692,6 +1729,9 @@ func (ck *checker) ty(t syntax.Type) {
 	switch t := t.(type) {
 	case nil:
 	case *syntax.PathType:
+		if t.Path != nil && t.Path.QSelf != nil {
+			ck.noImplTrait(t.Path.QSelf, "paths")
+		}
 		if !ck.checkTypeOrTraitPathExtra(t.Path, false) {
 			ck.typePath(t.Path, false)
 		}
@@ -1724,7 +1764,9 @@ func (ck *checker) ty(t syntax.Type) {
 		}
 		ck.ty(t.Elem)
 		ck.constOperand(t.Len, true)
-		ck.withOuterVars(true, func() { ck.inConst("constants", func() { ck.arrayLen(t.Len) }) })
+		ck.withOuterVars(true, func() {
+			ck.inBody("", func() { ck.inConst("constants", func() { ck.arrayLen(t.Len) }) })
+		})
 	case *syntax.ParenType:
 		switch t.Elem.(type) {
 		case *syntax.DynTraitType, *syntax.ImplTraitType:

@@ -2100,7 +2100,11 @@ func (ck *checker) checkPubReexportOfRestricted(u useRecord) {
 	}
 	if !hasPublic && hasRestricted {
 		name := u.path[len(u.path)-1]
-		ck.errorf(u.leaf, "E0364", "`%s` is only public within the crate, and cannot be re-exported outside", name)
+		code := "E0364"
+		if _, isMod := entT.(*Module); isMod {
+			code = "E0365"
+		}
+		ck.errorf(u.leaf, code, "`%s` is only public within the crate, and cannot be re-exported outside", name)
 	}
 }
 

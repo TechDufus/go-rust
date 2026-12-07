@@ -762,6 +762,8 @@ func (ck *checker) movesTy(t *Ty) bool {
 func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
 	if ck.mismatch(got, want) {
 		ck.errorf(pos, code, "mismatched types: expected `%s`, found `%s`", want, got)
+	} else if want != nil && want.K == TyDyn && !want.IsImpl && got.known() && got.K != TyNever {
+		ck.errorf(pos, code, "mismatched types: expected `%s`, found `%s`", diagTypeName(want), diagTypeName(got))
 	} else {
 		ck.checkDynCoerce(pos, got, want)
 	}
@@ -1056,6 +1058,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 	switch p := p.(type) {
 	case *syntax.IdentPat:
 		if !p.ByRef && !p.Mut && p.Sub == nil {
+			if p.Mark == 0 && ck.isConstParam(p.Name) {
+				ck.errorf(p.Pos, "E0158", "constant parameters cannot be referenced in patterns")
+			}
 			// An identifier pattern may name an item: when the name is
 			// glob-ambiguous, rustc cannot tell (unless `mut`/`ref` make it
 			// a fresh binding).
@@ -2341,6 +2346,10 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					t = defTy(fnItemDef)
 				} else if d.Ty.known() && realStdMethods[stdMethodKey(d.Ty.Def)][d.Name] && !hasUserAssocConst(d.Ty.Def, d.Name) {
 					t = defTy(fnItemDef)
+				} else if d.Ty.known() && (isIntDef(d.Ty.Def) || isFloatDef(d.Ty.Def)) && (d.Name == "MIN" || d.Name == "MAX") {
+					t = d.Ty
+				} else if d.Ty.known() && isIntDef(d.Ty.Def) && d.Name == "BITS" {
+					t = defTy(intDefs[U32])
 				}
 			}
 		}
@@ -3052,7 +3061,7 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 	// Raw pointers are not auto-dereferenced for fields; str, arrays and
 	// slices have no fields (a std method name gets E0615).
 	if d == ptrDef || d == strDef || d == arrayDef || d == sliceDef {
-		if d != ptrDef && realStdMethods[stdMethodKey(d)][e.Name] {
+		if (d == ptrDef && stdPtrMethods[e.Name]) || (d != ptrDef && realStdMethods[stdMethodKey(d)][e.Name]) {
 			ck.errorf(e.Pos, "E0615", "attempted to take value of method `%s` on type `%s`", e.Name, diagTypeName(written))
 		} else {
 			ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
@@ -3161,7 +3170,11 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	for i, f := range e.Fields {
 		j, ok := idx[f.Name]
 		if !ok {
-			ck.errorf(f.Pos, "E0560", "struct `%s` has no field named `%s`", def.Name, f.Name)
+			if variant != nil {
+				ck.errorf(f.Pos, "E0559", "variant `%s::%s` has no field named `%s`", def.Name, variant.Name, f.Name)
+			} else {
+				ck.errorf(f.Pos, "E0560", "struct `%s` has no field named `%s`", def.Name, f.Name)
+			}
 			continue
 		}
 		seen[f.Name] = true
@@ -4512,7 +4525,11 @@ func (ck *checker) ifExpr(e *syntax.IfExpr) *Ty {
 // noteIfCtx records the expectation of e when it is an `if` without
 // `else` (see checker.ifCtx).
 func (ck *checker) noteIfCtx(e syntax.Expr, unit bool) {
-	if ie, ok := unparenExpr(e).(*syntax.IfExpr); ok && ie.Else == nil {
+	ie, ok := unparenExpr(e).(*syntax.IfExpr)
+	for ok && ie.Else != nil {
+		ie, ok = unparenExpr(ie.Else).(*syntax.IfExpr)
+	}
+	if ok && ie.Else == nil {
 		if ck.ifCtx == nil {
 			ck.ifCtx = map[*syntax.IfExpr]bool{}
 		}
@@ -4730,9 +4747,18 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	case "panic":
 		return neverTy
 	case "assert":
-		// assert!(x) needs `!x` to be bool, so only primitives are certain.
-		if len(args) > 0 && (scalarTy(args[0]) || args[0].known() && (args[0].Def == stringDef || args[0].Def == refDef || args[0].Def == tupleDef)) && args[0].Def != boolDef {
-			ck.errorf(e.Args[0].ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", args[0])
+		// assert!(x) expands to `if !x { ... }`: integers implement `!` (giving
+		// E0308 against `bool`), `&bool` implements `!` -> `bool` (valid), and
+		// other non-bool primitives / `&str` / `String` / tuples fail `!x` with E0600.
+		if len(args) > 0 && args[0].known() && args[0].Def != boolDef {
+			a0 := args[0]
+			if isIntDef(a0.Def) {
+				ck.errorf(e.Args[0].ExprPos(), "E0308", "mismatched types: expected `bool`, found `%s`", a0)
+			} else if a0.Def == refDef && a0.arg(0).known() && a0.arg(0).Def == boolDef {
+				// `&bool` implements `Not<Output = bool>` in std.
+			} else if scalarTy(a0) || a0.Def == stringDef || a0.Def == refDef || a0.Def == tupleDef {
+				ck.errorf(e.Args[0].ExprPos(), "E0600", "cannot apply unary operator `!` to type `%s`", diagTypeName(a0))
+			}
 		}
 		return unitTy
 	case "assert_cmp":
@@ -5042,6 +5068,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return nil
 	case *syntax.AwaitExpr:
+		if !ck.inAsync && e.Pos.Line > 0 {
+			ck.errorf(syntax.Pos{Line: e.Pos.Line, Col: e.Pos.Col + 1}, "E0728", "`await` is only allowed inside `async` functions and blocks")
+		}
 		x := ck.expr(e.X)
 		ck.noteMove(e.X)
 		ck.noteMutRefMove(e.X)
@@ -5106,7 +5135,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.expr(e.Len)
 		} else {
 			ck.withOuterVars(true, func() {
-				ck.inConst("constants", func() { lenTy = ck.expr(e.Len) })
+				ck.inBody("", func() {
+					ck.inConst("constants", func() { lenTy = ck.expr(e.Len) })
+				})
 			})
 		}
 		ck.inVec = isVec
@@ -5128,14 +5159,20 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.BlockExpr:
 		if e.Const {
 			var t *Ty
+			savedAsync := ck.inAsync
+			ck.inAsync = false
 			ck.withOuterVars(true, func() {
 				ck.inBody("const", func() { ck.inConst("constants", func() { t = ck.block(e) }) })
 			})
+			ck.inAsync = savedAsync
 			return t
 		}
 		if e.Async {
 			var t *Ty
+			savedAsync := ck.inAsync
+			ck.inAsync = true
 			ck.inBody("async block", func() { t = ck.block(e) })
+			ck.inAsync = savedAsync
 			return t
 		}
 		if e.Label != "" {
@@ -5168,7 +5205,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		fr := ck.breakTarget(e.Label, true, func() {
 			ck.loopMoves(ck.cut(func() {
 				mark := len(ck.vars)
+				savedWC := ck.loop.whileCond
+				ck.loop.whileCond = true
 				ck.flow.pending = append(ck.flow.pending, ck.cond(e.Cond)...)
+				ck.loop.whileCond = savedWC
 				savedLB, savedLC, savedLM := ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark
 				ck.flow.loopBodyBlock, ck.flow.loopCond, ck.flow.loopBodyMark = e.Body, e.Cond, mark
 				var scrutLoanID int
@@ -5342,6 +5382,8 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.closureMarks = append(ck.closureMarks, closureScope{mark: mark, move: e.Move, pos: e.Pos})
 		savedConst := ck.constCtx
 		ck.constCtx = "" // a closure's body runs when called, not here
+		savedAsync := ck.inAsync
+		ck.inAsync = e.Async
 		savedFlow := ck.flow
 		if ck.flow.moved == nil {
 			ck.flow = flowState{moved: map[int]syntax.Pos{}, closure: savedFlow.closure}
@@ -5374,6 +5416,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.flow = savedFlow
 		}
 		ck.constCtx = savedConst
+		ck.inAsync = savedAsync
 		scope := ck.closureMarks[len(ck.closureMarks)-1]
 		ck.closureMarks = ck.closureMarks[:len(ck.closureMarks)-1]
 		ck.flow.closure--
@@ -5433,6 +5476,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		return ct
 	case *syntax.ReturnExpr:
+		if ck.constCtx == "constants" || ck.constCtx == "statics" {
+			ck.errorf(e.Pos, "E0572", "return statement outside of function body")
+		}
 		t := unitTy
 		if e.X != nil {
 			divBefore := ck.div
@@ -5907,8 +5953,11 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 		p := x.Path
 		if p.QSelf == nil && !p.Global && len(p.Segments) == 1 {
 			if v := ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark); v != nil && v.immut && !v.lateInit {
+				captured := len(ck.closureMarks) > 0 && ck.varIdx(x) >= 0 && ck.varIdx(x) < ck.closureMarks[len(ck.closureMarks)-1].mark
 				if op != "=" && v.ty.known() && v.ty.Def.Mod != nil && v.ty.Def.Mod.Crate == ck.in.g.main && (v.ty.Def.Kind == TDStruct || v.ty.Def.Kind == TDEnum) {
 					ck.errorf(p.Pos, "E0596", "cannot borrow `%s` as mutable, as it is not declared as mutable", v.name)
+				} else if captured {
+					ck.errorf(p.Pos, "E0594", "cannot assign to `%s`, as it is not declared as mutable", v.name)
 				} else {
 					ck.errorf(p.Pos, "E0384", "cannot assign twice to immutable variable `%s`", v.name)
 				}

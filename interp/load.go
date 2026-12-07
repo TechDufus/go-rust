@@ -368,6 +368,9 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 		importPath = path[:len(path)-1]
 		if len(importPath) == 0 {
 			if t.Rename == "" {
+				if in.g.recoverParse {
+					return
+				}
 				failCode(syntax.Pos{}, "E0431", "`self` import can only appear in an import list with a non-empty prefix")
 			}
 			importPath = []string{"self"} // `use self as m;`: the current module

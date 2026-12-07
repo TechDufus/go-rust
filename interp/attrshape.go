@@ -342,7 +342,10 @@ func reprShape(list [][]syntax.Token, isList bool) string {
 			if !reprHints[it[0].Text] {
 				return "E0539" // `align` needs its argument; unknown hints
 			}
-		case (it[0].Is("align") || it[0].Is("packed")) && len(it) == 4 && it[1].Is("(") && it[2].Kind == syntax.Int && it[3].Is(")"):
+		case (it[0].Is("align") || it[0].Is("packed")) && len(it) == 4 && it[1].Is("(") && it[3].Is(")"):
+			if reprAlignInvalid(it[2]) {
+				return "E0589"
+			}
 		default:
 			return "E0539"
 		}

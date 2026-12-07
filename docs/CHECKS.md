@@ -696,8 +696,15 @@ const patterns containing unions/`dyn`/NaN/non-integer raw pointers/fn pointers/
 leaking in public interfaces (E0446), lifetime name shadowing (E0496), `return` outside function
 bodies (E0572), `await` outside `async` contexts (E0728), unboxed recursive `async fn` (E0733),
 elided `main` entry points (E0601), `break_with_label_and_loop`, edition-2024 `static_mut_refs`,
-`semicolon_in_expressions_from_macros`, and expanded dropck/borrow/HRTB/macro/lint diagnostics
-(E0381, E0382, E0509, E0521, E0594, E0597, and non-code errors). `unknown_lints`:
+`semicolon_in_expressions_from_macros`, expanded dropck/borrow/HRTB/macro/lint diagnostics
+(E0381, E0382, E0509, E0521, E0594, E0597, and non-code errors), and exact-code refinements across
+closure unique-immutable captures (E0500, E0501, E0524), `while`-condition `break`/`continue`
+(E0590), orphan/Drop/Copy/trait-impl rules (E0117, E0120, E0183, E0184, E0195, E0210, E0366, E0643,
+E0726), HRTB/lifetime/generic constraints (E0109, E0128, E0212, E0582, E0637, E0770, E0794),
+struct/variant patterns & destructuring (E0023, E0026, E0027, E0029, E0030, E0158, E0170, E0559,
+E0769), enum discriminants (E0081, E0600), attributes & lint overrides (E0452, E0453, E0518, E0539,
+E0589), `assert!`/raw-pointer methods/compound-assign/casts/frontmatter (E0368, E0600, E0605, E0615,
+E0658), and bare `use {self}`/restricted module re-exports (E0365, E0431). `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.

@@ -3450,11 +3450,23 @@ func (ck *checker) checkPrivacyExtra(f *syntax.File, idx *ncCrateIndex) {
 						for _, pf := range sp.Fields {
 							named[pf.Name] = true
 						}
+						var missVis string
+						missInacc := false
 						for _, fld := range st.Fields {
-							if !named[fld.Name] && !ncVisVisibleFrom(fld.Vis, dm, curMod) {
-								ck.errorf(sp.Path.Pos, "", "pattern requires `..` due to inaccessible fields")
-								break
+							if !named[fld.Name] {
+								if ncVisVisibleFrom(fld.Vis, dm, curMod) {
+									if missVis == "" {
+										missVis = fld.Name
+									}
+								} else {
+									missInacc = true
+								}
 							}
+						}
+						if missVis != "" {
+							ck.errorf(sp.Path.Pos, "E0027", "pattern does not mention field `%s`", missVis)
+						} else if missInacc {
+							ck.errorf(sp.Path.Pos, "", "pattern requires `..` due to inaccessible fields")
 						}
 						return true
 					})

@@ -129,6 +129,10 @@ func ParseFile(name, src string, ed Edition) (f *File, err error) {
 // (erroneous items and statements left out) with the syntax errors. err is
 // set only for lexer errors and errors it cannot recover from.
 func ParseFileRecover(name, src string, ed Edition) (f *File, errs []*Error, err error) {
+	if strings.HasPrefix(src, "---") {
+		fe := &Error{File: name, Pos: Pos{Line: 1, Col: 1}, Code: "E0658", Msg: "frontmatters are experimental"}
+		return &File{Name: name}, []*Error{fe}, nil
+	}
 	toks, lexErrs, err := LexRecover(name, src, ed)
 	if err != nil {
 		return nil, lexErrs, err
@@ -1126,6 +1130,11 @@ func (p *Parser) parseUseTree() *UseTree {
 			p.next()
 			ut.Nested = true
 			for !p.is("}") {
+				if p.is("#") && p.peek(1).Is("[") {
+					p.astErr(p.tok().Pos, "attributes are not allowed inside imports")
+					_ = p.parseOuterAttrs()
+					continue
+				}
 				ut.Children = append(ut.Children, p.parseUseTree())
 				if !p.eat(",") {
 					break

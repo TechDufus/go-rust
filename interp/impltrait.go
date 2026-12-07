@@ -35,6 +35,9 @@ func (ck *checker) noImplTraitArgs(path *syntax.Path) {
 	if path == nil {
 		return
 	}
+	if path.QSelf != nil {
+		ck.noImplTrait(path.QSelf, "paths")
+	}
 	for _, seg := range path.Segments {
 		if seg.Args == nil || seg.Args.Paren {
 			continue

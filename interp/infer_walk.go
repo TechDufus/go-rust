@@ -598,7 +598,11 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		r := in.autoderef(t)
 		if r.k == tTuple || r.k == tArray || r.k == tSlice || r.k == tPtr ||
 			(r.k == tCon && !isIntDef(r.def) && !isFloatDef(r.def) && r.def != charDef) {
-			in.report(patStart(p), "E0308", "mismatched types: expected `%s`, found range pattern", termString(r))
+			if rangePatIsE0029(p, r) {
+				in.report(patStart(p), "E0029", "only `char` and numeric types are allowed in range patterns")
+			} else {
+				in.report(patStart(p), "E0308", "mismatched types: expected `%s`, found range pattern", termString(r))
+			}
 		}
 	case *syntax.ParenPat:
 		in.pat(p.Elem, t, mode)

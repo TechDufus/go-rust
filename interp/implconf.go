@@ -193,10 +193,25 @@ func (ck *checker) methodConformance(it *syntax.ImplItem, im, tm *syntax.FnItem,
 		}
 		return
 	}
-	if a, b := typeParamCount(&is.Generics), typeParamCount(&ts.Generics); a != b && hasNoImplTrait(is) && hasNoImplTrait(ts) {
-		if is.GenPos.Line > 0 {
-			ck.errorf(is.GenPos, "E0049", "method `%s` has %s but its trait declaration has %s", im.Name, plural(a, "type parameter"), plural(b, "type parameter"))
+	iType, tType := typeParamCount(&is.Generics), typeParamCount(&ts.Generics)
+	iConst, tConst := constParamCount(&is.Generics), constParamCount(&ts.Generics)
+	iApit, tApit := implTraitParamCount(is), implTraitParamCount(ts)
+	if iType+iConst+iApit != tType+tConst+tApit {
+		pos := is.GenPos
+		if pos.Line == 0 {
+			pos = im.Pos
 		}
+		if pos.Line > 0 {
+			ck.errorf(pos, "E0049", "method `%s` has %s but its trait declaration has %s", im.Name, plural(iType+iApit, "type parameter"), plural(tType+tApit, "type parameter"))
+		}
+		return
+	}
+	if iConst != tConst {
+		ck.errorf(im.Pos, "E0053", "associated function `%s` has an incompatible generic parameter for trait `%s`", im.Name, tr.Name)
+		return
+	}
+	if iApit != tApit {
+		ck.errorf(im.Pos, "E0643", "method `%s` has incompatible signature for trait", im.Name)
 		return
 	}
 	if is.Unsafe != ts.Unsafe {

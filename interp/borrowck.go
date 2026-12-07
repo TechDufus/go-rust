@@ -625,14 +625,18 @@ type borrowRec struct {
 	// dropLive is set for an iterator temporary implementing Drop: `break`
 	// does not shorten its borrow.
 	dropLive bool
+	// closureUnique is set for a closure's unique immutable capture through
+	// an immutable `&mut` binding (E0500/E0501/E0524).
+	closureUnique bool
 }
 
 // loan is a borrow of (fields of) the local target that a value holds.
 type loan struct {
-	target int
-	path   []string
-	mut    bool
-	origin int
+	target        int
+	path          []string
+	mut           bool
+	origin        int
+	closureUnique bool
 }
 
 // fruRead is the path segment of a struct update base `..x`: it reads
@@ -769,6 +773,7 @@ const (
 	accRead accessKind = iota
 	accShared
 	accMut
+	accClosureUnique
 	accWrite
 	accMove
 	accUpdate // compound assignment (x += v): reads, then writes
@@ -815,7 +820,7 @@ func (ck *checker) noteBorrow(s *syntax.LetStmt) {
 				pos = st.pos
 			}
 		}
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin, pos: pos, dropLive: dropLive})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: ref, target: l.target, path: l.path, mut: l.mut, frame: frame, origin: l.origin, pos: pos, dropLive: dropLive, closureUnique: l.closureUnique})
 	}
 }
 
@@ -1032,7 +1037,7 @@ func (ck *checker) holdLoansDrop(loans []loan, dropLive bool) int {
 	ck.flow.calls++
 	id := ck.flow.calls
 	for _, l := range loans {
-		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id, iter: true, dropLive: dropLive, frame: len(ck.flow.frames)})
+		ck.flow.borrows = append(ck.flow.borrows, borrowRec{ref: -1, target: l.target, path: l.path, mut: l.mut, origin: l.origin, call: id, iter: true, dropLive: dropLive, frame: len(ck.flow.frames), closureUnique: l.closureUnique})
 	}
 	return id
 }
@@ -1149,7 +1154,7 @@ func (ck *checker) heldLoans(i int) []loan {
 	var out []loan
 	for _, b := range ck.flow.borrows {
 		if b.ref == i {
-			out = append(out, loan{b.target, b.path, b.mut, b.origin})
+			out = append(out, loan{target: b.target, path: b.path, mut: b.mut, origin: b.origin, closureUnique: b.closureUnique})
 		}
 	}
 	return out
@@ -1370,7 +1375,7 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 	if idx < 0 {
 		return
 	}
-	if kind == accWrite || kind == accUpdate || kind == accMut || kind == accMove {
+	if kind == accWrite || kind == accUpdate || kind == accMut || kind == accClosureUnique || kind == accMove {
 		// A write through a captured raw pointer does not mutate the
 		// pointer itself.
 		viaPtr := len(path) > 0 && path[0] == "*" && ck.vars[idx].ty.known() && ck.vars[idx].ty.Def == ptrDef
@@ -1400,6 +1405,14 @@ func (ck *checker) access(idx int, path []string, kind accessKind, pos syntax.Po
 		}
 		name := placeName(ck.vars[idx].name, path)
 		switch {
+		case kind == accClosureUnique && b.closureUnique:
+			ck.errorf(pos, "E0524", "two closures require unique access to `%s` at the same time", name)
+		case kind == accClosureUnique:
+			ck.errorf(pos, "E0500", "closure requires unique access to `%s` but it is already borrowed", name)
+		case kind == accMut && b.closureUnique:
+			ck.errorf(pos, "E0501", "cannot borrow `%s` as mutable because previous closure requires unique access", name)
+		case (kind == accShared || kind == accRead) && b.closureUnique:
+			ck.errorf(pos, "E0501", "cannot borrow `%s` as immutable because previous closure requires unique access", name)
 		case kind == accMut && b.mut:
 			ck.errorf(pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
 		case kind == accUpdate && b.mut:
@@ -2155,7 +2168,9 @@ func (ck *checker) recvConflicts(e *syntax.MethodCallExpr, recvMut, recvShared b
 			if cl, ok := unparenExpr(a).(*syntax.ClosureExpr); ok && !cl.Move && !cl.Async {
 				for _, l := range ck.preciseCaptureLoans(cl, len(ck.vars)) {
 					if l.target == ri && overlaps(l.path, rp) {
-						if l.mut {
+						if l.closureUnique {
+							ck.errorf(cl.Pos, "E0500", "closure requires unique access to `%s` but it is already borrowed", name)
+						} else if l.mut {
 							ck.errorf(cl.Pos, "E0499", "cannot borrow `%s` as mutable more than once at a time", name)
 						} else {
 							ck.errorf(startPos(e.Recv), "E0502", "cannot borrow `%s` as mutable because it is also borrowed as immutable", name)
