@@ -1,21 +1,126 @@
 package syntax
 
-// Conditional compilation for the fixed target gorust emulates
-// (x86_64-unknown-linux-gnu, debug build).
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+)
 
-// CfgTrue reports whether every #[cfg(...)] attribute in attrs holds.
-func CfgTrue(attrs []Attr) bool {
-	for _, a := range attrs {
-		if a.Path == "cfg" && !EvalCfg(unwrapParens(a.Tokens)) {
+// Conditional compilation for the fixed target gorust emulates
+// (x86_64-unknown-linux-gnu, debug build), extended with user --cfg flags.
+
+// CfgFlags holds user-supplied --cfg predicates: bare keys (`--cfg foo`) and
+// key-value pairs (`--cfg feature="std"`).
+type CfgFlags struct {
+	Keys   map[string]bool
+	Values map[string][]string
+}
+
+// HasKey reports whether bare key k was enabled via `--cfg <k>`.
+func (f CfgFlags) HasKey(k string) bool {
+	return f.Keys[k]
+}
+
+// HasValue reports whether key-value pair k=v was enabled via `--cfg <k>="<v>"`.
+func (f CfgFlags) HasValue(k, v string) bool {
+	return slices.Contains(f.Values[k], v)
+}
+
+// ParseCfgSpecs parses a list of `--cfg` specifications (e.g. `foo`,
+// `feature="std"`, `key=val`) into CfgFlags.
+func ParseCfgSpecs(specs []string) (CfgFlags, error) {
+	var f CfgFlags
+	for _, raw := range specs {
+		spec := strings.TrimSpace(raw)
+		if spec == "" {
+			return CfgFlags{}, fmt.Errorf("empty --cfg specification")
+		}
+		key, val, hasEq := strings.Cut(spec, "=")
+		key = strings.TrimSpace(key)
+		if !validCfgKey(key) {
+			return CfgFlags{}, fmt.Errorf("invalid cfg key %q", key)
+		}
+		if !hasEq {
+			if f.Keys == nil {
+				f.Keys = map[string]bool{}
+			}
+			f.Keys[key] = true
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if strings.HasPrefix(val, "\"") {
+			if len(val) < 2 || !strings.HasSuffix(val, "\"") {
+				return CfgFlags{}, fmt.Errorf("unterminated string in cfg value %q", val)
+			}
+			if uq, err := strconv.Unquote(val); err == nil {
+				val = uq
+			} else {
+				val = val[1 : len(val)-1]
+			}
+		}
+		if f.Values == nil {
+			f.Values = map[string][]string{}
+		}
+		if !slices.Contains(f.Values[key], val) {
+			f.Values[key] = append(f.Values[key], val)
+		}
+	}
+	return f, nil
+}
+
+func validCfgKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if r != '_' && !unicode.IsLetter(r) {
+				return false
+			}
+		} else if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			return false
 		}
 	}
 	return true
 }
 
-// EvalCfg evaluates a cfg predicate.
+// activeCfg holds the user --cfg flags active during the current parse/check/run
+// (serialized by interp's runMu).
+var activeCfg CfgFlags
+
+// SetCfgFlags installs flags as the active cfg set for CfgTrue, EvalCfg, and
+// #[cfg_attr(...)] expansion, returning a function that restores the previous set.
+func SetCfgFlags(flags CfgFlags) func() {
+	prev := activeCfg
+	activeCfg = flags
+	return func() { activeCfg = prev }
+}
+
+// CfgTrue reports whether every #[cfg(...)] attribute in attrs holds.
+func CfgTrue(attrs []Attr) bool {
+	return CfgTrueWith(attrs, activeCfg)
+}
+
+// CfgTrueWith reports whether every #[cfg(...)] attribute in attrs holds under flags.
+func CfgTrueWith(attrs []Attr, flags CfgFlags) bool {
+	for _, a := range attrs {
+		if a.Path == "cfg" && !EvalCfgWith(unwrapParens(a.Tokens), flags) {
+			return false
+		}
+	}
+	return true
+}
+
+// EvalCfg evaluates a cfg predicate under the active cfg flags.
 func EvalCfg(toks []Token) bool {
-	v, _ := evalCfg(flattenInterp(toks))
+	return EvalCfgWith(toks, activeCfg)
+}
+
+// EvalCfgWith evaluates a cfg predicate under flags.
+func EvalCfgWith(toks []Token, flags CfgFlags) bool {
+	v, _ := evalCfg(flattenInterp(toks), flags)
 	return v
 }
 
@@ -71,7 +176,7 @@ func splitTopLevel(toks []Token) [][]Token {
 	return args
 }
 
-func evalCfg(toks []Token) (bool, int) {
+func evalCfg(toks []Token, flags CfgFlags) (bool, int) {
 	if len(toks) == 0 {
 		return true, 0
 	}
@@ -95,21 +200,21 @@ func evalCfg(toks []Token) (bool, int) {
 		switch name {
 		case "all":
 			for _, a := range args {
-				if v, _ := evalCfg(a); !v {
+				if v, _ := evalCfg(a, flags); !v {
 					return false, end + 1
 				}
 			}
 			return true, end + 1
 		case "any":
 			for _, a := range args {
-				if v, _ := evalCfg(a); v {
+				if v, _ := evalCfg(a, flags); v {
 					return true, end + 1
 				}
 			}
 			return false, end + 1
 		case "not":
 			if len(args) == 1 {
-				v, _ := evalCfg(args[0])
+				v, _ := evalCfg(args[0], flags)
 				return !v, end + 1
 			}
 		}
@@ -117,6 +222,9 @@ func evalCfg(toks []Token) (bool, int) {
 	}
 	if i+1 < len(toks) && toks[i].Is("=") {
 		val := toks[i+1].Val
+		if toks[i+1].Kind == Str && flags.HasValue(name, val) {
+			return true, i + 2
+		}
 		switch name {
 		case "target_os":
 			return val == "linux", i + 2
@@ -148,6 +256,11 @@ func evalCfg(toks []Token) (bool, int) {
 	}
 	switch name {
 	case "true", "unix", "debug_assertions", "target_has_atomic", "overflow_checks":
+		return true, 1
+	case "false":
+		return false, 1
+	}
+	if flags.HasKey(name) {
 		return true, 1
 	}
 	return false, 1

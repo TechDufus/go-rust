@@ -1033,5 +1033,5 @@ func (in *Interp) blockModule(b *syntax.BlockExpr, fr *Frame) *Module {
 // cfg evaluation
 
 func (in *Interp) cfgAttrs(attrs []syntax.Attr) bool {
-	return syntax.CfgTrue(attrs)
+	return syntax.CfgTrueWith(attrs, in.g.cfgFlags)
 }

@@ -3,13 +3,17 @@ package interp
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"math"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -440,6 +444,7 @@ func init() {
 		{"io", "Sink", nil},
 		{"io", "Empty", nil},
 		{"env", "Args", nil},
+		{"fs", "Metadata", nil},
 	}...)
 
 	// io::Error
@@ -748,6 +753,7 @@ func init() {
 	}
 
 	initEnv()
+	initFs()
 	initTime()
 }
 
@@ -837,6 +843,237 @@ func initEnv() {
 		return iterV(newSliceIter(vals, iterValue))
 	}
 	freeFns["std::env::vars_os"] = freeFns["std::env::vars"]
+	freeFns["std::env::temp_dir"] = func(in *Interp, args []Value, want *Ty) Value {
+		return nativeV(&PathObj{S: os.TempDir(), owned: true})
+	}
+	freeFns["std::env::current_dir"] = func(in *Interp, args []Value, want *Ty) Value {
+		wd, err := os.Getwd()
+		if err != nil {
+			return in.fsErr(err)
+		}
+		return okV(nativeV(&PathObj{S: wd, owned: true}))
+	}
+}
+
+// ---------------------------------------------------------------------------
+// std::fs
+
+// MetadataObj is std::fs::Metadata.
+type MetadataObj struct {
+	info os.FileInfo
+}
+
+func (*MetadataObj) TypeName() string { return "Metadata" }
+
+func (m *MetadataObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&MetadataObj{info: m.info})
+}
+
+func (m *MetadataObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("Metadata { .. }")
+}
+
+func fsPath(v Value) string {
+	v = deref(v)
+	if v.T == VEnum && v.Enum().Def.Name == "Cow" && len(v.Enum().F) == 1 {
+		v = deref(v.Enum().F[0])
+	}
+	return pathArg(v)
+}
+
+func (in *Interp) fsErr(err error) Value {
+	kind := "Other"
+	switch {
+	case errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT):
+		kind = "NotFound"
+	case errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM):
+		kind = "PermissionDenied"
+	case errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST):
+		kind = "AlreadyExists"
+	case errors.Is(err, os.ErrInvalid) || errors.Is(err, syscall.EINVAL):
+		kind = "InvalidInput"
+	case errors.Is(err, syscall.EINTR):
+		kind = "Interrupted"
+	}
+	return errV2(in.ioErr(kind, err.Error()))
+}
+
+func initFs() {
+	freeFns["std::fs::read_to_string"] = func(in *Interp, args []Value, want *Ty) Value {
+		b, err := os.ReadFile(fsPath(args[0]))
+		if err != nil {
+			return in.fsErr(err)
+		}
+		if !utf8.Valid(b) {
+			return errV2(in.ioErr("InvalidData", "stream did not contain valid UTF-8"))
+		}
+		return okV(stringBV(b))
+	}
+	freeFns["std::fs::read"] = func(in *Interp, args []Value, want *Ty) Value {
+		b, err := os.ReadFile(fsPath(args[0]))
+		if err != nil {
+			return in.fsErr(err)
+		}
+		return okV(vecV(byteVals(b)))
+	}
+	freeFns["std::fs::write"] = func(in *Interp, args []Value, want *Ty) Value {
+		p := fsPath(args[0])
+		data := in.ioBytes(args[1], in.callPos)
+		if err := os.WriteFile(p, data, 0o666); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::exists"] = func(in *Interp, args []Value, want *Ty) Value {
+		_, err := os.Stat(fsPath(args[0]))
+		if err == nil {
+			return okV(boolV(true))
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return okV(boolV(false))
+		}
+		return in.fsErr(err)
+	}
+	freeFns["std::fs::remove_file"] = func(in *Interp, args []Value, want *Ty) Value {
+		if err := syscall.Unlink(fsPath(args[0])); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::remove_dir"] = func(in *Interp, args []Value, want *Ty) Value {
+		if err := syscall.Rmdir(fsPath(args[0])); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::remove_dir_all"] = func(in *Interp, args []Value, want *Ty) Value {
+		p := fsPath(args[0])
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return in.fsErr(err)
+		}
+		if !fi.IsDir() {
+			return errV2(in.ioErr("Other", "not a directory"))
+		}
+		if err := os.RemoveAll(p); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::create_dir"] = func(in *Interp, args []Value, want *Ty) Value {
+		if err := os.Mkdir(fsPath(args[0]), 0o777); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::create_dir_all"] = func(in *Interp, args []Value, want *Ty) Value {
+		p := fsPath(args[0])
+		if p == "" {
+			return okV(unitV)
+		}
+		if err := os.MkdirAll(p, 0o777); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::copy"] = func(in *Interp, args []Value, want *Ty) Value {
+		from, to := fsPath(args[0]), fsPath(args[1])
+		src, err := os.Open(from)
+		if err != nil {
+			return in.fsErr(err)
+		}
+		defer src.Close()
+		fi, err := src.Stat()
+		if err != nil {
+			return in.fsErr(err)
+		}
+		if !fi.Mode().IsRegular() {
+			return errV2(in.ioErr("InvalidInput", "the source path is neither a regular file nor a symlink to a regular file"))
+		}
+		dst, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, fi.Mode().Perm())
+		if err != nil {
+			return in.fsErr(err)
+		}
+		n, err := io.Copy(dst, src)
+		cerr := dst.Close()
+		if err != nil {
+			return in.fsErr(err)
+		}
+		if cerr != nil {
+			return in.fsErr(cerr)
+		}
+		return okV(uintV(U64, uint64(n)))
+	}
+	freeFns["std::fs::rename"] = func(in *Interp, args []Value, want *Ty) Value {
+		if err := os.Rename(fsPath(args[0]), fsPath(args[1])); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
+	freeFns["std::fs::canonicalize"] = func(in *Interp, args []Value, want *Ty) Value {
+		resolved, err := filepath.EvalSymlinks(fsPath(args[0]))
+		if err != nil {
+			return in.fsErr(err)
+		}
+		abs, err := filepath.Abs(resolved)
+		if err != nil {
+			return in.fsErr(err)
+		}
+		return okV(nativeV(&PathObj{S: abs, owned: true}))
+	}
+	freeFns["std::fs::metadata"] = func(in *Interp, args []Value, want *Ty) Value {
+		fi, err := os.Stat(fsPath(args[0]))
+		if err != nil {
+			return in.fsErr(err)
+		}
+		return okV(nativeV(&MetadataObj{info: fi}))
+	}
+	freeFns["std::fs::symlink_metadata"] = func(in *Interp, args []Value, want *Ty) Value {
+		fi, err := os.Lstat(fsPath(args[0]))
+		if err != nil {
+			return in.fsErr(err)
+		}
+		return okV(nativeV(&MetadataObj{info: fi}))
+	}
+
+	methods("Metadata", map[string]NativeMethod{
+		"is_file": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.R.(*MetadataObj).info.Mode().IsRegular())
+		},
+		"is_dir": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.R.(*MetadataObj).info.IsDir())
+		},
+		"is_symlink": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.R.(*MetadataObj).info.Mode()&os.ModeSymlink != 0)
+		},
+		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U64, uint64(recv.R.(*MetadataObj).info.Size()))
+		},
+	})
+
+	pathFsMethods := map[string]NativeMethod{
+		"exists": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			_, err := os.Stat(recv.R.(*PathObj).S)
+			return boolV(err == nil)
+		},
+		"is_file": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			fi, err := os.Stat(recv.R.(*PathObj).S)
+			return boolV(err == nil && fi.Mode().IsRegular())
+		},
+		"is_dir": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			fi, err := os.Stat(recv.R.(*PathObj).S)
+			return boolV(err == nil && fi.IsDir())
+		},
+		"metadata": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			fi, err := os.Stat(recv.R.(*PathObj).S)
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(nativeV(&MetadataObj{info: fi}))
+		},
+	}
+	methods("Path", pathFsMethods)
+	methods("PathBuf", pathFsMethods)
 }
 
 // ---------------------------------------------------------------------------

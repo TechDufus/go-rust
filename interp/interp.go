@@ -193,6 +193,7 @@ type Global struct {
 	// recoverParse (set by Check) parses the user file with syntax error
 	// recovery; syntaxErrs counts the errors recovered from.
 	crateType         string // optional CLI --crate-type override ("bin", "lib", ...)
+	cfgFlags          syntax.CfgFlags
 	recoverParse      bool
 	recoverItemMacros bool
 	syntaxErrs        int
@@ -417,6 +418,17 @@ func failNoCode(pos syntax.Pos, format string, args ...any) {
 // Run loads and executes a Rust program of the given edition, returning
 // the process exit code.
 func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return RunWithCfg(file, src, ed, nil, args, stdin, stdout, stderr)
+}
+
+// RunWithCfg is like Run with optional user-supplied `--cfg` predicates
+// (e.g. `foo`, `feature="std"`).
+func RunWithCfg(file string, src string, ed syntax.Edition, cfgs []string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	cfgFlags, err := syntax.ParseCfgSpecs(cfgs)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: invalid --cfg: %v\n", err)
+		return 1
+	}
 	runMu.Lock()
 	if os.Getenv("GOGC") == "" {
 		// Interpreted values are small and short-lived; trade memory for
@@ -424,8 +436,10 @@ func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Rea
 		defer debug.SetGCPercent(debug.SetGCPercent(400))
 	}
 	defer runMu.Unlock()
+	defer syntax.SetCfgFlags(cfgFlags)()
 	in := &Interp{g: newGlobal(file, ed, args, stdin, stdout, stderr)}
 	g := in.g
+	g.cfgFlags = cfgFlags
 	defer g.Stdout.Flush()
 	g.gil.Lock()
 	g.anyDrop = needsDropTracking(src)

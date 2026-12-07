@@ -1,0 +1,25 @@
+exists_before=false
+missing_read=NotFound
+missing_meta=NotFound
+missing_rm_all=NotFound
+exists_after_mkdir=true
+mkdir_dup=AlreadyExists
+dir_meta: is_dir=true is_file=false
+nested_exists=true
+f1_str="hello, gorust!\nline 2"
+f1_bytes_len=21
+f1_meta: is_file=true is_dir=false len=21
+f_bin_read=[255, 254, 0, 66]
+f_bin_utf8_err=InvalidData
+copied=21 content="hello, gorust!\nline 2"
+canon_eq=true canon_abs=true canon_name=Some("copy.txt")
+canon_missing=NotFound
+after_rename: f2=false f3=true content="hello, gorust!\nline 2"
+rm_file_on_dir_err=true
+f3_after_rm=false
+rm_missing=true
+rm_nonempty_dir_err=true
+nested_after_rmdir=false
+via_path_exists=true
+via_str_len=21
+base_after_rm_all=false

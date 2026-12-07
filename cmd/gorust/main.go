@@ -28,7 +28,7 @@ func buildVersion() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] <file.rs> [args...]\n       gorust check [--edition ...] [--crate-type bin|lib] <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] <file.rs>\n       gorust version")
+	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] [--cfg <spec>]... <file.rs> [args...]\n       gorust check [--edition ...] [--crate-type bin|lib] [--cfg <spec>]... <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] [--cfg <spec>]... <file.rs>\n       gorust version")
 	os.Exit(2)
 }
 
@@ -51,6 +51,7 @@ func main() {
 	cmd, rest := os.Args[1], os.Args[2:]
 	ed := syntax.Edition2021
 	crateType := ""
+	var cfgs []string
 	for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {
 		arg := rest[0]
 		switch {
@@ -83,6 +84,21 @@ func main() {
 				usage()
 			}
 			crateType = val
+		case arg == "--cfg" || strings.HasPrefix(arg, "--cfg="):
+			var val string
+			if strings.HasPrefix(arg, "--cfg=") {
+				val, rest = strings.TrimPrefix(arg, "--cfg="), rest[1:]
+			} else {
+				if len(rest) < 3 {
+					usage()
+				}
+				val, rest = rest[1], rest[2:]
+			}
+			if _, err := syntax.ParseCfgSpecs([]string{val}); err != nil {
+				fmt.Fprintf(os.Stderr, "error: invalid --cfg %q: %v\n", val, err)
+				os.Exit(2)
+			}
+			cfgs = append(cfgs, val)
 		default:
 			usage()
 		}
@@ -98,12 +114,20 @@ func main() {
 	}
 	switch cmd {
 	case "parse":
+		if len(cfgs) > 0 {
+			if cfgFlags, err := syntax.ParseCfgSpecs(cfgs); err == nil {
+				defer syntax.SetCfgFlags(cfgFlags)()
+			}
+		}
 		if _, err := syntax.ParseFile(file, string(src), ed); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
 	case "check":
-		os.Exit(interp.CheckCrateType(file, string(src), ed, crateType, os.Stderr))
+		os.Exit(interp.CheckWithOptions(file, string(src), ed, interp.CheckOptions{
+			CrateType: crateType,
+			Cfg:       cfgs,
+		}, os.Stderr))
 	case "run":
 		if path := os.Getenv("GORUST_CPUPROFILE"); path != "" {
 			f, err := os.Create(path)
@@ -112,12 +136,12 @@ func main() {
 				os.Exit(1)
 			}
 			pprof.StartCPUProfile(f)
-			code := interp.Run(file, string(src), ed, rest[1:], os.Stdin, os.Stdout, os.Stderr)
+			code := interp.RunWithCfg(file, string(src), ed, cfgs, rest[1:], os.Stdin, os.Stdout, os.Stderr)
 			pprof.StopCPUProfile()
 			f.Close()
 			os.Exit(code)
 		}
-		os.Exit(interp.Run(file, string(src), ed, rest[1:], os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(interp.RunWithCfg(file, string(src), ed, cfgs, rest[1:], os.Stdin, os.Stdout, os.Stderr))
 	default:
 		usage()
 	}

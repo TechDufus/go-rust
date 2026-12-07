@@ -29,11 +29,17 @@ func (e CheckError) String() string {
 	return fmt.Sprintf("error[%s]: %s (at %d:%d)", e.Code, e.Msg, e.Pos.Line, e.Pos.Col)
 }
 
+// CheckOptions configures static checking via CheckWithOptions.
+type CheckOptions struct {
+	CrateType string
+	Cfg       []string
+}
+
 // Check loads a program and checks it statically without running it. It
 // prints the errors found to stderr and returns rustc's compile-failure
 // exit status (1) when there are any, else 0.
 func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
-	return CheckCrateType(file, src, ed, "", stderr)
+	return CheckWithOptions(file, src, ed, CheckOptions{}, stderr)
 }
 
 // CheckCrateType is like Check with an optional CLI --crate-type override
@@ -41,10 +47,23 @@ func Check(file, src string, ed syntax.Edition, stderr io.Writer) int {
 // When crateType is empty, the crate defaults to a binary crate unless the
 // source declares a non-bin `#![crate_type = ...]` or `#![no_main]`.
 func CheckCrateType(file, src string, ed syntax.Edition, crateType string, stderr io.Writer) int {
+	return CheckWithOptions(file, src, ed, CheckOptions{CrateType: crateType}, stderr)
+}
+
+// CheckWithOptions is like Check with configurable crate type and `--cfg`
+// predicates.
+func CheckWithOptions(file, src string, ed syntax.Edition, opts CheckOptions, stderr io.Writer) int {
+	cfgFlags, err := syntax.ParseCfgSpecs(opts.Cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: invalid --cfg: %v\n", err)
+		return 1
+	}
 	runMu.Lock()
 	defer runMu.Unlock()
+	defer syntax.SetCfgFlags(cfgFlags)()
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
-	in.g.crateType = crateType
+	in.g.crateType = opts.CrateType
+	in.g.cfgFlags = cfgFlags
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()
