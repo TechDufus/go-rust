@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" alt="gorust: Rust, interpreted in pure Go" width="100%">
+  <img src="docs/assets/social-preview.png" alt="go-rust: Pure-Go Rust Frontend & Interpreter" width="820">
 </p>
 
 <p align="center">
@@ -39,7 +39,7 @@ gorust run main.rs [args...]       # check, then run: stdout, stderr and exit co
 gorust check main.rs               # compile errors only, with rustc's error codes and positions
 gorust check --crate-type lib lib.rs # check a library crate (no `main` required)
 gorust parse main.rs               # syntax check only
-gorust run --edition 2018 main.rs  # 2015, 2018, 2021 (default) or 2024
+gorust run --edition 2018 --cfg feature="std" main.rs  # editions 2015, 2018, 2021 (default) or 2024
 gorust version
 ```
 
@@ -74,6 +74,7 @@ through `gorust` and comparing against `rustc`:
 - **Valid programs:** 3,869 / 3,869 valid `tests/ui` programs are accepted by `gorust check` with zero false rejections (**100%**).
 - **Run-pass interpreter:** 2,163 / 2,164 `tests/ui` run-pass tests match `rustc`'s stdout and exit code (**99.95%**; the sole difference is `drop/issue-90752-raw-ptr-shenanigans.rs`, which asserts a known `rustc` MIR drop-elaboration leak bug).
 - **Compile-fail checker:** 7,176 / 7,179 `tests/ui` compile-fail tests are rejected with `rustc`'s matching error code (**99.96%**; the only 3 remaining tests are `rustc` internal query-cycle ICE regression tests).
+- **Real-world OSS & AI/LLM projects:** 20 / 20 tested zero-dependency OSS crates & CLI tools (`httparse`, `base64`, `unicode-segmentation`, `matchit`, `anstyle`, `lexopt`, `pico-args`, `tinyjson`, `nojson`, `untrusted`, `subtle`, `shlex`, `lisp-rs`, `risp`, etc.) and 3 / 3 zero-dependency Rust AI/LLM engines (`llama2.rs`, `microgpt-rust`, `Oxidized-GPT`) run end-to-end and match `rustc 1.100.1` byte-for-byte.
 
 **What works:** modules and visibility; structs, enums and unions; traits with generics,
 associated types, GATs, blanket impls and trait objects; closures; pattern matching;
@@ -117,6 +118,19 @@ Reproduce on your own machine:
 go build -trimpath -o bin/gorust ./cmd/gorust
 python3 scripts/bench.py
 ```
+
+### Real-world Rust AI / LLM benchmarks
+
+To stress-test both correctness and pure compute on realistic workloads, we ran three zero-dependency pure-Rust AI/LLM implementations against `rustc 1.100.1`: [`leo-du/llama2.rs`](https://github.com/leo-du/llama2.rs) (unmodified Llama-2 Transformer inference), [`aarambh-darshan/microgpt-rust`](https://github.com/aarambh-darshan/microgpt-rust) (edition 2024 `Rc`/`RefCell` autograd GPT training + inference), and [`hrhrprasath/Oxidized-GPT`](https://github.com/hrhrprasath/Oxidized-GPT) (arena-graph autograd GPT training + inference). Every run matched `rustc`'s output byte-for-byte (exact tokens, loss values, and generated samples):
+
+| AI / LLM Workload | `gorust check` | `rustc` debug compile | `rustc -O` compile | Native debug run | Native `-O` run | `gorust run` (check + run) | Output vs `rustc` |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| **`llama2.rs`** (23K params, 16 tok) | 288 ms | 269 ms | 539 ms | 4.87 ms | 1.38 ms | **543 ms** (~100 tok/s) | Exact match |
+| **`llama2.rs`** (170K params, 32 tok) | 288 ms | 269 ms | 539 ms | 51.8 ms | 5.45 ms | **3,019 ms** (~11.7 tok/s) | Exact match |
+| **`microgpt-rust`** (4K params, train + gen) | 260 ms | 315 ms | 802 ms | 45.0 ms | 14.2 ms | **15,197 ms** | Exact match |
+| **`Oxidized-GPT`** (4K params, train + gen) | 362 ms | 293 ms | 611 ms | 8.53 ms | 3.90 ms | **10,562 ms** | Exact match |
+
+On tiny cold inference (`llama2.rs`, 23K params), `gorust run` (543 ms) ties `rustc -O` cold compile + run (540 ms) without producing a binary; on heavier matmuls and scalar autograd loops, native LLVM `-O` code pulls ~185×–2,600× ahead at pure compute.
 
 ## Development
 
