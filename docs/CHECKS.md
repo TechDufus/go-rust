@@ -661,7 +661,19 @@ pointer optimization, and user types without `repr(C)`/`repr(transparent)`; acce
 and `Result<NonZero<T>, ()>`), and
 `mismatched_lifetime_syntaxes` (functions whose output lifetime comes by elision from a `self`
 reference or single input lifetime, written by name on one side and elided, `'_` or hidden in a
-path on the other, or hidden in a path on one side and elided/`'_` on the other). `unknown_lints`:
+path on the other, or hidden in a path on one side and elided/`'_` on the other),
+`impl_trait_overcaptures`, `refining_impl_trait`, `async_fn_in_trait`, `drop_bounds`,
+`non_upper_case_globals` (including const generic parameters), `large_assignments` /
+`variant_size_differences`, `explicit_outlives_requirements`, `coherence_leak_check`,
+`async_closures` / `closure_returning_async_block`, `dangerous_implicit_autorefs` (range slicing
+of dereferenced raw pointers), and non-code diagnostics for RPIT precise capturing (`use<...>`),
+GAT required outlives bounds, zero-field unions, const pointer comparisons and const function-pointer
+calls, `#[repr(packed)]` containing `#[repr(align)]`, non-`Send` futures across `.await`,
+trait/impl lifetime signature mismatches, `Self: Sized` methods invoked on trait objects, casting
+`Drop` enums to integers, struct patterns missing `..` for omitted inaccessible fields, `Self`
+constructor on non-tuple/unit structs, `#![no_implicit_prelude]` missing prelude macros,
+const patterns containing unions/`dyn`/NaN/non-integer raw pointers/fn pointers/non-structural
+`Cow`/cyclic statics, and HRTB closure return lifetimes. `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.

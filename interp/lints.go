@@ -59,7 +59,9 @@ func lintGroupContains(group, lint string) bool {
 	case "nonstandard_style":
 		return styleLints[lint]
 	case "rust_2024_compatibility":
-		return lint == "unsafe_attr_outside_unsafe" || lint == "tail_expr_drop_order" || lint == "rust_2024_prelude_collisions" || lint == "static_mut_refs" || lint == "unsafe_op_in_unsafe_fn" || lint == "missing_unsafe_on_extern"
+		return lint == "unsafe_attr_outside_unsafe" || lint == "tail_expr_drop_order" || lint == "rust_2024_prelude_collisions" || lint == "static_mut_refs" || lint == "unsafe_op_in_unsafe_fn" || lint == "missing_unsafe_on_extern" || lint == "impl_trait_overcaptures" || lint == "deprecated_safe_2024"
+	case "refining_impl_trait":
+		return lint == "refining_impl_trait_reachable" || lint == "refining_impl_trait_internal"
 	case "rust_2021_compatibility":
 		return lint == "rust_2021_incompatible_closure_captures" || lint == "rust_2021_prelude_collisions" || lint == "rust_2021_prefixes_incompatible_syntax" || lint == "rust_2021_incompatible_or_patterns" || lint == "ellipsis_inclusive_range_patterns" || lint == "bare_trait_objects"
 	case "rust_2018_compatibility":
@@ -69,7 +71,7 @@ func lintGroupContains(group, lint string) bool {
 	case "unknown_or_malformed_diagnostic_attributes":
 		return lint == "unknown_diagnostic_attributes" || lint == "malformed_diagnostic_attributes" || lint == "malformed_diagnostic_format_literals" || lint == "misplaced_diagnostic_attributes"
 	case "future_incompatible":
-		return lint == "ill_formed_attribute_input" || lint == "bare_trait_objects" || lint == "anonymous_parameters" || lint == "ellipsis_inclusive_range_patterns" || lint == "absolute_paths_not_starting_with_crate" || lint == "coherence_leak_check" || lint == "semicolon_in_expressions_from_macros" || lint == "invalid_doc_attributes"
+		return lint == "ill_formed_attribute_input" || lint == "bare_trait_objects" || lint == "anonymous_parameters" || lint == "ellipsis_inclusive_range_patterns" || lint == "absolute_paths_not_starting_with_crate" || lint == "coherence_leak_check" || lint == "semicolon_in_expressions_from_macros" || lint == "invalid_doc_attributes" || lint == "ambiguous_associated_items" || lint == "macro_expanded_macro_exports_accessed_by_absolute_paths"
 	case "rustdoc::all":
 		return strings.HasPrefix(lint, "rustdoc::")
 	case "temporary_cstring_as_ptr":

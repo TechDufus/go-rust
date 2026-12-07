@@ -2122,7 +2122,7 @@ func (ck *checker) checkConstCallExtra(e *syntax.CallExpr, ft *Ty) {
 		return
 	}
 	if ft.known() && ft.Def == fnPtrDef {
-		ck.errorf(startPos(e), "E0015", "cannot call non-const function pointer in %s", ck.constCtx)
+		ck.errorf(startPos(e), "", "function pointer calls are not allowed in %s", ck.constCtx)
 		return
 	}
 	// Associated function on a user type via trait impl (e.g. `Dim3::dim()`):
