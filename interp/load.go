@@ -88,6 +88,9 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 	}
 	if name != "std" {
 		in.g.deferring = true
+		if in.g.recoverParse {
+			in.g.recoverItemMacros = in.isRootMainFile(f)
+		}
 	}
 	in.collectItems(root, f.Items)
 	// A #[macro_export] macro defined anywhere (a fn body, an anonymous
@@ -272,7 +275,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		func() {
 			in.g.inMacroExpand++
 			defer func() { in.g.inMacroExpand-- }()
-			for _, sub := range in.expandItemMacro(it.Mac, m) {
+			for _, sub := range in.expandItemMacroRecover(it.Mac, m) {
 				in.collectItem(m, sub)
 			}
 		}()
@@ -790,7 +793,7 @@ func (in *Interp) newTraitDef(m *Module, it *syntax.TraitItem) *TraitDef {
 		case *syntax.TypeAliasItem:
 			td.Types[s.Name] = s
 		case *syntax.MacroItem:
-			for _, x := range in.expandItemMacro(s.Mac, m) {
+			for _, x := range in.expandItemMacroRecover(s.Mac, m) {
 				if f, ok := x.(*syntax.FnItem); ok {
 					td.Fns[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m, Trait: td}
 				}
@@ -822,7 +825,7 @@ func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {
 			case *syntax.TypeAliasItem:
 				im.Types[s.Name] = s.Type
 			case *syntax.MacroItem:
-				add(in.expandItemMacro(s.Mac, m))
+				add(in.expandItemMacroRecover(s.Mac, m))
 			}
 		}
 	}

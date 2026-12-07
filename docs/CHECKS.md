@@ -753,4 +753,6 @@ matcher bindings, malformed repetition operators, `$[...]` transcriber syntax, d
 placements (`#[$e]`, `<T as $tr>::Item`, generic args on `#[$p]`), and fragments followed by a token
 or fragment outside their FOLLOW set (`$e:expr +`, `$t:ty <`, `$a:expr $($b:tt)*`, `$p:pat |`
 in edition 2021), counting a repetition's separator and what follows it. Invocations of such
-a macro are not expanded.
+a macro are not expanded. Item-macro error recovery in standalone crates preserves local
+`macro_rules!`, `compile_error!`, and `include!` expansion errors so subsequent semantic checks
+(E0130, E0308, E0392, E0425, E0432, E0433, E0561, E0642, E0658, E0747) still run.

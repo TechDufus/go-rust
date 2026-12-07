@@ -454,7 +454,7 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 				if site.Line == 0 {
 					site = mac.Pos
 				}
-				return in.transcribe(r.body, binds, in.g.nextMark, crateName, site)
+				return in.sanitizeFnPtrPatInterps(in.transcribe(r.body, binds, in.g.nextMark, crateName, site))
 			}
 		}
 		// `m!(<Vec<i32>>)` against `(<$t:ty>)`: the type ends inside `>>`.
@@ -1058,6 +1058,12 @@ func (in *Interp) expandItemMacro(mac *syntax.MacroCall, m *Module) []syntax.Ite
 		var err error
 		items, err = p.ParseItemsAll()
 		if err != nil {
+			if in.g.recoverParse && in.g.recoverItemMacros && md.mod != nil && md.mod.Crate != in.g.std {
+				in.recordLoadErr(mac.Pos, "", fmt.Sprintf("macro expansion error in `%s!`: %v", md.Name, err))
+				items = recoverItemsFromToks(in.g.file, toks)
+				in.g.macroCache[mac] = items
+				return items
+			}
 			failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 		}
 	}
@@ -1095,6 +1101,9 @@ func (in *Interp) expandTypeMacro(mac *syntax.MacroCall, m *Module) syntax.Type 
 		return e.(syntax.Type)
 	}
 	md := in.macroFor(mac, m)
+	if md.builtin != "" && md.builtin != "cfg_select" && md.builtin != "include" {
+		failNoCode(mac.Pos, "macro `%s!` does not expand to a type", md.Name)
+	}
 	toks := in.expandUser(md, mac)
 	p := syntax.NewParser(in.g.file, toks)
 	t, err := p.ParseTypeAll()

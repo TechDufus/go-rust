@@ -192,12 +192,14 @@ type Global struct {
 	statics    map[*ConstDef]*Value
 	// recoverParse (set by Check) parses the user file with syntax error
 	// recovery; syntaxErrs counts the errors recovered from.
-	recoverParse bool
-	syntaxErrs   int
-	anyDrop      bool
-	extended     map[syntax.Expr]*syntax.LetStmt // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement, by the let they extend into
-	extScanned   map[*syntax.LetStmt]bool
-	mem          memState
+	recoverParse      bool
+	recoverItemMacros bool
+	syntaxErrs        int
+	loadErrs          []CheckError
+	anyDrop           bool
+	extended          map[syntax.Expr]*syntax.LetStmt // `&temp` operands (and `&temp().f` bases) whose temporaries outlive their statement, by the let they extend into
+	extScanned        map[*syntax.LetStmt]bool
+	mem               memState
 
 	prelude       *Module
 	iteratorTrait *TraitDef
@@ -518,6 +520,11 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 			fmt.Fprintln(stderr, err) // already prefixed with "error: "
 		} else {
 			fmt.Fprintf(stderr, "error: %v\n", err)
+		}
+		if in.g.recoverParse && f != nil {
+			for _, e := range in.postLoadAbortErrors(f) {
+				fmt.Fprintln(stderr, e)
+			}
 		}
 		return nil, nil, 1
 	}
