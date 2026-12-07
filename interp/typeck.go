@@ -1481,7 +1481,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	var tail *Ty
 	hasTail := false
 	mark := len(ck.vars) // the block's own locals are declared from here
-	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts})
+	ck.flow.frames = append(ck.flow.frames, stmtFrame{stmts: stmts, varMark: mark})
 	defer func() { ck.flow.frames = ck.flow.frames[:len(ck.flow.frames)-1] }()
 	// A call argument's temporaries live to the end of the enclosing
 	// statement: a statement of the block ends them, the block's tail
@@ -1490,6 +1490,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 	defer func() { ck.argDepth = outerArg }()
 	for i, s := range stmts {
 		ck.flow.frames[len(ck.flow.frames)-1].i = i
+		ck.flow.frames[len(ck.flow.frames)-1].varMark = len(ck.vars)
 		last := i == len(stmts)-1
 		ck.argDepth = 0
 		if es, ok := s.(*syntax.ExprStmt); ok && last && !es.Semi {
@@ -2317,7 +2318,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	ck.checkPathExprExtra(path)
 	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil {
 		if path.QSelf == nil {
-			if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
+			if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" && !(ai.Ty.known() && ck.isOsStrMethod(ai.Ty.Def, ai.Name)) {
 				at := path.Segments[len(path.Segments)-1].Pos // rustc points at the name
 				if at.Line == 0 {
 					at = path.Pos
@@ -3984,6 +3985,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	stdMissing := func() bool {
 		ck.methodProbe = true
 		defer func() { ck.methodProbe = false }()
+		if ck.isOsStrMethod(d, e.Method) {
+			return false
+		}
 		return ck.stdMissingMethod(d, e.Method)
 	}
 	if r := stripRefs(recv); !unsure && !litRef && r.known() && r.Def == d && (ck.missingMethod(d, e.Method) || stdMissing()) {
@@ -4131,6 +4135,26 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	case "as_str":
 		if d == stringDef {
 			return defTy(refDef, defTy(strDef))
+		}
+	case "as_os_str":
+		if (d == stringDef || d == strDef) && ck.isOsStrMethod(d, e.Method) {
+			return defTy(refDef, defTy(strDef))
+		}
+	case "to_str":
+		if (d == stringDef || d == strDef) && ck.isOsStrMethod(d, e.Method) {
+			return defTy(optionDef, defTy(refDef, defTy(strDef)))
+		}
+	case "to_os_string", "into_os_string":
+		if (d == stringDef || d == strDef) && ck.isOsStrMethod(d, e.Method) {
+			return stringTy
+		}
+	case "into_string":
+		if d == stringDef && ck.isOsStrMethod(d, e.Method) {
+			return defTy(resultDef, stringTy, stringTy)
+		}
+	case "into_vec":
+		if d == stringDef && ck.isOsStrMethod(d, e.Method) {
+			return defTy(vecDef, defTy(intDefs[U8]))
 		}
 	case "push", "push_str", "clear", "insert", "truncate", "sort", "reverse":
 		if d == stringDef || d == vecDef {
@@ -6001,6 +6025,7 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 					}
 				}
 				ck.flow.pending = kept
+				ck.reinitPendingParts(i, nil)
 			}
 			if ck.lookupVar(p.Segments[0].Name, p.Segments[0].Mark) != nil {
 				return
@@ -6031,6 +6056,7 @@ func (ck *checker) assignTarget(e syntax.Expr, op string) {
 	case *syntax.FieldExpr, *syntax.IndexExpr, *syntax.UnaryExpr:
 		if i, path := ck.placePath(e); i >= 0 && op == "=" {
 			ck.reinitParts(i, path)
+			ck.reinitPendingParts(i, path)
 		}
 		_, m, why := ck.placeMutWhy(e)
 		if m != 0 {
@@ -6239,4 +6265,102 @@ func (ck *checker) expectValue(e syntax.Expr, got, want *Ty) {
 		return
 	}
 	ck.expect(startPos(e), got, want, "E0308")
+}
+
+// reinitPendingParts drops any pending partial moves of local i recorded while
+// evaluating the RHS of an assignment whose LHS re-initializes path
+// (e.g. `self.inner = self.inner.allow_nul(allow)`).
+func (ck *checker) reinitPendingParts(i int, path []string) {
+	if len(ck.flow.pendingParts) == 0 {
+		return
+	}
+	if t := ck.vars[i].ty; t.known() && t.Def.Kind == TDUnion {
+		path = nil
+	}
+	kept := ck.flow.pendingParts[:0]
+	for _, m := range ck.flow.pendingParts {
+		if m.idx == i && len(path) <= len(m.path) && overlaps(path, m.path) {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	ck.flow.pendingParts = kept
+}
+
+// osStringMethods and osStrMethods are std::ffi::OsString / OsStr (and
+// OsStringExt / OsStrExt) methods not already on String / str. Because gorust
+// aliases OsString to String and OsStr to str on Linux, crates that use
+// OsString/OsStr/Path/args_os call these on String/str values.
+var (
+	osStringMethods = words("as_encoded_bytes as_os_str clamp_to display from_encoded_bytes_unchecked from_vec from_wide into_boxed_os_str into_encoded_bytes into_string into_vec slice_encoded_bytes to_os_string to_str to_string_lossy")
+	osStrMethods    = words("as_encoded_bytes as_os_str display encode_wide from_bytes from_encoded_bytes_unchecked into_os_string new slice_encoded_bytes to_os_string to_str to_string_lossy")
+	osStrTriggers   = words("OsString OsStr OsStringExt OsStrExt args_os var_os vars_os Path PathBuf")
+)
+
+// isOsStrMethod reports whether name is a std::ffi::OsString / OsStr method
+// called on String / str in a crate that uses OsString / OsStr APIs.
+func (ck *checker) isOsStrMethod(d *TypeDef, name string) bool {
+	switch d {
+	case stringDef:
+		if !osStringMethods[name] {
+			return false
+		}
+	case strDef:
+		if !osStrMethods[name] {
+			return false
+		}
+	default:
+		return false
+	}
+	return ck.crateUsesOsStr()
+}
+
+func (ck *checker) crateUsesOsStr() bool {
+	for m := ck.mod; m != nil; m = m.Parent {
+		for k := range osStrTriggers {
+			if _, ok := m.Types[k]; ok {
+				return true
+			}
+			if _, ok := m.Values[k]; ok {
+				return true
+			}
+		}
+	}
+	if ck.file == nil {
+		return false
+	}
+	found := false
+	var checkTree func(t *syntax.UseTree)
+	checkTree = func(t *syntax.UseTree) {
+		if found || t == nil {
+			return
+		}
+		for _, seg := range t.Path {
+			if osStrTriggers[seg] || seg == "ffi" {
+				found = true
+				return
+			}
+		}
+		for _, g := range t.Children {
+			checkTree(g)
+		}
+	}
+	visitSyntax(ck.file, func(n any) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *syntax.Path:
+			for _, seg := range x.Segments {
+				if osStrTriggers[seg.Name] {
+					found = true
+					return false
+				}
+			}
+		case *syntax.UseItem:
+			checkTree(x.Tree)
+		}
+		return !found
+	})
+	return found
 }

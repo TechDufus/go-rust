@@ -1954,6 +1954,16 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		if e.Method == "fmt" && len(args) == 1 && fr != nil && fr.fn != nil && fr.fn.Impl != nil && fr.fn.Impl.Trait != nil && fr.fn.Impl.Trait.Mod != nil && fr.fn.Impl.Trait.Mod.Crate == in.g.std {
+			if fv := deref(args[0]); fv.T == VNative {
+				if f, ok := fv.R.(*Formatter); ok {
+					if kind, ok := fmtTraitSpec(fr.fn.Impl.Trait.Name); ok {
+						in.fmtValue(f.buf, *selfPlace, kind, &f.st, e.Pos)
+						return fmtOk()
+					}
+				}
+			}
+		}
 		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, exprPos: leftmost(e).ExprPos(), turbo: e.Turbo, fr: fr, name: e.Method})
 		if in.g.anyDrop && recvPlace.T != VRef && consumesSelf[e.Method] {
 			in.markMoved(selfPlace) // the by-value receiver now belongs to the result
@@ -3058,4 +3068,28 @@ func (in *Interp) dynImplMethod(tr *TraitDef, name string) *methodRef {
 		}
 	}
 	return nil
+}
+
+func fmtTraitSpec(name string) (string, bool) {
+	switch name {
+	case "Display":
+		return "", true
+	case "Debug":
+		return "?", true
+	case "LowerHex":
+		return "x", true
+	case "UpperHex":
+		return "X", true
+	case "Octal":
+		return "o", true
+	case "Binary":
+		return "b", true
+	case "LowerExp":
+		return "e", true
+	case "UpperExp":
+		return "E", true
+	case "Pointer":
+		return "p", true
+	}
+	return "", false
 }

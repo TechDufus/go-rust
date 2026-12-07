@@ -614,8 +614,10 @@ func (in *Interp) compareOp(op string, l, r Value, pos syntax.Pos) bool {
 	case "==":
 		return in.valEq(l, r, pos)
 	case "!=":
-		if m := in.findTraitMethod(deref(l), "PartialEq", "ne", nil); m != nil && m.fn.Item.Body != nil && m.impl != nil {
-			return in.invokeMethod(m, refTo(l), []Value{refTo(r)}, nil, pos).N != 0
+		if def := typeDefOf(unwrapRefs(l)); def != nil {
+			if m := in.findCmpTraitMethod(def, "PartialEq", "ne", r, true); m != nil && m.fn.Item.Body != nil {
+				return in.invokeMethod(m, refTo(l), []Value{refTo(r)}, nil, pos).N != 0
+			}
 		}
 		return !in.valEq(l, r, pos)
 	}
@@ -668,9 +670,10 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 		if b.T == VBox {
 			return in.valEq(a, b.R.(*Box).V, pos)
 		}
-		if (a.T == VStruct || a.T == VEnum) && in.findTraitMethod(a, "PartialEq", "eq", &b) != nil {
-			m := in.findTraitMethod(a, "PartialEq", "eq", &b)
-			return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
+		if a.T == VStruct || a.T == VEnum {
+			if m := in.findCmpTraitMethod(typeDefOf(a), "PartialEq", "eq", b, false); m != nil {
+				return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
+			}
 		}
 		if a.T == VNative {
 			if eq, ok := in.nativeEq(a, b, pos); ok {
@@ -698,7 +701,7 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 		return in.seqEq(a.List().E, b.List().E, pos)
 	case VStruct:
 		sa, sb := a.Struct(), b.Struct()
-		if m := in.userTraitMethod(sa.Def, "PartialEq", "eq"); m != nil {
+		if m := in.findCmpTraitMethod(sa.Def, "PartialEq", "eq", b, false); m != nil {
 			return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
 		}
 		if sa.Def != sb.Def {
@@ -707,7 +710,7 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 		return in.seqEq(sa.F, sb.F, pos)
 	case VEnum:
 		ea, eb := a.Enum(), b.Enum()
-		if m := in.userTraitMethod(ea.Def, "PartialEq", "eq"); m != nil {
+		if m := in.findCmpTraitMethod(ea.Def, "PartialEq", "eq", b, false); m != nil {
 			return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
 		}
 		if ea.Def != eb.Def || ea.V != eb.V {
@@ -857,7 +860,7 @@ func (in *Interp) valCmp(a, b Value, pos syntax.Pos) (int, bool) {
 }
 
 func (in *Interp) userCmp(def *TypeDef, a, b Value, pos syntax.Pos) (int, bool, bool) {
-	if m := in.userTraitMethod(def, "PartialOrd", "partial_cmp"); m != nil {
+	if m := in.findCmpTraitMethod(def, "PartialOrd", "partial_cmp", b, false); m != nil {
 		r := in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos)
 		en := r.Enum()
 		if en.V == 0 { // None
@@ -870,6 +873,94 @@ func (in *Interp) userCmp(def *TypeDef, a, b Value, pos syntax.Pos) (int, bool, 
 		return orderingToInt(r), true, true
 	}
 	return 0, false, false
+}
+
+// findCmpTraitMethod finds a user impl of PartialEq / PartialOrd on def whose
+// Rhs type argument matches rhs. Unlike userTraitMethod, it never dispatches
+// `Self == Self` to a cross-type impl such as `impl PartialEq<Other> for Self`
+// when `Self` derives PartialEq.
+func (in *Interp) findCmpTraitMethod(def *TypeDef, trait, name string, rhs Value, explicitOnly bool) *methodRef {
+	if def == nil {
+		return nil
+	}
+	var genericMatch *methodRef
+	for _, im := range def.Impls {
+		if im.Trait == nil || im.Trait.Name != trait {
+			continue
+		}
+		ok, exact := in.cmpRhsMatches(im, rhs)
+		if !ok {
+			continue
+		}
+		f, hasFn := im.Fns[name]
+		if !hasFn {
+			if explicitOnly {
+				continue
+			}
+			f = in.traitDefaultFn(im.Trait, name)
+			if f == nil {
+				continue
+			}
+		}
+		m := &methodRef{fn: f, impl: im}
+		if exact {
+			return m
+		}
+		if genericMatch == nil {
+			genericMatch = m
+		}
+	}
+	if genericMatch != nil {
+		return genericMatch
+	}
+	for _, im := range in.g.blanketImpls {
+		if im.Trait == nil || im.Trait.Name != trait {
+			continue
+		}
+		f, ok := im.Fns[name]
+		if !ok {
+			if explicitOnly {
+				continue
+			}
+			f = in.traitDefaultFn(im.Trait, name)
+		}
+		if f != nil && in.blanketApplies(im, defTy(def)) {
+			return &methodRef{fn: f, impl: im}
+		}
+	}
+	return nil
+}
+
+func (in *Interp) cmpRhsMatches(im *Impl, rhs Value) (matched, exact bool) {
+	segs := im.TraitPath.Segments
+	args := segs[len(segs)-1].Args
+	rhsDeref := unwrapRefs(rhs)
+	if args == nil || len(args.Args) == 0 || args.Args[0].Type == nil {
+		// Rhs defaults to Self.
+		return typeDefOf(rhsDeref) == im.SelfDef, true
+	}
+	env := map[string]*Ty{}
+	for _, p := range im.Params {
+		env[p] = &Ty{K: TyParam, Name: p}
+	}
+	var selfTy *Ty
+	if im.SelfDef != nil {
+		selfTy = defTy(im.SelfDef)
+	}
+	want := in.resolveTyIn(args.Args[0].Type, im.Mod, env, selfTy)
+	if !want.known() {
+		return true, false
+	}
+	if want.Def == refDef {
+		inner := want.arg(0)
+		if !inner.known() {
+			return true, false
+		}
+		return typeDefOf(rhsDeref) == inner.Def || (inner.Def == sliceDef && (rhsDeref.T == VArray || rhsDeref.T == VVec)), true
+	}
+	return typeDefOf(rhsDeref) == want.Def ||
+		(rhsDeref.T == VInt && rhsDeref.K == uint8(IUnk) && want.Def.IntK != IUnk) ||
+		(rhsDeref.T == VFloat && rhsDeref.K == FUnk && want.Def.FloatK != 0), true
 }
 
 // totalCmp is Ord::cmp; it uses a user Ord impl when present.

@@ -760,10 +760,12 @@ func placeName(root string, path []string) string {
 	return name
 }
 
-// stmtFrame is a statement list being checked and the current index.
+// stmtFrame is a statement list being checked, the current index, and the
+// number of locals in scope when the current statement began.
 type stmtFrame struct {
-	stmts []syntax.Stmt
-	i     int
+	stmts   []syntax.Stmt
+	i       int
+	varMark int
 }
 
 // accessKind classifies an access to a borrowed local.
@@ -1540,14 +1542,14 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 	if ck.flow.inReturnExpr != nil {
 		return mentions(ck.flow.inReturnExpr, name) == mentionYes
 	}
-	shadowed := false
+	shadowIdx := -1
 	for j := b.ref + 1; j < len(ck.vars); j++ {
 		if ck.vars[j].name == name {
-			shadowed = true
+			shadowIdx = j
 			break
 		}
 	}
-	if !shadowed && len(ck.flow.currentArgs) > 0 && (b.mut || ck.flow.currentArgsAll) && methodArgsMentionVar(ck.flow.currentArgs, name) {
+	if shadowIdx < 0 && len(ck.flow.currentArgs) > 0 && (b.mut || ck.flow.currentArgsAll) && methodArgsMentionVar(ck.flow.currentArgs, name) {
 		return true
 	}
 	if n := len(ck.flow.frames); n > 0 {
@@ -1579,6 +1581,16 @@ func (ck *checker) borrowLive(b borrowRec) bool {
 			return false
 		}
 		if fr.i+1 > len(fr.stmts) {
+			continue
+		}
+		// If a later binding with the same name was already in scope when this
+		// frame's current statement started (e.g. a match arm or inner `let`
+		// shadowing `name`), any mention of `name` in the rest of this frame
+		// refers to that inner binding, not `b.ref`.
+		if shadowIdx >= 0 && shadowIdx < fr.varMark {
+			if stmtsUncondDiverge(fr.stmts[fr.i+1:]) {
+				return false
+			}
 			continue
 		}
 		switch mentionsStmts(fr.stmts[fr.i+1:], name) {
