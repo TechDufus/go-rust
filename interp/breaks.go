@@ -49,12 +49,29 @@ func (ck *checker) neverCall(e *syntax.CallExpr, async bool) bool {
 		return false
 	}
 	if !async {
-		cl, _ := ck.closureOf(pe)
-		if cl == nil || cl.Async {
-			return false
+		if cl, _ := ck.closureOf(pe); cl != nil && !cl.Async {
+			_, never := cl.Ret.(*syntax.NeverType)
+			return never
 		}
-		_, never := cl.Ret.(*syntax.NeverType)
-		return never
+		var ent any
+		ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })
+		if ne, ok := ent.(*nativeFnEntity); ok {
+			switch ne.Name {
+			case "exit", "abort":
+				if m := ck.in.stdModule("process"); m != nil && m.Values[ne.Name] == any(ne) {
+					return true
+				}
+			case "unreachable_unchecked":
+				if m := ck.in.stdModule("hint"); m != nil && m.Values[ne.Name] == any(ne) {
+					return true
+				}
+			case "resume_unwind":
+				if m := ck.in.stdModule("panic"); m != nil && m.Values[ne.Name] == any(ne) {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	var ent any
 	ck.quiet(func() { ent = ck.in.resolvePathIn(pe.Path, nsValue, ck.mod, nil) })

@@ -5066,6 +5066,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.noteMonoClosureCall(e)
 		if ck.neverCall(e, false) {
 			ck.div = true
+			if t == nil {
+				return neverTy
+			}
 		}
 		return t
 	case *syntax.MethodCallExpr:

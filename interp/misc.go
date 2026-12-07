@@ -108,6 +108,13 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 		sb.WriteString(")")
 	case VBox:
 		in.writeKey(sb, v.R.(*Box).V)
+	case VPtr:
+		sb.WriteString("p")
+		sb.WriteString(strconvHex(in.addrOf(v)))
+		if l := slicePointee(v); l != nil {
+			sb.WriteByte(':')
+			sb.WriteString(itoa(len(l.E)))
+		}
 	case VNative:
 		if k, ok := v.R.(interface {
 			hashKey(*Interp, *strings.Builder)

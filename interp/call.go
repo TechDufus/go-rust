@@ -2035,6 +2035,28 @@ func (in *Interp) selfArg(fn *FnDef, selfPlace, recvPlace *Value) Value {
 		// self: Box<Self>, self: Rc<Self>, self: &Self, self: Pin<&mut Self>...
 		switch st := sp.Type.(type) {
 		case *syntax.RefType:
+			if pt, ok := st.Elem.(*syntax.PathType); ok {
+				name := pt.Path.Segments[len(pt.Path.Segments)-1].Name
+				if name == "Box" || name == "Rc" || name == "Arc" {
+					// e.g. `self: &Rc<Self>`, `self: &Arc<Self>`, `self: &Box<Self>`:
+					// borrow the wrapper in the receiver's deref chain.
+					p := recvPlace
+					for range 8 {
+						if name == "Box" && p.T == VBox {
+							return refV(p, st.Mut)
+						}
+						if p.T == VNative {
+							if r, ok := p.R.(*RcPtr); ok && ((name == "Rc" && !r.arc) || (name == "Arc" && r.arc)) {
+								return refV(p, st.Mut)
+							}
+						}
+						if p.T != VRef {
+							break
+						}
+						p = p.Ref()
+					}
+				}
+			}
 			return refV(selfPlace, st.Mut)
 		case *syntax.PathType:
 			name := st.Path.Segments[len(st.Path.Segments)-1].Name

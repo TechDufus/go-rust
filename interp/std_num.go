@@ -1825,8 +1825,37 @@ func init() {
 			}
 			return uintV(U64, recv.N)
 		},
+		"to_be_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if recv.K == F32 {
+				return numToBytes(U32, uintV(U32, uint64(math.Float32bits(float32(recv.Float())))), true)
+			}
+			return numToBytes(U64, uintV(U64, recv.N), true)
+		},
+		"to_le_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if recv.K == F32 {
+				return numToBytes(U32, uintV(U32, uint64(math.Float32bits(float32(recv.Float())))), false)
+			}
+			return numToBytes(U64, uintV(U64, recv.N), false)
+		},
+		"to_ne_bytes": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if recv.K == F32 {
+				return numToBytes(U32, uintV(U32, uint64(math.Float32bits(float32(recv.Float())))), false)
+			}
+			return numToBytes(U64, uintV(U64, recv.N), false)
+		},
 	}
 	methods("float", f)
+	floatFromBytes := func(big_ bool) NativeFn {
+		return func(in *Interp, args []Value, want *Ty) Value {
+			k := numFloatKindFromWant(want)
+			if k == F32 {
+				b := in.numFromBytes(U32, args[0], big_)
+				return floatV(F32, float64(math.Float32frombits(uint32(b.N))))
+			}
+			b := in.numFromBytes(U64, args[0], big_)
+			return Value{T: VFloat, K: F64, N: b.N}
+		}
+	}
 	assocFns("float", map[string]NativeFn{
 		"from_bits": func(in *Interp, args []Value, want *Ty) Value {
 			k := numFloatKindFromWant(want)
@@ -1836,6 +1865,9 @@ func init() {
 			}
 			return Value{T: VFloat, K: F64, N: b.N}
 		},
+		"from_be_bytes": floatFromBytes(true),
+		"from_le_bytes": floatFromBytes(false),
+		"from_ne_bytes": floatFromBytes(false),
 		"from_str": func(in *Interp, args []Value, want *Ty) Value {
 			return in.parseFloatResult(deref(args[0]).Str(), numFloatKindFromWant(want))
 		},

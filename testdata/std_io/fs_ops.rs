@@ -1,6 +1,6 @@
 use std::env;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 fn main() {
@@ -104,6 +104,29 @@ fn main() {
     let p_ref = Path::new(s_path);
     println!("via_path_exists={}", fs::exists(p_ref).unwrap());
     println!("via_str_len={}", fs::read(s_path).unwrap().len());
+
+    // File::create + Write + sync_all + File::open + BufReader + Seek + set_len
+    let f_io = base.join("stream.bin");
+    {
+        let mut wf = File::create(&f_io).unwrap();
+        wf.write_all(&3.5_f32.to_le_bytes()).unwrap();
+        wf.write_all(b"line1\nline2\n").unwrap();
+        wf.flush().unwrap();
+        wf.sync_all().unwrap();
+        println!("wf_len={}", wf.metadata().unwrap().len());
+    }
+    println!("create_new_dup={:?}", File::create_new(&f_io).unwrap_err().kind());
+    {
+        let mut rf = File::open(&f_io).unwrap();
+        let mut b4 = [0u8; 4];
+        rf.read_exact(&mut b4).unwrap();
+        println!("read_f32={}", f32::from_le_bytes(b4));
+        let pos = rf.seek(SeekFrom::Start(4)).unwrap();
+        let mut rdr = BufReader::new(rf);
+        let mut line = String::new();
+        rdr.read_line(&mut line).unwrap();
+        println!("seek_pos={} line1={:?}", pos, line);
+    }
 
     // remove_dir_all cleans up everything
     fs::remove_dir_all(&base).unwrap();

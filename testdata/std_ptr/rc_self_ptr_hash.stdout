@@ -1,0 +1,6 @@
+rc: a=(1,2) b=(2,1) same=true diff=true
+hashset: ins_a=true ins_a2=false ins_b=true len=2
+arc: (7, 2)
+box: 40
+fbytes: -12.75 -12.75 3.141592653589793 3.141592653589793
+div: ok yes

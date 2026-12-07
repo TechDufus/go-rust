@@ -22,4 +22,8 @@ rm_nonempty_dir_err=true
 nested_after_rmdir=false
 via_path_exists=true
 via_str_len=21
+wf_len=16
+create_new_dup=AlreadyExists
+read_f32=3.5
+seek_pos=4 line1="line1\n"
 base_after_rm_all=false

@@ -221,6 +221,11 @@ func (in *Interp) ioWriteAll(dst Value, data []byte, pos syntax.Pos) Value {
 		case *BufWriterObj:
 			n.write(in, data, pos)
 			return okV(unitV)
+		case *FileObj:
+			if _, err := n.f.Write(data); err != nil {
+				return in.fsErr(err)
+			}
+			return okV(unitV)
 		case *CursorObj:
 			n.write(in, data)
 			return okV(unitV)
@@ -282,6 +287,8 @@ func (in *Interp) readerOf(recv *Value) rsrc {
 		switch n := p.R.(type) {
 		case *BufReaderObj:
 			return n.r
+		case *FileObj:
+			return &fileSrc{f: n.f}
 		case *CursorObj:
 			return &memSrc{in: in, cur: n}
 		case *EmptyObj:
@@ -594,7 +601,7 @@ func init() {
 			return nativeV(&BufReaderObj{r: bufio.NewReader(mr), inner: unitV})
 		},
 	}
-	for _, n := range []string{"Stdin", "StdinLock", "BufReader", "Cursor", "Empty", "slice"} {
+	for _, n := range []string{"Stdin", "StdinLock", "BufReader", "Cursor", "Empty", "File", "slice"} {
 		methods(n, readMethods)
 		methods(n, readAdapt)
 	}
@@ -644,7 +651,7 @@ func init() {
 		},
 		"by_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return refV(recv, true) },
 	}
-	for _, n := range []string{"Stdout", "StdoutLock", "Stderr", "StderrLock", "BufWriter", "Cursor", "Sink"} {
+	for _, n := range []string{"Stdout", "StdoutLock", "Stderr", "StderrLock", "BufWriter", "Cursor", "Sink", "File"} {
 		methods(n, writeMethods)
 	}
 	freeFns["std::io::sink"] = func(in *Interp, args []Value, want *Ty) Value { return nativeV(&EmptyObj{sink: true}) }
@@ -792,6 +799,8 @@ func (in *Interp) newBufReader(src Value) *BufReaderObj {
 			return &BufReaderObj{r: in.g.Stdin, inner: src}
 		case *BufReaderObj:
 			return &BufReaderObj{r: n.r, inner: src}
+		case *FileObj:
+			return &BufReaderObj{r: bufio.NewReader(n.f), inner: src}
 		case *CursorObj:
 			return &BufReaderObj{r: bufio.NewReader(&memSrc{in: in, cur: n}), inner: src}
 		case *EmptyObj:
@@ -858,6 +867,52 @@ func initEnv() {
 // ---------------------------------------------------------------------------
 // std::fs
 
+// FileObj is std::fs::File backed by *os.File.
+type FileObj struct {
+	f *os.File
+}
+
+func (*FileObj) TypeName() string { return "File" }
+
+func (f *FileObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
+	sb.WriteString("File { .. }")
+}
+
+// fileSrc adapts *os.File to rsrc without over-reading past requested bytes.
+type fileSrc struct {
+	f *os.File
+}
+
+func (s *fileSrc) Read(p []byte) (int, error) { return s.f.Read(p) }
+func (s *fileSrc) ReadByte() (byte, error) {
+	var b [1]byte
+	n, err := s.f.Read(b[:])
+	if n == 0 {
+		if err == nil {
+			err = io.EOF
+		}
+		return 0, err
+	}
+	return b[0], nil
+}
+func (s *fileSrc) ReadBytes(delim byte) ([]byte, error) {
+	var out []byte
+	for {
+		b, err := s.ReadByte()
+		if err != nil {
+			return out, err
+		}
+		out = append(out, b)
+		if b == delim {
+			return out, nil
+		}
+	}
+}
+func (s *fileSrc) ReadString(delim byte) (string, error) {
+	b, err := s.ReadBytes(delim)
+	return string(b), err
+}
+
 // MetadataObj is std::fs::Metadata.
 type MetadataObj struct {
 	info os.FileInfo
@@ -899,6 +954,74 @@ func (in *Interp) fsErr(err error) Value {
 }
 
 func initFs() {
+	assocFns("File", map[string]NativeFn{
+		"open": func(in *Interp, args []Value, want *Ty) Value {
+			f, err := os.Open(fsPath(args[0]))
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(nativeV(&FileObj{f: f}))
+		},
+		"create": func(in *Interp, args []Value, want *Ty) Value {
+			f, err := os.Create(fsPath(args[0]))
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(nativeV(&FileObj{f: f}))
+		},
+		"create_new": func(in *Interp, args []Value, want *Ty) Value {
+			f, err := os.OpenFile(fsPath(args[0]), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(nativeV(&FileObj{f: f}))
+		},
+	})
+	methods("File", map[string]NativeMethod{
+		"metadata": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			fi, err := recv.R.(*FileObj).f.Stat()
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(nativeV(&MetadataObj{info: fi}))
+		},
+		"sync_all": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if err := recv.R.(*FileObj).f.Sync(); err != nil {
+				return in.fsErr(err)
+			}
+			return okV(unitV)
+		},
+		"sync_data": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if err := recv.R.(*FileObj).f.Sync(); err != nil {
+				return in.fsErr(err)
+			}
+			return okV(unitV)
+		},
+		"set_len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if err := recv.R.(*FileObj).f.Truncate(int64(deref(args[0]).N)); err != nil {
+				return in.fsErr(err)
+			}
+			return okV(unitV)
+		},
+		"seek": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			sf := deref(args[0]).Enum()
+			var off int64
+			var whence int
+			switch sf.V {
+			case 0: // Start(u64)
+				off, whence = int64(sf.F[0].N), io.SeekStart
+			case 1: // End(i64)
+				off, whence = sf.F[0].Int64(), io.SeekEnd
+			case 2: // Current(i64)
+				off, whence = sf.F[0].Int64(), io.SeekCurrent
+			}
+			n, err := recv.R.(*FileObj).f.Seek(off, whence)
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(uintV(U64, uint64(n)))
+		},
+	})
 	freeFns["std::fs::read_to_string"] = func(in *Interp, args []Value, want *Ty) Value {
 		b, err := os.ReadFile(fsPath(args[0]))
 		if err != nil {
