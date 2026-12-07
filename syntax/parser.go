@@ -3608,6 +3608,9 @@ func (p *Parser) parsePrimary() Expr {
 				b.Const = true
 				return b
 			}
+			if p.isAt(1, "|") || p.isAt(1, "||") || p.isAt(1, "move") {
+				p.gate("const closures are experimental")
+			}
 			p.next()
 			return p.parsePrimary()
 		case "static":

@@ -1199,6 +1199,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		ck.checkTraitPatExtra(p.Path, ent)
 		if ck.patKindErr(p.Path, ent, true) || ck.ctorPrivacy(p.Path, ent, true) || ck.checkTupleStructPatPrivacy(p, ent) {
 			ent = nil
 		} else if _, ai := ent.(*assocItem); (ent == nil || ai) && ck.patAssocMissing(p.Path, false) {
@@ -1268,6 +1269,7 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		ck.globAmbiguity(p.Path, nsValue)
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
+		ck.checkTraitPatExtra(p.Path, ent)
 		if _, ai := ent.(*assocItem); (ent == nil || ai) && ck.patAssocMissing(p.Path, false) {
 			break
 		}
@@ -1503,6 +1505,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			want := ck.resolve(s.Type)
 			var got *Ty
 			if s.Init != nil {
+				ck.checkUnconstrainedDefaultInit(s)
 				wild := wildOnly(s.Pat)
 				// `let _ = x;` neither moves nor uses x.
 				_, bare := s.Init.(*syntax.PathExpr)
@@ -2290,7 +2293,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	}
 	if tr, ok := ent.(*traitItemRef); ok && path.QSelf == nil {
 		ck.bareTraitValuePath(path, tr)
+		ck.checkTraitValuePathExtra(path, tr)
 	}
+	ck.checkPathExprExtra(path)
 	if ai, ok := ent.(*assocItem); ok && ai.Trait == nil {
 		if path.QSelf == nil {
 			if kind := ck.missingAssoc(ai.Ty, ai.Name); kind != "" {
@@ -4848,7 +4853,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		r.Mut = e.Mut
 		return r
 	case *syntax.BinaryExpr:
-		return ck.binary(e)
+		t := ck.binary(e)
+		ck.checkBinaryExtra(e, ck.exprTys[e.L], ck.exprTys[e.R])
+		return t
 	case *syntax.AssignExpr:
 		badLHS := ck.checkAssignLHS(e)
 		var compLoanID int
@@ -4953,6 +4960,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.ty(e.Type)
 		to := ck.resolve(e.Type)
 		ck.castCheck(e, from, to)
+		ck.checkCastExtra(e, from, to)
 		if ck.constCtx != "" && from.known() && to.known() && isIntDef(to.Def) && (from.Def == ptrDef || from.Def == fnPtrDef || from.Def == fnItemDef) {
 			ck.errorf(leftmost(e).ExprPos(), "", "pointers cannot be cast to integers during const eval")
 		}
@@ -4962,6 +4970,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return nil
 	case *syntax.CallExpr:
 		t := ck.call(e)
+		ck.checkCallE0277Extra(e)
 		ck.noteMonoClosureCall(e)
 		if ck.neverCall(e, false) {
 			ck.div = true
@@ -4969,6 +4978,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return t
 	case *syntax.MethodCallExpr:
 		t := ck.method(e)
+		ck.checkMethodExtra(e)
 		if r := ck.cloneOfRef(e); r != nil {
 			return r
 		}
@@ -4986,9 +4996,12 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 	case *syntax.FieldExpr:
 		return ck.field(e)
 	case *syntax.IndexExpr:
-		return ck.index(e)
+		t := ck.index(e)
+		ck.checkIndexExtra(e)
+		return t
 	case *syntax.TryExpr:
 		x := ck.expr(e.X)
+		ck.checkTryExtra(e, x)
 		ck.noteMove(e.X)
 		ck.checkTryEscape(e)
 		if x.known() && (x.Def == optionDef || x.Def == resultDef) {
@@ -5087,6 +5100,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.inVec = isVec
 		return a
 	case *syntax.StructExpr:
+		ck.checkStructExprExtra(e)
 		return ck.structLit(e)
 	case *syntax.BlockExpr:
 		if e.Const {
@@ -5184,6 +5198,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			// `..n`, `..=n` and `..` have no start to count from.
 			ck.errorf(startPos(e.Iter), "E0277", "range without a start is not an iterator")
 		}
+		ck.checkForExtra(e, it)
 		ck.noteMove(e.Iter)
 		ck.noteMutRefMove(e.Iter)
 		ck.commitMoves() // the iterator is moved before the body runs

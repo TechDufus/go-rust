@@ -242,7 +242,8 @@ type checker struct {
 	// only when the body has no other errors (it borrow-checks and
 	// unsafety-checks only bodies that type-check): E0373, and E0133 for
 	// union fields.
-	deferred []CheckError
+	deferred     []CheckError
+	pendingE0790 []CheckError
 	// unionWrite is set while checking the target of a plain `=`, which may
 	// write a union field without unsafe.
 	unionWrite bool
@@ -611,6 +612,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkFnMutEscapes(f)
 	ck.checkResolveExtra(c, f)
 	ck.checkConstPatExtra(f)
+	ck.checkTraitItemExtra(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col
@@ -1099,6 +1101,7 @@ func (ck *checker) item(it syntax.Item) {
 			}
 			ck.implConformance(it)
 			ck.implSized(it)
+			ck.checkImplExtra(it)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
@@ -1116,6 +1119,7 @@ func (ck *checker) item(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.bounds(it.Supertraits)
 			ck.traitCycles(ck.scopeTrait)
+			ck.checkTraitItemDeclExtra(it)
 			for _, sub := range it.Items {
 				ck.assocItem(sub)
 			}
@@ -1758,6 +1762,7 @@ func (ck *checker) ty(t syntax.Type) {
 			ck.bareTrait(t.Bounds[0].Trait, t.Pos, false)
 		}
 		ck.dynCheck(t)
+		ck.checkDynExtra(t)
 	}
 }
 
@@ -1816,6 +1821,7 @@ func (ck *checker) typePath(path *syntax.Path, trait bool) {
 	if !trait {
 		ck.assocNotAllowed(path)
 	}
+	ck.checkTypePathExtra(path, trait)
 	for i := range path.Segments {
 		ck.genericArgs(path.Segments[i].Args)
 	}

@@ -90,11 +90,16 @@ provide with different items of the crate (including type aliases, edition 2015 
 first/intermediate import segments, and edition 2018+ uniform-path conflicts with macro-expanded
 modules or glob imports), used in a path, pattern, struct literal or import
 (E0659), associated types named through a concrete type without a trait (`S::Ty`, `<S>::Ty`,
-`Self::Ty` in an inherent impl, `f32::consts::PI`: E0223).
+`Self::Ty` in an inherent impl, `<dyn Tr>::X`, `<&T>::X`, `Trait::X`, `S::A {}`, `f32::consts::PI`: E0223),
+explicit calls to `Drop::drop` (`x.drop()`, `Drop::drop`, `<T as Drop>::drop`: E0040), calling or
+referencing trait associated items without specifying the impl type (E0790), missing associated
+types on traits, `Self`, or type parameters (E0220), and multiple non-auto traits in trait objects
+(E0225).
 
 ## Items
 
-Generic arguments in the wrong order (`G<u8, 'a>`: E0747), `'_` and `&` without a lifetime in
+Generic arguments in the wrong order or kind (`G<u8, 'a>`, lifetime elision mixed with explicit
+lifetimes, type-vs-const parameter mismatches, and method turbofish: E0747), `'_` and `&` without a lifetime in
 bounds and where clauses (E0637), ambiguous methods and associated items across in-scope traits,
 supertraits, blanket impls, autoderef steps, `dyn Trait` inherent/trait impls, generic type
 parameters, and `Type::item` / `<Type>::item` paths (E0034),
@@ -125,7 +130,11 @@ the trait's (E0185, E0186, E0050, E0049, E0053), impl methods and generic associ
 declares (E0276), impl well-formedness cycles (`where Self::A: ...` on an associated type of the
 trait being implemented), directly recursive associated types (`type A = <S as Tr>::A;`), empty
 self-referential struct/enum `where` predicates (`where Self: ;`), inductive blanket-impl cycles,
-and inference occurs-check cycles (`f = Box::new(f)`) (E0275), unconstrained impl type parameters (E0207), conflicting
+and inference occurs-check cycles (`f = Box::new(f)`) (E0275), unconstrained impl type, const, and lifetime parameters (including projection-only parameters:
+E0207), manual `impl Copy` over non-`Copy` fields (E0204), missing required items in std trait impls
+(E0046), additional unstable feature gates (non-`Fn` parenthetical trait syntax,
+`#[unstable_feature_bound]`, `std::range` `.remainder()`, macro expression attributes, and
+`impl async`/`const` bounds: E0658), and expanded trait/WF checks (E0277, E0275, E0391), conflicting
 impls (E0119, including duplicate std `#[derive(...)]` and derive-vs-impl conflicts, bounded and
 blanket impls whose bounds may both hold via downstream fundamental types (`&`, `&mut`, `Box`, `Pin`),
 upstream foreign traits, std auto traits, associated-type projections and equalities, or recursive

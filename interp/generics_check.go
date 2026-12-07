@@ -1192,7 +1192,7 @@ func (ck *checker) fieldLacksIn(t *Ty, tr string, depth int, inDerive bool) bool
 		return tr == "Eq" || tr == "Ord" || tr == "Hash"
 	case (tr == "Ord" || tr == "PartialOrd") && isRangeDef(d):
 		return true
-	case tr == "Copy" && (d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut || d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc")):
+	case tr == "Copy" && (d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut || d == rangeDefs["Range"] || d == rangeDefs["RangeFrom"] || d == rangeDefs["RangeInclusive"] || d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc")):
 		return true
 	case tr == "Clone" && (d == strDef || d == sliceDef || d == refDef && t.Mut):
 		return true
@@ -1216,7 +1216,7 @@ func (ck *checker) fieldLacksIn(t *Ty, tr string, depth int, inDerive bool) bool
 	switch {
 	case d == tupleDef:
 		structural = true
-	case d == optionDef || d == resultDef || d == arrayDef:
+	case d == optionDef || d == resultDef || d == arrayDef || d.Kind == TDNative && d.Name == "ManuallyDrop":
 		structural = tr != "Default"
 	case d == vecDef || d == boxDef:
 		structural = tr != "Default" && tr != "Copy"
