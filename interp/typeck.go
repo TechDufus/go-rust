@@ -1691,6 +1691,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.stmtTemps(s.Expr)
 			if last && !s.Semi && len(ck.flow.frames) == 1 {
 				ck.closureEscape(s.Expr) // the function's returned value
+				ck.checkEscapingExtra(s.Expr)
 			}
 			if !(last && !s.Semi) {
 				ck.mustUse(s, t)
@@ -2547,6 +2548,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		ck.checkUnsafeCallExtra(e)
 		ck.checkConstCallExtra(e, ft)
 		ck.notCallableErr(e.Fn, ft)
+		ck.checkCallArityExtra(e, ft)
 		fnLoanID := ck.holdCallLoans(ck.loansOf(e.Fn, 0))
 		ck.reachOperands(leftmost(e).ExprPos(), "unreachable call", e.Args, func(_ int, a syntax.Expr) {
 			ck.checkMoveAccess(a)
@@ -2610,9 +2612,12 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if p.QSelf == nil && !ck.blockItemNamed(p.Segments[0].Name) {
 			ck.notCallableErr(e.Fn, ft)
 		}
+		ck.checkCallArityExtra(e, ft)
 		return nil
 	}
+	ck.checkPathCallArityExtra(e, p, nil)
 	if t := ck.stdCtor(p, args); t != nil {
+		ck.checkPinNewDerefExtra(p, args, e)
 		if t.known() && t.Def.Kind == TDNative && t.Def.Name == "Pin" && len(p.Segments) > 0 && p.Segments[len(p.Segments)-1].Name == "new" && len(args) == 1 && args[0].known() && (args[0].Def == refDef || args[0].Def == boxDef) {
 			if c := ck.unpinCulprit(args[0].arg(0)); c != nil {
 				ck.unpinErr(startPos(e.Args[0]), c)
@@ -2631,6 +2636,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 				ck.closureAuto(cl, "Send", startPos(e.Args[0]), limit) // F: FnOnce() -> T + Send
 			}
 			ck.closureEscape(e.Args[0]) // F: 'static
+			ck.checkEscapingExtra(e.Args[0])
 		}
 	}
 	if ne, ok := ent.(*nativeFnEntity); ok && len(args) == 0 && ne.Name == "channel" {
@@ -2693,6 +2699,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			for _, i := range staticParams(d) {
 				if i < len(e.Args) {
 					ck.closureEscape(e.Args[i])
+					ck.checkEscapingExtra(e.Args[i])
 				}
 			}
 		}
@@ -2741,6 +2748,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 				}
 			}
 			ck.checkAssocFnBounds(d, e, args)
+			ck.checkPathCallArityExtra(e, p, d)
 		}
 	case *traitItemRef:
 		if f := d.Trait.Fns[d.Name]; f != nil {
@@ -2887,7 +2895,7 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 		return defTy(d)
 	case d.Kind == TDNative && d.Mod != nil && d.Mod.Crate == ck.in.g.std:
 		switch d.Name {
-		case "RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock":
+		case "RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock", "MaybeUninit":
 			if name == "new" && len(args) == 1 {
 				return defTy(d, args[0])
 			}
@@ -2912,6 +2920,8 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 				return defTy(d)
 			}
 		}
+	case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum) && name == "default" && len(args) == 0 && len(d.Generics) == 0 && !ck.hasDeref(d):
+		return defTy(d)
 	}
 	return nil
 }
@@ -2994,6 +3004,9 @@ func (ck *checker) projBase(e, base syntax.Expr) *Ty {
 func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 	written := ck.projBase(e, e.X)
 	x := derefBase(written)
+	if x != nil && (isNever(x) || x.K == TyParam) && ck.checkFieldExtra(e, written, x) {
+		return nil
+	}
 	for range 8 {
 		if !x.known() {
 			return nil
@@ -3012,6 +3025,9 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 		x = derefBase(target)
 	}
 	if !x.known() {
+		return nil
+	}
+	if ck.checkFieldExtra(e, written, x) {
 		return nil
 	}
 	d := x.Def
@@ -3054,7 +3070,7 @@ func (ck *checker) field(e *syntax.FieldExpr) *Ty {
 	i, ok := d.FieldIdx[e.Name]
 	if !ok {
 		if d.Kind == TDStruct && !ck.hasDeref(d) {
-			if user && hasInherentFn(d, e.Name) {
+			if user && hasVisibleInherentFn(d, e.Name, ck.mod) {
 				ck.errorf(e.Pos, "E0615", "attempted to take value of method `%s` on type `%s`", e.Name, diagTypeName(written))
 			} else {
 				ck.errorf(e.Pos, "E0609", "no field `%s` on type `%s`", e.Name, diagTypeName(written))
@@ -3917,6 +3933,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		return nil
 	}
 	ck.ambiguousMethod(e, recv)
+	ck.checkMethodArityExtra(e, recv, b)
 	if !b.known() {
 		return ck.collectTurboTy(e)
 	}
@@ -4000,6 +4017,9 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	}
 	if (d == optionDef || d == resultDef) && (e.Method == "unwrap" || e.Method == "expect") && len(b.Args) > 0 && b.Args[0] != nil {
 		return b.Args[0]
+	}
+	if d == optionDef && (e.Method == "cloned" || e.Method == "copied") && len(e.Args) == 0 {
+		return defTy(optionDef, stripRefs(b.arg(0)))
 	}
 	if d == optionDef && e.Method == "unwrap_or_default" && len(e.Args) == 0 && b.arg(0) != nil {
 		if ck.fieldLacks(b.arg(0), "Default") {
@@ -4175,7 +4195,7 @@ func (ck *checker) missingMethod(d *TypeDef, name string) bool {
 	if d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion || d.Mod == nil || d.Mod.Crate != in.g.main {
 		return false
 	}
-	if universalTable[name] != nil && !traitProvidedUniversal[name] || d.hasRefImpls {
+	if universalTable[name] != nil && !traitProvidedUniversal[name] || d.hasRefImpls || d.hasUnresolvedTraitImpl {
 		return false
 	}
 	for k := range d.Derives {
@@ -4314,6 +4334,9 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 	x, i := derefBase(ck.projBase(e, e.X)), ck.expr(e.Index)
 	ck.checkSliceIndexInvalidation(e)
 	ck.noteMove(e.Index)
+	if ck.checkIndexNonIndexableExtra(e, x) {
+		return nil
+	}
 	if _, ok := unparenExpr(e.Index).(*syntax.RangeExpr); ok && x.known() {
 		// `v[a..b]` is the unsized `[T]` (or `str`) the range selects.
 		switch x.Def {
@@ -5422,6 +5445,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			ck.noteMove(e.X)
 			ck.flow.inReturnExpr = savedRetExpr
 			ck.closureEscape(e.X)
+			ck.checkEscapingExtra(e.X)
 			if ck.flow.moved != nil {
 				ck.checkEscape(e.X)
 			}

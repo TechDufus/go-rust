@@ -1579,6 +1579,7 @@ func (ck *checker) blockTailEscapeExtra(e syntax.Expr, mark int) {
 	x := unparenExpr(e)
 	// A bare non-move closure as a block tail emits E0373, not E0597.
 	if cl, ok := x.(*syntax.ClosureExpr); ok && !cl.Move {
+		ck.checkBlockTailClosureE0373(cl, mark)
 		return
 	}
 	// Skip calls with `for<...>` in generic args (e.g. E0582 unconstrained late-bound).

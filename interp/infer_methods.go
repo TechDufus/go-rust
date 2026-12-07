@@ -475,6 +475,9 @@ func (ck *checker) checkExtraMethodE0599(e *syntax.MethodCallExpr, recv, b *Ty) 
 	}
 
 	r := stripRefs(recv)
+	if ck.checkMethodExtraWave3(e, recv, b) {
+		return true
+	}
 	if !r.known() {
 		return false
 	}

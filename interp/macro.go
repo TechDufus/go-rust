@@ -908,14 +908,14 @@ func (in *Interp) offsetOf(toks []syntax.Token, pos syntax.Pos, m *Module) uint6
 		switch {
 		case t.Def == tupleDef:
 			i, err := strconv.Atoi(name)
-			if err != nil || i >= len(t.Args) {
-				fail(pos, "no field `%s` on type `%s`", name, t)
+			if err != nil || i < 0 || (len(name) > 1 && name[0] == '0') || i >= len(t.Args) {
+				failCode(pos, "E0609", "no field `%s` on type `%s`", name, t)
 			}
 			idx, ft = i, t.Args[i]
 		case t.Def.Kind == TDStruct || t.Def.Kind == TDUnion:
 			i, ok := t.Def.FieldIdx[name]
 			if !ok {
-				fail(pos, "no field `%s` on type `%s`", name, t)
+				failCode(pos, "E0609", "no field `%s` on type `%s`", name, t)
 			}
 			env := map[string]*Ty{}
 			for j, g := range t.Def.Generics {

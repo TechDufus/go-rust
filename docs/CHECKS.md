@@ -117,7 +117,9 @@ associated functions, methods of a typed or untyped-integer receiver (`S::f::<u8
 `A::foo::<S>()`, `().m::<()>()`, `1.bar::<i32>()`, early-bound lifetime turbofish, and inherent
 integer methods like `i8::checked_sub::<true>`), but not of a name
 bound by an import that fails to resolve (only its E0432 is reported), missing lifetime
-specifiers (E0106), missing
+specifiers (E0106, including trait/impl/type-alias/fn-pointer/struct/enum contexts),
+reference-outlives-data WF bounds (E0491, respecting ADT-definition implied outlives),
+explicit type-outlives-lifetime bounds (E0309), GAT lifetime outlives bounds (E0478), missing
 trait items (E0046), impl items the trait lacks or declares as another kind (E0407, E0437,
 E0438, E0323-E0325), impl methods (for both user traits and prelude std traits) whose `self`
 declaration or receiver type (`self` vs `&self`/`&mut self`/`self: Box<Self>`/`Pin<&mut Self>`),
@@ -250,7 +252,9 @@ methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo
 receivers, blanket/generic trait impls whose bounds are unsatisfied, user ADTs implementing only
 known std traits (`Iterator`, `Drop`, `Future`, ...), `impl dyn T` methods on primitives,
 `&[T]`/`&str` ref-only methods on `Vec`/`[T; N]`, `<Self>::Assoc`/`T::Item` associated types in
-value position, `<&[T]>::iter`, and `Vec::contains` slice-only associated functions, the closed-crate
+value position, `<&[T]>::iter`, and `Vec::contains` slice-only associated functions, `RefCell`/`Mutex`/`RwLock` non-Deref wrappers,
+edition <2021 `.try_into()`, `write!` into `String` without `fmt::Write`, `&dyn Trait.as_ref()`,
+GAT blanket impl assoc-type mismatches, and const-generic impl mismatches, the closed-crate
 ones only when every `use` of the file resolves (E0599), unsized values
 (including by-value `?Sized` type parameters, `?Sized` explicit arguments to Sized parameters,
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
@@ -306,7 +310,9 @@ that the selected impl or bounds
 contradict (E0271) and of `[x; n]` repeats needing `Copy`, `for` over
 non-iterables (scalars, strings, `&&Vec`, user types without the traits, ranges without a
 start), `.await` on `()` or a shared reference, arithmetic with a `()` operand (E0277), argument
-counts (E0061), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
+counts (E0061, including user inherent methods, std iterator/collection methods, function pointers,
+and enum variants; E0057 for `Fn*` trait call arity mismatches), non-indexable receiver indexing
+(E0608), invalid field accesses on `!`/type parameters/`offset_of!` (E0609, E0615), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
 on a type that has values, such as `bool`, `()`, `Option` or any reference, and a match on an
 untyped integer literal, which is `i32`) and refutable bindings
 (E0005, including `let` bindings, function/closure parameters, and `for`-loop patterns), slice and
