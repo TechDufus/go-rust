@@ -136,7 +136,15 @@ and inference occurs-check cycles (`f = Box::new(f)`) (E0275), unconstrained imp
 E0207), manual `impl Copy` over non-`Copy` fields (E0204), missing required items in std trait impls
 (E0046), additional unstable feature gates (non-`Fn` parenthetical trait syntax,
 `#[unstable_feature_bound]`, `std::range` `.remainder()`, macro expression attributes, and
-`impl async`/`const` bounds: E0658), and expanded trait/WF checks (E0277, E0275, E0391), conflicting
+`impl async`/`const` bounds: E0658), unused type parameters in free type aliases (E0091), forward/self-referencing generic defaults
+(E0128), inherent impls on foreign or non-nominal types (E0116, E0118), `Drop` impls on non-local
+or non-ADT types (E0120), `_` placeholders in item signatures (E0121), trait impl method lifetime
+parameter mismatches (E0195), uninferred trait associated types (E0212), explicit trait-object
+lifetime bounds (E0228), impl associated constant type mismatches (E0326), unspecified `Self`-default
+trait object type params (E0393), missing associated items in `<T as Trait>::Item` (E0576),
+unconstrained HRTB lifetimes in associated type bindings (E0582), `impl Trait` capturing higher-ranked
+lifetimes (E0657), implicit elided lifetimes in impl headers and `async fn` (E0726), type-outlives
+parameter bounds (E0310, E0311, E0477), and expanded trait/WF checks (E0277, E0275, E0271, E0391), conflicting
 impls (E0119, including duplicate std `#[derive(...)]` and derive-vs-impl conflicts, bounded and
 blanket impls whose bounds may both hold via downstream fundamental types (`&`, `&mut`, `Box`, `Pin`),
 upstream foreign traits, std auto traits, associated-type projections and equalities, or recursive

@@ -6107,7 +6107,11 @@ func (ck *checker) checkSingleBoundHrtbE0582(forLts []string, traitPath *syntax.
 		collectLifetimesInSyntaxR3(a.Type, outLts)
 		for _, lt := range forLts {
 			if outLts[lt] && !inputLts[lt] && !gatInputLts[lt] {
-				ck.errorf(traitPath.Pos, "E0582", "binding for associated type `%s` references lifetime `%s`, which does not appear in the trait input types", a.AssocName, lt)
+				pos := a.AssocPos
+				if pos.Line == 0 {
+					pos = traitPath.Pos
+				}
+				ck.errorf(pos, "E0582", "binding for associated type `%s` references lifetime `%s`, which does not appear in the trait input types", a.AssocName, lt)
 				return
 			}
 		}
