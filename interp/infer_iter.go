@@ -32,7 +32,7 @@ func (in *inferer) sumOrProduct(e *syntax.MethodCallExpr, item, exp *term) *term
 		target, pos = in.resolve(e.Turbo.Args[0].Type), typePos(e.Turbo.Args[0].Type)
 	}
 	if target == nil {
-		return newVar(litNone)
+		return &term{k: tVar, gen: true, bounded: true}
 	}
 	s := find(target)
 	if s.k != tCon || !isIntDef(s.def) && !isFloatDef(s.def) || s.def == litIntDef || s.def == litFloatDef {

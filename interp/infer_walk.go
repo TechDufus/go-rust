@@ -12,15 +12,21 @@ import (
 // it cannot type itself (inferredLocals). Its reports are held until
 // finishInfer.
 func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer {
-	if body == nil || sig.Async || declaresTypes(body) {
+	if body == nil || declaresTypes(body) {
 		return nil
 	}
 	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}, exprTerms: map[syntax.Expr]*term{}, sig: sig}
 	for _, g := range ck.generics {
 		in.sub[g] = &term{k: tParam, name: g}
 	}
+	if ck.scopeTrait != nil && ck.selfTy == nil {
+		in.sub["Self"] = &term{k: tParam, name: "Self"}
+	}
 	if sp := sig.SelfParam; sp != nil {
 		st := in.fromTy(ck.selfTy, nil)
+		if ck.scopeTrait != nil && ck.selfTy == nil {
+			st = in.sub["Self"]
+		}
 		switch {
 		case sp.Type != nil:
 			st = in.resolve(sp.Type)
@@ -30,7 +36,7 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 		in.declare("self", 0, st)
 	}
 	for _, p := range sig.Params {
-		in.pat(p.Pat, in.resolve(p.Type), 0)
+		in.pat(p.Pat, in.resolveParamType(p.Type), 0)
 	}
 	in.ret = unitT
 	if sig.Ret != nil {
@@ -41,7 +47,7 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 			in.ret = newVar(litNone)
 		}
 	}
-	var bodyExp *term
+	bodyExp := in.ret
 	if isUnitTerm(in.ret) {
 		bodyExp = unitT // a unit function's block-like tail is checked against `()`
 	}
@@ -95,7 +101,11 @@ func (ck *checker) finishInfer(in *inferer, body *syntax.BlockExpr, errsBefore i
 				continue
 			}
 			code := "E0282"
-			if v := find(a.t); v.k == tVar && v.bounded && !a.eager {
+			if a.forceCode != "" {
+				code = a.forceCode
+			} else if a.constParam || hasUnresolvedConst(a.t, 0) {
+				code = "E0284"
+			} else if hasUnresolvedBounded(a.t, 0) && !a.eager {
 				code = "E0283"
 			}
 			switch {
@@ -104,7 +114,7 @@ func (ck *checker) finishInfer(in *inferer, body *syntax.BlockExpr, errsBefore i
 			case find(a.t).k == tVar:
 				in.report(a.pos, code, "type annotations needed")
 			default:
-				in.report(a.pos, "E0282", "type annotations needed for `%s`", termString(a.t))
+				in.report(a.pos, code, "type annotations needed for `%s`", termString(a.t))
 			}
 			break
 		}
@@ -144,6 +154,10 @@ type ambig struct {
 	// defaultInit marks a binding initialized by `Default::default()`,
 	// whose type the inferer leaves unknown (an error term).
 	defaultInit bool
+	// constParam marks an unconstrained const generic parameter (E0284).
+	constParam bool
+	// forceCode overrides the default E0282/E0283/E0284 code when set.
+	forceCode string
 }
 
 // ambigInit reports whether e takes no input that could fix its type.
@@ -154,12 +168,47 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 	case *syntax.CallExpr:
 		// `Vec::new()`, also `B(PhantomData)`: every argument is itself
 		// ambiguous, so none can fix the result's type parameters.
+		// Also user functions with a return-only generic parameter (like
+		// `foo(1, "")` where `fn foo<T, K, W: Default>(T, K) -> Foo<T, K, W>`).
+		allAmbig := true
 		for _, a := range e.Args {
 			if !in.ambigArg(a) {
+				allAmbig = false
+				break
+			}
+		}
+		if allAmbig {
+			return in.ambigInit(e.Fn)
+		}
+		return in.callHasReturnOnlyGeneric(e)
+	case *syntax.MethodCallExpr:
+		if (e.Method == "parse" || e.Method == "sum" || e.Method == "product") && len(e.Args) == 0 && e.Turbo == nil && !in.ck.in.g.userMethods[e.Method] {
+			return true
+		}
+		if e.Turbo != nil && hasInferArg(e.Turbo) {
+			return true
+		}
+		return in.methodCallHasReturnOnlyGeneric(e)
+	case *syntax.MatchExpr:
+		if len(e.Arms) == 0 {
+			return false
+		}
+		for _, arm := range e.Arms {
+			if !in.ambigInit(arm.Body) {
 				return false
 			}
 		}
-		return in.ambigInit(e.Fn)
+		return true
+	case *syntax.BlockExpr:
+		if len(e.Stmts) == 0 {
+			return false
+		}
+		if es, ok := e.Stmts[len(e.Stmts)-1].(*syntax.ExprStmt); ok && !es.Semi {
+			return in.ambigInit(es.Expr)
+		}
+		return false
+	case *syntax.ClosureExpr:
+		return true
 	case *syntax.StructExpr:
 		// `S { o: &None }`
 		if e.Base != nil || e.Path == nil || len(e.Fields) == 0 {
@@ -183,7 +232,9 @@ func (in *inferer) ambigInit(e syntax.Expr) bool {
 		}
 		for _, s := range p.Segments {
 			if s.Args != nil {
-				return false // explicit arguments may fix const or type parameters
+				if !hasInferArg(s.Args) || in.pathDefHasWhere(p) {
+					return false // explicit arguments (or a struct where-clause) may fix parameters
+				}
 			}
 		}
 		if len(p.Segments) == 1 && !p.Global {
@@ -243,6 +294,8 @@ func (in *inferer) ambigArg(e syntax.Expr) bool {
 			}
 		}
 		return len(x.Elems) > 0
+	case *syntax.ClosureExpr:
+		return false // a closure's signature or return type can fix generic parameters
 	case *syntax.ArrayExpr:
 		for _, y := range x.Elems {
 			if !in.ambigArg(y) {
@@ -264,7 +317,24 @@ func unresolved(t *term, depth int) bool {
 	if t.k == tVar {
 		return t.gen && t.lit == litNone
 	}
+	if t.k == tArray && t.lenVar != nil && unresolved(t.lenVar, depth+1) {
+		return true
+	}
 	if t.k == tFn {
+		if isFnItem(t.id) {
+			for _, a := range t.args {
+				if unresolved(a, depth+1) {
+					return true
+				}
+			}
+		}
+		if _, isCl := t.id.(*syntax.ClosureExpr); isCl {
+			for _, a := range t.args {
+				if unresolved(a, depth+1) {
+					return true
+				}
+			}
+		}
 		return false
 	}
 	for _, a := range t.args {
@@ -416,8 +486,11 @@ func (in *inferer) eagerUse(base syntax.Expr) {
 }
 
 // isDefaultCall reports whether e is a call `Default::default()` (also
-// `std::default::Default::default()`) with no type given.
+// `std::default::Default::default()`, optionally behind `&`) with no type given.
 func isDefaultCall(e syntax.Expr) bool {
+	if r, ok := unparenExpr(e).(*syntax.RefExpr); ok && !r.Raw {
+		return isDefaultCall(r.X)
+	}
 	c, ok := unparenExpr(e).(*syntax.CallExpr)
 	if !ok || len(c.Args) != 0 {
 		return false
@@ -490,6 +563,7 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 	switch p := p.(type) {
 	case *syntax.IdentPat:
 		if !ck.in.identIsBinding(p, ck.frame()) {
+			in.checkConstOrUnitPat(p.Name, nil, p.Pos, t)
 			return
 		}
 		bt := t
@@ -510,13 +584,35 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		if in.patTerms != nil {
 			in.patTerms[p] = bt
 		}
+	case *syntax.PathPat:
+		if p.Path != nil && p.Path.QSelf == nil && len(p.Path.Segments) > 0 {
+			in.checkConstOrUnitPat("", p.Path, p.Path.Pos, t)
+		}
+	case *syntax.LitPat:
+		if le, ok := p.Lit.(*syntax.LitExpr); ok && le.Kind == syntax.LitByteStr {
+			if r := find(t); r.k == tRef && r.mut {
+				in.mismatch(le.Pos, r, refT(&term{k: tArray, args: []*term{con(intDefs[U8])}, n: len(le.Val)}, false))
+			}
+		}
+	case *syntax.RangePat:
+		r := in.autoderef(t)
+		if r.k == tTuple || r.k == tArray || r.k == tSlice || r.k == tPtr ||
+			(r.k == tCon && !isIntDef(r.def) && !isFloatDef(r.def) && r.def != charDef) {
+			in.report(patStart(p), "E0308", "mismatched types: expected `%s`, found range pattern", termString(r))
+		}
 	case *syntax.ParenPat:
 		in.pat(p.Elem, t, mode)
 	case *syntax.RefPat:
 		r := find(t)
 		if r.k == tRef {
+			if r.mut != p.Mut {
+				in.report(p.Pos, "E0308", "mismatched types: types differ in mutability")
+			}
 			in.pat(p.Elem, r.args[0], ibVal)
 		} else {
+			if rigid(r) {
+				in.mismatch(p.Pos, r, refT(newVar(litNone), p.Mut))
+			}
 			in.pat(p.Elem, errT, ibVal)
 		}
 	case *syntax.TuplePat:
@@ -529,6 +625,11 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 			in.try(r, &term{k: tTuple, args: elems})
 			r = find(t)
 		}
+		if r.k == tTuple && !hasRest(p.Elems) && len(r.args) != len(p.Elems) {
+			in.report(patStart(p), "E0308", "mismatched types: expected a tuple with %d elements, found one with %d elements", len(r.args), len(p.Elems))
+		} else if rigid(r) && r.k != tTuple {
+			in.report(patStart(p), "E0308", "mismatched types: expected `%s`, found tuple", termString(r))
+		}
 		for i, e := range p.Elems {
 			et := errT
 			if r.k == tTuple && !hasRest(p.Elems) && len(r.args) == len(p.Elems) {
@@ -540,14 +641,22 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		var ent any
 		ck.quiet(func() { ent = ck.in.resolvePathIn(p.Path, nsValue, ck.mod, nil) })
 		def, fields := patFields(ent)
-		if def == nil || hasRest(p.Elems) || len(fields) != len(p.Elems) {
+		if def == nil || hasRest(p.Elems) || len(fields) != len(p.Elems) || find(t).k == tErr {
 			for _, e := range p.Elems {
 				in.pat(e, errT, mode)
 			}
 			return
 		}
 		it, sub := instance(def)
-		in.try(t, it)
+		if p.Path != nil && len(p.Path.Segments) > 0 {
+			if _, isVar := ent.(*VariantDef); isVar && len(p.Path.Segments) >= 2 {
+				in.typeArgs(it, p.Path.Segments[len(p.Path.Segments)-2].Args)
+			}
+			in.typeArgs(it, p.Path.Segments[len(p.Path.Segments)-1].Args)
+		}
+		if !in.try(t, it) && rigid(find(t)) {
+			in.mismatch(patStart(p), find(t), it)
+		}
 		for i, e := range p.Elems {
 			in.pat(e, in.fieldTerm(def, &fields[i], sub), mode)
 		}
@@ -563,14 +672,22 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		})
 		def, fields := patFields(ent)
 		var sub map[string]*term
-		if def != nil {
+		if def != nil && find(t).k != tErr {
 			var it *term
 			it, sub = instance(def)
-			in.try(t, it)
+			if p.Path != nil && len(p.Path.Segments) > 0 {
+				if _, isVar := ent.(*VariantDef); isVar && len(p.Path.Segments) >= 2 {
+					in.typeArgs(it, p.Path.Segments[len(p.Path.Segments)-2].Args)
+				}
+				in.typeArgs(it, p.Path.Segments[len(p.Path.Segments)-1].Args)
+			}
+			if !in.try(t, it) && rigid(find(t)) {
+				in.mismatch(patStart(p), find(t), it)
+			}
 		}
 		for _, f := range p.Fields {
 			ft := errT
-			if def != nil {
+			if def != nil && sub != nil {
 				for i := range fields {
 					if fields[i].Name == f.Name {
 						ft = in.fieldTerm(def, &fields[i], sub)
@@ -582,6 +699,9 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 	case *syntax.SlicePat:
 		r := find(t)
 		elem := errT
+		if r.k == tArray && r.lenParam != "" && !hasRest(p.Elems) {
+			in.report(patStart(p), "E0308", "mismatched types: expected an array with a size of `%s`, found one with a size of %d", r.lenParam, len(p.Elems))
+		}
 		if r.k == tArray || r.k == tSlice {
 			elem = r.args[0]
 		}
@@ -701,6 +821,9 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			// later; rustc then points at the initializer.
 			placeholder := s.Type != nil && hasInferType(s.Type)
 			if (s.Type == nil || placeholder) && s.Else == nil && (ambInit || s.Init == nil) {
+				if cl, isCl := unparenExpr(s.Init).(*syntax.ClosureExpr); isCl && s.Type == nil {
+					markClosureAmbig(t, cl)
+				}
 				var a *ambig
 				switch p := s.Pat.(type) {
 				case *syntax.IdentPat:
@@ -713,11 +836,21 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 					}
 				case *syntax.WildPat:
 					if !placeholder {
-						a = &ambig{pos: p.Pos, t: t, wild: true}
+						ap := p.Pos
+						if cl, isCl := unparenExpr(s.Init).(*syntax.ClosureExpr); isCl {
+							if cp := firstUnresolvedClosureParamPos(t, cl); cp.Line > 0 {
+								ap = cp
+							}
+						}
+						a = &ambig{pos: ap, t: t, wild: true}
 					}
 				case *syntax.TuplePat:
 					if !placeholder {
 						a = &ambig{pos: patStart(p), t: t}
+					}
+				case *syntax.RefPat:
+					if !placeholder && s.Init != nil {
+						a = &ambig{pos: p.Pos, t: t}
 					}
 				}
 				if a != nil {
@@ -737,7 +870,14 @@ func (in *inferer) stmts(stmts []syntax.Stmt, exp *term) *term {
 			}
 			t := in.exprExp(s.Expr, se)
 			if amb {
-				in.ambigs = append(in.ambigs, &ambig{pos: startPos(s.Expr), t: t})
+				if cl, isCl := unparenExpr(s.Expr).(*syntax.ClosureExpr); isCl {
+					markClosureAmbig(t, cl)
+				}
+				ap := startPos(s.Expr)
+				if mc, ok := unparenExpr(s.Expr).(*syntax.MethodCallExpr); ok && mc.Method == "parse" {
+					ap = mc.Pos
+				}
+				in.ambigs = append(in.ambigs, &ambig{pos: ap, t: t})
 			}
 			if last && !s.Semi {
 				return t
@@ -869,10 +1009,13 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		elem := in.expr(e.Elem)
 		in.expr(e.Len)
 		n := -1
+		lenParam := ""
 		if l, ok := e.Len.(*syntax.LitExpr); ok && l.Kind == syntax.LitInt && l.UOK {
 			n = int(l.U)
+		} else if pe, ok := unparenExpr(e.Len).(*syntax.PathExpr); ok && pe.Path != nil && pe.Path.QSelf == nil && !pe.Path.Global && len(pe.Path.Segments) == 1 && ck.isConstParam(pe.Path.Segments[0].Name) {
+			lenParam = pe.Path.Segments[0].Name
 		}
-		return &term{k: tArray, args: []*term{elem}, n: n}
+		return &term{k: tArray, args: []*term{elem}, n: n, lenParam: lenParam}
 	case *syntax.RefExpr:
 		var inner *term
 		if exp != nil {
@@ -886,6 +1029,9 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		}
 		return refT(x, e.Mut)
 	case *syntax.UnaryExpr:
+		if e.Op == "*" {
+			in.eagerUseDeref(e.X)
+		}
 		x := in.expr(e.X)
 		switch e.Op {
 		case "*":
@@ -919,7 +1065,9 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		r := in.expr(e.R)
 		if e.Op == "=" {
 			if _, under := e.L.(*syntax.UnderscoreExpr); !under {
-				if !destructuring(e.L) {
+				if destructuring(e.L) {
+					in.checkDestructAssign(e.L, r, startPos(e.R))
+				} else {
 					in.coerce(r, l, startPos(e.R))
 				}
 			}
@@ -928,13 +1076,27 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		}
 		return unitT
 	case *syntax.CastExpr:
-		in.expr(e.X)
-		return in.resolve(e.Type)
+		xt := find(in.expr(e.X))
+		if xt.k == tVar && xt.gen && xt.lit == litNone && in.ambigInit(e.X) {
+			in.ambigs = append(in.ambigs, &ambig{pos: startPos(e.X), t: xt, forceCode: "E0282"})
+		}
+		res := in.resolve(e.Type)
+		if pt, ok := e.Type.(*syntax.PtrType); ok && hasInferType(pt.Elem) && res.k == tPtr {
+			res.wildPtr = true
+		}
+		return res
 	case *syntax.TypeAscribeExpr:
 		in.expr(e.X)
 		return in.resolve(e.Type)
 	case *syntax.BlockExpr:
-		if e.Async || e.Const {
+		if e.Async {
+			savedRet, savedLoops := in.ret, in.loops
+			in.ret, in.loops = newVar(litNone), nil
+			bodyT := in.block(e)
+			in.ret, in.loops = savedRet, savedLoops
+			return &term{k: tParam, name: asyncBlockName(e.Pos), futureOut: bodyT}
+		}
+		if e.Const {
 			in.block(e)
 			return errT
 		}
@@ -1047,7 +1209,7 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		return &term{k: tNever}
 	case *syntax.ReturnExpr:
 		if e.X != nil {
-			in.coerce(in.expr(e.X), in.ret, startPos(e.X))
+			in.coerce(in.exprExp(e.X, in.ret), in.ret, startPos(e.X))
 		}
 		return &term{k: tNever}
 	case *syntax.ClosureExpr:
@@ -1064,7 +1226,7 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		in.eagerUse(e.X)
 		x := find(in.autoderef(in.expr(e.X)))
 		_, isRange := e.Index.(*syntax.RangeExpr)
-		in.expr(e.Index)
+		idxT := find(in.expr(e.Index))
 		var elem *term
 		switch {
 		case x.k == tArray || x.k == tSlice:
@@ -1081,6 +1243,9 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		}
 		if isRange {
 			return &term{k: tSlice, args: []*term{elem}}
+		}
+		if idxT.k == tErr || (idxT.k == tCon && !isIntDef(idxT.def)) {
+			return errT
 		}
 		return elem
 	case *syntax.StructExpr:
@@ -1115,14 +1280,27 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		if x == nil {
 			return errT
 		}
-		return in.exprExp(x, exp)
+		t := in.exprExp(x, exp)
+		// `println!("{:?}", [])` / `print!("{:?}", [])` expand to FormatArgsExpr or blocks;
+		// also check macro args if `vec![]` isn't what's expanded.
+		return t
 	case *syntax.BuiltinExpr:
 		return in.builtin(e, exp)
 	case *syntax.FormatArgsExpr:
-		in.exprs(e.Args)
+		for _, a := range e.Args {
+			at := in.expr(a)
+			if arr, ok := unparenExpr(a).(*syntax.ArrayExpr); ok && len(arr.Elems) == 0 {
+				in.ambigs = append(in.ambigs, &ambig{pos: startPos(a), t: at})
+			} else if isCallLike(a) && hasUnresolvedConst(at, 0) {
+				in.ambigs = append(in.ambigs, &ambig{pos: startPos(a), t: at, constParam: true})
+			}
+		}
 		return errT
 	case *syntax.AwaitExpr:
-		in.expr(e.X)
+		x := find(in.expr(e.X))
+		if x.futureOut != nil {
+			return x.futureOut
+		}
 		return errT
 	case *syntax.BoxExpr:
 		return con(boxDef, in.expr(e.X))
@@ -1216,6 +1394,8 @@ func (in *inferer) binary(e *syntax.BinaryExpr) *term {
 	case "==", "!=", "<", ">", "<=", ">=":
 		if numeric(l) && numeric(r) {
 			in.try(l, r)
+		} else {
+			in.checkCmpMismatch(e.Op, l, r, startPos(e.R))
 		}
 		return con(boolDef)
 	case "<<", ">>":
@@ -1261,9 +1441,13 @@ func (in *inferer) iterItem(t *term) *term {
 			return refT(x.args[0], r.mut)
 		case x.k == tCon && x.def == vecDef && len(x.args) > 0:
 			return refT(x.args[0], r.mut)
+		case x.k == tCon && x.def != nil && x.def.Kind == TDNative && (x.def.Name == "HashMap" || x.def.Name == "BTreeMap") && len(x.args) >= 2:
+			return &term{k: tTuple, args: []*term{refT(x.args[0], false), refT(x.args[1], r.mut)}}
 		}
 	case r.k == tCon && r.def == vecDef && len(r.args) > 0:
 		return r.args[0]
+	case r.k == tCon && r.def != nil && r.def.Kind == TDNative && (r.def.Name == "HashMap" || r.def.Name == "BTreeMap") && len(r.args) >= 2:
+		return &term{k: tTuple, args: []*term{r.args[0], r.args[1]}}
 	case r.k == tCon && r.def == iterDef && len(r.args) > 0:
 		return r.args[0]
 	}
@@ -1273,18 +1457,31 @@ func (in *inferer) iterItem(t *term) *term {
 func (in *inferer) path(e *syntax.PathExpr) *term {
 	ck := in.ck
 	p := e.Path
-	if p == nil || len(p.Segments) == 0 || p.QSelf != nil {
+	if p == nil || len(p.Segments) == 0 {
 		return errT
+	}
+	if p.QSelf != nil {
+		in.checkTraitPathPlaceholder(p, startPos(e))
+		return errT
+	}
+	if len(p.Segments) >= 2 && hasInferArg(p.Segments[len(p.Segments)-2].Args) {
+		in.checkTraitPathPlaceholder(p, startPos(e))
 	}
 	if len(p.Segments) == 1 && !p.Global && p.Segments[0].Args == nil {
 		if t := in.lookup(p.Segments[0].Name, p.Segments[0].Mark); t != nil {
 			return t
+		}
+		if ck.isConstParam(p.Segments[0].Name) {
+			return errT
 		}
 	}
 	if t := in.paramAssocFn(p); t != nil {
 		return t
 	}
 	if t := in.stdPath(p); t != nil {
+		return t
+	}
+	if t := in.extraStdPath(p); t != nil {
 		return t
 	}
 	var ent any
@@ -1300,14 +1497,22 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 	last := p.Segments[len(p.Segments)-1]
 	switch d := ent.(type) {
 	case *FnDef:
-		if d.Item == nil || d.Item.Sig.Async || d.Trait != nil {
+		if d.Item == nil || d.Trait != nil {
 			return errT
 		}
 		params, ret, sub, ok := in.fnInstance(d, last.Args)
 		if !ok {
 			return errT
 		}
+		if d.Item.Sig.Async {
+			ret = in.asyncFnRet(d, ret)
+		}
 		t := &term{k: tFn, args: append(params, ret), id: d}
+		if d.Item.Body != nil {
+			t.hasFnMeta = true
+			t.unsafeFn = d.Item.Sig.Unsafe
+			t.abi = normABI(d.Item.Sig.ABI)
+		}
 		in.unconstrainedParams(d, last, startPos(e), sub)
 		if obls := in.boundObligations(d, sub); len(obls) > 0 {
 			if in.fnObls == nil {
@@ -1338,6 +1543,11 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 		}
 		it, sub := instance(d)
 		in.typeArgs(it, last.Args)
+		if len(p.Segments) == 1 && p.Segments[0].Name == "Self" && p.Segments[0].Args == nil {
+			if st := ck.selfTy; st.known() && st.Def == d {
+				in.try(it, in.fromTy(st, in.sub))
+			}
+		}
 		switch d.SKind {
 		case syntax.UnitStruct:
 			return it
@@ -1349,21 +1559,33 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			return &term{k: tFn, args: append(args, it), id: d}
 		}
 	case *assocItem:
-		// `Type::f` naming a function of an inherent impl of a user type.
+		// `Type::f` naming a function of an inherent impl of a user type,
+		// or a sibling `-> impl Trait` method in the enclosing trait impl.
 		fd := ck.inherentFn(d)
-		if fd == nil || fd.Item == nil || fd.Item.Sig.Async {
+		if fd == nil {
+			if t := in.siblingTraitImplFn(p, d); t != nil {
+				return t
+			}
+			return errT
+		}
+		if fd.Item == nil || fd.Item.Sig.Async {
 			return errT
 		}
 		params, ret, sub, ok := in.fnInstance(fd, last.Args)
 		if !ok {
 			return errT
 		}
-		in.try(in.implSelf(fd, sub), in.fromTy(d.Ty, nil))
+		in.try(in.implSelf(fd, sub), in.fromTyNoDefaults(d.Ty, nil))
 		if len(rp.Segments) >= 2 && rp.Segments[len(rp.Segments)-2].Args == nil {
 			in.unconstrainedImplParams(fd, startPos(e), sub)
 		}
 		in.unconstrainedParams(fd, last, startPos(e), sub)
 		t := &term{k: tFn, args: append(params, ret), id: fd}
+		if fd.Item.Body != nil {
+			t.hasFnMeta = true
+			t.unsafeFn = fd.Item.Sig.Unsafe
+			t.abi = normABI(fd.Item.Sig.ABI)
+		}
 		if obls := in.boundObligations(fd, sub); len(obls) > 0 {
 			if in.fnObls == nil {
 				in.fnObls = map[*term][]*obligation{}
@@ -1457,7 +1679,11 @@ func (in *inferer) paramAssocFn(p *syntax.Path) *term {
 	for _, t := range ps {
 		args = append(args, in.fromTy(t, sub))
 	}
-	return &term{k: tFn, args: append(args, in.fromTy(r, sub)), id: found}
+	retT := in.fromTy(r, sub)
+	if _, opaque := found.Item.Sig.Ret.(*syntax.ImplTraitType); opaque && len(own) == 0 {
+		retT = &term{k: tParam, name: "impl Trait (" + name + "::" + found.Name + ")"}
+	}
+	return &term{k: tFn, args: append(args, retT), id: found}
 }
 
 // typeArgs binds the arguments of instance it to explicit type arguments.
@@ -1484,15 +1710,17 @@ func (in *inferer) call(e *syntax.CallExpr, exp *term) *term {
 		return errT
 	}
 	ret := f.args[len(f.args)-1]
-	if exp != nil {
+	if exp != nil && !(smartPtr(find(exp)) && hasUnsizedArg(exp)) {
 		in.try(ret, exp) // the expected type flows into the arguments
 	}
 	obls := in.fnObls[f]
 	callPos := startPos(e.Fn)
 	for i, a := range e.Args {
-		in.coerceArg(in.exprExp(a, f.args[i]), f.args[i], a, callPos)
+		at := in.exprExp(a, f.args[i])
+		in.coerceArg(at, f.args[i], a, callPos)
 		in.selectImpls(obls)
 	}
+	in.checkCallArgAmbig(e, f)
 	return ret
 }
 
@@ -1503,6 +1731,28 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	recv := in.expr(e.Recv)
 	if r := in.rangeIter(e.Recv); r != nil {
 		recv = r
+	}
+	// Calling any method on a raw pointer with an unknown pointee
+	// (`(ptr as *const _).read()`), on `x.unwrap()` of an ambiguous Option,
+	// or on a call with an explicit `::<_>()` turbofish (`sum::<_>().to_string()`)
+	// requires type annotations immediately (E0282).
+	if rf := find(recv); rf.k == tPtr && rf.wildPtr && len(rf.args) == 1 {
+		if pt := find(rf.args[0]); pt.k == tVar && pt.lit == litNone {
+			pt.gen = true
+			in.ambigs = append(in.ambigs, &ambig{pos: startPos(e.Recv), t: pt, eager: true, forceCode: "E0282"})
+		}
+	} else if rf.k == tVar && rf.gen && rf.lit == litNone && in.isAmbigRecvExpr(e.Recv) {
+		in.ambigs = append(in.ambigs, &ambig{pos: startPos(e.Recv), t: rf, eager: true, forceCode: "E0282"})
+	}
+	if e.Method == "parse" && len(e.Args) == 0 && e.Turbo == nil && !ck.in.g.userMethods["parse"] {
+		if b := in.autoderef(recv); b.k == tCon && (b.def == strDef || b.def == stringDef) {
+			tv := &term{k: tVar, gen: true, constGen: true}
+			res := con(resultDef, tv, errT)
+			if exp != nil {
+				in.try(res, exp)
+			}
+			return res
+		}
 	}
 	if (e.Method == "sum" || e.Method == "product") && !ck.in.g.userMethods[e.Method] {
 		if it := in.autoderef(recv); it.k == tCon && it.def == iterDef && len(e.Args) == 0 {
@@ -1532,28 +1782,59 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		// Only the user's own signatures: gorust's std is written to run,
 		// not to match std's signatures.
 		if m != nil && m.fn != nil && m.fn.Impl != nil && m.fn.Item != nil && !m.fn.Item.Sig.Async && m.fn.Mod != nil && m.fn.Mod.Crate == ck.in.g.main {
-			fd = m.fn
+			if m.fn.Impl.Trait == nil && !m.fn.Item.Vis.Pub && !ck.mod.within(m.fn.Mod) {
+				fd = in.pickInScopeTraitMethod(base.def, e.Method)
+			} else {
+				fd = m.fn
+			}
+		} else if m != nil && m.fn == nil && len(m.alts) > 0 {
+			fd = in.pickMethodAlt(m.alts)
 		}
 	}
 	if fd == nil {
+		in.checkTraitMethodAmbig(e, base, exp)
+		if t := in.rpititMethod(e, base); t != nil {
+			return t
+		}
 		if t := in.stdMethod(e, recv); t != nil {
 			return t
 		}
 		in.exprs(e.Args)
 		return errT
 	}
-	params, ret, sub, ok := in.fnInstance(fd, e.Turbo)
+	var params []*term
+	var ret *term
+	var sub map[string]*term
+	var ok bool
+	if fd.Impl == nil && fd.Trait != nil && base.k == tCon && base.def != nil {
+		ps, r, sok := ck.sigTypesAs(fd, e.Turbo, defTy(base.def))
+		if sok {
+			sub = map[string]*term{}
+			for _, p := range ps {
+				params = append(params, in.fromTy(p, sub))
+			}
+			ret = in.fromTy(r, sub)
+			ok = true
+		}
+	} else {
+		params, ret, sub, ok = in.fnInstance(fd, e.Turbo)
+	}
 	if !ok || len(params) != len(e.Args)+1 {
 		in.exprs(e.Args)
 		return errT
 	}
-	if !in.try(in.implSelf(fd, sub), base) {
+	if fd.Impl != nil && !in.try(in.implSelf(fd, sub), base) {
 		in.exprs(e.Args)
 		return errT
+	}
+	in.unconstrainedMethodParams(fd, e.Turbo, e.Pos, sub)
+	if exp != nil && !(smartPtr(find(exp)) && hasUnsizedArg(exp)) {
+		in.try(ret, exp)
 	}
 	for i, a := range e.Args {
 		in.coerceArg(in.exprExp(a, params[i+1]), params[i+1], a, e.Pos)
 	}
+	in.checkMethodArgAmbig(e, fd, params, sub)
 	return ret
 }
 
@@ -1646,7 +1927,7 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 			in.try(it, in.fromTy(st, in.sub))
 		}
 	}
-	if exp != nil {
+	if exp != nil && !hasUnsizedArg(exp) {
 		in.try(it, exp)
 	}
 	for _, f := range e.Fields {
@@ -1662,7 +1943,7 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 		}
 	}
 	if e.Base != nil {
-		in.try(in.expr(e.Base), it)
+		in.coerce(in.exprExp(e.Base, it), it, startPos(e.Base))
 	}
 	return it
 }
@@ -1677,11 +1958,12 @@ func (in *inferer) closure(e *syntax.ClosureExpr, exp *term) *term {
 	}
 	params := make([]*term, len(e.Params))
 	for i, p := range e.Params {
-		params[i] = newVar(litNone)
 		if p.Type != nil {
 			params[i] = in.resolve(p.Type)
 		} else if want != nil {
 			params[i] = want.args[i]
+		} else {
+			params[i] = newVar(litNone)
 		}
 		in.pat(p.Pat, params[i], ibVal)
 	}
@@ -1696,14 +1978,19 @@ func (in *inferer) closure(e *syntax.ClosureExpr, exp *term) *term {
 	if e.Async {
 		in.ret = errT
 	}
-	body := in.expr(e.Body)
-	if !e.Async {
-		in.coerce(body, ret, startPos(e.Body))
+	var body *term
+	if e.Async {
+		body = in.expr(e.Body)
+	} else {
+		body = in.exprExp(e.Body, ret)
+		in.coerce(body, ret, tailPos(e.Body))
 	}
 	in.ret, in.loops = savedRet, savedLoops
 	in.locals = in.locals[:mark]
 	if e.Async {
-		return errT
+		// Still return a closure term carrying the parameter variables so
+		// unconstrained async closure parameters (`async |_| {}`) are caught.
+		return &term{k: tFn, args: append(params, errT), id: e}
 	}
 	return &term{k: tFn, args: append(params, ret), id: e}
 }
@@ -1719,7 +2006,20 @@ func (in *inferer) builtin(e *syntax.BuiltinExpr, exp *term) *term {
 		args = in.exprs(e.Args)
 	}
 	if e.Fmt != nil {
-		in.exprs(e.Fmt.Args)
+		for _, a := range e.Fmt.Args {
+			at := in.expr(a)
+			if arr, ok := unparenExpr(a).(*syntax.ArrayExpr); ok && len(arr.Elems) == 0 {
+				ap := e.Pos
+				if ap.Line == 0 {
+					ap = startPos(a)
+				}
+				in.ambigs = append(in.ambigs, &ambig{pos: ap, t: at})
+			} else if isCallLike(a) && hasUnresolvedConst(at, 0) {
+				in.ambigs = append(in.ambigs, &ambig{pos: startPos(a), t: at, constParam: true})
+			} else if isDefaultCall(a) {
+				in.ambigs = append(in.ambigs, &ambig{pos: startPos(a), t: at, eager: true, forceCode: "E0283"})
+			}
+		}
 	}
 	switch e.Name {
 	case "vec":
@@ -1732,8 +2032,16 @@ func (in *inferer) builtin(e *syntax.BuiltinExpr, exp *term) *term {
 	case "format":
 		return con(stringDef)
 	case "panic", "unreachable", "todo", "unimplemented":
+		if e.Name == "panic" && len(e.Args) == 1 && e.Fmt == nil && isDefaultCall(e.Args[0]) {
+			in.ambigs = append(in.ambigs, &ambig{pos: startPos(e.Args[0]), t: errT, eager: true, forceCode: "E0283"})
+		}
 		return &term{k: tNever}
-	case "print", "println", "eprint", "eprintln", "assert", "assert_cmp", "debug_assert":
+	case "print", "println", "eprint", "eprintln", "assert", "debug_assert":
+		return unitT
+	case "assert_cmp":
+		if len(args) == 2 && len(e.Args) == 2 {
+			in.checkAssertCmp(args[0], args[1], startPos(e.Args[1]))
+		}
 		return unitT
 	}
 	return errT

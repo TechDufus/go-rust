@@ -172,9 +172,16 @@ value is `&X`, also expected as the function's own type parameter (`fn f<T>(t: &
 distinct closure types, distinct fn item types (`eq(foo, bar)`, `f = bar` after `let mut f =
 foo`; branches and array elements meet as a fn pointer), trait functions called through a type
 parameter (`T::identity(())` with Self the rigid T), closures and fn items where a type parameter
-of the enclosing function is expected, the `impl Trait` result of a non-generic function used as
-a concrete type (`let x: i32 = produce();`), returned values of an `impl Trait` function that
-differ from the first one (which fixes the hidden type), a concrete value returned as an
+of the enclosing function is expected, the `impl Trait` result of a non-generic function (or
+sibling trait-impl method / RPITIT / `async fn` / `async {}` block, including distinct opaque
+types and `.await` outputs) used as a concrete type (`let x: i32 = produce();`), argument-position
+`impl Trait` parameters treated as distinct rigid type parameters, returned values of an
+`impl Trait` function that differ from the first one (which fixes the hidden type), fn-pointer
+ABI and `unsafe` mismatches (including inside generic type arguments and `&fn_item` vs `&fn()`),
+coercions to `!` or raw pointers, struct-update base types, const-generic array length mismatches
+(including in slice patterns), destructuring assignments (`(x, y) = &(1, 2)`), `assert_eq!`/
+`assert_ne!` and ordering/equality comparisons on single-impl types, const/unit/byte-string/`&mut`
+patterns, generic type parameter defaults in type positions, a concrete value returned as an
 associated type nothing fixes (`fn f<T: Tr>() -> T::Out {}`, `Self::Out` in a trait's default
 method), and closures that capture locals where a fn pointer is expected, `&`
 patterns on values that are not references, range pattern endpoints of another type, range
@@ -213,7 +220,14 @@ bounds the receiver's type arguments break, `cloned`/`copied` on an `Option`/`Re
 non-reference, methods no integer type has on an untyped integer, a user trait's method on a std
 type none of the trait's impls covers (`().f()`, `1i32.f()` with only `impl Tr for u8`), and
 methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo.bar()`,
-`Some.x()`), the last two only when every `use` of the file resolves (E0599), unsized values
+`Some.x()`), raw pointers, opaque `impl Future`, `MaybeUninit`/`LocalKey`, `RangeTo` iterators,
+`Option`/`Result::as_deref` on primitives, `HashSet` methods lacking `Eq`/`Hash`, `Pin<&T>` vs
+`Pin<&mut T>` receiver mutability mismatches, `self` inside trait default methods, APIT (`impl Trait`)
+receivers, blanket/generic trait impls whose bounds are unsatisfied, user ADTs implementing only
+known std traits (`Iterator`, `Drop`, `Future`, ...), `impl dyn T` methods on primitives,
+`&[T]`/`&str` ref-only methods on `Vec`/`[T; N]`, `<Self>::Assoc`/`T::Item` associated types in
+value position, `<&[T]>::iter`, and `Vec::contains` slice-only associated functions, the closed-crate
+ones only when every `use` of the file resolves (E0599), unsized values
 (including by-value `?Sized` type parameters, `?Sized` explicit arguments to Sized parameters,
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
 value (also of a struct whose last field is unsized or wrapped in `ManuallyDrop`/`UnsafeCell`/
@@ -291,7 +305,13 @@ return type or other parameter's bound mentions, without a turbofish (`foo()` wi
 `fn foo<X>()`, also an associated function's own parameter, through `Self::` too), or of an
 associated function taking no `self` whose signature mentions neither `Self` nor an unbounded
 impl parameter, called through the type without arguments (`Ty::new()`, also through a type
-alias) (E0282, or E0283 when the type parameter has a trait bound).
+alias), unconstrained const generic parameters (`E0284`, including in `[T; N]` return/field types
+and `str::parse()`), unconstrained method/closure parameters (`|_| {}`, `async |_| {}`,
+`with_closure(|x: u32, y| {})`), wildcard pointer casts (`(ptr as *const _).read()`), `sum()`/
+`product()` without a target type, `Default::default()` in `panic!`/format/isolated trait-bound
+arguments, ambiguous multi-impl generic trait methods, and `_` placeholders in trait associated-fn
+paths (`<T as Tr<_>>::m()`) (E0282, E0283 when a trait bound makes the choice ambiguous, or E0284
+for const/type annotations).
 
 ## Threads
 

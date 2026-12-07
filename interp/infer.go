@@ -56,6 +56,21 @@ type term struct {
 	// bounded is set on a gen variable whose parameter has a trait bound:
 	// rustc reports its ambiguity as E0283 rather than E0282.
 	bounded bool
+	// constGen is set on a gen variable instantiating a const generic param:
+	// rustc reports its ambiguity as E0284 rather than E0282.
+	constGen bool
+	// For tFn when resolved from a FnPtrType or defined FnDef:
+	hasFnMeta bool
+	unsafeFn  bool
+	abi       string
+	// For opaque Future terms (`async {}` / `async fn`): the Output type.
+	futureOut *term
+	// For tArray whose length is a rigid const generic parameter `N` or
+	// an instantiated const generic variable `lenVar`.
+	lenParam string
+	lenVar   *term
+	// wildPtr marks a `*const _` / `*mut _` pointer created by an explicit cast.
+	wildPtr bool
 }
 
 var errT = &term{k: tErr}
@@ -102,6 +117,8 @@ type inferer struct {
 	sig *syntax.FnSig
 	// occursT records a recursive type hit during bindVar (E0275).
 	occursT *term
+	// apitSeq assigns unique IDs to anonymous `impl Trait` parameters.
+	apitSeq int
 }
 
 // litUse is an integer literal (possibly negated) and its type term.
@@ -168,6 +185,9 @@ func (in *inferer) unify(a, b *term) bool {
 		return true
 	}
 	if a.k != b.k {
+		if (a.k == tFn && isFnBound(a.id) && b.k == tParam) || (b.k == tFn && isFnBound(b.id) && a.k == tParam) {
+			return true
+		}
 		return false
 	}
 	switch a.k {
@@ -184,8 +204,25 @@ func (in *inferer) unify(a, b *term) bool {
 	case tRef, tPtr:
 		return a.mut == b.mut && in.unify(a.args[0], b.args[0])
 	case tArray:
+		if a.lenParam != "" && b.lenParam != "" && a.lenParam != b.lenParam {
+			return false
+		}
+		if (a.lenParam != "" && b.n >= 0) || (b.lenParam != "" && a.n >= 0) {
+			return false
+		}
 		if a.n >= 0 && b.n >= 0 && a.n != b.n {
 			return false
+		}
+		// Resolve a const-generic array length variable when matched against
+		// a known length or another length variable.
+		if a.lenVar != nil && (b.n >= 0 || b.lenParam != "") {
+			in.try(a.lenVar, con(intDefs[Usize]))
+		}
+		if b.lenVar != nil && (a.n >= 0 || a.lenParam != "") {
+			in.try(b.lenVar, con(intDefs[Usize]))
+		}
+		if a.lenVar != nil && b.lenVar != nil {
+			in.try(a.lenVar, b.lenVar)
 		}
 		return in.unify(a.args[0], b.args[0])
 	case tSlice:
@@ -205,6 +242,9 @@ func (in *inferer) unify(a, b *term) bool {
 		// they meet as fn pointers only at a join (see join). Closures and
 		// fn pointers meet when their shapes agree.
 		if isFnItem(a.id) && isFnItem(b.id) && a.id != b.id {
+			return false
+		}
+		if a.hasFnMeta && b.hasFnMeta && (a.abi != b.abi || a.unsafeFn != b.unsafeFn) {
 			return false
 		}
 		if len(a.args) == len(b.args) {
@@ -254,8 +294,9 @@ func (in *inferer) bindVar(v, t *term) bool {
 	if in.occurs(v, t) {
 		if t.k != tRef {
 			in.occursT = t
+			in.bind(v, errT)
 		}
-		return true // recursive: leave unbound rather than guess
+		return true // recursive: poison variable rather than cascade
 	}
 	in.bind(v, t)
 	return true
@@ -456,12 +497,24 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 	switch {
 	case f.k == tNever || f.k == tErr || e.k == tErr:
 		return
+	case e.k == tNever:
+		// `!` coerces to any type, never the reverse.
+		if rigid(f) || f.k == tRef || f.k == tPtr || f.k == tFn || smartPtr(f) {
+			in.mismatch(pos, e, f)
+		}
+		return
 	case e.k == tRef && f.k == tRef:
 		if e.mut && !f.mut {
 			in.mismatch(pos, e, f)
 			return
 		}
-		if !in.try(f.args[0], e.args[0]) && !in.derefTo(f.args[0]) && !in.unsizes(f.args[0], e.args[0]) {
+		fa, ea := find(f.args[0]), find(e.args[0])
+		// A fn item coerces to a fn pointer, NOT `&fn_item` to `&fn(...)`.
+		if fa.k == tFn && isFnItem(fa.id) && ea.k == tFn && ea.id == nil {
+			in.mismatch(pos, e, f)
+			return
+		}
+		if !in.try(f.args[0], e.args[0]) && !in.derefTo(f.args[0]) && !in.unsizes(f.args[0], e.args[0], 0) {
 			if rigid(find(e.args[0])) && rigid(find(f.args[0])) {
 				in.mismatch(pos, e, f)
 			}
@@ -474,25 +527,96 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 			in.mismatch(pos, e, f)
 			return
 		}
-		if !in.try(f.args[0], e.args[0]) && !in.unsizes(f.args[0], e.args[0]) && rigid(find(e.args[0])) && rigid(find(f.args[0])) {
+		if !in.try(f.args[0], e.args[0]) && !in.unsizes(f.args[0], e.args[0], 0) && rigid(find(e.args[0])) && rigid(find(f.args[0])) {
 			in.mismatch(pos, e, f)
 		}
 		return
-	case e.k == tFn && f.k == tFn && isFnItem(e.id) && isFnItem(f.id) && e.id != f.id:
-		// A fn item does not coerce to a different fn item.
-		in.report(pos, "E0308", "mismatched types: expected fn item, found a different fn item")
+	case e.k == tPtr:
+		if rigid(f) || f.k == tFn || smartPtr(f) {
+			in.mismatch(pos, e, f)
+		}
+		return
+	case e.k == tFn && f.k == tFn:
+		if isFnItem(e.id) && isFnItem(f.id) && e.id != f.id {
+			// A fn item does not coerce to a different fn item.
+			in.report(pos, "E0308", "mismatched types: expected fn item, found a different fn item")
+			return
+		}
+		if isFnBound(e.id) || isFnBound(f.id) {
+			in.try(f, e)
+			return
+		}
+		if e.id == nil {
+			// Coercing a closure, fn item, or fn ptr to a `fn(...)` pointer.
+			if f.hasFnMeta && e.hasFnMeta {
+				if f.abi != e.abi || (f.unsafeFn && !e.unsafeFn) {
+					in.mismatch(pos, e, f)
+					return
+				}
+			}
+			if len(f.args) != len(e.args) {
+				in.mismatch(pos, e, f)
+				return
+			}
+			for i := range e.args {
+				if !in.try(f.args[i], e.args[i]) && fnArgClash(e.args[i], f.args[i], 0) {
+					in.mismatch(pos, e, f)
+					return
+				}
+			}
+			return
+		}
+		in.try(f, e)
 		return
 	case f.k == tFn && f.id != nil && !isFnBound(f.id) && e.k == tParam:
 		// A closure or fn item is not the caller's type (a term without
 		// an id, or tagged fnBoundTag, may be a variable shaped by an Fn bound).
 		in.mismatch(pos, e, f)
 		return
-	case e.k == tPtr || e.k == tFn || f.k == tFn || smartPtr(e) || smartPtr(f):
+	case f.k == tFn:
+		// A closure, fn item, or fn ptr does not coerce to a concrete non-fn type.
+		if !isFnBound(f.id) && (e.k != tParam && (rigid(e) || e.k == tRef || e.k == tPtr || smartPtr(e))) {
+			in.mismatch(pos, e, f)
+			return
+		}
 		in.occursT = nil
 		in.try(f, e)
 		if in.occursT != nil && pos.Line > 0 {
 			in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
 			in.occursT = nil
+		}
+		return
+	case e.k == tFn:
+		if e.id == nil && (rigid(f) || f.k == tRef || f.k == tPtr || smartPtr(f)) {
+			in.mismatch(pos, e, f)
+			return
+		}
+		in.occursT = nil
+		in.try(f, e)
+		if in.occursT != nil && pos.Line > 0 {
+			in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
+			in.occursT = nil
+		}
+		return
+	case smartPtr(e) || smartPtr(f):
+		in.occursT = nil
+		if in.try(f, e) {
+			if in.occursT != nil && pos.Line > 0 {
+				in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
+				in.occursT = nil
+			}
+			return
+		}
+		if in.occursT != nil && pos.Line > 0 {
+			in.report(pos, "E0275", "overflow assigning `%s` to `_`", termString(in.occursT))
+			in.occursT = nil
+			return
+		}
+		if smartPtr(e) && smartPtr(f) && e.def == f.def && in.unsizes(f, e, 0) {
+			return
+		}
+		if (rigid(f) || f.k == tRef || f.k == tPtr || smartPtr(f)) && (rigid(e) || e.k == tRef || e.k == tPtr || smartPtr(e)) {
+			in.mismatch(pos, e, f)
 		}
 		return
 	}
@@ -503,39 +627,89 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 		in.occursT = nil
 		return
 	}
-	if !ok && !in.unsizes(f, e) && (rigid(f) || f.k == tRef) && (rigid(e) || e.k == tRef) {
+	if !ok && (rigid(f) || f.k == tRef) && (rigid(e) || e.k == tRef) {
 		in.mismatch(pos, e, f)
 	}
 }
 
 // unsizes reports whether from may unsize to to (CoerceUnsized): an
-// array to a slice, or a struct whose last field mentions a type
-// parameter (`Foo<[T; N]>` to `Foo<[T]>`, also through projections).
-func (in *inferer) unsizes(from, to *term) bool {
+// array to a slice, a concrete type to an unmodelled trait object, or a
+// struct whose differing type parameter appears only in its last field
+// and itself unsizes (`Foo<[T; N]>` to `Foo<[T]>`).
+func (in *inferer) unsizes(from, to *term, depth int) bool {
+	if depth > 8 {
+		return true
+	}
 	f, t := find(from), find(to)
+	if f == t || f.k == tErr || t.k == tErr || f.k == tVar || t.k == tVar {
+		return true
+	}
 	switch {
 	case f.k == tArray && t.k == tSlice:
-		return true
+		return len(f.args) == 1 && len(t.args) == 1 && !termsCertainlyClash(f.args[0], t.args[0], 0)
+	case f.k == tRef && t.k == tRef:
+		return (!t.mut || f.mut) && len(f.args) == 1 && len(t.args) == 1 && in.unsizes(f.args[0], t.args[0], depth+1)
+	case f.k == tPtr && t.k == tPtr:
+		return (!t.mut || f.mut) && len(f.args) == 1 && len(t.args) == 1 && in.unsizes(f.args[0], t.args[0], depth+1)
 	case f.k == tCon && t.k == tCon && f.def == t.def:
-		d := f.def
-		if d.Kind != TDStruct || len(d.Fields) == 0 || len(d.Generics) == 0 {
-			return smartPtr(f)
-		}
-		last := d.Fields[len(d.Fields)-1].Type
-		mentions := false
-		visitSyntax(last, func(n any) bool {
-			if p, ok := n.(*syntax.PathType); ok && p.Path != nil && len(p.Path.Segments) > 0 {
-				for _, g := range d.Generics {
-					if p.Path.Segments[0].Name == g {
-						mentions = true
-					}
+		if smartPtr(f) || dstWrapper(f) {
+			for i := 0; i < len(f.args) && i < len(t.args); i++ {
+				if !in.unsizes(f.args[i], t.args[i], depth+1) {
+					return false
 				}
 			}
-			return !mentions
-		})
-		return mentions
+			return true
+		}
+		d := f.def
+		if d.Kind != TDStruct || len(d.Fields) == 0 || len(d.Generics) == 0 {
+			return false
+		}
+		// Every generic parameter whose argument differs must appear in
+		// the last field, NOT in any earlier field, and must itself unsize
+		// (unless the last field uses an associated type projection).
+		lastTy := d.Fields[len(d.Fields)-1].Type
+		isParam := func(n string) bool {
+			for _, g := range d.Generics {
+				if g == n {
+					return true
+				}
+			}
+			return false
+		}
+		lastHasProj := hasProjection(lastTy, isParam)
+		diff := false
+		for i := 0; i < len(f.args) && i < len(t.args) && i < len(d.Generics); i++ {
+			if !termsCertainlyClash(f.args[i], t.args[i], 0) {
+				continue
+			}
+			diff = true
+			g := d.Generics[i]
+			if !typeMentionsIdent(lastTy, g) {
+				return false
+			}
+			for j := 0; j < len(d.Fields)-1; j++ {
+				if typeMentionsIdent(d.Fields[j].Type, g) {
+					return false
+				}
+			}
+			if !lastHasProj && !in.unsizes(f.args[i], t.args[i], depth+1) {
+				return false
+			}
+		}
+		return diff
 	}
 	return false
+}
+
+func typeMentionsIdent(ty syntax.Type, name string) bool {
+	found := false
+	visitSyntax(ty, func(n any) bool {
+		if p, ok := n.(*syntax.PathType); ok && p.Path != nil && len(p.Path.Segments) > 0 && p.Path.Segments[0].Name == name {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // join is the type of a branch with type b where an earlier branch has a
@@ -712,6 +886,14 @@ func termString(t *term) string {
 // fromTy converts a checker type; generic parameters named in sub become
 // those terms, other parameters rigid ones.
 func (in *inferer) fromTy(t *Ty, sub map[string]*term) *term {
+	return in.fromTyOpt(t, sub, true)
+}
+
+func (in *inferer) fromTyNoDefaults(t *Ty, sub map[string]*term) *term {
+	return in.fromTyOpt(t, sub, false)
+}
+
+func (in *inferer) fromTyOpt(t *Ty, sub map[string]*term, useDefaults bool) *term {
 	if t == nil {
 		return errT
 	}
@@ -732,7 +914,7 @@ func (in *inferer) fromTy(t *Ty, sub map[string]*term) *term {
 	default:
 		return errT
 	}
-	conv := func(i int) *term { return in.fromTy(t.arg(i), sub) }
+	conv := func(i int) *term { return in.fromTyOpt(t.arg(i), sub, true) }
 	switch t.Def {
 	case nil, closureDef, fnItemDef, futureDef:
 		return errT
@@ -769,6 +951,12 @@ func (in *inferer) fromTy(t *Ty, sub map[string]*term) *term {
 		args = append(args, conv(i))
 	}
 	for len(args) < len(t.Def.Generics) {
+		if useDefaults {
+			if dt := in.defaultGenericArg(t.Def, len(args), args); dt != nil {
+				args = append(args, dt)
+				continue
+			}
+		}
 		args = append(args, newVar(litNone))
 	}
 	return con(t.Def, args...)
@@ -788,6 +976,22 @@ func fresh(names []string) map[string]*term {
 // instance returns a new instance of def's type with fresh arguments.
 func instance(def *TypeDef) (*term, map[string]*term) {
 	sub := fresh(def.Generics)
+	if def != nil {
+		var gp []syntax.GenericParam
+		switch it := def.Item.(type) {
+		case *syntax.StructItem:
+			gp = it.Generics.Params
+		case *syntax.EnumItem:
+			gp = it.Generics.Params
+		}
+		for _, p := range gp {
+			if p.Kind == syntax.ConstParam {
+				if v, ok := sub[p.Name]; ok {
+					v.constGen = true
+				}
+			}
+		}
+	}
 	args := make([]*term, len(def.Generics))
 	for i, g := range def.Generics {
 		args[i] = sub[g]
@@ -811,7 +1015,11 @@ func (in *inferer) fieldTerm(def *TypeDef, f *FieldDef, sub map[string]*term) *t
 			t = in.ck.in.resolveTyIn(f.Type, def.Mod, env, nil)
 		}
 	})
-	return in.fromTy(t, sub)
+	tTerm := in.fromTy(t, sub)
+	if f.Type != nil {
+		in.attachFieldLenVar(f.Type, tTerm, sub)
+	}
+	return tTerm
 }
 
 // fnInstance returns a new instance of the signature of fd: its own
@@ -839,8 +1047,14 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 			if a.Lifetime != "" || a.AssocName != "" {
 				continue
 			}
-			if k < len(own) && a.Type != nil {
-				in.unify(sub[own[k]], in.fromTy(in.ck.resolve(a.Type), nil))
+			if k < len(own) {
+				if a.Type != nil {
+					in.unify(sub[own[k]], in.fromTy(in.ck.resolve(a.Type), nil))
+				} else if a.Const != nil {
+					if _, isUnder := unparenExpr(a.Const).(*syntax.UnderscoreExpr); !isUnder {
+						in.unify(sub[own[k]], con(intDefs[Usize]))
+					}
+				}
 			}
 			k++
 		}
@@ -862,6 +1076,19 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 	for _, gp := range sig.Generics.Params {
 		if gp.Kind == syntax.TypeParam && traitBounded(gp.Bounds) {
 			sub[gp.Name].bounded = true
+		} else if gp.Kind == syntax.ConstParam {
+			if v, ok := sub[gp.Name]; ok {
+				v.constGen = true
+			}
+		}
+	}
+	if fd.Impl != nil && fd.Impl.Item != nil {
+		for _, gp := range fd.Impl.Item.Generics.Params {
+			if gp.Kind == syntax.ConstParam {
+				if v, ok := sub[gp.Name]; ok {
+					v.constGen = true
+				}
+			}
 		}
 	}
 	for _, w := range sig.Generics.Where {
@@ -882,13 +1109,23 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 	}
 	off := len(params) - len(sig.Params)
 	for i, p := range sig.Params {
-		if it, ok := p.Type.(*syntax.ImplTraitType); ok && off+i >= 0 {
-			if ft := in.fnBound(it.Bounds, fd, sub); ft != nil {
-				params[off+i] = ft
+		if off+i >= 0 && off+i < len(params) {
+			if it, ok := p.Type.(*syntax.ImplTraitType); ok {
+				if ft := in.fnBound(it.Bounds, fd, sub); ft != nil {
+					params[off+i] = ft
+				}
+			} else if len(names) == 0 && len(own) == 0 && inferTypeHasFnPtr(p.Type) {
+				params[off+i] = in.resolveTerm(p.Type)
 			}
 		}
 	}
 	ret = in.fromTy(r, sub)
+	// Attach const-generic length variable on array return types like
+	// `[u8; N]` or `&mut [T; N]` for own return-only const params of fd
+	// so unconstrained return lengths report E0284 unless constrained by exp.
+	if sig.Ret != nil {
+		in.attachRetLenVar(sig, sig.Ret, ret, sub)
+	}
 	if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque && len(names) == 0 && len(own) == 0 && sig != in.sig {
 		// The opaque type of a non-generic function: one type, equal only
 		// to itself (generic ones differ per instantiation: not judged;
@@ -921,8 +1158,11 @@ func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *
 		if last.Args == nil || !last.Args.Paren {
 			continue
 		}
+		isAsyncFn := false
 		switch last.Name {
-		case "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce":
+		case "Fn", "FnMut", "FnOnce":
+		case "AsyncFn", "AsyncFnMut", "AsyncFnOnce":
+			isAsyncFn = true
 		default:
 			continue
 		}
@@ -942,7 +1182,11 @@ func (in *inferer) fnBound(bs []syntax.Bound, fd *FnDef, sub map[string]*term) *
 		for _, t := range last.Args.Inputs {
 			args = append(args, res(t))
 		}
-		cur := &term{k: tFn, args: append(args, res(last.Args.Output)), id: fnBoundTag{}}
+		outT := res(last.Args.Output)
+		if isAsyncFn {
+			outT = errT
+		}
+		cur := &term{k: tFn, args: append(args, outT), id: fnBoundTag{}}
 		if first == nil {
 			first = cur
 		} else if len(first.args) == len(cur.args) {
@@ -977,8 +1221,5 @@ func (in *inferer) resolve(t syntax.Type) *term {
 	if t == nil {
 		return errT
 	}
-	if _, ok := t.(*syntax.InferType); ok {
-		return newVar(litNone)
-	}
-	return in.fromTy(in.ck.resolve(t), nil)
+	return in.resolveTerm(t)
 }

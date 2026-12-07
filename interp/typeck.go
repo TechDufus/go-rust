@@ -970,9 +970,20 @@ func (ck *checker) derefMismatch(g, w *Ty) bool {
 }
 
 func (ck *checker) hasDeref(d *TypeDef) (ok bool) {
+	if d.hasDerefImpl {
+		return true
+	}
 	ok = true
 	ck.quiet(func() { ok = ck.in.userTraitMethod(d, "Deref", "deref") != nil })
 	if !ok {
+		for _, im := range d.Impls {
+			if im.Trait != nil && im.Trait.Name == "Deref" {
+				return true
+			}
+			if im.Item != nil && im.Item.Trait != nil && len(im.Item.Trait.Segments) > 0 && im.Item.Trait.Segments[len(im.Item.Trait.Segments)-1].Name == "Deref" {
+				return true
+			}
+		}
 		for _, bi := range ck.in.g.blanketImpls {
 			if bi.Trait != nil && bi.Trait.Name == "Deref" {
 				return true
@@ -2067,6 +2078,7 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 			if qt.known() {
 				ck.ambiguousAssocItem(path, &assocItem{Ty: qt, Name: path.Segments[0].Name})
 			}
+			ck.checkQSelfAssocMissing(path, qt)
 		}
 		return nil
 	}
@@ -2076,6 +2088,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 	ck.noImplTraitArgs(path)
 	ck.fnTurbofish(path)
 	if ck.paramAssocMissing(path) {
+		return nil
+	}
+	if ck.checkAssocTypeAsValue(path) {
 		return nil
 	}
 	if len(path.Segments) > 1 || path.Global || !ck.hasVar(first.Name) && !ck.isGeneric(first.Name) {
@@ -2225,6 +2240,9 @@ func (ck *checker) valuePath(path *syntax.Path) *Ty {
 					at = path.Pos
 				}
 				ck.errorf(at, "E0599", "no %s named `%s` found for %s in the current scope", kind, ai.Name, assocTypeWord(ai.Ty))
+				return nil
+			}
+			if ck.checkExtraMissingAssoc(path, ai) {
 				return nil
 			}
 		}
@@ -2587,7 +2605,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if p.Segments[len(p.Segments)-1].Args == nil {
 			ck.unifyArgs(d, e, args)
 		}
-		if sig.Async {
+		if sig.Async || isImplFutureRet(sig.Ret) {
 			return defTy(futureDef)
 		}
 		return ret
@@ -2841,6 +2859,8 @@ func startPos(e syntax.Expr) syntax.Pos {
 			e = x.X
 		case *syntax.MethodCallExpr:
 			e = x.Recv
+		case *syntax.AwaitExpr:
+			e = x.X
 		case *syntax.RangeExpr:
 			if x.Lo == nil {
 				return x.ExprPos()
@@ -2983,14 +3003,15 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 	// `S { a, ..x }` reads only the fields of a place base not written
 	// out: its whole-value borrow conflicts are not judged. Other bases
 	// are ordinary expressions.
+	var baseTy *Ty
 	if i, p := ck.placePath(e.Base); i >= 0 {
 		savedRead := ck.flow.readSet
 		ck.flow.readSet, ck.flow.readRoot, ck.flow.readPath = true, i, append(p, fruRead)
 		ck.flow.fruPos = e.Pos
-		ck.expr(e.Base)
+		baseTy = ck.expr(e.Base)
 		ck.flow.readSet = savedRead
 	} else {
-		ck.expr(e.Base)
+		baseTy = ck.expr(e.Base)
 	}
 	var def *TypeDef
 	var variant *VariantDef
@@ -3028,6 +3049,9 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		ck.forcedBorrow(forced, fields[j].Type, f.Value)
 	}
 	ck.checkStructFnFields(def, e)
+	if e.Base != nil && variant == nil && def.Kind == TDStruct && baseTy != nil {
+		ck.expect(startPos(e.Base), baseTy, defTy(def), "E0308")
+	}
 	if e.Base == nil && !e.Rest && def.Kind != TDUnion {
 		for _, f := range fields {
 			if !seen[f.Name] {
@@ -3090,7 +3114,7 @@ func (ck *checker) litTypeArgs(def *TypeDef, fields []FieldDef, idx map[string]i
 		}
 		d := v.Def
 		plain := len(v.Args) == 0 && (d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum) ||
-			isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == stringDef) ||
+			isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == stringDef || d == fnItemDef) ||
 			d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc" || d.Name == "Box" || d.Name == "Vec" || d.Name == "Cell" || d.Name == "RefCell")
 		if plain {
 			bound[pt.Path.Segments[0].Name] = v
@@ -3745,8 +3769,11 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if e.DynRecv && len(b.TraitArgs) > 0 {
 		e.DynArgs = b.TraitArgs
 	}
-	if e.DynRecv && !viaRef && ck.dynLacksMethod(b, e.Method) {
+	if e.DynRecv && !viaRef && (ck.dynLacksMethod(b, e.Method) || ck.dynLacksMethodStrict(recv, b, e.Method)) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for `%s` in the current scope", e.Method, rustTypeName(recv))
+		return nil
+	}
+	if ck.checkExtraMethodE0599(e, recv, b) {
 		return nil
 	}
 	ck.ambiguousMethod(e, recv)
@@ -3784,7 +3811,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	// payload.
 	if r := stripRefs(recv); (e.Method == "cloned" || e.Method == "copied") && r.known() && r.Def == d &&
 		(d == optionDef || d == resultDef) && !ck.in.g.userMethods[e.Method] {
-		if p := r.arg(0); p.known() && p.Def != refDef && p.Def != litIntDef && p.Def != litFloatDef {
+		if p := r.arg(0); (p.known() && p.Def != refDef && p.Def != litIntDef && p.Def != litFloatDef) || (p != nil && p.K == TyParam) {
 			ck.errorf(e.Pos, "E0599", "no method named `%s` found for %s `%s` in the current scope", e.Method, kindWord(d), diagTypeName(r))
 			return nil
 		}

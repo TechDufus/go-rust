@@ -27,7 +27,7 @@ func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos s
 		return // a turbofish names them all (or is wrong: reported elsewhere)
 	}
 	for _, gp := range sig.Generics.Params {
-		if gp.Kind != syntax.TypeParam || gp.Default != nil {
+		if (gp.Kind != syntax.TypeParam && gp.Kind != syntax.ConstParam) || gp.Default != nil {
 			continue
 		}
 		if sigMentions(sig, gp.Name) {
@@ -37,8 +37,43 @@ func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos s
 		if !ok {
 			continue
 		}
-		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v})
+		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v, constParam: gp.Kind == syntax.ConstParam})
 		return // rustc names the first one
+	}
+}
+
+// unconstrainedMethodParams checks a user method call for unconstrained type
+// or const generic parameters (not supplied via turbofish and not mentioned
+// anywhere in the signature).
+func (in *inferer) unconstrainedMethodParams(fd *FnDef, turbo *syntax.GenericArgs, pos syntax.Pos, sub map[string]*term) {
+	if fd == nil || fd.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+		return
+	}
+	sig := &fd.Item.Sig
+	explicit := 0
+	if turbo != nil && !turbo.Paren {
+		for _, a := range turbo.Args {
+			if a.Lifetime == "" && a.AssocName == "" {
+				explicit++
+			}
+		}
+	}
+	if explicit > 0 {
+		return
+	}
+	for _, gp := range sig.Generics.Params {
+		if (gp.Kind != syntax.TypeParam && gp.Kind != syntax.ConstParam) || gp.Default != nil {
+			continue
+		}
+		if sigMentions(sig, gp.Name) {
+			continue
+		}
+		v, ok := sub[gp.Name]
+		if !ok {
+			continue
+		}
+		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v, constParam: gp.Kind == syntax.ConstParam})
+		return
 	}
 }
 
@@ -61,9 +96,10 @@ func (in *inferer) unconstrainedImplParams(fd *FnDef, pos syntax.Pos, sub map[st
 			continue
 		}
 		v, ok := sub[gp.Name]
-		if !ok || !unresolved(v, 0) {
+		if !ok || !hasUnboundNonLitVar(v, 0) {
 			continue
 		}
+		markGen(v, 0)
 		in.ambigs = append(in.ambigs, &ambig{pos: pos, t: v})
 		return
 	}

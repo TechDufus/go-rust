@@ -136,6 +136,10 @@ func (ck *checker) closedCrate() bool {
 	if ck.closed != 0 {
 		return ck.closed > 0
 	}
+	if ck.file != nil && !ck.in.cfgAttrs(ck.file.Attrs) {
+		ck.closed = -1
+		return false
+	}
 	ck.closed = 1
 	for _, u := range ck.in.g.uses {
 		path := u.path

@@ -525,10 +525,20 @@ func genericNames(g syntax.Generics) []string {
 	return names
 }
 
+func (in *Interp) cfgGenericNames(g syntax.Generics) []string {
+	var names []string
+	for _, p := range g.Params {
+		if p.Kind != syntax.LifetimeParam && in.cfgAttrs(p.Attrs) {
+			names = append(names, p.Name)
+		}
+	}
+	return names
+}
+
 func (in *Interp) newStructDef(m *Module, it *syntax.StructItem) *TypeDef {
 	def := &TypeDef{
 		Name: it.Name, Path: it.Name, Kind: TDStruct, Mod: m, Item: it,
-		SKind: it.Kind, Generics: genericNames(it.Generics), FieldIdx: map[string]int{},
+		SKind: it.Kind, Generics: in.cfgGenericNames(it.Generics), FieldIdx: map[string]int{},
 	}
 	if it.Union {
 		def.Kind = TDUnion
@@ -861,11 +871,9 @@ func (in *Interp) registerImpl(im *Impl) {
 		td, ok := t.(*TraitDef)
 		if !ok {
 			if p := im.TraitPath; t == nil && !p.Global {
-				if len(p.Segments) == 1 {
-					return // unresolved single name: the static checker reports E0405
-				}
-				if len(p.Segments) > 1 && p.Segments[0].Name != "Self" && in.resolvePathIn(&syntax.Path{Segments: p.Segments[:len(p.Segments)-1]}, nsType, im.Mod, nil) == nil {
-					return // unresolved prefix: the static checker reports E0433
+				if len(p.Segments) == 1 || (len(p.Segments) > 1 && p.Segments[0].Name != "Self" && in.resolvePathIn(&syntax.Path{Segments: p.Segments[:len(p.Segments)-1]}, nsType, im.Mod, nil) == nil) {
+					in.noteUnresolvedTraitImpl(im, p)
+					return // unresolved trait: the static checker reports E0405/E0433
 				}
 			}
 			if t == nil {
@@ -949,6 +957,28 @@ func (in *Interp) registerImpl(im *Impl) {
 		in.g.anyDrop = true
 		if im.SelfDef != nil {
 			im.SelfDef.hasDrop = 1
+		}
+	}
+}
+
+func (in *Interp) noteUnresolvedTraitImpl(im *Impl, trPath *syntax.Path) {
+	st := im.SelfAST
+	for {
+		rt, ok := st.(*syntax.RefType)
+		if !ok {
+			break
+		}
+		st = rt.Elem
+	}
+	pt, ok := st.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || len(pt.Path.Segments) == 0 {
+		return
+	}
+	ent := in.resolvePathIn(pt.Path, nsType, im.Mod, nil)
+	if td, ok := ent.(*TypeDef); ok {
+		td.hasUnresolvedTraitImpl = true
+		if len(trPath.Segments) > 0 && trPath.Segments[len(trPath.Segments)-1].Name == "Deref" {
+			td.hasDerefImpl = true
 		}
 	}
 }

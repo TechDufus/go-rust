@@ -77,7 +77,12 @@ type TypeDef struct {
 	// hasRefImpls is set when an impl's self type is a reference to this
 	// type (`impl Tr for &Foo`), enabling reference-level method lookup.
 	hasRefImpls bool
-	Impls       []*Impl
+	// hasUnresolvedTraitImpl is set when a trait impl for this type could not
+	// resolve its trait path (e.g. `BufRead`, `AsRawFd`, `Deref` from an
+	// unloaded module), so checkers avoid assuming the type lacks methods.
+	hasUnresolvedTraitImpl bool
+	hasDerefImpl           bool
+	Impls                  []*Impl
 
 	// Primitive identity
 	IntK   IntKind
