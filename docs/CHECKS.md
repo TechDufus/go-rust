@@ -201,20 +201,34 @@ methods other than the Fn-trait and Clone ones on a fn item or constructor (`foo
 `Some.x()`), the last two only when every `use` of the file resolves (E0599), unsized values
 (including by-value `?Sized` type parameters, `?Sized` explicit arguments to Sized parameters,
 locals bound to `*x` of `str`, `[T]` or `dyn`, `*x` passed as a call argument or struct field
-value (also of a struct whose last field is unsized), `?Sized` parameters and a trait's `Self`
-given to ADT parameters that need Sized, unsized trait arguments and self types in impls of user
+value (also of a struct whose last field is unsized or wrapped in `ManuallyDrop`/`UnsafeCell`/
+`Cell`/`RefCell`/`Mutex`/`RwLock`), `?Sized` parameters and a trait's `Self`
+given to ADT parameters, `union`/`enum`/non-last struct fields, or `#[repr(packed)]` bare `?Sized`
+tail fields that need Sized, bare `impl ... + ?Sized` in fn params/returns, closure param/return
+`Sized`, unsized assignment LHS/RHS, by-value `[a @ ..]` subslice patterns on `[T]`, unsized trait arguments and self types in impls of user
 traits, unsized `extern` statics, std's `Path`, `OsStr` and `CStr` held by value, a generic
 parameter not declared ?Sized bound to `str` or a slice through a reference argument or
 turbofish (`foo("")` for `fn foo<T>(_: &T)`), `Option::<[u8]>::None`, and `self` by value in a
 trait's default method when the trait does not imply `Self: Sized`), unsatisfied trait bounds
 (E0277) of generic calls,
 trait methods called through the trait's path (`Tr::f(x)`: Self is the first argument declared
-`Self`, `&Self` or `&mut Self`) and inherent method calls (type parameters and `impl Trait`
+`Self`, `&Self` or `&mut Self`), parameterized `Trait::<T>::method` calls, inherent associated
+functions (`Type::new(arg)`), method turbofish `Sized` and `where`-clause bounds, and inherent method calls (type parameters and `impl Trait`
 argument positions judged by their declared bounds, untyped literals by every type they may
-become, references and `Box`es by the impls written for those shapes (`&S` needs
+become, `fnItemDef`/`closureDef`/`futureDef`/raw pointers, tuple arity/element and array
+length/element shapes, references and `Box`es by the impls written for those shapes (`&S` needs
 `impl Tr for &S`, not `for S` or `for &mut S`, and `impl Tr for &S` does not cover `S`; explicit
 type arguments the argument coerces to take its place), `Option`/`Result`/tuples/arrays by their
-contents), of the `Pattern` argument of str
+contents, parameterized user traits `Trait<Arg>`, and std traits `Iterator`, `IntoIterator`,
+`Future`, `Termination` (including crate-root `fn main() -> Ret`), `GlobalAlloc` (on
+`#[global_allocator]` statics), `Neg`, `Deref`/`DerefMut` (including `Pin<&T>` and
+`Pin<&mut !Unpin>`), `io::Read`, `io::Write`, and `error::Error`), RPIT (`-> impl Trait`) body
+and RPITIT concrete return-type checks, unsizing coercions and `as` casts to concrete `dyn Trait`,
+trait generic parameter WF in `impl Trait<Args>` and `where` bounds, `dyn Trait<Assoc = T>` and
+GAT impl/argument bounds, type-alias/struct-literal/tuple-ctor WF bounds, `dbg!` `Debug` checks,
+slice/array/`Vec` indexing by `&usize`/non-index types, `unsafe fn` passed to `Fn*`, `collect()`
+into arrays/slices/mismatched `Vec<T>`, negative literals in unsigned `RangePat`,
+`Option::unwrap_or_default` `Default` bounds, `Try` (`?`) on futures/`Vec`, of the `Pattern` argument of str
 methods (an owned `String`, a number, a bool or a `&char`: `s.contains(owned)`,
 `s.strip_suffix(b'\n')`), of values that are certainly not callable where an `Fn`-trait bound
 asks for a closure (`call(4)` with `F: FnOnce()`, `x.or_else(4)`, `opt.map(Bar)`), of
@@ -266,10 +280,14 @@ alias) (E0282, or E0283 when the type parameter has a trait bound).
 
 ## Threads
 
-`Send`/`Sync` bounds of generic calls, shared statics and `trait Foo: Send` impls, and closures
-passed to `thread::spawn` or a `Send` bound that capture such a value, given a type that
-certainly lacks them (`Rc`, raw pointers, `Cell` and `RefCell` for `Sync`, structurally through
-fields and containers) (E0277).
+`Send`/`Sync`/`Unpin`/`UnwindSafe`/`RefUnwindSafe` bounds of generic calls, shared statics,
+`Pin::new`/`Pin::get_mut`, and `trait Foo: Send` impls, and closures
+passed to `thread::spawn` or a `Send` bound that capture such a value (including non-`move`
+closures capturing `!Sync` locals by shared reference), given a type that
+certainly lacks them (`Rc`/`Arc`, raw pointers, `Cell`/`RefCell`/`UnsafeCell`/`OnceCell`,
+`MutexGuard`, `fmt::Arguments`, `PhantomPinned`, unconstrained type parameters / APITs,
+structurally through fields and containers; allowing `Mutex`/`RwLock`/`AssertUnwindSafe` for
+unwind safety) (E0277).
 
 ## Regions
 

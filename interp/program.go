@@ -369,6 +369,12 @@ type Ty struct {
 	ForLifetimes []string
 	// Closure uniquely identifies a closure's anonymous type for TypeId.
 	Closure *syntax.ClosureExpr
+	// IsImpl distinguishes `impl Trait` from `dyn Trait` on TyDyn.
+	IsImpl bool
+	// IsAPIT marks an argument-position `impl Trait` (does not leak auto traits).
+	IsAPIT bool
+	// MaybeUnsized records `+ ?Sized` on `impl Trait`.
+	MaybeUnsized bool
 }
 
 var inferTy = &Ty{K: TyInfer}

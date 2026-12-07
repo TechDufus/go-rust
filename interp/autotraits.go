@@ -34,10 +34,31 @@ func (ck *checker) autoCulprit(t *Ty, tr string) *culprit {
 }
 
 func (ck *checker) autoCulpritIn(t *Ty, tr string, depth int, seen map[*TypeDef]bool) *culprit {
-	if !t.known() || depth > 16 {
+	if t == nil || depth > 16 {
 		return nil
 	}
 	self := &culprit{t, tr}
+	if t.K == TyParam {
+		if tr == "Send" || tr == "Sync" {
+			if td := ck.markerTrait(tr); td != nil && !ck.paramBoundsMay(t.Name, td) {
+				return self
+			}
+		}
+		return nil
+	}
+	if t.K == TyDyn && t.IsAPIT && (tr == "Send" || tr == "Sync") {
+		if td := ck.markerTrait(tr); td != nil {
+			for _, dt := range t.Traits {
+				if dt == td || ck.inherits(dt, td) {
+					return nil
+				}
+			}
+			return self
+		}
+	}
+	if !t.known() {
+		return nil
+	}
 	rec := func(u *Ty, trait string) *culprit { return ck.autoCulpritIn(u, trait, depth+1, seen) }
 	all := func(trait string) *culprit {
 		for _, a := range t.Args {
@@ -71,7 +92,7 @@ func (ck *checker) autoCulpritIn(t *Ty, tr string, depth int, seen map[*TypeDef]
 			return nil
 		}
 		switch d.Name {
-		case "Rc": // (Weak is not judged: rc::Weak and sync::Weak share a native)
+		case "Rc", "Arguments": // (Weak is not judged: rc::Weak and sync::Weak share a native)
 			return self
 		case "Cell", "RefCell", "OnceCell":
 			if tr == "Sync" {
@@ -271,10 +292,249 @@ func (ck *checker) closureCulprit(cl *syntax.ClosureExpr, tr string, limit int) 
 				if c := ck.autoCulprit(t, "Sync"); c != nil {
 					return c
 				}
+			} else if c := ck.autoCulprit(t, "Sync"); c != nil && ck.capturedBySharedRef(cl.Body, r.name) {
+				return c
 			}
 		}
 	}
 	return nil
+}
+
+// capturedBySharedRef reports whether every use of variable name in body is a
+// shared-reference use (`&name` or receiver of a known `&self` method on a
+// `!Sync` type such as `Receiver::recv`), so a non-move closure captures `&T`.
+func (ck *checker) capturedBySharedRef(body syntax.Expr, name string) bool {
+	sharedMethods := map[string]bool{
+		"recv": true, "try_recv": true, "recv_timeout": true,
+		"borrow": true, "try_borrow": true, "get": true,
+	}
+	sharedNodes := map[*syntax.PathExpr]bool{}
+	uses := 0
+	allShared := true
+	visitSyntax(body, func(n any) bool {
+		if !allShared {
+			return false
+		}
+		switch x := n.(type) {
+		case *syntax.RefExpr:
+			if !x.Mut && !x.Raw {
+				if pe, ok := unparenExpr(x.X).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name {
+					sharedNodes[pe] = true
+					uses++
+				}
+			}
+		case *syntax.MethodCallExpr:
+			if pe, ok := unparenExpr(x.Recv).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name {
+				if sharedMethods[x.Method] {
+					sharedNodes[pe] = true
+					uses++
+				}
+			}
+		case *syntax.PathExpr:
+			if x.Path != nil && len(x.Path.Segments) == 1 && !x.Path.Global && x.Path.QSelf == nil && x.Path.Segments[0].Name == name {
+				if !sharedNodes[x] {
+					allShared = false
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return uses > 0 && allShared
+}
+
+// isUnpin reports whether tr is std's marker::Unpin.
+func (ck *checker) isUnpin(tr *TraitDef) bool {
+	return tr != nil && tr.Name == "Unpin" && ck.markerTrait("Unpin") == tr
+}
+
+// isUnwindTrait reports whether tr is std's panic::UnwindSafe or RefUnwindSafe.
+func (ck *checker) isUnwindTrait(tr *TraitDef) bool {
+	if tr == nil || (tr.Name != "UnwindSafe" && tr.Name != "RefUnwindSafe") {
+		return false
+	}
+	return ck.stdTrait("panic", tr.Name) == tr
+}
+
+// unpinCulprit returns the component of t that certainly does not implement
+// Unpin, or nil.
+func (ck *checker) unpinCulprit(t *Ty) *culprit {
+	return ck.unpinCulpritIn(t, 0, map[*TypeDef]bool{})
+}
+
+func (ck *checker) unpinCulpritIn(t *Ty, depth int, seen map[*TypeDef]bool) *culprit {
+	if t == nil || depth > 16 {
+		return nil
+	}
+	self := &culprit{t, "Unpin"}
+	if t.K == TyParam {
+		if td := ck.markerTrait("Unpin"); td != nil && !ck.paramBoundsMay(t.Name, td) {
+			return self
+		}
+		return nil
+	}
+	if !t.known() {
+		return nil
+	}
+	d := t.Def
+	switch d {
+	case refDef, ptrDef, boxDef, vecDef, stringDef:
+		return nil // pointers, references, Box, Vec, String are always Unpin
+	case tupleDef, arrayDef, sliceDef, optionDef, resultDef:
+		for _, a := range t.Args {
+			if c := ck.unpinCulpritIn(a, depth+1, seen); c != nil {
+				return c
+			}
+		}
+		return nil
+	}
+	if d.Kind == TDNative && nativeDefs[d.Name] == d {
+		switch d.Name {
+		case "Rc", "Arc", "Pin":
+			return nil
+		case "Cell", "RefCell", "UnsafeCell", "OnceCell", "Mutex", "RwLock", "ManuallyDrop", "MaybeUninit":
+			for _, a := range t.Args {
+				if c := ck.unpinCulpritIn(a, depth+1, seen); c != nil {
+					return c
+				}
+			}
+			return nil
+		}
+		return nil
+	}
+	if d.Mod != nil && d.Mod.Crate == ck.in.g.std {
+		if d.Name == "PhantomPinned" {
+			return self
+		}
+		if d.Name == "PhantomData" {
+			for _, a := range t.Args {
+				if c := ck.unpinCulpritIn(a, depth+1, seen); c != nil {
+					return c
+				}
+			}
+		}
+		return nil
+	}
+	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || (d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion) || seen[d] {
+		return nil
+	}
+	if impl, negative := ck.autoImpl(d, "Unpin"); impl {
+		if negative {
+			return self
+		}
+		return nil
+	}
+	seen[d] = true
+	defer delete(seen, d)
+	fields := d.Fields
+	for _, v := range d.Variants {
+		fields = append(fields[:len(fields):len(fields)], v.Fields...)
+	}
+	for i := range fields {
+		if c := ck.unpinCulpritIn(ck.fieldTy(d, &fields[i], t.Args), depth+1, seen); c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// unwindCulprit returns the component of t that certainly does not implement
+// UnwindSafe or RefUnwindSafe, or nil.
+func (ck *checker) unwindCulprit(t *Ty, tr string) *culprit {
+	return ck.unwindCulpritIn(t, tr, 0, map[*TypeDef]bool{})
+}
+
+func (ck *checker) unwindCulpritIn(t *Ty, tr string, depth int, seen map[*TypeDef]bool) *culprit {
+	if !t.known() || depth > 16 {
+		return nil
+	}
+	self := &culprit{t, tr}
+	rec := func(u *Ty, trait string) *culprit { return ck.unwindCulpritIn(u, trait, depth+1, seen) }
+	all := func(trait string) *culprit {
+		for _, a := range t.Args {
+			if c := rec(a, trait); c != nil {
+				return c
+			}
+		}
+		return nil
+	}
+	d := t.Def
+	switch d {
+	case refDef:
+		if t.Mut {
+			return self // `&mut T` is neither UnwindSafe nor RefUnwindSafe
+		}
+		return rec(t.arg(0), "RefUnwindSafe")
+	case ptrDef:
+		return rec(t.arg(0), "RefUnwindSafe")
+	case boxDef, vecDef, tupleDef, arrayDef, sliceDef, optionDef, resultDef:
+		return all(tr)
+	}
+	if d.Kind == TDNative && nativeDefs[d.Name] == d {
+		switch d.Name {
+		case "Mutex", "RwLock", "AssertUnwindSafe":
+			return nil // poisoned / explicitly asserted unwind-safe
+		case "UnsafeCell", "Cell", "RefCell", "OnceCell":
+			if tr == "RefUnwindSafe" {
+				return self
+			}
+			return all(tr)
+		case "Rc", "Arc":
+			return all("RefUnwindSafe")
+		case "ManuallyDrop", "MaybeUninit", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "LinkedList":
+			return all(tr)
+		}
+		return nil
+	}
+	if d.Mod != nil && d.Mod.Crate == ck.in.g.std {
+		if d.Name == "AssertUnwindSafe" {
+			return nil
+		}
+		if d.Name == "PhantomData" {
+			return all(tr)
+		}
+		return nil
+	}
+	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || (d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion) || seen[d] {
+		return nil
+	}
+	if td := ck.stdTrait("panic", tr); td != nil {
+		for _, im := range td.Impls {
+			if im.SelfDef == nil {
+				return nil
+			}
+			if im.SelfDef == d {
+				if im.Item != nil && im.Item.Negative {
+					return self
+				}
+				return nil
+			}
+		}
+	}
+	seen[d] = true
+	defer delete(seen, d)
+	fields := d.Fields
+	for _, v := range d.Variants {
+		fields = append(fields[:len(fields):len(fields)], v.Fields...)
+	}
+	for i := range fields {
+		if c := rec(ck.fieldTy(d, &fields[i], t.Args), tr); c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+func (ck *checker) unpinErr(pos syntax.Pos, c *culprit) {
+	ck.errorf(pos, "E0277", "`%s` cannot be unpinned", diagTypeName(c.t))
+}
+
+func (ck *checker) unwindErr(pos syntax.Pos, c *culprit) {
+	if c.trait == "RefUnwindSafe" {
+		ck.errorf(pos, "E0277", "the type `%s` may contain interior mutability and a reference may not be safely transferable across a catch_unwind boundary", diagTypeName(c.t))
+	} else {
+		ck.errorf(pos, "E0277", "the type `%s` may not be safely transferred across an unwind boundary", diagTypeName(c.t))
+	}
 }
 
 // closureAuto reports E0277 at pos when closure cl, whose captures see the

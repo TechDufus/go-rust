@@ -74,7 +74,7 @@ func (ck *checker) stdClosureArgs(e *syntax.MethodCallExpr, recv *Ty) {
 		if trait == "" {
 			continue
 		}
-		if t := ck.exprTys[a]; ck.certainlyNotCallable(t, 0) {
+		if t := ck.exprTys[a]; ck.certainlyNotCallable(t, 0) || ck.isUnsafeFnExpr(a) {
 			ck.errorf(startPos(a), "E0277", "expected an `%s` closure, found `%s`", trait, diagTypeName(t))
 		}
 	}

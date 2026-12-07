@@ -756,6 +756,8 @@ func (ck *checker) movesTy(t *Ty) bool {
 func (ck *checker) expect(pos syntax.Pos, got, want *Ty, code string) {
 	if ck.mismatch(got, want) {
 		ck.errorf(pos, code, "mismatched types: expected `%s`, found `%s`", want, got)
+	} else {
+		ck.checkDynCoerce(pos, got, want)
 	}
 }
 
@@ -1019,6 +1021,9 @@ func join(a, b *Ty) *Ty {
 	if isNever(b) || a == nil {
 		return a
 	}
+	if a.known() && b.known() && a.Def == fnItemDef && b.Def == fnItemDef {
+		return defTy(fnPtrDef)
+	}
 	if a.known() && (a.Def == litIntDef || a.Def == litFloatDef) && b.known() {
 		return b
 	}
@@ -1092,6 +1097,11 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 	case *syntax.RangePat:
 		for _, x := range []syntax.Expr{p.Lo, p.Hi} {
 			if x != nil {
+				if t.known() && isIntDef(t.Def) && t.Def != litIntDef && !t.Def.IntK.Signed() {
+					if u, ok := unparenExpr(x).(*syntax.UnaryExpr); ok && u.Op == "-" {
+						ck.errorf(u.Pos, "E0277", "the trait bound `%s: Neg` is not satisfied", diagTypeName(t))
+					}
+				}
 				if pe, ok := unparenExpr(x).(*syntax.PathExpr); ok {
 					if len(pe.Path.Segments) == 1 && !pe.Path.Global && pe.Path.QSelf == nil {
 						seg := &pe.Path.Segments[0]
@@ -1152,6 +1162,9 @@ func (ck *checker) patT(p syntax.Pat, t *Ty) {
 		for _, e := range p.Elems {
 			if ip, ok := e.(*syntax.IdentPat); ok && ip.Sub != nil {
 				if _, r := ip.Sub.(*syntax.RestPat); r {
+					if t.known() && t.Def == sliceDef && !ip.ByRef {
+						ck.errorf(ip.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(t))
+					}
 					ck.patT(e, nil)
 					continue
 				}
@@ -1518,6 +1531,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				}
 				ck.expectValue(s.Init, got, want)
 				ck.intoLet(s.Init, want)
+				ck.collectLet(s.Init, want)
 				ip, isIdent := s.Pat.(*syntax.IdentPat)
 				u, isDeref := unparenExpr(s.Init).(*syntax.UnaryExpr)
 				if isIdent && isDeref && u.Op == "*" && s.Type == nil && !ip.ByRef && ip.Sub == nil && got != nil && (got.K == TyDyn || got.known() && (got.Def == strDef || got.Def == sliceDef)) {
@@ -2499,6 +2513,11 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		return nil
 	}
 	if t := ck.stdCtor(p, args); t != nil {
+		if t.known() && t.Def.Kind == TDNative && t.Def.Name == "Pin" && len(p.Segments) > 0 && p.Segments[len(p.Segments)-1].Name == "new" && len(args) == 1 && args[0].known() && (args[0].Def == refDef || args[0].Def == boxDef) {
+			if c := ck.unpinCulprit(args[0].arg(0)); c != nil {
+				ck.unpinErr(startPos(e.Args[0]), c)
+			}
+		}
 		return t
 	}
 	var ent any
@@ -2512,6 +2531,22 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 				ck.closureAuto(cl, "Send", startPos(e.Args[0]), limit) // F: FnOnce() -> T + Send
 			}
 			ck.closureEscape(e.Args[0]) // F: 'static
+		}
+	}
+	if ne, ok := ent.(*nativeFnEntity); ok && len(args) == 0 && ne.Name == "channel" {
+		if m := ck.in.stdModule("sync::mpsc"); m != nil && m.Values["channel"] == any(ne) {
+			return defTy(tupleDef, defTy(nativeDefs["Sender"]), defTy(nativeDefs["Receiver"]))
+		}
+	}
+	if ne, ok := ent.(*nativeFnEntity); ok && len(args) == 0 && (ne.Name == "null" || ne.Name == "null_mut") {
+		if m := ck.in.stdModule("ptr"); m != nil && m.Values[ne.Name] == any(ne) {
+			var elem *Ty
+			if last := p.Segments[len(p.Segments)-1]; last.Args != nil && !last.Args.Paren && len(last.Args.Args) == 1 && last.Args.Args[0].Type != nil {
+				elem = ck.resolve(last.Args.Args[0].Type)
+			}
+			pt := defTy(ptrDef, elem)
+			pt.Mut = ne.Name == "null_mut"
+			return pt
 		}
 	}
 	if ne, ok := ent.(*nativeFnEntity); ok && len(args) == 1 && (ne.Name == "drop" || ne.Name == "forget") {
@@ -2575,6 +2610,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return nil
 		}
 		ck.ctorArgs(e, d, d.Fields, args)
+		if len(d.Generics) > 0 && len(p.Segments) > 0 {
+			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && !ga.Paren {
+				if rt := ck.resolve(&syntax.PathType{Path: p}); rt.known() && rt.Def == d && len(rt.Args) > 0 {
+					return rt
+				}
+			}
+		}
 		return ctorTy(d, d.Fields, args)
 	case *ConstDef:
 		ck.notCallableErr(e.Fn, ft)
@@ -2586,10 +2628,11 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 					break
 				}
 			}
+			ck.checkAssocFnBounds(d, e, args)
 		}
 	case *traitItemRef:
 		if f := d.Trait.Fns[d.Name]; f != nil {
-			ck.traitPathSelf(f, d.Trait, e, args)
+			ck.traitPathSelf(f, d.Trait, d.TraitArgs, e, args)
 		}
 	}
 	if r := ck.indexCallRet(e, args); r != nil {
@@ -2723,6 +2766,22 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 		case "RefCell", "Cell", "Rc", "Arc", "Mutex", "RwLock":
 			if name == "new" && len(args) == 1 {
 				return defTy(d, args[0])
+			}
+		case "Pin":
+			if (name == "new" || name == "new_unchecked") && len(args) == 1 {
+				return defTy(d, args[0])
+			}
+		case "Path":
+			if name == "new" && len(args) == 1 {
+				return defTy(refDef, defTy(d))
+			}
+		case "PathBuf":
+			if name == "new" && len(args) == 0 || name == "from" && len(args) == 1 {
+				return defTy(d)
+			}
+		case "File":
+			if (name == "create" || name == "open") && len(args) == 1 {
+				return defTy(resultDef, defTy(d), nil)
 			}
 		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
 			if name == "new" && len(args) == 0 || name == "with_capacity" && len(args) == 1 {
@@ -2978,10 +3037,25 @@ func (ck *checker) structLit(e *syntax.StructExpr) *Ty {
 		}
 	}
 	if variant == nil && len(def.Generics) > 0 {
+		if e.Path != nil {
+			var pathEnt any
+			ck.quiet(func() { pathEnt = ck.in.resolvePathIn(e.Path, nsType, ck.mod, nil) })
+			if _, isAlias := pathEnt.(*TypeAlias); isAlias {
+				if at := ck.resolve(&syntax.PathType{Path: e.Path}); at.known() {
+					ck.checkAdtTypeArgs(at.Def, at.Args, e.Path.Pos)
+				}
+			}
+		}
 		if args := ck.structTurboArgs(def, e.Path); args != nil {
+			if e.Path != nil {
+				ck.checkAdtTypeArgs(def, args, e.Path.Pos)
+			}
 			return defTy(def, args...)
 		}
 		if args := ck.litTypeArgs(def, fields, idx, e, vals); args != nil {
+			if e.Path != nil {
+				ck.checkAdtTypeArgs(def, args, e.Path.Pos)
+			}
 			return defTy(def, args...)
 		}
 	}
@@ -3016,7 +3090,8 @@ func (ck *checker) litTypeArgs(def *TypeDef, fields []FieldDef, idx map[string]i
 		}
 		d := v.Def
 		plain := len(v.Args) == 0 && (d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum) ||
-			isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == stringDef)
+			isIntDef(d) || d == f32Def || d == f64Def || d == boolDef || d == charDef || d == stringDef) ||
+			d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc" || d.Name == "Box" || d.Name == "Vec" || d.Name == "Cell" || d.Name == "RefCell")
 		if plain {
 			bound[pt.Path.Segments[0].Name] = v
 		}
@@ -3743,7 +3818,38 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 			}
 		}
 	}
+	if d.Kind == TDNative && d.Name == "Pin" && e.Method == "get_mut" && len(e.Args) == 0 {
+		if inner := b.arg(0); inner.known() && inner.Def == refDef {
+			if c := ck.unpinCulprit(inner.arg(0)); c != nil {
+				ck.unpinErr(e.Pos, c)
+			}
+		}
+	}
+	if d.Kind == TDNative && d.Name == "Mutex" && e.Method == "lock" && len(e.Args) == 0 {
+		return defTy(resultDef, defTy(nativeDefs["MutexGuard"], b.arg(0)), nil)
+	}
+	if d.Kind == TDNative && (d.Name == "BTreeMap" || d.Name == "HashMap") && e.Method == "get" && len(e.Args) == 1 && len(b.Args) == 2 && b.Args[1] != nil {
+		return defTy(optionDef, defTy(refDef, b.Args[1]))
+	}
+	if (d == optionDef || d == resultDef) && (e.Method == "unwrap" || e.Method == "expect") && len(b.Args) > 0 && b.Args[0] != nil {
+		return b.Args[0]
+	}
+	if d == optionDef && e.Method == "unwrap_or_default" && len(e.Args) == 0 && b.arg(0) != nil {
+		if ck.fieldLacks(b.arg(0), "Default") {
+			ck.errorf(e.Pos, "E0277", "the trait bound `%s: Default` is not satisfied", diagTypeName(b.arg(0)))
+		}
+		return b.arg(0)
+	}
+	if e.Method == "collect" && len(e.Args) == 0 && e.Turbo != nil && !e.Turbo.Paren {
+		for _, a := range e.Turbo.Args {
+			if a.Lifetime == "" && a.AssocName == "" && a.Type != nil {
+				ck.checkCollectTarget(e, ck.resolve(a.Type))
+				break
+			}
+		}
+	}
 	ck.methodTurbofish(e, recv)
+	ck.checkMethodCallBounds(e, recv, b)
 	if e.Turbo != nil && recv.known() && stripRefs(recv).Def == d && d.Mod != nil && d.Mod.Crate == ck.in.g.main {
 		for _, im := range d.Impls {
 			if f, ok := im.Fns[e.Method]; ok && im.Trait == nil {
@@ -4058,10 +4164,16 @@ func (ck *checker) index(e *syntax.IndexExpr) *Ty {
 			return ck.userIndexOutput(x)
 		}
 	}
-	if !x.known() || !i.known() || !isIntDef(i.Def) {
+	if !x.known() || !i.known() {
 		return nil
 	}
 	at := startPos(e.Index) // rustc points at the index expression
+	if !isIntDef(i.Def) {
+		if (x.Def == arrayDef || x.Def == sliceDef || x.Def == vecDef) && (i.Def == refDef || i.Def == boolDef || i.Def == charDef || i.Def == strDef || i.Def == stringDef || isFloatDef(i.Def)) {
+			ck.errorf(at, "E0277", "the type `[%s]` cannot be indexed by `%s`", diagTypeName(x.arg(0)), diagTypeName(i))
+		}
+		return nil
+	}
 	switch x.Def {
 	case arrayDef, sliceDef, vecDef:
 		if u, ok := unparenExpr(e.Index).(*syntax.UnaryExpr); ok && u.Op == "-" && (i.Def == litIntDef || i.Def.IntK.Signed()) {
@@ -4388,12 +4500,17 @@ func (ck *checker) builtin(e *syntax.BuiltinExpr) *Ty {
 	switch e.Name {
 	case "format":
 		return stringTy
+	case "format_args", "const_format_args":
+		return defTy(nativeDefs["Arguments"])
 	case "print", "eprint":
 		return unitTy
 	case "dbg":
-		// dbg!(x) takes its arguments by value and returns them.
-		for _, a := range e.Args {
+		// dbg!(x) takes its arguments by value, requires Debug, and returns them.
+		for i, a := range e.Args {
 			ck.noteMove(a)
+			if i < len(args) && !ck.implsFmt(args[i], "Debug", 0) {
+				ck.errorf(e.Pos, "E0277", "`%s` doesn't implement `Debug`", diagTypeName(args[i]))
+			}
 		}
 		if len(args) == 1 {
 			return args[0]
@@ -4601,6 +4718,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		ck.unionWrite = false
 		ck.flow.placeOnly = savedPlace
 		ck.indexMutConflicts(e.L)
+		if e.Op == "=" {
+			if !plain && l != nil && (l.K == TyDyn && !l.IsImpl || l.known() && unsizedDef(l.Def)) {
+				ck.errorf(startPos(e.L), "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(l))
+			} else if r != nil && (r.K == TyDyn && !r.IsImpl || r.known() && unsizedDef(r.Def)) {
+				ck.errorf(startPos(e.R), "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(r))
+			}
+		}
 		e.LhsFirst = e.Op != "=" && (l.known() && !scalarTy(l) && l.Def != litIntDef && l.Def != litFloatDef || l != nil && l.K == TyParam)
 		if e.Op == "=" {
 			if plain {
@@ -4668,14 +4792,13 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 			return x.arg(0)
 		}
-		if b := derefBase(x); scalarTy(b) || b.known() && (b.Def == stringDef || b.Def == strDef || b.Def == tupleDef || b.Def == arrayDef || b.Def == closureDef || b.Def == fnItemDef) {
-			ck.errorf(e.Pos, "E0277", "the `?` operator can only be applied to values that implement `Try`: `%s`", x)
+		if b := derefBase(x); scalarTy(b) || b.known() && (b.Def == stringDef || b.Def == strDef || b.Def == tupleDef || b.Def == arrayDef || b.Def == vecDef || b.Def == closureDef || b.Def == fnItemDef || b.Def == futureDef) {
+			ck.errorf(startPos(e.X), "E0277", "the `?` operator can only be applied to values that implement `Try`: `%s`", x)
 		}
 		return nil
 	case *syntax.AwaitExpr:
 		x := ck.expr(e.X)
-		// `()` and shared references are never futures (`&mut F` may be).
-		if x.known() && (x.Def == tupleDef && len(x.Args) == 0 || x.Def == refDef && !x.Mut) {
+		if x != nil && (x.known() && (x.Def == tupleDef && len(x.Args) == 0 || x.Def == refDef && !x.Mut) || ck.lacksStdTrait(x, ck.stdTrait("future", "Future"))) {
 			ck.errorf(syntax.Pos{Line: e.Pos.Line, Col: e.Pos.Col + 1}, "E0277", "`%s` is not a future", diagTypeName(x))
 		}
 		if c, ok := unparenExpr(e.X).(*syntax.CallExpr); ok && ck.neverCall(c, true) {
@@ -4906,6 +5029,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				pMark := len(ck.vars)
 				ck.noImplTrait(p.Type, "closure parameters")
 				ck.ty(p.Type)
+				ck.requireSizedValue(p.Type, e.Pos)
 				pTy := ck.resolve(p.Type)
 				if pTy == nil && idx < len(paramHints) && paramHints[idx] != nil {
 					pTy = paramHints[idx]
@@ -4917,7 +5041,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 			}
 			ck.paramNames(pats)
 			ck.ty(e.Ret)
-			ck.checkUnboxedDynRet(e.Ret)
+			ck.requireSizedRet(e.Ret, e.Pos)
 		})
 		for i := mark; i < len(ck.vars); i++ {
 			ck.vars[i].param = true
@@ -4946,6 +5070,9 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		}
 		ck.cut(func() {
 			t = ck.expr(e.Body)
+			if t != nil && (t.K == TyDyn && !t.IsImpl || t.known() && unsizedDef(t.Def)) {
+				ck.errorf(startPos(e.Body), "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(t))
+			}
 			if bodyBlock == nil && ck.flow.moved != nil {
 				ck.checkEscape(e.Body)
 			}
@@ -5081,7 +5208,7 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 		return ck.builtin(e)
 	case *syntax.FormatArgsExpr:
 		ck.fmtArgs(e)
-		return nil
+		return defTy(nativeDefs["Arguments"])
 	}
 	return nil
 }
@@ -5177,7 +5304,27 @@ func (ck *checker) fmtArgs(fa *syntax.FormatArgsExpr) {
 // implsFmt reports whether t may implement fmt::Display or fmt::Debug;
 // it answers false only when it is certain.
 func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
-	if !t.known() || depth > 8 {
+	if t == nil || depth > 8 {
+		return true
+	}
+	if t.K == TyParam {
+		if td := ck.stdTrait("fmt", trait); td != nil && !ck.paramMayHave(t.Name, td) {
+			return false
+		}
+		return true
+	}
+	if t.K == TyDyn && t.IsAPIT {
+		if td := ck.stdTrait("fmt", trait); td != nil && !ck.hasBlanketFor(td) {
+			for _, dt := range t.Traits {
+				if dt == td || ck.inherits(dt, td) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	}
+	if !t.known() {
 		return true
 	}
 	d := t.Def
@@ -5209,6 +5356,25 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 		return true // prelude types get Debug natively
 	case d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion:
 		if debug && d.Derives["Debug"] {
+			if len(t.Args) > 0 {
+				td := ck.stdTrait("fmt", "Debug")
+				if td != nil && !ck.in.typeImplementsDirect(d, td) && !ck.hasBlanketFor(td) {
+					if g := adtGenerics(d); g != nil {
+						k := 0
+						for _, p := range g.Params {
+							if p.Kind == syntax.LifetimeParam {
+								continue
+							}
+							if p.Kind == syntax.TypeParam && k < len(t.Args) {
+								if !ck.implsFmt(t.Args[k], "Debug", depth+1) {
+									return false
+								}
+							}
+							k++
+						}
+					}
+				}
+			}
 			return true
 		}
 		for _, im := range d.Impls {

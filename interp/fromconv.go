@@ -15,6 +15,14 @@ func (ck *checker) fromMissing(target, src *Ty) bool {
 		return false
 	}
 	d := target.Def
+	// Selected std From conversions that certainly do not exist (orphan rules
+	// forbid user crates from adding them).
+	if d == refDef && !target.Mut && target.arg(0).known() && target.arg(0).Def == strDef && src.Def == stringDef {
+		return true // `&str: From<String>` does not exist
+	}
+	if d == stringDef && src.Def == refDef && src.arg(0).known() && src.arg(0).Def == refDef && src.arg(0).arg(0).known() && src.arg(0).arg(0).Def == strDef {
+		return true // `String: From<&&str>` does not exist
+	}
 	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || (d.Kind != TDStruct && d.Kind != TDEnum) {
 		return false
 	}

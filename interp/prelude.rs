@@ -4,7 +4,7 @@
 
 macro_rules! pin {
     ($e:expr) => {
-        $crate::pin::Pin::new(&mut { $e })
+        unsafe { $crate::pin::Pin::new_unchecked(&mut { $e }) }
     };
 }
 

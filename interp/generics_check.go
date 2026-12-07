@@ -1075,6 +1075,21 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 	if def.Derives["Copy"] && !def.Derives["Clone"] && !ck.userImplements(def, "Clone") {
 		ck.errorf(pos, "E0277", "the trait bound `%s: Clone` is not satisfied", name)
 	}
+	if def.Kind == TDUnion && def.Derives["Clone"] && !def.Derives["Copy"] && !ck.userImplements(def, "Copy") {
+		at := pos
+		if si, ok := def.Item.(*syntax.StructItem); ok {
+			for _, a := range si.Attrs {
+				if a.Path == "derive" {
+					for _, t := range a.Tokens {
+						if t.Kind == syntax.Ident && t.Text == "Clone" && t.Pos.Line > 0 {
+							at = t.Pos
+						}
+					}
+				}
+			}
+		}
+		ck.errorf(at, "E0277", "the trait bound `%s: Copy` is not satisfied", name)
+	}
 	traits := make([]string, 0, len(def.Derives))
 	for tr := range def.Derives {
 		traits = append(traits, tr)
@@ -1089,7 +1104,7 @@ func (ck *checker) checkDerives(name string, g *syntax.Generics, fieldLists [][]
 			for _, f := range fs {
 				var t *Ty
 				ck.quiet(func() { t = ck.in.resolveTyIn(f.Type, def.Mod, env, nil) })
-				if !ck.fieldLacks(t, tr) {
+				if !ck.fieldLacksIn(t, tr, 0, true) {
 					continue
 				}
 				ft := diagTypeName(t)
@@ -1122,6 +1137,13 @@ func (ck *checker) userImplements(def *TypeDef, tr string) bool {
 // fieldLacks reports whether field type t certainly does not implement the
 // derivable trait tr.
 func (ck *checker) fieldLacks(t *Ty, tr string) bool {
+	return ck.fieldLacksIn(t, tr, 0, false)
+}
+
+func (ck *checker) fieldLacksIn(t *Ty, tr string, depth int, inDerive bool) bool {
+	if depth > 8 {
+		return false
+	}
 	if t != nil && t.K == TyDyn && (tr == "PartialEq" || tr == "PartialOrd") && len(t.Traits) > 0 {
 		allForeign := true
 		for _, td := range t.Traits {
@@ -1140,13 +1162,50 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 	d := t.Def
 	switch {
 	case d.Mod != nil && d.Mod.Crate == ck.in.g.main && (d.Kind == TDStruct || d.Kind == TDEnum || d.Kind == TDUnion):
-		return !ck.userImplements(d, tr)
+		if !ck.userImplements(d, tr) {
+			return true
+		}
+		// `#[derive(Tr)]` on a generic ADT bounds every type parameter by Tr
+		// unless a manual or blanket impl supplies Tr independently.
+		if d.Derives[tr] && len(t.Args) > 0 {
+			td := ck.stdTrait(deriveTraitMods[tr], tr)
+			if td != nil && !ck.in.typeImplementsDirect(d, td) && !ck.hasBlanketFor(td) {
+				if g := adtGenerics(d); g != nil {
+					k := 0
+					for _, p := range g.Params {
+						if p.Kind == syntax.LifetimeParam {
+							continue
+						}
+						if p.Kind == syntax.TypeParam && k < len(t.Args) {
+							a := t.Args[k]
+							if a != nil && (ck.fieldLacksIn(a, tr, depth+1, inDerive) || !inDerive && a.K == TyParam && ck.lacksTrait(a, td)) {
+								return true
+							}
+						}
+						k++
+					}
+				}
+			}
+		}
+		return false
 	case d == f32Def || d == f64Def || d == litFloatDef:
 		return tr == "Eq" || tr == "Ord" || tr == "Hash"
-	case tr == "Copy" && (d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut):
+	case (tr == "Ord" || tr == "PartialOrd") && isRangeDef(d):
 		return true
-	case tr == "Clone" && (d == strDef || d == sliceDef): // unsized
+	case tr == "Copy" && (d == stringDef || d == vecDef || d == boxDef || d == strDef || d == sliceDef || d == refDef && t.Mut || d.Kind == TDNative && (d.Name == "Rc" || d.Name == "Arc")):
 		return true
+	case tr == "Clone" && (d == strDef || d == sliceDef || d == refDef && t.Mut):
+		return true
+	case tr == "Default" && d == arrayDef && t.Len > 32:
+		return true
+	case tr == "Default" && d == refDef:
+		if inner := t.arg(0); inner.known() {
+			id := inner.Def
+			if scalarTy(inner) || id == tupleDef || id == optionDef || id == resultDef || id == vecDef || id == stringDef || id == arrayDef || id == boxDef || (id.Kind == TDNative && id.Name == "Path") {
+				return true
+			}
+		}
+		return false
 	}
 	// std containers implement a derivable trait exactly when their
 	// contents do (Option, Result, tuples and arrays for all of them; Vec
@@ -1176,7 +1235,7 @@ func (ck *checker) fieldLacks(t *Ty, tr string) bool {
 					a = a.arg(0)
 				}
 			}
-			if ck.fieldLacks(a, tr) {
+			if ck.fieldLacksIn(a, tr, depth+1, inDerive) {
 				return true
 			}
 		}
@@ -1216,21 +1275,28 @@ func (ck *checker) notIterable(t *Ty) bool {
 		return false
 	}
 	d := t.Def
-	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef || d == stringDef || d == sliceDef {
+	if isIntDef(d) || isFloatDef(d) || d == boolDef || d == charDef || d == strDef || d == stringDef || d == sliceDef || d == fnItemDef || d == closureDef || d == futureDef {
 		return true // a `[T]` by value (`v[1..]`) is unsized: not IntoIterator
 	}
 	if d == refDef {
 		in := t.arg(0)
+		if in != nil && in.K == TyDyn && !t.Mut && len(in.Traits) > 0 && in.Traits[0].Mod != nil && in.Traits[0].Mod.Crate == ck.in.g.std && (in.Traits[0].Name == "IntoIterator" || in.Traits[0].Name == "Iterator") {
+			return true
+		}
 		if !in.known() {
 			return false
 		}
-		if in.Def == strDef || in.Def == stringDef {
+		if in.Def == strDef || in.Def == stringDef || scalarTy(in) || in.Def == fnItemDef || in.Def == closureDef || in.Def == futureDef || (!t.Mut && in.Def == iterDef) {
 			return true
 		}
 		if in.Def == refDef {
-			switch x := in.arg(0); {
+			x := in
+			for x.known() && x.Def == refDef {
+				x = x.arg(0)
+			}
+			switch {
 			case !x.known():
-			case x.Def == vecDef, x.Def == arrayDef, x.Def == sliceDef, x.Def == strDef, x.Def == stringDef:
+			case x.Def == vecDef, x.Def == arrayDef, x.Def == sliceDef, x.Def == strDef, x.Def == stringDef, x.Def == iterDef:
 				return true
 			}
 		}

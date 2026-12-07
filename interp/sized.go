@@ -213,6 +213,10 @@ func words(s string) map[string]bool {
 
 // unsizedTy returns the dynamically sized type t certainly denotes, or nil.
 func (ck *checker) unsizedTy(t syntax.Type) *Ty {
+	return ck.unsizedTyOpt(t, false)
+}
+
+func (ck *checker) unsizedTyOpt(t syntax.Type, allowParam bool) *Ty {
 	for {
 		p, ok := t.(*syntax.ParenType)
 		if !ok {
@@ -221,7 +225,12 @@ func (ck *checker) unsizedTy(t syntax.Type) *Ty {
 		t = p.Elem
 	}
 	switch t := t.(type) {
-	case nil, *syntax.InferType, *syntax.ImplTraitType, *syntax.MacroType:
+	case nil, *syntax.InferType, *syntax.MacroType:
+		return nil
+	case *syntax.ImplTraitType:
+		if maybeSizedBounds(t.Bounds) {
+			return ck.resolve(t)
+		}
 		return nil
 	case *syntax.PathType:
 		// `Self` may be bounded `where Self: Sized`.
@@ -230,11 +239,46 @@ func (ck *checker) unsizedTy(t syntax.Type) *Ty {
 		}
 	}
 	r := ck.resolve(t)
-	if r == nil {
+	return ck.unsizedComponent(r, 0, allowParam)
+}
+
+// unsizedComponent returns the unsized type or `?Sized` parameter (when
+// allowParam is true) making r dynamically sized, or nil.
+func (ck *checker) unsizedComponent(r *Ty, depth int, allowParam bool) *Ty {
+	if r == nil || depth > 8 {
 		return nil
 	}
-	if r.K == TyDyn || r.known() && unsizedDef(r.Def) {
+	if r.K == TyDyn {
+		if !r.IsImpl || r.MaybeUnsized {
+			return r
+		}
+		return nil
+	}
+	if r.K == TyParam {
+		if allowParam && ck.maybeUnsizedParam(r.Name) {
+			return r
+		}
+		return nil
+	}
+	if !r.known() {
+		return nil
+	}
+	d := r.Def
+	if unsizedDef(d) {
 		return r
+	}
+	if d == tupleDef && len(r.Args) > 0 {
+		return ck.unsizedComponent(r.Args[len(r.Args)-1], depth+1, allowParam)
+	}
+	if d.Kind == TDNative && nativeDefs[d.Name] == d {
+		switch d.Name {
+		case "ManuallyDrop", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock":
+			return ck.unsizedComponent(r.arg(0), depth+1, allowParam)
+		}
+	}
+	if d.Kind == TDStruct && d.Mod != nil && d.Mod.Crate == ck.in.g.main && len(d.Fields) > 0 {
+		last := &d.Fields[len(d.Fields)-1]
+		return ck.unsizedComponent(ck.fieldTy(d, last, r.Args), depth+1, allowParam)
 	}
 	return nil
 }
@@ -318,14 +362,13 @@ func (ck *checker) checkUnboxedDynRet(t syntax.Type) bool {
 	return false
 }
 
-// requireSizedValue is requireSized for a function parameter or let
-// annotation, which also must not be a type parameter declared ?Sized.
+// requireSizedValue is requireSized for a function parameter, let annotation,
+// or non-unsizable field, which also must not be a type parameter declared
+// ?Sized (directly or inside a transparent wrapper like ManuallyDrop<T>).
 func (ck *checker) requireSizedValue(t syntax.Type, pos syntax.Pos) {
-	if name := bareParam(t); name != "" && ck.maybeUnsizedParam(name) {
-		ck.unsizedErr(&Ty{K: TyParam, Name: name}, t, pos)
-		return
+	if u := ck.unsizedTyOpt(t, true); u != nil {
+		ck.unsizedErr(u, t, pos)
 	}
-	ck.requireSized(t, pos)
 }
 
 func (ck *checker) unsizedErr(u *Ty, t syntax.Type, pos syntax.Pos) {
@@ -472,7 +515,11 @@ func (ck *checker) sizedElems(t syntax.Type, pos syntax.Pos) {
 		elem(t.Elem)
 	case *syntax.TupleType:
 		for i := 0; i+1 < len(t.Elems); i++ {
-			elem(t.Elems[i])
+			if u := ck.maybeUnsizedArg(t.Elems[i]); u != nil {
+				ck.errorf(pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", u.Name)
+			} else {
+				elem(t.Elems[i])
+			}
 		}
 	case *syntax.PathType:
 		p := t.Path
@@ -530,7 +577,7 @@ func (ck *checker) implSized(it *syntax.ImplItem) {
 				continue
 			}
 			if i < len(params) && !declaredMaybeSized(&tr.Item.Generics, params[i]) {
-				if u := ck.unsizedTy(a.Type); u != nil {
+				if u := ck.unsizedTyOpt(a.Type, true); u != nil {
 					ck.errorf(it.Trait.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
 				}
 			}
@@ -628,6 +675,9 @@ func (ck *checker) maybeUnsizedArg(t syntax.Type) *Ty {
 	switch name := pt.Path.Segments[0].Name; {
 	case name == "Self":
 		if ck.scopeTrait == nil || ck.selfTy == nil || ck.selfTy.K != TyParam || ck.implSelf != nil {
+			return nil
+		}
+		if !ck.selfMayBeUnsized(nil) {
 			return nil
 		}
 		if sized := ck.stdTrait("marker", "Sized"); sized == nil || ck.paramMayHave("Self", sized) {

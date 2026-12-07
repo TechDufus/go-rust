@@ -52,7 +52,8 @@ func init() {
 		},
 	})
 	assocFns("Pin", map[string]NativeFn{
-		"new": func(in *Interp, args []Value, want *Ty) Value { return args[0] },
+		"new":           func(in *Interp, args []Value, want *Ty) Value { return args[0] },
+		"new_unchecked": func(in *Interp, args []Value, want *Ty) Value { return args[0] },
 	})
 
 	for _, name := range []string{"Rc", "Arc"} {

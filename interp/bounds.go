@@ -301,6 +301,16 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 					ck.autoErr(pos, c)
 				}
 				continue
+			case ck.isUnpin(tr):
+				if c := ck.unpinCulprit(a); c != nil {
+					ck.unpinErr(at[name], c)
+				}
+				continue
+			case ck.isUnwindTrait(tr):
+				if c := ck.unwindCulprit(a, tr.Name); c != nil {
+					ck.unwindErr(at[name], c)
+				}
+				continue
 			case isStdConvTrait(ck, tr, "Into"):
 				// `impl Into<T>` / `U: Into<T>`: T must have a From
 				// conversion from the argument's type.
@@ -314,15 +324,20 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				continue
 			case tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name]:
 				// `F: Fn(..)` / `impl FnMut(..)`: a value that is certainly not
-				// callable (E0277 "expected an `Fn()` closure, found `T`").
-				if ck.certainlyNotCallable(a, 0) {
+				// callable (E0277 "expected an `Fn()` closure, found `T`"), or
+				// an unsafe fn item (unsafe fns never implement Fn*).
+				if ck.certainlyNotCallable(a, 0) || ck.isUnsafeFnArg(argExprs, sig, name) {
 					ck.errorf(at[name], "E0277", "expected an `%s` closure, found `%s`", tr.Name, diagTypeName(a))
 				}
 				continue
 			default:
 				// Derivable std traits by derives and field types; user traits by
 				// their impls; type parameters by their declared bounds.
-				lacks = ck.lacksTrait(a, tr)
+				// Only pass concrete bound type args (not callee type params
+				// inferred from another argument, where unique-impl selection
+				// reports E0308 instead of E0277).
+				targs := ck.resolveBoundTypeArgs(b.Trait, fd.Mod, nil)
+				lacks = ck.lacksTraitArgs(a, tr, targs)
 			}
 			if lacks {
 				ck.errorf(at[name], "E0277", "the trait bound `%s: %s` is not satisfied", diagTypeName(a), tr.Name)
@@ -330,6 +345,7 @@ func (ck *checker) argBounds(fd *FnDef, site syntax.Expr, argExprs []syntax.Expr
 				ck.assocBindingsEnv(b, tr, a, at[name], fd.Mod, nil, bound)
 				if a != nil && a.K == TyDyn {
 					ck.checkDynSelfAssocs(a, tr, at[name])
+					ck.checkDynAssocBounds(a, tr, at[name])
 				}
 				if a != nil && a.known() && tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
 					if !ck.checkBlanketCycle(a, tr, startPos(site)) {
@@ -457,26 +473,7 @@ func (ck *checker) concreteForBounds(t *Ty) bool {
 // t: no impl names t's type, no impl has a generic or blanket self type,
 // and the trait is not an auto trait.
 func (ck *checker) certainlyNotImpl(t *Ty, tr *TraitDef) bool {
-	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
-		return false
-	}
-	for _, im := range tr.Impls {
-		if im.SelfDef == nil {
-			return false
-		}
-		if im.SelfDef == t.Def {
-			if wrapperSelf(im) && t.Def != boxDef {
-				continue // `impl Tr for &A` does not cover A
-			}
-			return false
-		}
-	}
-	for _, bi := range ck.in.g.blanketImpls {
-		if bi.Trait == tr {
-			return false
-		}
-	}
-	return true
+	return ck.certainlyNotImplArgs(t, tr, nil)
 }
 
 // wrapperSelf reports whether impl im is written for a reference, a raw

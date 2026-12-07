@@ -31,10 +31,9 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 		return t.known() && !ck.implsFmt(t, "Display", 0)
 	case userTrait && t.known():
 		// Any type with a known head: impls are matched by their self
-		// type's definition. Untyped literals and opaque fn, closure and
-		// future types are not judged.
-		// Impls on `&T`, `Box<T>` and pointers are registered under T (for
-		// dispatch), so those heads are not judged either.
+		// type's definition. Untyped literals are judged over their candidate
+		// numeric types; impls on `&T`, `Box<T>` and raw pointers are
+		// matched against their written self types.
 		switch t.Def {
 		case litIntDef, litFloatDef:
 			// An untyped literal lacks the trait when no type it may
@@ -54,16 +53,15 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 				}
 			}
 			return true
-		case refDef, boxDef:
-			// Impls on `&T` and `Box<T>` are registered under T for
-			// dispatch: the written impls decide.
+		case refDef, boxDef, ptrDef:
+			// Impls on `&T`, `Box<T>` and pointers are registered under T
+			// for dispatch: the written impls decide.
 			return ck.noWrapperImpl(t, tr)
-		case fnItemDef, closureDef, futureDef, ptrDef:
-			return false
 		}
 		return ck.certainlyNotImpl(t, tr)
+	default:
+		return ck.lacksStdTrait(t, tr)
 	}
-	return false
 }
 
 // noWrapperImpl reports whether user trait tr certainly has no impl for
@@ -72,54 +70,7 @@ func (ck *checker) lacksTrait(t *Ty, tr *TraitDef) bool {
 // a non-Box for `Box<S>`) or one whose referent certainly differs from
 // t's. Generic, unresolved and macro-written self types may match.
 func (ck *checker) noWrapperImpl(t *Ty, tr *TraitDef) bool {
-	if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main || tr.Item == nil || tr.Item.Auto {
-		return false
-	}
-	for _, bi := range ck.in.g.blanketImpls {
-		if bi.Trait == tr {
-			return false
-		}
-	}
-	inner := t.arg(0)
-	for _, im := range tr.Impls {
-		if im.Item == nil {
-			return false
-		}
-		st := im.Item.SelfTy
-		for {
-			p, ok := st.(*syntax.ParenType)
-			if !ok {
-				break
-			}
-			st = p.Elem
-		}
-		var elem syntax.Type
-		switch s := st.(type) {
-		case *syntax.MacroType, *syntax.PtrType:
-			return false
-		case *syntax.RefType:
-			if t.Def != refDef || s.Mut != t.Mut {
-				continue
-			}
-			elem = s.Elem
-		case *syntax.PathType:
-			if t.Def != boxDef || im.SelfDef != boxDef {
-				continue
-			}
-			segs := s.Path.Segments
-			args := segs[len(segs)-1].Args
-			if args == nil || len(args.Args) != 1 || args.Args[0].Type == nil {
-				return false
-			}
-			elem = args.Args[0].Type
-		default:
-			continue
-		}
-		if !ck.elemDiffers(im, elem, inner) {
-			return false
-		}
-	}
-	return true
+	return ck.noWrapperImplArgs(t, tr, nil)
 }
 
 // elemDiffers reports whether the type elem written in impl im certainly
@@ -232,6 +183,12 @@ func (ck *checker) paramBoundsMay(name string, tr *TraitDef) bool {
 
 // inherits reports whether tr has super among its (resolved) supertraits.
 func (ck *checker) inherits(tr, super *TraitDef) bool {
+	if tr == nil || super == nil || tr == super {
+		return false
+	}
+	if ck.isMarker(super) || ck.isUnpin(super) {
+		return ck.in.traitImplies(tr, super)
+	}
 	for _, s := range ck.in.supertraits(tr) {
 		if s == super {
 			return true
@@ -272,9 +229,17 @@ func (ck *checker) boundErr(pos syntax.Pos, t *Ty, tr *TraitDef) {
 // (`Tr::f(x)`): Self is the type of the first argument declared as Self
 // (or `&Self`, `&mut Self`), which must implement the trait. rustc points
 // at that argument.
-func (ck *checker) traitPathSelf(d *FnDef, tr *TraitDef, e *syntax.CallExpr, args []*Ty) {
+func (ck *checker) traitPathSelf(d *FnDef, tr *TraitDef, traitArgs *syntax.GenericArgs, e *syntax.CallExpr, args []*Ty) {
 	if ck.isMarker(tr) {
 		return
+	}
+	var targs []*Ty
+	if traitArgs != nil && !traitArgs.Paren {
+		for _, a := range traitArgs.Args {
+			if a.Lifetime == "" && a.AssocName == "" && a.Type != nil {
+				targs = append(targs, ck.resolve(a.Type))
+			}
+		}
 	}
 	sig := &d.Item.Sig
 	var types []syntax.Type
@@ -310,7 +275,7 @@ func (ck *checker) traitPathSelf(d *FnDef, tr *TraitDef, e *syntax.CallExpr, arg
 		default:
 			continue
 		}
-		if a.known() && a.K == TyDef && ck.lacksTrait(a, tr) {
+		if a.known() && a.K == TyDef && ck.lacksTraitArgs(a, tr, targs) {
 			ck.boundErr(startPos(e.Args[i]), a, tr)
 		}
 		return
@@ -356,6 +321,14 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 			implAssocs[ta.Name] = ck.resolve(ta.Type)
 			implAssocPos[ta.Name] = typePos(ta.Type)
 		}
+	}
+	if it.Trait != nil {
+		implPos := it.Trait.Pos
+		if sp := typePos(it.SelfTy); sp.Line > 0 {
+			implPos = sp
+		}
+		ck.checkTraitArgsBounds(td, it.Trait, implPos)
+		ck.checkImplRpititBounds(it, td)
 	}
 	if it.SelfTy != nil {
 		ck.implSupertraitOutlives(it, td)
@@ -435,24 +408,38 @@ func (ck *checker) implTraitBounds(it *syntax.ImplItem, td *TraitDef) {
 		if len(bs) == 0 {
 			continue
 		}
-		t := ck.resolve(ta.Type)
-		if len(ta.Generics.Params) == 0 {
+		ck.withGenerics(&ta.Generics, func() {
+			t := ck.resolve(ta.Type)
 			for _, tr := range ck.boundTraits(bs, td.Mod) {
 				if !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
 					ck.boundErr(typePos(ta.Type), t, tr)
 				}
 			}
-		}
-		for _, b := range bs {
-			if b.Maybe || b.Trait == nil {
-				continue
-			}
-			var tr *TraitDef
-			ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
-			if tr != nil {
+			for _, b := range bs {
+				if b.Maybe || b.Trait == nil {
+					continue
+				}
+				var tr *TraitDef
+				ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, td.Mod, nil).(*TraitDef) })
+				if tr == nil {
+					continue
+				}
+				// Check Fn* bounds and supertraits of parameterized bounds
+				// (e.g. `type F<'a>: Fn() -> u32`, `type Assoc: Partial<Self>` where `Partial: Copy`).
+				if tr.Mod != nil && tr.Mod.Crate == ck.in.g.std && fnTraitNames[tr.Name] {
+					if ck.certainlyNotCallable(t, 0) || (t != nil && t.K == TyParam && !ck.paramMayHave(t.Name, tr)) {
+						ck.errorf(typePos(ta.Type), "E0277", "expected an `%s` closure, found `%s`", tr.Name, diagTypeName(t))
+					}
+				} else if b.Trait.Segments[len(b.Trait.Segments)-1].Args != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.main {
+					for _, sup := range ck.in.supertraits(tr) {
+						if !ck.isMarker(sup) && ck.lacksTrait(t, sup) {
+							ck.boundErr(typePos(ta.Type), t, sup)
+						}
+					}
+				}
 				ck.assocBindingsEnv(b, tr, t, typePos(ta.Type), td.Mod, implAssocs, traitParamEnv)
 			}
-		}
+		})
 	}
 }
 
@@ -499,15 +486,19 @@ func (ck *checker) projectionBound(p *syntax.Path, value bool) {
 	}
 	var tr *TraitDef
 	ck.quiet(func() { tr, _ = ck.in.resolvePathIn(p.QTrait, nsType, ck.mod, nil).(*TraitDef) })
-	if tr != nil && !ck.isMarker(tr) && ck.lacksTrait(t, tr) {
-		pos := p.Pos // a type: rustc points at the `<`
-		if value {
-			// A value: at the self type, which starts after the `<`.
-			if pos = typePos(p.QSelf); pos.Line == 0 {
-				pos = syntax.Pos{Line: p.Pos.Line, Col: p.Pos.Col + 1}
+	if tr != nil {
+		ck.checkAssocTypeArgs(tr, p)
+		targs := ck.resolveBoundTypeArgs(p.QTrait, ck.mod, nil)
+		if !ck.isMarker(tr) && ck.lacksTraitArgs(t, tr, targs) {
+			pos := p.Pos // a type: rustc points at the `<`
+			if value {
+				// A value: at the self type, which starts after the `<`.
+				if pos = typePos(p.QSelf); pos.Line == 0 {
+					pos = syntax.Pos{Line: p.Pos.Line, Col: p.Pos.Col + 1}
+				}
 			}
+			ck.boundErr(pos, t, tr)
 		}
-		ck.boundErr(pos, t, tr)
 	}
 }
 
@@ -546,12 +537,19 @@ func (ck *checker) wfPath(pt *syntax.PathType) {
 		return
 	}
 	segs := pt.Path.Segments
+	var ent any
+	ck.quiet(func() { ent = ck.in.resolvePathIn(pt.Path, nsType, ck.mod, nil) })
+	if _, isAlias := ent.(*TypeAlias); isAlias {
+		if t := ck.resolve(pt); t.known() {
+			ck.checkAdtTypeArgs(t.Def, t.Args, pt.Path.Pos)
+		}
+		return
+	}
 	ga := segs[len(segs)-1].Args
 	if ga == nil || ga.Paren {
 		return
 	}
-	var d *TypeDef
-	ck.quiet(func() { d, _ = ck.in.resolvePathIn(pt.Path, nsType, ck.mod, nil).(*TypeDef) })
+	d, _ := ent.(*TypeDef)
 	if d == nil || d.Mod == nil || d.Mod.Crate != ck.in.g.main {
 		return
 	}

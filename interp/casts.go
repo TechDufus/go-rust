@@ -109,6 +109,9 @@ func (ck *checker) castCheck(e *syntax.CastExpr, from, to *Ty) {
 		}
 		return
 	}
+	if (f == ccRef && t == ccRef) || (f == ccPtr && t == ccPtr) {
+		ck.checkDynCoerce(startPos(e.X), from, to)
+	}
 	pos := startPos(e.X)
 	fn, tn := diagTypeName(from), diagTypeName(to)
 	if from.Def == litIntDef {

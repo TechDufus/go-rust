@@ -609,7 +609,14 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 	case *syntax.InferType:
 		return inferTy
 	case *syntax.ImplTraitType:
-		return in.boundsTy(t.Bounds, m, fr, env, self)
+		r := in.boundsTy(t.Bounds, m, fr, env, self)
+		r.IsImpl = true
+		for _, b := range t.Bounds {
+			if b.Maybe && b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" {
+				r.MaybeUnsized = true
+			}
+		}
+		return r
 	case *syntax.DynTraitType:
 		return in.boundsTy(t.Bounds, m, fr, env, self)
 	case *syntax.FnPtrType:

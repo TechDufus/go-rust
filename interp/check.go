@@ -172,6 +172,7 @@ type checker struct {
 	generics []string
 	// lifetimes are the lifetime parameters in scope (items, impls, binders).
 	ltScope []string
+	file    *syntax.File
 	// genericDecls are the generic parameter lists in scope (outermost
 	// first), for their bounds.
 	genericDecls []*syntax.Generics
@@ -557,7 +558,7 @@ func (ck *checker) popVars(mark int) {
 
 // checkCrate statically checks the items of the user crate parsed as f.
 func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
-	ck := &checker{in: in, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
+	ck := &checker{in: in, file: f, mod: c.Root, crateAttrs: f.Attrs, topMacros: topMacroItems(f.Items, nil)}
 	for _, a := range f.Attrs {
 		if a.Inner && a.Path == "recursion_limit" {
 			if badLimit(a) {
@@ -966,6 +967,7 @@ func (ck *checker) item(it syntax.Item) {
 	switch it := it.(type) {
 	case *syntax.FnItem:
 		ck.freeSelfParam(&it.Sig)
+		ck.checkMainTermination(it)
 		ck.fn(&it.Sig, it.Body)
 	case *syntax.StructItem:
 		ck.selfScope++
@@ -976,6 +978,15 @@ func (ck *checker) item(it syntax.Item) {
 			ck.genericsDecl(&it.Generics)
 			ck.checkStructSelfWF(&it.Generics)
 			ck.fields(it.Fields, !it.Union, it.Pos)
+			if !it.Union && hasPackedAttr(it.Attrs) && len(it.Fields) > 0 {
+				// A packed struct's unsized tail must not potentially need drop:
+				// a bare `?Sized` type parameter (not wrapped in ManuallyDrop)
+				// requires Sized so dropping can move the unaligned field.
+				last := it.Fields[len(it.Fields)-1]
+				if name := bareParam(last.Type); name != "" && ck.maybeUnsizedParam(name) {
+					ck.unsizedErr(&Ty{K: TyParam, Name: name}, last.Type, it.Pos)
+				}
+			}
 			for _, f := range it.Fields {
 				ck.checkFieldLifetimes(f.Type, it.Pos)
 				ck.staticRefs(f.Type, false)
@@ -1093,6 +1104,7 @@ func (ck *checker) item(it syntax.Item) {
 		ck.ty(it.Type)
 		ck.noImplTrait(it.Type, "static types")
 		ck.requireSized(it.Type, it.Pos)
+		ck.checkGlobalAllocator(it)
 		if !it.Mut && ck.threadLocal == 0 {
 			// A shared static is reachable from every thread.
 			if c := ck.autoCulprit(ck.resolve(it.Type), "Sync"); c != nil {
@@ -1121,6 +1133,7 @@ func (ck *checker) item(it syntax.Item) {
 				}
 			}
 			if s, ok := sub.(*syntax.StaticItem); ok && ck.in.cfgAttrs(s.Attrs) {
+				ck.ty(s.Type)
 				if u := ck.unsizedTy(s.Type); u != nil {
 					ck.errorf(s.Pos, "E0277", "the size for values of type `%s` cannot be known at compilation time", diagTypeName(u))
 				}
@@ -1343,6 +1356,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 		for _, p := range sig.Params {
 			pMark := len(ck.vars)
 			pTy := ck.resolve(p.Type)
+			markAPIT(p.Type, pTy)
 			ck.patSource = "function parameters"
 			ck.patT(p.Pat, pTy)
 			ck.patRefChecks(p.Pat, pTy, syntax.Pos{}, false, false)
@@ -1445,6 +1459,7 @@ func (ck *checker) fn(sig *syntax.FnSig, body *syntax.BlockExpr) {
 				rpitGot = got
 			}
 			ck.checkRpitAssocBounds(it, rpitGot)
+			ck.checkRpitTraitBounds(it, rpitGot, body)
 		}
 		ck.finishInfer(inf, body, errsBefore)
 		ck.flushContMoves()
@@ -1499,7 +1514,7 @@ func (ck *checker) fields(fs []syntax.Field, lastMayUnsize bool, pos syntax.Pos)
 			ck.ty(f.Type)
 			ck.noImplTrait(f.Type, "field types")
 			if i != last || !lastMayUnsize {
-				ck.requireSized(f.Type, pos)
+				ck.requireSizedValue(f.Type, pos)
 			}
 		}
 	}
@@ -1561,6 +1576,13 @@ func (ck *checker) bounds(bs []syntax.Bound) {
 			ck.withBinder(b.ForLifetimes, func() {
 				ck.typePath(b.Trait, true)
 				ck.checkTypeArgCount(b.Trait)
+				if !b.Maybe && !ck.noWF && ck.inBounds > 0 {
+					var tr *TraitDef
+					ck.quiet(func() { tr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+					if tr != nil {
+						ck.checkTraitArgsBounds(tr, b.Trait, b.Trait.Pos)
+					}
+				}
 			})
 		}
 	}
