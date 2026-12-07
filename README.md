@@ -67,20 +67,24 @@ The standard library is part Rust ([`interp/prelude.rs`](interp/prelude.rs)) and
   <img src="docs/assets/parity.svg" alt="Parity with rustc" width="820">
 </p>
 
-Every number comes from running rustc's own `tests/ui` programs and the local crates.io cache
-through gorust and comparing with rustc. The checks never reject a program rustc accepts; the
-compile-fail rate is the part still growing.
+Every number comes from running `rustc`'s own `tests/ui` programs and the local crates.io cache
+through `gorust` and comparing against `rustc`:
+
+- **Parser:** 15,000 / 15,000 crates.io `.rs` files parse (**100%**).
+- **Valid programs:** 3,869 / 3,869 valid `tests/ui` programs are accepted by `gorust check` with zero false rejections (**100%**).
+- **Run-pass interpreter:** 2,163 / 2,164 `tests/ui` run-pass tests match `rustc`'s stdout and exit code (**99.95%**; the sole difference is `drop/issue-90752-raw-ptr-shenanigans.rs`, which asserts a known `rustc` MIR drop-elaboration leak bug).
+- **Compile-fail checker:** 7,176 / 7,179 `tests/ui` compile-fail tests are rejected with `rustc`'s matching error code (**99.96%**; the only 3 remaining tests are `rustc` internal query-cycle ICE regression tests).
 
 **What works:** modules and visibility; structs, enums and unions; traits with generics,
 associated types, GATs, blanket impls and trait objects; closures; pattern matching;
 `macro_rules!`; operator overloading; `Deref`/`Index`; threads, channels and atomics;
 `Vec`, `HashMap`, `BTreeMap` and the other collections, iterators, formatting, `Box`/`Rc`/`Arc`,
-`Cell`/`RefCell`, raw pointers and `transmute`.
+`Cell`/`RefCell`, raw pointers and `transmute`; and static checking across name resolution, type
+inference, trait solving, borrows, lifetimes, const evaluation, feature gates, and lints.
 
-**Not yet:** a complete type inference engine, trait solver and borrow checker, so about half of
-the programs rustc rejects still run. Also out of scope today: inline assembly, linking foreign C
-libraries and proc-macros. Programs that print addresses or `HashMap` iteration order can't match
-rustc byte for byte, and a tree-walking interpreter is far slower than compiled Rust.
+**Out of scope / not yet:** inline assembly, linking foreign C libraries, and proc-macros. Programs
+that print addresses or `HashMap` iteration order can't match `rustc` byte for byte, and a
+tree-walking interpreter is far slower than compiled Rust.
 
 ## Development
 
@@ -101,11 +105,11 @@ are listed with the reason in `scripts/runpass-exclude.txt` and skipped when run
 
 ## Roadmap
 
-- [x] Full Rust grammar (all 15,000 crates.io files parse)
-- [x] Interpreter and std for real programs (99.95% of rustc's run-pass tests)
-- [x] Compile-time checks with zero false rejections
-- [ ] Type inference before running, for programs whose meaning depends on it
-- [ ] A complete trait solver and borrow checker
+- [x] Full Rust grammar (15,000 / 15,000 crates.io files parse — 100%)
+- [x] Interpreter and std for real programs (2,163 / 2,164 run-pass tests — 99.95%)
+- [x] Compile-time checks with zero false rejections (3,869 / 3,869 valid programs accepted — 100%)
+- [x] Compile-fail diagnostic parity across type inference, trait solving, borrows, and lifetimes (7,176 / 7,179 — 99.96%)
+- [ ] Type inference before running, for programs whose runtime meaning depends on it
 - [ ] Faster execution
 
 ## License
