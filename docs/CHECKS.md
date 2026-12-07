@@ -143,8 +143,17 @@ upstream foreign traits, std auto traits, associated-type projections and equali
 bound cycles, and impls overlapping core's `From<T> for T`, `Into<U> for T`, or `DerefMut for Pin<P>`), names defined
 twice in one scope's namespace or enum (E0428), imported twice into it (E0252) or both imported
 and declared (E0255), generic parameters (E0403), fields (E0124) and impl items (E0592, E0201)
-declared twice (E0592 including overlapping generic/concrete inherent impls, E0201), a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
-alternatives not binding the same names (E0408), type and lifetime parameters a struct, enum or
+declared twice (E0592 including overlapping generic/const-generic/concrete inherent impls, E0201), a name bound twice in one pattern (E0416) or parameter list (E0415), or-pattern
+alternatives not binding the same names (E0408) or with mismatched binding modes (E0409),
+entry-point `main` signature checks (E0131, E0580, E0646, E0752), `#[link]`/`#[forbid]`/lint/tool
+attribute checks (E0452–E0454, E0459, E0538, E0539, E0648, E0710, E0737, E0754), `Copy`+`Drop`
+conflicts (E0184), `Drop` specialization and extra bounds (E0366, E0367), polymorphic recursion
+drop-check overflow (E0320), non-structural/invalid pattern and enum/union checks (E0023–E0030,
+E0044, E0045, E0060, E0062, E0071, E0081, E0084, E0130, E0158, E0161, E0170, E0197, E0199, E0200,
+E0206, E0221, E0224, E0227, E0254, E0260, E0262, E0321, E0370, E0371, E0390, E0411, E0436, E0512,
+E0527, E0528, E0531, E0561, E0566, E0571, E0574, E0579, E0581, E0593, E0641, E0642, E0644, E0666,
+E0690, E0692, E0695, E0696, E0719, E0730–E0732, E0735, E0740, E0745, E0751, E0764, E0769, E0770,
+E0777, E0783, E0792–E0794, E0799, E0800, E0804), type and lifetime parameters a struct, enum or
 union never uses (E0392), trait objects of traits that are not dyn compatible (E0038, including
 `dyn AsyncFn`/`AsyncFnMut`, C-variadic methods, non-dispatchable `self` receivers, method and
 associated-type bounds or non-supertrait trait `where` clauses mentioning `Self`, supertrait
