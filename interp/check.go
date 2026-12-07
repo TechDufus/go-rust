@@ -618,6 +618,7 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkLongtailExtra(f)
 	ck.checkTypesRound3Extra(f)
 	ck.checkTraitsRound3Extra(f)
+	ck.checkNoncodeBorrowRound3Extra(f)
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col

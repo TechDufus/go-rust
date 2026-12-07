@@ -692,7 +692,12 @@ trait/impl lifetime signature mismatches, `Self: Sized` methods invoked on trait
 `Drop` enums to integers, struct patterns missing `..` for omitted inaccessible fields, `Self`
 constructor on non-tuple/unit structs, `#![no_implicit_prelude]` missing prelude macros,
 const patterns containing unions/`dyn`/NaN/non-integer raw pointers/fn pointers/non-structural
-`Cow`/cyclic statics, and HRTB closure return lifetimes. `unknown_lints`:
+`Cow`/cyclic statics, and `self` outside methods or with invalid `self` parameter types (E0424, E0307), private types
+leaking in public interfaces (E0446), lifetime name shadowing (E0496), `return` outside function
+bodies (E0572), `await` outside `async` contexts (E0728), unboxed recursive `async fn` (E0733),
+elided `main` entry points (E0601), `break_with_label_and_loop`, edition-2024 `static_mut_refs`,
+`semicolon_in_expressions_from_macros`, and expanded dropck/borrow/HRTB/macro/lint diagnostics
+(E0381, E0382, E0509, E0521, E0594, E0597, and non-code errors). `unknown_lints`:
 lint names in lint-level attributes of the crate, items and inline modules that rustc does not
 know (the list is generated from `rustc -W help` by `scripts/gen-lint-names.sh`); a scoped lint
 whose tool is not `clippy`, `rustdoc` or `rustc` is E0710 at any level.
