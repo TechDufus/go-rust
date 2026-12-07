@@ -235,7 +235,7 @@ and `for` over an unsized slice (`v[1..]`) (E0277), operators on user types, gen
 parameters, references, and containers without the required operator trait impl or bound (including
 unsatisfied generic impl bounds, `assert_eq!`/`assert_ne!`, const-eval binary ops, `Rc`/`Arc` and
 `dyn` derive checks, and `bool`/`char` non-logical ops)
-(E0369, also on std types std gives no operator: arithmetic on `Vec`, `Box`, `()`, `Option`,
+(E0369, E0368 binary assignment ops without `*Assign`, also on std types std gives no operator: arithmetic on `Vec`, `Box`, `()`, `Option`,
 `&str`, `&&{integer}`, `String` except `+`; `==` on fn items, closures and containers of types
 without `PartialEq`), `!` and unary `-` on a user type with no `Not`/`Neg` impl (E0600),
 indexing a `Vec`, array or slice by an integer type other than `usize` (E0277; a negated literal
@@ -321,7 +321,9 @@ non-iterables (scalars, strings, `&&Vec`, user types without the traits, ranges 
 start), `.await` on `()` or a shared reference, arithmetic with a `()` operand (E0277), argument
 counts (E0061, including user inherent methods, std iterator/collection methods, function pointers,
 and enum variants; E0057 for `Fn*` trait call arity mismatches), non-indexable receiver indexing
-(E0608), invalid field accesses on `!`/type parameters/`offset_of!` (E0609, E0615), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
+(E0608), invalid field accesses on `!`/type parameters/`offset_of!` (E0609, E0615), dereferencing
+non-dereferenceable types (E0614), invalid C-variadic argument types (E0617), methods on ambiguous
+numeric types (E0689), missing match arms (E0004, by pattern-matrix usefulness, also an empty `match`
 on a type that has values, such as `bool`, `()`, `Option` or any reference, and a match on an
 untyped integer literal, which is `i32`) and refutable bindings
 (E0005, including `let` bindings, function/closure parameters, and `for`-loop patterns), slice and
@@ -330,8 +332,8 @@ array pattern mismatches against non-slice types or wrong lengths (E0529), inval
 tuple patterns: E0532, E0164, E0533), invalid assignment targets (E0070) and compound-assignment
 left-hand sides (E0067), mutating match-bound values in match guards (E0510), moving out of fixed
 arrays by index (E0508), unsafe operations outside `unsafe` blocks/functions (E0133), or a plain binding named like a
-static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, E0606, E0604,
-E0054: non-primitive casts including `()`, `!`, non-unit-only enums, casts to references or
+static, tuple struct or tuple variant (E0530), `as` casts rustc rejects (E0605, E0606, E0604, E0054, E0607 thin-to-wide pointer casts, E0620
+casts to unsized types: non-primitive casts including `()`, `!`, non-unit-only enums, casts to references or
 function pointers, capturing closures or mismatched `fn` items cast to `fn` pointers; invalid casts
 including float/pointer, unit-only enum/pointer, integer to wide pointer, `&T as *mut U`, and
 mismatched `&T as *const U`), closure and function argument types that clash with an `Fn`,
