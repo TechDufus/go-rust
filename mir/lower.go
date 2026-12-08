@@ -24,7 +24,11 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		structSubs: map[string]map[string]*Type{},
 		enumSubs:   map[string]map[string]*Type{},
 	}
-	// Collect extern "C" functions and statics across user crate modules.
+	// Collect extern "C" functions, traits, and statics across user crate modules.
+	l.collectTraits(cp.Crate.Root)
+	if cp.Std != nil {
+		l.collectTraits(cp.Std.Root)
+	}
 	l.collectModuleItems(cp.Crate.Root)
 
 	// Find `main` in root module.
@@ -50,7 +54,25 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 			return nil, err
 		}
 	}
+
+	// Synthesize `gr_init_statics` for any non-const-scalar statics (arrays, slices, structs, etc.).
+	if err := l.lowerStaticInits(); err != nil {
+		return nil, err
+	}
+	// Drain any functions enqueued by static initializers.
+	for len(l.queue) > 0 {
+		item := l.queue[0]
+		l.queue = l.queue[1:]
+		if err := l.lowerFn(item); err != nil {
+			return nil, err
+		}
+	}
 	return l.prog, nil
+}
+
+type staticEntry struct {
+	sd *StaticDef
+	cd *interp.ConstDef
 }
 
 type monoWork struct {
@@ -68,12 +90,28 @@ type lowerer struct {
 	fnMap      map[string]*Function
 	externMap  map[string]*ExternFn
 	staticMap  map[string]*StaticDef
+	staticDefs []staticEntry
+	allTraits  []*interp.TraitDef
 	structDefs map[string]*interp.TypeDef
 	enumDefs   map[string]*interp.TypeDef
 	structSubs map[string]map[string]*Type
 	enumSubs   map[string]map[string]*Type
 	queue      []monoWork
 	closureSeq int
+}
+
+func (l *lowerer) collectTraits(mod *interp.Module) {
+	if mod == nil {
+		return
+	}
+	for _, t := range mod.Types {
+		if tr, ok := t.(*interp.TraitDef); ok {
+			l.allTraits = append(l.allTraits, tr)
+		}
+		if sub, ok := t.(*interp.Module); ok && sub.Parent == mod {
+			l.collectTraits(sub)
+		}
+	}
 }
 
 func (l *lowerer) collectModuleItems(mod *interp.Module) {
@@ -123,11 +161,80 @@ func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
 		return sd
 	}
 	ty := l.resolveType(cd.Type, cd.Mod, nil, nil)
-	cv := l.evalConst(cd.Expr, cd.Mod, ty)
-	sd := &StaticDef{Name: name, Type: ty, Mut: cd.Mut, InitVal: cv}
+	cv, ok := l.tryEvalConstScalar(cd.Expr, cd.Mod, ty)
+	sd := &StaticDef{Name: name, Type: ty, Mut: cd.Mut, HasConstInit: ok, InitVal: cv}
 	l.staticMap[name] = sd
+	l.staticDefs = append(l.staticDefs, staticEntry{sd: sd, cd: cd})
 	l.prog.Statics = append(l.prog.Statics, sd)
 	return sd
+}
+
+func (l *lowerer) tryEvalConstScalar(e syntax.Expr, mod *interp.Module, want *Type) (ConstVal, bool) {
+	if want == nil || e == nil {
+		return ConstVal{}, false
+	}
+	switch {
+	case want.IsFloat():
+		if f, ok := l.cp.EvalConstFloat(e, mod); ok {
+			return ConstVal{Kind: ConstFloat, Type: want, Float: f}, true
+		}
+	case want.Kind == TyBool:
+		if b, ok := l.cp.EvalConstBool(e, mod); ok {
+			return ConstVal{Kind: ConstBool, Type: BoolTy, Bool: b}, true
+		}
+	case want.Kind == TyStr:
+		if s, ok := l.cp.EvalConstStr(e, mod); ok {
+			return ConstVal{Kind: ConstStr, Type: StrTy, Str: s}, true
+		}
+	case want.IsInt():
+		if n, ok := l.cp.EvalConstInt(e, mod); ok {
+			if want.IsUnsignedInt() {
+				return ConstVal{Kind: ConstUint, Type: want, Uint: uint64(n)}, true
+			}
+			return ConstVal{Kind: ConstInt, Type: want, Int: n}, true
+		}
+	}
+	return ConstVal{}, false
+}
+
+func (l *lowerer) lowerStaticInits() error {
+	var need []staticEntry
+	for _, se := range l.staticDefs {
+		if !se.sd.HasConstInit && se.cd.Expr != nil {
+			need = append(need, se)
+		}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	mfn := &Function{
+		Name:    "gr_init_statics",
+		Rust:    "__init_statics",
+		RetType: UnitTy,
+		Locals:  []Local{{ID: 0, Name: "_ret", Type: UnitTy, Mut: true}},
+	}
+	fb := &fnBuilder{
+		l:            l,
+		fn:           mfn,
+		mod:          l.cp.Crate.Root,
+		terminated:   map[BlockID]bool{},
+		inStaticInit: true,
+	}
+	fb.cur = fb.newBlock()
+	for _, se := range need {
+		fb.mod = se.cd.Mod
+		val := fb.lowerExpr(se.cd.Expr, se.sd.Type)
+		if fb.err != nil {
+			return fb.err
+		}
+		val = fb.coerce(val, se.sd.Type)
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "static_store", AggName: se.sd.Name, Elems: []Operand{val}, Type: UnitTy})
+	}
+	fb.terminate(Terminator{Kind: TermReturn})
+	l.fnMap[mfn.Name] = mfn
+	l.prog.Functions = append(l.prog.Functions, mfn)
+	l.prog.InitFn = mfn.Name
+	return nil
 }
 
 func (l *lowerer) evalConst(e syntax.Expr, mod *interp.Module, want *Type) ConstVal {
@@ -168,6 +275,64 @@ func (l *lowerer) evalConst(e syntax.Expr, mod *interp.Module, want *Type) Const
 		return ConstVal{Kind: ConstBool, Type: BoolTy, Bool: b}
 	}
 	return ConstVal{Kind: ConstInt, Type: I32Ty, Int: 0}
+}
+
+// containsInfer reports whether a syntax.Type contains any `_` wildcard (`*syntax.InferType`).
+func containsInfer(t syntax.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch x := t.(type) {
+	case *syntax.InferType:
+		return true
+	case *syntax.ParenType:
+		return containsInfer(x.Elem)
+	case *syntax.RefType:
+		return containsInfer(x.Elem)
+	case *syntax.PtrType:
+		return containsInfer(x.Elem)
+	case *syntax.SliceType:
+		return containsInfer(x.Elem)
+	case *syntax.ArrayType:
+		return containsInfer(x.Elem)
+	case *syntax.TupleType:
+		for _, el := range x.Elems {
+			if containsInfer(el) {
+				return true
+			}
+		}
+	case *syntax.FnPtrType:
+		for _, p := range x.Params {
+			if containsInfer(p) {
+				return true
+			}
+		}
+		return containsInfer(x.Ret)
+	case *syntax.PathType:
+		if x.Path != nil {
+			if containsInfer(x.Path.QSelf) {
+				return true
+			}
+			for _, seg := range x.Path.Segments {
+				if seg.Args != nil {
+					for _, a := range seg.Args.Args {
+						if containsInfer(a.Type) {
+							return true
+						}
+					}
+					for _, in := range seg.Args.Inputs {
+						if containsInfer(in) {
+							return true
+						}
+					}
+					if containsInfer(seg.Args.Output) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // resolveType converts a syntax.Type to a concrete monomorphized mir.Type.
@@ -238,6 +403,61 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 	if p == nil || len(p.Segments) == 0 {
 		return UnitTy
 	}
+
+	// Qualified associated type projection: `<T as Trait>::Assoc` or `<T as Trait>::A::B`
+	if p.QSelf != nil {
+		cur := l.resolveType(p.QSelf, mod, selfTy, tyArgs)
+		traitName := ""
+		if p.QTrait != nil && len(p.QTrait.Segments) > 0 {
+			traitName = p.QTrait.Segments[len(p.QTrait.Segments)-1].Name
+		}
+		for i, seg := range p.Segments {
+			tn := ""
+			if i == 0 {
+				tn = traitName
+			}
+			cur = l.resolveAssocType(cur, tn, seg.Name)
+		}
+		return cur
+	}
+
+	// Unqualified associated type projection: `Self::Assoc`, `T::Assoc`, `T::A::B`
+	if len(p.Segments) >= 2 {
+		first := p.Segments[0]
+		var base *Type
+		if first.Name == "Self" && selfTy != nil {
+			base = selfTy
+		} else if tyArgs != nil {
+			if sub, ok := tyArgs[first.Name]; ok && sub != nil {
+				base = sub
+			}
+		} else if pt := primTypeByName(first.Name); pt != nil {
+			base = pt
+		}
+		if base != nil {
+			cur := base
+			for _, seg := range p.Segments[1:] {
+				cur = l.resolveAssocType(cur, "", seg.Name)
+			}
+			return cur
+		}
+		// Check if first segment is a concrete TypeDef/TypeAlias followed by associated type(s)
+		// (only when the full path does NOT resolve directly as a module-qualified type).
+		if l.cp.ResolveType(p, mod) == nil {
+			firstPath := &syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:1]}
+			if ent := l.cp.ResolveType(firstPath, mod); ent != nil {
+				switch ent.(type) {
+				case *interp.TypeDef, *interp.TypeAlias:
+					cur := l.resolvePathType(firstPath, mod, selfTy, tyArgs)
+					for _, seg := range p.Segments[1:] {
+						cur = l.resolveAssocType(cur, "", seg.Name)
+					}
+					return cur
+				}
+			}
+		}
+	}
+
 	last := p.Segments[len(p.Segments)-1]
 	name := last.Name
 
@@ -257,12 +477,23 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 
 	// Collect generic type arguments on the final segment.
 	var gargs []*Type
+	isDynBoxArg := false
 	if last.Args != nil {
-		for _, a := range last.Args.Args {
+		for i, a := range last.Args.Args {
 			if a.Type != nil {
+				if i == 0 {
+					if _, isDyn := a.Type.(*syntax.DynTraitType); isDyn {
+						isDynBoxArg = true
+					}
+				}
 				gargs = append(gargs, l.resolveType(a.Type, mod, selfTy, tyArgs))
 			}
 		}
+	}
+
+	// Special case: `Box<dyn Trait>` -> opaque error/string handle for now.
+	if name == "Box" && isDynBoxArg {
+		return StringTy
 	}
 
 	// Resolve entity in type namespace.
@@ -294,9 +525,6 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
-		}
-		if elem.Kind == TyString {
-			return StringTy
 		}
 		return &Type{Kind: TyBox, Elem: elem}
 	case "Option":
@@ -443,12 +671,6 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
-			}
-			// `Box<dyn Error>` lowered as StringTy for ergonomic Result<(), Box<dyn Error>>.
-			if elem.Kind == TyString {
-				if len(d.Generics) == 1 && d.Name == "Box" {
-					return StringTy
-				}
 			}
 			return &Type{Kind: TyBox, Elem: elem}
 		case "Option":
@@ -633,6 +855,14 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 		b.WriteString("__")
 	}
 	b.WriteString(sanitizeIdent(fn.Name))
+	if fn.Impl != nil && len(fn.Impl.Params) > 0 && tyArgs != nil {
+		for _, gp := range fn.Impl.Params {
+			if t, ok := tyArgs[gp]; ok && t != nil {
+				b.WriteString("__")
+				b.WriteString(t.Mangle())
+			}
+		}
+	}
 	if fn.Item != nil {
 		for _, gp := range fn.Item.Sig.Generics.Params {
 			if gp.Kind == syntax.TypeParam {
@@ -711,6 +941,334 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	return mangled, nil
 }
 
+// matchTypePattern unifies a syntax.Type pattern (e.g. `Vec<T>`, `&T`, `[T; N]`, `Foo<T>`, `T`)
+// against a concrete MIR type `concrete`, populating `sub[paramName] = concreteSub`.
+func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete *Type, paramSet map[string]bool, sub map[string]*Type) bool {
+	if pat == nil || concrete == nil {
+		return false
+	}
+	switch x := pat.(type) {
+	case *syntax.ParenType:
+		return l.matchTypePattern(x.Elem, mod, concrete, paramSet, sub)
+	case *syntax.TupleType:
+		if len(x.Elems) == 0 {
+			return concrete.Kind == TyUnit
+		}
+		if concrete.Kind != TyTuple || len(concrete.Elems) != len(x.Elems) {
+			return false
+		}
+		for i, el := range x.Elems {
+			if !l.matchTypePattern(el, mod, concrete.Elems[i], paramSet, sub) {
+				return false
+			}
+		}
+		return true
+	case *syntax.RefType:
+		if pt, ok := x.Elem.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "str" {
+			return concrete.Kind == TyStr
+		}
+		if st, ok := x.Elem.(*syntax.SliceType); ok {
+			if concrete.Kind != TySlice {
+				return false
+			}
+			return l.matchTypePattern(st.Elem, mod, concrete.Elem, paramSet, sub)
+		}
+		if concrete.Kind != TyRef {
+			return false
+		}
+		if x.Mut && !concrete.Mut {
+			return false
+		}
+		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
+	case *syntax.PtrType:
+		if concrete.Kind != TyPtr {
+			return false
+		}
+		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
+	case *syntax.SliceType:
+		if concrete.Kind != TySlice {
+			return false
+		}
+		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
+	case *syntax.ArrayType:
+		if concrete.Kind != TyArray {
+			return false
+		}
+		if n, ok := l.cp.EvalConstInt(x.Len, mod); ok && n != concrete.Len {
+			return false
+		}
+		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
+	case *syntax.PathType:
+		if x.Path == nil || len(x.Path.Segments) == 0 {
+			return false
+		}
+		last := x.Path.Segments[len(x.Path.Segments)-1]
+		if len(x.Path.Segments) == 1 && paramSet[last.Name] {
+			if existing, ok := sub[last.Name]; ok {
+				return TypeEq(existing, concrete)
+			}
+			sub[last.Name] = concrete
+			return true
+		}
+		// Generic std containers
+		var argASTs []syntax.Type
+		if last.Args != nil {
+			for _, a := range last.Args.Args {
+				if a.Type != nil {
+					argASTs = append(argASTs, a.Type)
+				}
+			}
+		}
+		switch last.Name {
+		case "Vec":
+			return concrete.Kind == TyVec && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Box":
+			return concrete.Kind == TyBox && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Option":
+			return concrete.Kind == TyOption && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Result":
+			return concrete.Kind == TyResult && len(argASTs) == 2 &&
+				l.matchTypePattern(argASTs[0], mod, concrete.Ok, paramSet, sub) &&
+				l.matchTypePattern(argASTs[1], mod, concrete.Err, paramSet, sub)
+		case "Rc", "Arc":
+			return concrete.Kind == TyRc && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "RefCell":
+			return concrete.Kind == TyRefCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Cell":
+			return concrete.Kind == TyCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "HashSet", "BTreeSet":
+			return concrete.Kind == TyHashSet && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "HashMap", "BTreeMap":
+			return concrete.Kind == TyHashMap && len(argASTs) == 2 &&
+				l.matchTypePattern(argASTs[0], mod, concrete.Key, paramSet, sub) &&
+				l.matchTypePattern(argASTs[1], mod, concrete.Val, paramSet, sub)
+		}
+		// User struct/enum with generics
+		if ent := l.cp.ResolveType(x.Path, mod); ent != nil {
+			if td, ok := ent.(*interp.TypeDef); ok {
+				var ctd *interp.TypeDef
+				var csub map[string]*Type
+				if concrete.Kind == TyStruct {
+					ctd = l.structDefs[concrete.Name]
+					csub = l.structSubs[concrete.Name]
+				} else if concrete.Kind == TyEnum {
+					ctd = l.enumDefs[concrete.Name]
+					csub = l.enumSubs[concrete.Name]
+				}
+				if ctd != nil && ctd == td {
+					for i, gp := range td.Generics {
+						if i < len(argASTs) && csub != nil {
+							if ct, ok2 := csub[gp]; ok2 {
+								if !l.matchTypePattern(argASTs[i], mod, ct, paramSet, sub) {
+									return false
+								}
+							}
+						}
+					}
+					return true
+				}
+			}
+		}
+		// Concrete non-generic type comparison
+		resolved := l.resolveType(pat, mod, nil, sub)
+		return TypeEq(resolved, concrete)
+	}
+	return false
+}
+
+func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type, bool) {
+	if im == nil || im.SelfAST == nil || target == nil {
+		return nil, false
+	}
+	paramSet := map[string]bool{}
+	for _, p := range im.Params {
+		paramSet[p] = true
+	}
+	sub := map[string]*Type{}
+	if !l.matchTypePattern(im.SelfAST, im.Mod, target, paramSet, sub) {
+		return nil, false
+	}
+	return sub, true
+}
+
+func isBlanketImpl(im *interp.Impl) bool {
+	if im == nil || im.SelfAST == nil {
+		return false
+	}
+	pt, ok := im.SelfAST.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
+		return false
+	}
+	name := pt.Path.Segments[0].Name
+	for _, p := range im.Params {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveAssocType resolves `<base as traitName>::assocName` (or `base::assocName` when traitName == "").
+func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Type {
+	if base == nil {
+		return UnitTy
+	}
+	// Try exact base first, then dereferenced base if not found.
+	candidates := []*Type{base}
+	cur := base
+	for cur != nil && (cur.Kind == TyRef || cur.Kind == TyBox || cur.Kind == TyRc) {
+		cur = cur.Elem
+		if cur != nil {
+			candidates = append(candidates, cur)
+		}
+	}
+	for _, cand := range candidates {
+		// 1. Check TypeDef.Impls for struct/enum.
+		var td *interp.TypeDef
+		if cand.Kind == TyStruct {
+			td = l.structDefs[cand.Name]
+		} else if cand.Kind == TyEnum {
+			td = l.enumDefs[cand.Name]
+		}
+		if td != nil {
+			for _, im := range td.Impls {
+				if im.Trait == nil {
+					continue
+				}
+				if traitName != "" && im.Trait.Name != traitName {
+					continue
+				}
+				sub, ok := l.matchImplSelf(im, cand)
+				if !ok {
+					continue
+				}
+				if astTy, ok2 := im.Types[assocName]; ok2 {
+					return l.resolveType(astTy, im.Mod, cand, sub)
+				}
+				if def, ok2 := im.Trait.Types[assocName]; ok2 && def != nil && def.Type != nil {
+					return l.resolveType(def.Type, im.Trait.Mod, cand, sub)
+				}
+			}
+		}
+		// 2. Check all trait impls (non-blanket first, then blanket).
+		for pass := 0; pass < 2; pass++ {
+			for _, tr := range l.allTraits {
+				if traitName != "" && tr.Name != traitName {
+					continue
+				}
+				for _, im := range tr.Impls {
+					if (pass == 0) == isBlanketImpl(im) {
+						continue
+					}
+					sub, ok := l.matchImplSelf(im, cand)
+					if !ok {
+						continue
+					}
+					if astTy, ok2 := im.Types[assocName]; ok2 {
+						return l.resolveType(astTy, im.Mod, cand, sub)
+					}
+					if def, ok2 := tr.Types[assocName]; ok2 && def != nil && def.Type != nil {
+						return l.resolveType(def.Type, tr.Mod, cand, sub)
+					}
+				}
+			}
+		}
+	}
+	// 3. Builtin std associated types.
+	switch assocName {
+	case "Item":
+		switch base.Kind {
+		case TyVec, TySlice, TyArray, TyHashSet, TyRange:
+			return base.Elem
+		case TyStr, TyString:
+			return CharTy
+		}
+	case "Target":
+		switch base.Kind {
+		case TyRef, TyBox, TyRc:
+			return base.Elem
+		case TyString:
+			return StrTy
+		case TyVec:
+			return &Type{Kind: TySlice, Elem: base.Elem}
+		}
+	case "Output":
+		if base.Kind == TyFnPtr && base.Ret != nil {
+			return base.Ret
+		}
+	}
+	return UnitTy
+}
+
+// lookupTraitMethod finds a trait method `methodName` from trait `traitName` (if non-empty) on `target`.
+func (l *lowerer) lookupTraitMethod(target *Type, traitName, methodName string) (*interp.FnDef, *Type, map[string]*Type) {
+	if target == nil {
+		return nil, nil, nil
+	}
+	// Try exact target, then derefed base.
+	candidates := []*Type{target}
+	if target.Kind == TyRef || target.Kind == TyBox || target.Kind == TyRc {
+		base := target
+		for base != nil && (base.Kind == TyRef || base.Kind == TyBox || base.Kind == TyRc) {
+			base = base.Elem
+			if base != nil {
+				candidates = append(candidates, base)
+			}
+		}
+	}
+	for _, cand := range candidates {
+		var td *interp.TypeDef
+		if cand.Kind == TyStruct {
+			td = l.structDefs[cand.Name]
+		} else if cand.Kind == TyEnum {
+			td = l.enumDefs[cand.Name]
+		}
+		if td != nil {
+			for _, im := range td.Impls {
+				if im.Trait == nil {
+					continue
+				}
+				if traitName != "" && im.Trait.Name != traitName {
+					continue
+				}
+				sub, ok := l.matchImplSelf(im, cand)
+				if !ok {
+					continue
+				}
+				if fn, ok2 := im.Fns[methodName]; ok2 {
+					return fn, cand, sub
+				}
+				if tf, ok2 := im.Trait.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+					return tf, cand, sub
+				}
+			}
+		}
+		for pass := 0; pass < 2; pass++ {
+			for _, tr := range l.allTraits {
+				if traitName != "" && tr.Name != traitName {
+					continue
+				}
+				for _, im := range tr.Impls {
+					if (pass == 0) == isBlanketImpl(im) {
+						continue
+					}
+					sub, ok := l.matchImplSelf(im, cand)
+					if !ok {
+						continue
+					}
+					if fn, ok2 := im.Fns[methodName]; ok2 {
+						return fn, cand, sub
+					}
+					if tf, ok2 := tr.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+						return tf, cand, sub
+					}
+				}
+			}
+		}
+	}
+	return nil, nil, nil
+}
+
 // lookupMethod finds an inherent or trait method `name` on concrete receiver type recvTy.
 func (l *lowerer) lookupMethod(recvTy *Type, name string) (*interp.FnDef, *Type, map[string]*Type) {
 	base := recvTy
@@ -721,69 +1279,109 @@ func (l *lowerer) lookupMethod(recvTy *Type, name string) (*interp.FnDef, *Type,
 		return nil, nil, nil
 	}
 	var td *interp.TypeDef
-	var sub map[string]*Type
 	switch base.Kind {
 	case TyStruct:
 		td = l.structDefs[base.Name]
-		sub = l.structSubs[base.Name]
 	case TyEnum:
 		td = l.enumDefs[base.Name]
-		sub = l.enumSubs[base.Name]
 	}
 	if td != nil {
-		// Prefer inherent impls first.
+		// Prefer inherent impls first (matching SelfAST so specialized impls pick the right one!).
 		for _, im := range td.Impls {
 			if im.Trait == nil {
 				if fn, ok := im.Fns[name]; ok {
-					return fn, base, copyTyMap(sub)
+					if sub, mok := l.matchImplSelf(im, base); mok {
+						return fn, base, sub
+					}
+				}
+			}
+		}
+		// Fallback inherent impls with structSubs
+		var fallbackSub map[string]*Type
+		if base.Kind == TyStruct {
+			fallbackSub = l.structSubs[base.Name]
+		} else {
+			fallbackSub = l.enumSubs[base.Name]
+		}
+		for _, im := range td.Impls {
+			if im.Trait == nil {
+				if fn, ok := im.Fns[name]; ok {
+					return fn, base, copyTyMap(fallbackSub)
 				}
 			}
 		}
 		// Then trait impls (including default trait methods!).
 		for _, im := range td.Impls {
 			if im.Trait != nil {
-				if fn, ok := im.Fns[name]; ok {
-					return fn, base, copyTyMap(sub)
-				}
-				if tf, ok := im.Trait.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
-					return tf, base, copyTyMap(sub)
-				}
-			}
-		}
-	}
-	// Check primitive / user-defined trait impls in crate root (e.g. `impl FromBytes for f32`, `impl Trait for String`).
-	if fn, st := l.lookupTraitImplInMod(l.cp.Crate.Root, base, name); fn != nil {
-		return fn, st, nil
-	}
-	return nil, nil, nil
-}
-
-func (l *lowerer) lookupTraitImplInMod(mod *interp.Module, target *Type, methodName string) (*interp.FnDef, *Type) {
-	if mod == nil {
-		return nil, nil
-	}
-	for _, t := range mod.Types {
-		if tr, ok := t.(*interp.TraitDef); ok {
-			for _, im := range tr.Impls {
-				st := l.resolveType(im.SelfAST, im.Mod, nil, nil)
-				if !TypeEq(st, target) {
+				sub, mok := l.matchImplSelf(im, base)
+				if !mok {
 					continue
 				}
-				if fn, ok := im.Fns[methodName]; ok {
-					return fn, st
+				if fn, ok := im.Fns[name]; ok {
+					return fn, base, sub
 				}
-				if tf, ok := tr.Fns[methodName]; ok && tf.Item != nil && tf.Item.Body != nil {
-					return tf, st
+				if tf, ok := im.Trait.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
+					return tf, base, sub
 				}
-			}
-		}
-		if sub, ok := t.(*interp.Module); ok && sub.Parent == mod {
-			if fn, st := l.lookupTraitImplInMod(sub, target, methodName); fn != nil {
-				return fn, st
 			}
 		}
 	}
-	return nil, nil
+	// Check primitive / user-defined / blanket trait impls across user crate (NOT std builtins which MIR handles directly!).
+	for pass := 0; pass < 2; pass++ {
+		for _, tr := range l.allTraits {
+			if tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std" {
+				// Only check user-crate impls of std traits (e.g. `impl MyTrait` or user `impl From for MyType`),
+				// NOT std's own internal trait impls on primitives/collections.
+				for _, im := range tr.Impls {
+					if im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" {
+						continue
+					}
+					if (pass == 0) == isBlanketImpl(im) {
+						continue
+					}
+					if sub, ok := l.matchImplSelf(im, recvTy); ok {
+						if fn, ok2 := im.Fns[name]; ok2 {
+							return fn, recvTy, sub
+						}
+						if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+							return tf, recvTy, sub
+						}
+					}
+					if sub, ok := l.matchImplSelf(im, base); ok {
+						if fn, ok2 := im.Fns[name]; ok2 {
+							return fn, base, sub
+						}
+						if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+							return tf, base, sub
+						}
+					}
+				}
+				continue
+			}
+			for _, im := range tr.Impls {
+				if (pass == 0) == isBlanketImpl(im) {
+					continue
+				}
+				if sub, ok := l.matchImplSelf(im, recvTy); ok {
+					if fn, ok2 := im.Fns[name]; ok2 {
+						return fn, recvTy, sub
+					}
+					if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+						return tf, recvTy, sub
+					}
+				}
+				if sub, ok := l.matchImplSelf(im, base); ok {
+					if fn, ok2 := im.Fns[name]; ok2 {
+						return fn, base, sub
+					}
+					if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+						return tf, base, sub
+					}
+				}
+			}
+		}
+	}
+	return nil, nil, nil
 }
 
 // lookupDisplayImpl finds `impl fmt::Display for ty`.

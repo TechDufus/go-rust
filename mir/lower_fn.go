@@ -17,20 +17,21 @@ type loopTarget struct {
 }
 
 type fnBuilder struct {
-	l           *lowerer
-	fn          *Function
-	mod         *interp.Module
-	selfTy      *Type
-	tyArgs      map[string]*Type
-	cur         BlockID
-	scopes      []map[string]LocalID
-	loops       []loopTarget
-	terminated  map[BlockID]bool
-	closures    map[LocalID]*syntax.ClosureExpr
-	localFns    map[string]*interp.FnDef
-	localConsts map[string]*syntax.ConstItem
-	localTypes  map[string]*interp.TypeDef
-	err         error
+	l            *lowerer
+	fn           *Function
+	mod          *interp.Module
+	selfTy       *Type
+	tyArgs       map[string]*Type
+	cur          BlockID
+	scopes       []map[string]LocalID
+	loops        []loopTarget
+	terminated   map[BlockID]bool
+	closures     map[LocalID]*syntax.ClosureExpr
+	localFns     map[string]*interp.FnDef
+	localConsts  map[string]*syntax.ConstItem
+	localTypes   map[string]*interp.TypeDef
+	inStaticInit bool
+	err          error
 }
 
 func (l *lowerer) lowerFn(w monoWork) error {
@@ -266,6 +267,21 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "array_as_slice", Elems: []Operand{op}, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
+	// &mut [T] -> &[T] reborrow
+	if want.Kind == TySlice && got.Kind == TySlice && TypeEq(want.Elem, got.Elem) {
+		return op
+	}
+	// &(&[T]) -> &[T]
+	if want.Kind == TySlice && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TySlice && TypeEq(want.Elem, got.Elem.Elem) {
+		p := fb.toPlace(op)
+		dp := fb.derefPlace(p)
+		return Operand{Kind: OpCopy, Place: dp}
+	}
+	// &Box<T> / &Rc<T> -> &T (Deref coercion!)
+	if want.Kind == TyRef && got.Kind == TyRef && got.Elem != nil && (got.Elem.Kind == TyBox || got.Elem.Kind == TyRc) && TypeEq(got.Elem.Elem, want.Elem) {
+		p := fb.derefPlace(fb.derefPlace(fb.toPlace(op)))
+		return Operand{Kind: OpCopy, Place: fb.refOfPlace(p, want.Mut)}
+	}
 	// &mut T -> &T reborrow
 	if want.Kind == TyRef && !want.Mut && got.Kind == TyRef && got.Mut && TypeEq(want.Elem, got.Elem) {
 		tmp := fb.newTemp(want)
@@ -287,17 +303,35 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 	}
-	// &T -> *const T or &mut T -> *mut T (only when T == want.Elem!)
-	if want.Kind == TyPtr && got.Kind == TyRef && TypeEq(got.Elem, want.Elem) {
+	// &T -> *const T or &mut T -> *mut T (only when T == want.Elem, or void ptr!)
+	if want.Kind == TyPtr && got.Kind == TyRef && (TypeEq(got.Elem, want.Elem) || (want.Elem != nil && want.Elem.Kind == TyUnit)) {
 		tmp := fb.newTemp(want)
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
-	// &&T -> &T auto-deref
-	if want.Kind == TyRef && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TyRef && TypeEq(got.Elem.Elem, want.Elem) {
-		p := fb.toPlace(op)
-		dp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjDeref, Type: got.Elem}), Type: got.Elem}
-		return Operand{Kind: OpCopy, Place: dp}
+	// *mut T -> *const T
+	if want.Kind == TyPtr && got.Kind == TyPtr && TypeEq(got.Elem, want.Elem) {
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	// &&T -> &T auto-deref (handle arbitrary nesting!)
+	if want.Kind == TyRef && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TyRef {
+		cur := op
+		for cur.Type() != nil && cur.Type().Kind == TyRef && cur.Type().Elem != nil && cur.Type().Elem.Kind == TyRef {
+			p := fb.toPlace(cur)
+			dp := fb.derefPlace(p)
+			cur = Operand{Kind: OpCopy, Place: dp}
+			if TypeEq(cur.Type(), want) || (cur.Type().Kind == TyRef && TypeEq(cur.Type().Elem, want.Elem)) {
+				return fb.coerce(cur, want)
+			}
+		}
+	}
+	// Integer/float widening or untyped literal mismatch
+	if got.IsInt() && want.IsInt() && got.Kind != want.Kind {
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
 	}
 	// Result<(), E> with different E -> coerce ok/err
 	if want.Kind == TyResult && got.Kind == TyResult {
@@ -355,7 +389,7 @@ func (fb *fnBuilder) lowerStmt(s syntax.Stmt) {
 	switch x := s.(type) {
 	case *syntax.LetStmt:
 		var annTy *Type
-		if x.Type != nil {
+		if x.Type != nil && !containsInfer(x.Type) {
 			annTy = fb.l.resolveType(x.Type, fb.mod, fb.selfTy, fb.tyArgs)
 		}
 		if x.Init == nil {
@@ -1123,6 +1157,7 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	case *syntax.SlicePat:
 		s := fb.derefPlaceIfRef(scrut)
+		elemTy := fb.iterElemType(s)
 		restIdx := -1
 		for i, ep := range x.Elems {
 			if _, ok := ep.(*syntax.RestPat); ok {
@@ -1145,12 +1180,48 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 			minLen := int64(len(x.Elems) - 1)
 			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: ">=", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(minLen, UsizeTy), Type: BoolTy})
 		}
+		lenOkBB := fb.newBlock()
 		fb.terminate(Terminator{
 			Kind:      TermSwitchInt,
 			Discr:     Operand{Kind: OpCopy, Place: cmp},
-			Targets:   []SwitchTarget{{Value: 1, Target: matchBB}},
+			Targets:   []SwitchTarget{{Value: 1, Target: lenOkBB}},
 			Otherwise: failBB,
 		})
+		fb.cur = lenOkBB
+		// Now check every non-irrefutable element sub-pattern!
+		beforeEnd := len(x.Elems)
+		if restIdx >= 0 {
+			beforeEnd = restIdx
+		}
+		for i := 0; i < beforeEnd; i++ {
+			ep := x.Elems[i]
+			if isIrrefutable(ep) {
+				continue
+			}
+			idxT := fb.newTemp(UsizeTy)
+			fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+			fp := Place{Local: s.Local, Projs: append(append([]Projection{}, s.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
+			nxt := fb.newBlock()
+			fb.matchPatBranch(ep, fp, nxt, failBB)
+			fb.cur = nxt
+		}
+		if restIdx >= 0 {
+			after := len(x.Elems) - 1 - restIdx
+			for j := 0; j < after; j++ {
+				ep := x.Elems[restIdx+1+j]
+				if isIrrefutable(ep) {
+					continue
+				}
+				off := int64(after - j)
+				idxT := fb.newTemp(UsizeTy)
+				fb.emitAssign(idxT, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(off, UsizeTy), Type: UsizeTy})
+				fp := Place{Local: s.Local, Projs: append(append([]Projection{}, s.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
+				nxt := fb.newBlock()
+				fb.matchPatBranch(ep, fp, nxt, failBB)
+				fb.cur = nxt
+			}
+		}
+		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	default:
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	}

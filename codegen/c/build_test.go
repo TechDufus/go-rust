@@ -262,3 +262,100 @@ fn main() {
 `
 	assertMatchesInterp(t, "wave1_opt", src, true)
 }
+
+func TestBuildWave2Features(t *testing.T) {
+	src := `
+use std::ops::{Add, AddAssign, Index};
+
+static ARR: [isize; 3] = [10, 20, 30];
+static BYTES: &[u8] = b"rust";
+
+trait Mapper {
+    type Output;
+    fn map_val(&self) -> Self::Output;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Vec2 {
+    x: i32,
+    y: i32,
+}
+
+impl Mapper for Vec2 {
+    type Output = i32;
+    fn map_val(&self) -> Self::Output {
+        self.x + self.y
+    }
+}
+
+impl Add for Vec2 {
+    type Output = Vec2;
+    fn add(self, rhs: Vec2) -> Vec2 {
+        Vec2 { x: self.x + rhs.x, y: self.y + rhs.y }
+    }
+}
+
+impl AddAssign for Vec2 {
+    fn add_assign(&mut self, rhs: Vec2) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl Index<usize> for Vec2 {
+    type Output = i32;
+    fn index(&self, idx: usize) -> &i32 {
+        if idx == 0 { &self.x } else { &self.y }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Color {
+    Red = 10,
+    Green = 20,
+    Blue = 30,
+}
+
+struct Wrap<T: Mapper> {
+    item: T,
+    mapped: T::Output,
+}
+
+struct Pair<A, B>(A, B);
+
+fn apply<T, F: Fn(T) -> T>(x: T, f: F) -> T {
+    f(x)
+}
+
+fn unbox<T>(b: Box<T>) -> T {
+    *b
+}
+
+fn main() {
+    println!("static arr={:?} bytes_len={}", ARR, BYTES.len());
+
+    let mut v = Vec2 { x: 1, y: 2 } + Vec2 { x: 3, y: 4 };
+    v += Vec2 { x: 10, y: 20 };
+    println!("vec2={:?} idx=({},{})", v, v[0], v[1]);
+
+    let w = Wrap { item: Vec2 { x: 5, y: 6 }, mapped: 11 };
+    let p = Pair(w.mapped, "ok");
+    let boxed: Box<_> = Box::new(Vec2 { x: 7, y: 8 });
+    let mut b2 = boxed.clone();
+    b2.x = 99;
+    println!("wrap={} pair=({},{}) box=({},{}) unbox={}", w.mapped, p.0, p.1, boxed.x, b2.x, unbox::<Vec2>(Box::new(Vec2 { x: 42, y: 0 })).x);
+
+    println!("color_disc={} eq={}", Color::Green as isize, [1, 2, 3] == [1, 2, 3]);
+    println!("apply={}", apply(21, |n: i32| n * 2));
+
+    let nums = [1, 2, 3, 4];
+    let matched = match nums {
+        [1, 99, ..] => -1,
+        [1, second, ref tail @ ..] => second + tail.len() as i32,
+        _ => 0,
+    };
+    println!("slice_match={} dbg={:?} opt={:?}", matched, vec![1, 2, 3], Some((10, "hi")));
+}
+`
+	assertMatchesInterp(t, "wave2_opt", src, true)
+}

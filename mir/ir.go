@@ -13,6 +13,7 @@ type Program struct {
 	Externs   []*ExternFn
 	Functions []*Function
 	Entry     string // mangled name of `main` (empty for library crates)
+	InitFn    string // optional generated static initializer function
 }
 
 // TypeKind classifies concrete monomorphized MIR types.
@@ -186,10 +187,11 @@ type EnumVariant struct {
 
 // StaticDef is a module-level static variable.
 type StaticDef struct {
-	Name    string
-	Type    *Type
-	Mut     bool
-	InitVal ConstVal
+	Name         string
+	Type         *Type
+	Mut          bool
+	HasConstInit bool
+	InitVal      ConstVal
 }
 
 // ExternFn is an `extern "C"` foreign function declaration.
