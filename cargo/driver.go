@@ -685,11 +685,15 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			}
 			var depManifestPath string
 			if resolved.Path != "" {
-				baseDir := cur.Dir
-				if d.Workspace && wsM != nil {
-					baseDir = wsM.Dir
+				if filepath.IsAbs(resolved.Path) {
+					depManifestPath = filepath.Join(resolved.Path, "Cargo.toml")
+				} else {
+					baseDir := cur.Dir
+					if d.Workspace && wsM != nil {
+						baseDir = wsM.Dir
+					}
+					depManifestPath = filepath.Join(baseDir, resolved.Path, "Cargo.toml")
 				}
-				depManifestPath = filepath.Join(baseDir, resolved.Path, "Cargo.toml")
 			} else {
 				wantVer := lockVers[resolved.Package]
 				if wantVer == "" {

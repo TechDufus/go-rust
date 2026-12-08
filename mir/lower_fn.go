@@ -343,6 +343,30 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 	}
+	// &mut [T] <-> &[T] slice reborrow coercion
+	if want.Kind == TySlice && got.Kind == TySlice && TypeEq(got.Elem, want.Elem) {
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "slice_reborrow", Elems: []Operand{op}, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	// Tuple element-wise coercion: `(A, B, i32)` -> `(A, B, usize)`
+	if want.Kind == TyTuple && got.Kind == TyTuple && len(got.Elems) == len(want.Elems) {
+		p := fb.toPlace(op)
+		elems := make([]Operand, len(want.Elems))
+		for i, wt := range want.Elems {
+			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjField, FieldIdx: i, Type: got.Elems[i]}), Type: got.Elems[i]}
+			elems[i] = fb.coerce(Operand{Kind: OpCopy, Place: fp}, wt)
+		}
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: elems, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	// Array element-wise numeric coercion: `[i32; N]` -> `[u16; N]`
+	if want.Kind == TyArray && got.Kind == TyArray && got.Len == want.Len && got.Elem != nil && want.Elem != nil && got.Elem.IsNumeric() && want.Elem.IsNumeric() {
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "array_cast", Elems: []Operand{op}, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
 	// &Vec<T> / &mut Vec<T> -> &[T] / &mut [T]
 	if want.Kind == TySlice && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TyVec {
 		tmp := fb.newTemp(want)
@@ -359,9 +383,9 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "array_as_slice", Elems: []Operand{op}, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
-	// Refine empty `None` / `Vec::new()` / `HashSet::new()` / `HashMap::new()` temps when coerced to concrete container type!
-	if op.Kind != OpConst && len(op.Place.Projs) == 0 && (want.Kind == TyOption || want.Kind == TyVec || want.Kind == TyHashSet || want.Kind == TyHashMap) && got.Kind == want.Kind {
-		if isDefaultGenericTy(got) || (want.Kind == TyOption && got.Elem != nil && got.Elem.Kind == TyI32) {
+	// Refine empty `None` / `Vec::new()` / `HashSet::new()` / `HashMap::new()` / `Box::new(lit)` temps when coerced to concrete container type!
+	if op.Kind != OpConst && len(op.Place.Projs) == 0 && (want.Kind == TyOption || want.Kind == TyVec || want.Kind == TyHashSet || want.Kind == TyHashMap || want.Kind == TyBox) && got.Kind == want.Kind {
+		if isDefaultGenericTy(got) || ((want.Kind == TyOption || want.Kind == TyBox) && got.Elem != nil && got.Elem.Kind == TyI32 && want.Elem != nil && want.Elem.IsInt()) {
 			fb.refineLocalType(op.Place.Local, want)
 			op.Place.Type = want
 			return op
@@ -647,6 +671,45 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt) {
 }
 
 // bindPat binds all pattern variables from place p into the current scope.
+func isZeroSizedType(t *Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.Kind == TyUnit {
+		return true
+	}
+	if t.Kind == TyArray && t.Len == 0 {
+		return true
+	}
+	if t.Kind == TyTuple && len(t.Elems) == 0 {
+		return true
+	}
+	return false
+}
+
+func (fb *fnBuilder) isConstIdentPat(x *syntax.IdentPat) bool {
+	if x == nil || x.ByRef || x.Mut || x.Sub != nil || x.Name == "" || x.Name == "_" {
+		return false
+	}
+	if fb.localConsts != nil {
+		if _, ok := fb.localConsts[x.Name]; ok {
+			return true
+		}
+	}
+	if fb.constArgs != nil {
+		if _, ok := fb.constArgs[x.Name]; ok {
+			return true
+		}
+	}
+	p := &syntax.Path{Segments: []syntax.PathSegment{{Name: x.Name}}}
+	if ent := fb.l.cp.ResolveValue(p, fb.mod); ent != nil {
+		if cd, ok := ent.(*interp.ConstDef); ok && !cd.Static {
+			return true
+		}
+	}
+	return false
+}
+
 func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 	if pat == nil {
 		return
@@ -666,7 +729,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			fb.bindPat(x.Elem, p)
 		}
 	case *syntax.IdentPat:
-		// If ident matches a unit enum variant (e.g. `None`), don't bind a variable.
+		// If ident matches a unit enum variant (e.g. `None`) or a `const` in pattern, don't bind a variable.
 		if p.Type != nil && p.Type.Kind == TyOption && x.Name == "None" {
 			return
 		}
@@ -678,6 +741,9 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 					}
 				}
 			}
+		}
+		if fb.isConstIdentPat(x) {
+			return
 		}
 		ty := p.Type
 		var val Operand
@@ -1010,6 +1076,23 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 					}
 				}
 			}
+		}
+		if fb.isConstIdentPat(x) {
+			if isZeroSizedType(s.Type) {
+				fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
+				return
+			}
+			p := &syntax.Path{Segments: []syntax.PathSegment{{Name: x.Name}}}
+			val := fb.coerce(fb.lowerPathExpr(&syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Path: p}, s.Type), s.Type)
+			cmp := fb.newTemp(BoolTy)
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: s}, Right: val, Type: BoolTy})
+			fb.terminate(Terminator{
+				Kind:      TermSwitchInt,
+				Discr:     Operand{Kind: OpCopy, Place: cmp},
+				Targets:   []SwitchTarget{{Value: 1, Target: matchBB}},
+				Otherwise: failBB,
+			})
+			return
 		}
 		if x.Sub != nil {
 			fb.matchPatBranch(x.Sub, scrut, matchBB, failBB)

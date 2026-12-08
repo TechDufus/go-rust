@@ -614,6 +614,9 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 			envElems[i] = Operand{Kind: OpCopy, Place: rp}
 		} else {
 			envElems[i] = Operand{Kind: OpCopy, Place: c.place}
+			if cl.Move {
+				fb.markMoved(envElems[i])
+			}
 		}
 		envDef.Fields = append(envDef.Fields, Field{Name: c.name, Type: ft})
 	}
@@ -788,7 +791,7 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 		return l.needsDropSeen(ty.Elem, seen)
 	case TyResult:
 		return l.needsDropSeen(ty.Ok, seen) || l.needsDropSeen(ty.Err, seen)
-	case TyDynTrait:
+	case TyDynTrait, TyMutexGuard, TyRwGuard, TySender:
 		return true
 	}
 	return false
@@ -1008,6 +1011,12 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 		}
 	case TyDynTrait:
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "dyn_drop", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
+	case TyMutexGuard:
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_guard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
+	case TyRwGuard:
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "rwguard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
+	case TySender:
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	}
 	fb.terminate(Terminator{Kind: TermReturn})
 	return name

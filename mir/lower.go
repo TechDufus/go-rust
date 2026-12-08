@@ -29,6 +29,8 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		enumSubs:     map[string]map[string]*Type{},
 		tdNames:      map[*interp.TypeDef]string{},
 		usedTdNames:  map[string]int{},
+		fnNames:      map[*interp.FnDef]string{},
+		usedFnNames:  map[string]int{},
 	}
 	// Collect extern "C" functions, traits, and statics across user + extern + std crates.
 	l.collectTraits(cp.Crate.Root)
@@ -119,6 +121,8 @@ type lowerer struct {
 	enumSubs     map[string]map[string]*Type
 	tdNames      map[*interp.TypeDef]string
 	usedTdNames  map[string]int
+	fnNames      map[*interp.FnDef]string
+	usedFnNames  map[string]int
 	curConstArgs map[string]int64
 	queue        []monoWork
 	closureSeq   int
@@ -268,6 +272,54 @@ func (l *lowerer) lowerStaticInits() error {
 	l.prog.Functions = append(l.prog.Functions, mfn)
 	l.prog.InitFn = mfn.Name
 	return nil
+}
+
+func (l *lowerer) evalConstInt(e syntax.Expr, mod *interp.Module, selfTy *Type, tyArgs map[string]*Type) (int64, bool) {
+	if e == nil {
+		return 0, false
+	}
+	if pe, ok := unwrapParens(e).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && l.curConstArgs != nil {
+		if cv, ok2 := l.curConstArgs[pe.Path.Segments[0].Name]; ok2 {
+			return cv, true
+		}
+	}
+	if v, ok := l.cp.EvalConstInt(e, mod); ok {
+		return v, true
+	}
+	if pe, ok := unwrapParens(e).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 2 {
+		tp := &syntax.Path{Segments: pe.Path.Segments[:1]}
+		ct := l.resolvePathType(tp, mod, selfTy, tyArgs)
+		cname := pe.Path.Segments[1].Name
+		if ct != nil {
+			if ct.Kind == TyStruct || ct.Kind == TyEnum {
+				td := l.structDefs[ct.Name]
+				if td == nil {
+					td = l.enumDefs[ct.Name]
+				}
+				if td != nil {
+					for _, im := range td.Impls {
+						if ci, ok2 := im.Consts[cname]; ok2 && ci.Value != nil {
+							if v2, ok3 := l.evalConstInt(ci.Value, im.Mod, ct, nil); ok3 {
+								return v2, true
+							}
+						}
+					}
+				}
+			}
+			for _, tr := range l.allTraits {
+				for _, im := range tr.Impls {
+					if sub, mok := l.matchImplSelf(im, ct); mok {
+						if ci, ok2 := im.Consts[cname]; ok2 && ci.Value != nil {
+							if v2, ok3 := l.evalConstInt(ci.Value, im.Mod, ct, sub); ok3 {
+								return v2, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 func (l *lowerer) evalConst(e syntax.Expr, mod *interp.Module, want *Type) ConstVal {
@@ -426,20 +478,31 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		}
 		return &Type{Kind: TyRef, Elem: elem, Mut: x.Mut}
 	case *syntax.PtrType:
-		return &Type{Kind: TyPtr, Elem: l.resolveType(x.Elem, mod, selfTy, tyArgs), Mut: x.Mut}
+		if pt, ok := x.Elem.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "str" {
+			return StrTy
+		}
+		if st, ok := x.Elem.(*syntax.SliceType); ok {
+			return &Type{Kind: TySlice, Elem: l.resolveType(st.Elem, mod, selfTy, tyArgs), Mut: x.Mut}
+		}
+		elem := l.resolveType(x.Elem, mod, selfTy, tyArgs)
+		if elem != nil && elem.Kind == TyStr {
+			return StrTy
+		}
+		if elem != nil && elem.Kind == TySlice {
+			cp := *elem
+			cp.Mut = x.Mut
+			return &cp
+		}
+		if elem != nil && elem.Kind == TyDynTrait {
+			cp := *elem
+			cp.Mut = x.Mut
+			return &cp
+		}
+		return &Type{Kind: TyPtr, Elem: elem, Mut: x.Mut}
 	case *syntax.SliceType:
 		return &Type{Kind: TySlice, Elem: l.resolveType(x.Elem, mod, selfTy, tyArgs)}
 	case *syntax.ArrayType:
-		var n int64
-		if pe, ok := unwrapParens(x.Len).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && l.curConstArgs != nil {
-			if cv, ok2 := l.curConstArgs[pe.Path.Segments[0].Name]; ok2 {
-				n = cv
-			} else {
-				n, _ = l.cp.EvalConstInt(x.Len, mod)
-			}
-		} else {
-			n, _ = l.cp.EvalConstInt(x.Len, mod)
-		}
+		n, _ := l.evalConstInt(x.Len, mod, selfTy, tyArgs)
 		return &Type{Kind: TyArray, Elem: l.resolveType(x.Elem, mod, selfTy, tyArgs), Len: n}
 	case *syntax.FnPtrType:
 		ps := make([]*Type, len(x.Params))
@@ -594,6 +657,13 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 				sub[gp] = gargs[i]
 			}
 		}
+		if d.Item != nil {
+			for _, gp := range d.Item.Generics.Params {
+				if gp.Kind == syntax.TypeParam && sub[gp.Name] == nil && gp.Default != nil {
+					sub[gp.Name] = l.resolveType(gp.Default, d.Mod, selfTy, sub)
+				}
+			}
+		}
 		return l.resolveType(d.Item.Type, d.Mod, selfTy, sub)
 	case *interp.TypeDef:
 		return l.instantiateTypeDef(d, gargs)
@@ -663,6 +733,12 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			elem = gargs[0]
 		}
 		return &Type{Kind: TyCell, Elem: elem}
+	case "UnsafeCell":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyUnsafeCell, Elem: elem}
 	case "Path":
 		return StrTy
 	case "PathBuf":
@@ -693,6 +769,79 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			elem = gargs[0]
 		}
 		return &Type{Kind: TySlice, Elem: elem, Mut: true}
+	case "MaybeUninit", "ManuallyDrop":
+		if len(gargs) > 0 && gargs[0] != nil {
+			return gargs[0]
+		}
+		return UnitTy
+	case "PhantomData":
+		return UnitTy
+	case "Mutex":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyMutex, Elem: elem}
+	case "MutexGuard":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyMutexGuard, Elem: elem}
+	case "RwLock":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRwLock, Elem: elem}
+	case "RwLockReadGuard":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRwGuard, Elem: elem, Mut: false}
+	case "RwLockWriteGuard":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRwGuard, Elem: elem, Mut: true}
+	case "JoinHandle":
+		elem := UnitTy
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyJoinHandle, Elem: elem}
+	case "Sender", "SyncSender":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TySender, Elem: elem}
+	case "Receiver":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyReceiver, Elem: elem}
+	case "TcpListener":
+		return TcpListenerTy
+	case "TcpStream":
+		return TcpStreamTy
+	case "Duration":
+		return F64Ty
+	case "Ordering":
+		return I32Ty
+	case "AtomicPtr":
+		elem := UnitTy
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyAtomic, Elem: &Type{Kind: TyPtr, Elem: elem, Mut: true}}
+	default:
+		if at := atomicElemByName(name); at != nil {
+			return &Type{Kind: TyAtomic, Elem: at}
+		}
 	}
 	return UnitTy
 }
@@ -751,6 +900,34 @@ func primTypeByName(name string) *Type {
 		return F64Ty
 	case "c_float":
 		return F32Ty
+	}
+	return nil
+}
+
+func atomicElemByName(name string) *Type {
+	switch name {
+	case "AtomicBool":
+		return BoolTy
+	case "AtomicI8":
+		return I8Ty
+	case "AtomicU8":
+		return U8Ty
+	case "AtomicI16":
+		return I16Ty
+	case "AtomicU16":
+		return U16Ty
+	case "AtomicI32":
+		return I32Ty
+	case "AtomicU32":
+		return U32Ty
+	case "AtomicI64":
+		return I64Ty
+	case "AtomicU64":
+		return U64Ty
+	case "AtomicIsize":
+		return IsizeTy
+	case "AtomicUsize":
+		return UsizeTy
 	}
 	return nil
 }
@@ -824,6 +1001,12 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 				elem = gargs[0]
 			}
 			return &Type{Kind: TyCell, Elem: elem}
+		case "UnsafeCell":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyUnsafeCell, Elem: elem}
 		case "Path":
 			return StrTy
 		case "PathBuf":
@@ -854,6 +1037,79 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 				elem = gargs[0]
 			}
 			return &Type{Kind: TySlice, Elem: elem, Mut: true}
+		case "MaybeUninit", "ManuallyDrop":
+			if len(gargs) > 0 && gargs[0] != nil {
+				return gargs[0]
+			}
+			return UnitTy
+		case "PhantomData":
+			return UnitTy
+		case "Mutex":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyMutex, Elem: elem}
+		case "MutexGuard":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyMutexGuard, Elem: elem}
+		case "RwLock":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRwLock, Elem: elem}
+		case "RwLockReadGuard":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRwGuard, Elem: elem, Mut: false}
+		case "RwLockWriteGuard":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRwGuard, Elem: elem, Mut: true}
+		case "JoinHandle":
+			elem := UnitTy
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyJoinHandle, Elem: elem}
+		case "Sender", "SyncSender":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TySender, Elem: elem}
+		case "Receiver":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyReceiver, Elem: elem}
+		case "TcpListener":
+			return TcpListenerTy
+		case "TcpStream":
+			return TcpStreamTy
+		case "Duration":
+			return F64Ty
+		case "Ordering":
+			return I32Ty
+		case "AtomicPtr":
+			elem := UnitTy
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyAtomic, Elem: &Type{Kind: TyPtr, Elem: elem, Mut: true}}
+		default:
+			if at := atomicElemByName(d.Name); at != nil {
+				return &Type{Kind: TyAtomic, Elem: at}
+			}
 		}
 	}
 	if d.Kind == interp.TDPrim {
@@ -1018,16 +1274,33 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 			b.WriteString("__")
 		}
 	} else if fn.Mod != nil {
+		if base, hasBase := l.fnNames[fn]; hasBase {
+			b.WriteString(base)
+			goto afterFnName
+		}
+		var nb strings.Builder
 		if fn.Mod.Crate != nil && fn.Mod.Crate.Name != "" && fn.Mod.Crate.Name != "main" {
-			b.WriteString(sanitizeIdent(fn.Mod.Crate.Name))
-			b.WriteString("__")
+			nb.WriteString(sanitizeIdent(fn.Mod.Crate.Name))
+			nb.WriteString("__")
 		}
 		if fn.Mod.Path != "" && fn.Mod.Path != "crate" {
-			b.WriteString(sanitizeIdent(fn.Mod.Path))
-			b.WriteString("__")
+			nb.WriteString(sanitizeIdent(fn.Mod.Path))
+			nb.WriteString("__")
 		}
+		nb.WriteString(sanitizeIdent(fn.Name))
+		cand := nb.String()
+		if n := l.usedFnNames[cand]; n > 0 {
+			l.usedFnNames[cand] = n + 1
+			cand = fmt.Sprintf("%s__f%d", cand, n)
+		} else {
+			l.usedFnNames[cand] = 1
+		}
+		l.fnNames[fn] = cand
+		b.WriteString(cand)
+		goto afterFnName
 	}
 	b.WriteString(sanitizeIdent(fn.Name))
+afterFnName:
 	if fn.Impl != nil && len(fn.Impl.Params) > 0 && tyArgs != nil {
 		for _, gp := range fn.Impl.Params {
 			if t, ok := tyArgs[gp]; ok && t != nil {
@@ -1249,6 +1522,8 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			return concrete.Kind == TyRefCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Cell":
 			return concrete.Kind == TyCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "UnsafeCell":
+			return concrete.Kind == TyUnsafeCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "HashSet", "BTreeSet":
 			return concrete.Kind == TyHashSet && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "HashMap", "BTreeMap":
@@ -1528,7 +1803,7 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 				} else if pt != nil && at != nil && pt.IsInt() && at.IsInt() {
 					sc += 3
 				} else if pt != nil && at != nil {
-					sc -= 10
+					sc -= 100
 				}
 			}
 		}
@@ -1615,7 +1890,7 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 			}
 		}
 	}
-	if best != nil {
+	if best != nil && (len(argTys) == 0 || best.score >= 0) {
 		return best.fn, best.self, best.sub
 	}
 	return nil, nil, nil

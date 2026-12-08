@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
@@ -113,13 +114,16 @@ func Build(file, src string, opts BuildOptions, stdout, stderr io.Writer) int {
 		cc = "cc"
 	}
 
-	args := []string{"-std=c11", "-ffp-contract=off", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-function"}
+	args := []string{"-std=c11", "-fno-strict-aliasing", "-ffp-contract=off", "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-function"}
 	if opts.Optimize {
 		args = append(args, "-O3", "-DNDEBUG")
 	} else {
 		args = append(args, "-O0")
 	}
 	args = append(args, cPath, "-o", outBin, "-lm")
+	if runtime.GOOS != "windows" {
+		args = append(args, "-lpthread")
+	}
 	args = append(args, opts.LinkFlags...)
 
 	cmd := exec.Command(cc, args...)

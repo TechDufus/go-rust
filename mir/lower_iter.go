@@ -21,7 +21,7 @@ func peelIterChain(e syntax.Expr) (syntax.Expr, []iterStage) {
 			break
 		}
 		switch mc.Method {
-		case "map", "filter", "flat_map", "take", "skip":
+		case "map", "filter", "take_while", "flat_map", "take", "skip":
 			if len(mc.Args) == 1 {
 				rev = append(rev, iterStage{kind: mc.Method, arg: mc.Args[0]})
 				cur = unwrapParens(mc.Recv)
@@ -185,6 +185,8 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	isStr := innerWant != nil && innerWant.Kind == TyString
 	var acc Place
 	var outHint *Type
+	var accInitBlock BlockID
+	accInitIdx := -1
 	if isMap {
 		acc = fb.newTemp(innerWant)
 		fb.emitAssign(acc, Rvalue{Kind: RvIntrinsic, Intrinsic: "hashmap_new", Type: innerWant})
@@ -204,6 +206,8 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 		}
 		vt := &Type{Kind: TyVec, Elem: elemT}
 		acc = fb.newTemp(vt)
+		accInitBlock = fb.cur
+		accInitIdx = len(fb.fn.Blocks[fb.cur].Stmts)
 		fb.emitAssign(acc, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: vt})
 		outHint = elemT
 	}
@@ -305,6 +309,12 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 			keepBB := fb.newBlock()
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
 			fb.cur = keepBB
+		case "take_while":
+			refItem := fb.refOfPlace(fb.toPlace(item), false)
+			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			fb.cur = keepBB
 		case "map":
 			var mapHint *Type
 			if si == len(active)-1 {
@@ -383,6 +393,10 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 		if innerWant == nil && item.Type() != nil && !TypeEq(acc.Type.Elem, item.Type()) {
 			acc.Type = &Type{Kind: TyVec, Elem: item.Type()}
 			fb.fn.Locals[acc.Local].Type = acc.Type
+			if accInitIdx >= 0 {
+				fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Place.Type = acc.Type
+				fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Rvalue.Type = acc.Type
+			}
 		}
 		refAcc := fb.refOfPlace(acc, true)
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refAcc}, fb.coerce(item, acc.Type.Elem)}, Type: UnitTy})
@@ -521,6 +535,12 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, x.Pos)
 			keepBB := fb.newBlock()
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			fb.cur = keepBB
+		case "take_while":
+			refItem := fb.refOfPlace(fb.toPlace(item), false)
+			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, x.Pos)
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
 			fb.cur = keepBB
 		case "map":
 			item = fb.applyMapper(st.arg, item, nil, x.Pos)
@@ -675,6 +695,12 @@ func (fb *fnBuilder) runCustomIterLoop(
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
 			keepBB := fb.newBlock()
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: condBB})
+			fb.cur = keepBB
+		case "take_while":
+			refItem := fb.refOfPlace(fb.toPlace(item), false)
+			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
 			fb.cur = keepBB
 		case "map":
 			var mapHint *Type

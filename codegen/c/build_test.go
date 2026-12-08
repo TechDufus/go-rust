@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -548,4 +549,229 @@ fn main() {
 `
 	assertMatchesInterp(t, "wave4_dbg", src, false)
 	assertMatchesInterp(t, "wave4_opt", src, true)
+}
+
+func TestBuildWave5Features(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no cc compiler available")
+	}
+	// Part 1: Concurrency & Networking (POSIX threads, Mutex, RwLock, Atomics, mpsc, Tcp)
+	if runtime.GOOS != "windows" {
+		concSrc := `
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::thread;
+
+fn main() {
+    // 1. Arc<Mutex<i32>> across 4 OS threads
+    let mu = Arc::new(Mutex::new(0i32));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let m = Arc::clone(&mu);
+        handles.push(thread::spawn(move || {
+            for _ in 0..5000 {
+                let mut g = m.lock().unwrap();
+                *g += 1;
+            }
+            5000i32
+        }));
+    }
+    let mut join_sum = 0i32;
+    for h in handles {
+        join_sum += h.join().unwrap();
+    }
+    let mu_val = *mu.lock().unwrap();
+
+    // 2. Arc<AtomicUsize> + CAS across 4 OS threads
+    let atom = Arc::new(AtomicUsize::new(0));
+    let mut ahandles = Vec::new();
+    for _ in 0..4 {
+        let a = Arc::clone(&atom);
+        ahandles.push(thread::spawn(move || {
+            for _ in 0..5000 {
+                a.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for h in ahandles {
+        h.join().unwrap();
+    }
+    let cas_ok = atom.compare_exchange(20000, 21000, Ordering::SeqCst, Ordering::Relaxed).is_ok();
+    let atom_val = atom.load(Ordering::SeqCst);
+
+    // 3. RwLock
+    let rw = RwLock::new(vec![1i32, 2, 3]);
+    rw.write().unwrap().push(4);
+    let rw_len = rw.read().unwrap().len();
+
+    // 4. Multi-producer mpsc::channel with RAII Sender drop closing channel
+    let (tx, rx) = mpsc::channel::<i32>();
+    let tx1 = tx.clone();
+    let tx2 = tx;
+    let t1 = thread::spawn(move || {
+        for i in 1..=5 {
+            tx1.send(i).unwrap();
+        }
+    });
+    let t2 = thread::spawn(move || {
+        for i in 6..=10 {
+            tx2.send(i).unwrap();
+        }
+    });
+    let mut chan_sum = 0;
+    while let Ok(v) = rx.recv() {
+        chan_sum += v;
+    }
+    t1.join().unwrap();
+    t2.join().unwrap();
+
+    // 5. Loopback TCP listener + client across threads
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 32];
+        let n = stream.read(&mut buf).unwrap();
+        stream.write_all(&buf[..n]).unwrap();
+        stream.shutdown(Shutdown::Both).unwrap();
+    });
+    let mut cli = TcpStream::connect(addr).unwrap();
+    cli.write_all(b"hello_tcp").unwrap();
+    cli.shutdown(Shutdown::Write).unwrap();
+    let mut resp = [0u8; 32];
+    let n = cli.read(&mut resp).unwrap();
+    srv.join().unwrap();
+    let echoed = std::str::from_utf8(&resp[..n]).unwrap().to_string();
+
+    println!("mu={} join={} atom={} cas={} rw={} chan={} tcp={}",
+        mu_val, join_sum, atom_val, cas_ok, rw_len, chan_sum, echoed);
+}
+`
+		got, code := buildAndRun(t, "wave5_conc_opt", concSrc, true)
+		want := "mu=20000 join=20000 atom=21000 cas=true rw=4 chan=55 tcp=hello_tcp\n"
+		if code != 0 || got != want {
+			t.Fatalf("wave5 concurrency/net mismatch (code=%d):\ngot:  %q\nwant: %q", code, got, want)
+		}
+	}
+
+	// Part 2: Low-level unsafe, cells, From/?, TypeAlias defaults, const patterns, chained iters, slice ops
+	coreSrc := `
+use std::cell::{Cell, UnsafeCell};
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::ptr;
+
+#[derive(Debug)]
+struct InnerErr(i32);
+
+#[derive(Debug)]
+struct OuterErr(i32);
+
+impl From<InnerErr> for OuterErr {
+    fn from(e: InnerErr) -> Self {
+        OuterErr(e.0 * 10)
+    }
+}
+
+type MyResult<T, E = OuterErr> = Result<T, E>;
+
+fn may_fail(flag: bool) -> Result<i32, InnerErr> {
+    if flag { Ok(7) } else { Err(InnerErr(3)) }
+}
+
+fn propagate(flag: bool) -> MyResult<i32> {
+    let v = may_fail(flag)?;
+    Ok(v + 1)
+}
+
+#[derive(Copy, Clone)]
+struct Wrap(WrapInner);
+
+#[derive(Copy, Clone)]
+struct WrapInner {
+    f: fn(Wrap) -> i32,
+    v: i32,
+    _m: PhantomData<u8>,
+}
+
+fn eval_wrap(w: Wrap) -> i32 { w.0.v + 5 }
+
+const MODE_A: usize = 0;
+const MODE_B: usize = 1;
+
+fn pick_mode(m: usize) -> i32 {
+    match m {
+        MODE_A => 100,
+        MODE_B => 200,
+        _ => 300,
+    }
+}
+
+fn main() {
+    // 1. MaybeUninit + ManuallyDrop + ptr ops
+    let mut buf: [MaybeUninit<u8>; 4] = MaybeUninit::uninit_array();
+    buf[0].write(b'r');
+    buf[1].write(b'u');
+    buf[2].write(b's');
+    buf[3].write(b't');
+    let mut dst = [0u8; 4];
+    unsafe {
+        ptr::copy_nonoverlapping(buf.as_ptr() as *const u8, dst.as_mut_ptr(), 4);
+    }
+    let md = ManuallyDrop::new(42i32);
+    let md_v = ManuallyDrop::into_inner(md);
+
+    // 2. UnsafeCell + Cell::from_mut + as_slice_of_cells + Cell::take
+    let uc = UnsafeCell::new(10i32);
+    unsafe { *uc.get() += 5; }
+    let mut arr = [1u8, 2, 3, 4];
+    let cells = Cell::from_mut(&mut arr[..]).as_slice_of_cells();
+    cells[1].set(cells[0].get() + cells[2].get());
+    let c = Cell::new(99i32);
+    let taken = c.take();
+
+    // 3. ? From conversion + TypeAlias default E = OuterErr
+    let r1 = propagate(true);
+    let r2 = propagate(false);
+
+    // 4. Const patterns + recursive fn-ptr struct + PhantomData
+    let w = Wrap(WrapInner { f: eval_wrap, v: 37, _m: PhantomData });
+    let wv = (w.0.f)(w);
+
+    // 5. Chained iterators: take_while + rev + count, zip + skip, rev + enumerate + fold, Option::zip
+    let nums = [0u8, 0, 5, 3, 0, 0];
+    let trailing_zeros = nums.iter().rev().take_while(|&x| *x == 0).count();
+    let a = [10i32, 20, 30, 40];
+    let mut b = [0i32; 5];
+    for (&av, bv) in a.iter().zip(b[1..].iter_mut()).skip(1) {
+        *bv = av + 1;
+    }
+    let folded = [1i32, 2, 3].iter().rev().enumerate().fold(0i32, |acc, (i, &x)| acc + (i as i32 + 1) * x);
+    let oz = Some(10i32).zip(Some(20i32));
+
+    // 6. Slice methods + bit manipulation
+    let mut s = [1u8, 2, 3, 4, 5];
+    (&mut s[..]).copy_within(0..3, 2);
+    let rep = b"ab".repeat(3);
+    let rev16 = 0b1011_0000_0000_0001u16.reverse_bits();
+
+    println!("ptr={:?} md={} uc={} arr={:?} cell=({},{}) prop=({:?},{:?}) modes=({},{},{}) wrap={} tz={} b={:?} fold={} oz={:?} cw={:?} rep={:?} rev={}",
+        dst, md_v, uc.into_inner(), arr, taken, c.get(), r1, r2,
+        pick_mode(0), pick_mode(1), pick_mode(2), wv,
+        trailing_zeros, b, folded, oz, s, rep, rev16);
+}
+`
+	wantCore := "ptr=[114, 117, 115, 116] md=42 uc=15 arr=[1, 4, 3, 4] cell=(99,0) prop=(Ok(8),Err(OuterErr(30))) modes=(100,200,300) wrap=42 tz=2 b=[0, 0, 21, 31, 41] fold=10 oz=Some((10, 20)) cw=[1, 2, 1, 2, 3] rep=[97, 98, 97, 98, 97, 98] rev=32781\n"
+	for _, opt := range []bool{false, true} {
+		name := "wave5_core_dbg"
+		if opt {
+			name = "wave5_core_opt"
+		}
+		got, code := buildAndRun(t, name, coreSrc, opt)
+		if code != 0 || got != wantCore {
+			t.Fatalf("%s mismatch (code=%d):\ngot:  %q\nwant: %q", name, code, got, wantCore)
+		}
+	}
 }

@@ -103,6 +103,8 @@ func (t *Type) String() string {
 		return "RefCell<" + t.Elem.String() + ">"
 	case TyCell:
 		return "Cell<" + t.Elem.String() + ">"
+	case TyUnsafeCell:
+		return "UnsafeCell<" + t.Elem.String() + ">"
 	case TyBufReader:
 		return "BufReader<" + t.Elem.String() + ">"
 	case TyRange:
@@ -116,6 +118,26 @@ func (t *Type) String() string {
 			parts[i] = e.String()
 		}
 		return fmt.Sprintf("fn(%s) -> %s", strings.Join(parts, ", "), t.Ret.String())
+	case TyMutex:
+		return "Mutex<" + t.Elem.String() + ">"
+	case TyMutexGuard:
+		return "MutexGuard<" + t.Elem.String() + ">"
+	case TyRwLock:
+		return "RwLock<" + t.Elem.String() + ">"
+	case TyRwGuard:
+		return "RwGuard<" + t.Elem.String() + ">"
+	case TyAtomic:
+		return "Atomic<" + t.Elem.String() + ">"
+	case TyJoinHandle:
+		return "JoinHandle<" + t.Elem.String() + ">"
+	case TySender:
+		return "Sender<" + t.Elem.String() + ">"
+	case TyReceiver:
+		return "Receiver<" + t.Elem.String() + ">"
+	case TyTcpListener:
+		return "TcpListener"
+	case TyTcpStream:
+		return "TcpStream"
 	default:
 		return "<unknown>"
 	}
@@ -219,6 +241,8 @@ func (t *Type) Mangle() string {
 		return "refcell_" + t.Elem.Mangle()
 	case TyCell:
 		return "cell_" + t.Elem.Mangle()
+	case TyUnsafeCell:
+		return "ucell_" + t.Elem.Mangle()
 	case TyBufReader:
 		return "bufr_" + t.Elem.Mangle()
 	case TyRange:
@@ -232,6 +256,29 @@ func (t *Type) Mangle() string {
 			parts[i] = e.Mangle()
 		}
 		return "fn_" + strings.Join(parts, "_") + "_r_" + t.Ret.Mangle()
+	case TyMutex:
+		return "mutex_" + t.Elem.Mangle()
+	case TyMutexGuard:
+		return "mguard_" + t.Elem.Mangle()
+	case TyRwLock:
+		return "rwlock_" + t.Elem.Mangle()
+	case TyRwGuard:
+		if t.Mut {
+			return "rwguard_m_" + t.Elem.Mangle()
+		}
+		return "rwguard_" + t.Elem.Mangle()
+	case TyAtomic:
+		return "atomic_" + t.Elem.Mangle()
+	case TyJoinHandle:
+		return "join_" + t.Elem.Mangle()
+	case TySender:
+		return "tx_" + t.Elem.Mangle()
+	case TyReceiver:
+		return "rx_" + t.Elem.Mangle()
+	case TyTcpListener:
+		return "tcplistener"
+	case TyTcpStream:
+		return "tcpstream"
 	default:
 		return "unk"
 	}
@@ -252,8 +299,10 @@ func TypeEq(a, b *Type) bool {
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)
 	case TyArray:
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
-	case TyVec, TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell:
+	case TyVec, TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
 		return TypeEq(a.Elem, b.Elem)
+	case TyRwGuard:
+		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)
 	case TyRange:
 		return a.Inclusive == b.Inclusive && TypeEq(a.Elem, b.Elem)
 	case TyResult:
