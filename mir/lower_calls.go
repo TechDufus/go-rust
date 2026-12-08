@@ -53,7 +53,14 @@ func (fb *fnBuilder) lowerBlanketConversion(t *Type, name string, e *syntax.Call
 		}
 		return fb.coerce(arg, t), true
 	case name == "try_from" && !t.IsNumeric():
-		arg := fb.lowerExpr(e.Args[0], t)
+		argWant := t
+		if t.Kind == TyChar {
+			argWant = U32Ty // `impl TryFrom<u32> for char`
+		}
+		arg := fb.lowerExpr(e.Args[0], argWant)
+		if t.Kind == TyChar && arg.Type() != nil && arg.Type().Kind == TyU32 {
+			return fb.lowerCharTryFrom(arg), true
+		}
 		if !TypeEq(arg.Type(), t) {
 			fb.fail(e.Pos, "unsupported call `try_from` from %s to %s in MIR (in %s)", arg.Type(), t, fb.fn.Name)
 			return fb.unitOp(), true
@@ -78,7 +85,7 @@ func (fb *fnBuilder) lowerBlanketConversion(t *Type, name string, e *syntax.Call
 // otherwise Err(TryFromIntError).
 func (fb *fnBuilder) lowerIntTryConvert(v Operand, target *Type) Operand {
 	src := v.Type()
-	rt := &Type{Kind: TyResult, Ok: target, Err: StringTy}
+	rt := &Type{Kind: TyResult, Ok: target, Err: fb.l.stdErrorType("TryFromIntError")}
 	res := fb.newTemp(rt)
 	if src == nil || !src.IsInt() {
 		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.coerce(v, target)}, Type: rt})
@@ -113,11 +120,9 @@ func (fb *fnBuilder) lowerIntTryConvert(v Operand, target *Type) Operand {
 	fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{{Kind: OpCopy, Place: cast}}, Type: rt})
 	fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 	fb.cur = errBB
-	// TryFromIntError displays the overflow direction: negative sources underflow.
-	setErr := func(text string) {
-		msg := fb.newTemp(StringTy)
-		fb.emitAssign(msg, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_from_str", Elems: []Operand{fb.strOp(text)}, Type: StringTy})
-		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{{Kind: OpCopy, Place: msg}}, Type: rt})
+	// TryFromIntError records the overflow direction: negative sources underflow.
+	setErr := func(kind string) {
+		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{fb.stdErrorValue("TryFromIntError", kind)}, Type: rt})
 		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 	}
 	if src.IsSignedInt() {
@@ -126,10 +131,10 @@ func (fb *fnBuilder) lowerIntTryConvert(v Operand, target *Type) Operand {
 		smallBB, largeBB := fb.newBlock(), fb.newBlock()
 		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: neg}, Targets: []SwitchTarget{{Value: 1, Target: smallBB}}, Otherwise: largeBB})
 		fb.cur = smallBB
-		setErr("number too small to fit in target type")
+		setErr("NegOverflow")
 		fb.cur = largeBB
 	}
-	setErr("number too large to fit in target type")
+	setErr("PosOverflow")
 	fb.cur = joinBB
 	return Operand{Kind: OpCopy, Place: res}
 }
@@ -4300,7 +4305,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		}
 		if last == "from_str" && len(args) == 1 {
 			s := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: pt, Err: StringTy}
+			rt := fb.l.parseResultType(pt)
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_parse", Elems: []Operand{s}, TyArgs: []*Type{pt}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}, true
@@ -4308,7 +4313,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		if last == "from_str_radix" && len(args) == 2 && pt.IsInt() {
 			s := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
 			r := fb.coerce(fb.lowerExpr(args[1], U32Ty), U32Ty)
-			rt := &Type{Kind: TyResult, Ok: pt, Err: StringTy}
+			rt := fb.l.parseResultType(pt)
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_parse_radix", Elems: []Operand{s, r}, TyArgs: []*Type{pt}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}, true
@@ -4606,7 +4611,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 
 	// Propagate expected type into `x.parse().unwrap()`, `x.parse_args().expect(...)`, `x.base10_parse().ok()`, `x.parse().map(Some)`, `x.try_into().unwrap()`, etc.
 	var recvPlace Place
-	if (e.Method == "unwrap" || e.Method == "expect") && want != nil {
+	if (e.Method == "unwrap" || e.Method == "expect" || e.Method == "unwrap_or" || e.Method == "unwrap_or_default" || e.Method == "unwrap_or_else") && want != nil {
 		if pmc, ok := unwrapParens(e.Recv).(*syntax.MethodCallExpr); ok && (pmc.Method == "parse" || pmc.Method == "parse_args" || pmc.Method == "parse_body" || pmc.Method == "try_into" || pmc.Method == "base10_parse") {
 			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: want, Err: StringTy}))
 		} else {
@@ -4914,8 +4919,16 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	dynP := fb.derefPlaceIfRef(recvPlace)
 	if dynP.Type != nil && dynP.Type.Kind == TyDynTrait {
 		if def := fb.l.dynMap[dynP.Type.Name]; def != nil {
+			hasSlot := func(name string) bool {
+				for _, m := range def.Methods {
+					if m.Name == name {
+						return true
+					}
+				}
+				return false
+			}
 			for _, m := range def.Methods {
-				if m.Name == e.Method {
+				if m.Name == e.Method || (e.Method == "fmt" && m.Name == "fmt_debug" && !hasSlot("fmt")) {
 					args := make([]Operand, len(e.Args))
 					for i, ae := range e.Args {
 						var pw *Type
@@ -7438,7 +7451,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 					return fb.emitUserCallOps(fn, st, sub, nil, []Operand{s}, want, e.Pos)
 				}
 			}
-			rt := &Type{Kind: TyResult, Ok: target, Err: StringTy}
+			rt := fb.l.parseResultType(target)
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_parse", Elems: []Operand{s}, TyArgs: []*Type{target}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
@@ -11402,6 +11415,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "kind":
+		if bty.Kind == TyStruct && len(e.Args) == 0 {
+			if st := fb.l.structMap[bty.Name]; st != nil && len(st.Fields) == 1 && st.Fields[0].Name == "kind" {
+				if _, _, isStd := StdErrorMessages(bty.Name); isStd {
+					// `ParseIntError::kind(&self) -> &IntErrorKind`
+					kp := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "kind", Type: st.Fields[0].Type}), Type: st.Fields[0].Type}
+					return Operand{Kind: OpCopy, Place: fb.refOfPlace(kp, false)}
+				}
+			}
+		}
 		if bty.Kind == TyString && len(e.Args) == 0 && fb.l.cp.Std != nil {
 			if ioMod, ok := fb.l.cp.Std.Root.Types["io"].(*interp.Module); ok && ioMod != nil {
 				if ekTD, ok2 := ioMod.Types["ErrorKind"].(*interp.TypeDef); ok2 {

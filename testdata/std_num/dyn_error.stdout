@@ -1,0 +1,10 @@
+my error 3 / MyErr(3) / true
+ok 8
+number too large to fit in target type / ParseIntError { kind: PosOverflow }
+cannot parse integer from empty string / ParseIntError { kind: Empty }
+invalid digit found in string / ParseIntError { kind: InvalidDigit }
+Err(ParseIntError { kind: PosOverflow })
+plain / "plain"
+owned / "owned"
+wrapped / Wrapped { inner: MyErr(9) }
+caused by: my error 9 / MyErr(9)

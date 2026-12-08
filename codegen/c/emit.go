@@ -135,6 +135,11 @@ func (e *emitter) emitProgram() (string, error) {
 		}
 		fnDefs.WriteByte('\n')
 	}
+	// VTable trampolines too: their Debug shims register helpers.
+	var vtDefs strings.Builder
+	for _, vt := range e.prog.VTables {
+		e.emitVTable(&vtDefs, vt)
+	}
 
 	var out strings.Builder
 	out.WriteString(runtimeC)
@@ -228,9 +233,7 @@ func (e *emitter) emitProgram() (string, error) {
 	out.WriteByte('\n')
 
 	// Concrete VTable trampolines & static instances.
-	for _, vt := range e.prog.VTables {
-		e.emitVTable(&out, vt)
-	}
+	out.WriteString(vtDefs.String())
 	if len(e.prog.VTables) > 0 {
 		out.WriteByte('\n')
 	}
@@ -1293,6 +1296,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		} else {
 			fmt.Fprintf(out, "    gr_eprint_str(%s);\n", e.emitOp(fn, a))
 		}
+	case "std_error_display":
+		self := fmt.Sprintf("(*(%s))", e.emitOp(fn, rv.Elems[0]))
+		fmt.Fprintf(out, "    gr_string_push_str((%s).buf, %s);\n", e.emitOp(fn, rv.Elems[1]), stdErrorDisplay(rv.Elems[0].Type().Elem, self))
 	case "fmt_write_str":
 		fop := e.emitOp(fn, rv.Elems[0])
 		sop := rv.Elems[1]
@@ -1675,63 +1681,12 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    { gr_string %s = %s; %s = (%s){ (uint8_t *)%s.ptr, %s.len, %s.cap }; }\n", ts, e.emitOp(fn, rv.Elems[0]), dst, e.cType(rv.Type), ts, ts, ts)
 	case "str_trim":
 		fmt.Fprintf(out, "    %s = gr_str_trim(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "str_parse_radix":
-		target := rv.TyArgs[0]
-		sop := e.emitOp(fn, rv.Elems[0])
-		rop := e.emitOp(fn, rv.Elems[1])
-		if target.IsUnsignedInt() {
-			maxExpr := "UINT64_MAX"
-			switch target.Kind {
-			case mir.TyU8:
-				maxExpr = "UINT8_MAX"
-			case mir.TyU16:
-				maxExpr = "UINT16_MAX"
-			case mir.TyU32:
-				maxExpr = "UINT32_MAX"
-			case mir.TyUsize:
-				maxExpr = "SIZE_MAX"
-			case mir.TyU128:
-				maxExpr = "(~(__uint128_t)0)"
-			}
-			fmt.Fprintf(out, "    { __uint128_t _v = 0; if (gr_parse_u128_radix(%s, (uint32_t)(%s), %s, &_v)) { (%s).is_ok = true; (%s).u.ok = (%s)_v; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse int error\", 15)); } }\n",
-				sop, rop, maxExpr, dst, dst, e.cType(target), dst, dst)
-		} else {
-			minExpr, maxExpr := "INT64_MIN", "INT64_MAX"
-			switch target.Kind {
-			case mir.TyI8:
-				minExpr, maxExpr = "INT8_MIN", "INT8_MAX"
-			case mir.TyI16:
-				minExpr, maxExpr = "INT16_MIN", "INT16_MAX"
-			case mir.TyI32:
-				minExpr, maxExpr = "INT32_MIN", "INT32_MAX"
-			case mir.TyIsize:
-				minExpr, maxExpr = "PTRDIFF_MIN", "PTRDIFF_MAX"
-			case mir.TyI128:
-				minExpr, maxExpr = "(-((__int128_t)1 << 126) - ((__int128_t)1 << 126))", "(((__int128_t)1 << 126) - 1 + ((__int128_t)1 << 126))"
-			}
-			fmt.Fprintf(out, "    { __int128_t _v = 0; if (gr_parse_i128_radix(%s, (uint32_t)(%s), %s, %s, &_v)) { (%s).is_ok = true; (%s).u.ok = (%s)_v; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse int error\", 15)); } }\n",
-				sop, rop, minExpr, maxExpr, dst, dst, e.cType(target), dst, dst)
+	case "str_parse_radix", "str_parse":
+		radix := "10"
+		if rv.Intrinsic == "str_parse_radix" {
+			radix = fmt.Sprintf("(uint32_t)(%s)", e.emitOp(fn, rv.Elems[1]))
 		}
-	case "str_parse":
-		target := rv.TyArgs[0]
-		sop := e.emitOp(fn, rv.Elems[0])
-		ts, tb, te := e.nextTmp(), e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "    { gr_str %s = gr_str_trim(%s); char %s[128]; size_t _n = %s.len < 127 ? %s.len : 127; memcpy(%s, %s.ptr, _n); %s[_n] = '\\0'; char *%s = NULL;\n",
-			ts, sop, tb, ts, ts, tb, ts, tb, te)
-		switch {
-		case target.Kind == mir.TyF32:
-			fmt.Fprintf(out, "      float _v = strtof(%s, &%s); if (%s == %s || *%s != '\\0') { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse float error\", 17)); } else { (%s).is_ok = true; (%s).u.ok = _v; } }\n",
-				tb, te, te, tb, te, dst, dst, dst, dst)
-		case target.Kind == mir.TyF64:
-			fmt.Fprintf(out, "      double _v = strtod(%s, &%s); if (%s == %s || *%s != '\\0') { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse float error\", 17)); } else { (%s).is_ok = true; (%s).u.ok = _v; } }\n",
-				tb, te, te, tb, te, dst, dst, dst, dst)
-		case target.IsUnsignedInt():
-			fmt.Fprintf(out, "      unsigned long long _v = strtoull(%s, &%s, 10); if (%s == %s || *%s != '\\0') { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse int error\", 15)); } else { (%s).is_ok = true; (%s).u.ok = (%s)_v; } }\n",
-				tb, te, te, tb, te, dst, dst, dst, dst, e.cType(target))
-		default:
-			fmt.Fprintf(out, "      long long _v = strtoll(%s, &%s, 10); if (%s == %s || *%s != '\\0') { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse int error\", 15)); } else { (%s).is_ok = true; (%s).u.ok = (%s)_v; } }\n",
-				tb, te, te, tb, te, dst, dst, dst, dst, e.cType(target))
-		}
+		e.emitParse(out, dst, e.emitOp(fn, rv.Elems[0]), radix, rv.TyArgs[0], rv.Type)
 	case "alloc_alloc":
 		sz := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    %s = (uint8_t*)malloc((size_t)(%s) ? (size_t)(%s) : 1);\n", dst, sz, sz)
@@ -2838,17 +2793,29 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 		}
 	case mir.TyDynTrait:
 		if dtDef := e.dynByKey[ty.Name]; dtDef != nil {
-			for _, m := range dtDef.Methods {
-				if m.Name == "fmt" {
-					tv, tf := e.nextTmp(), e.nextTmp()
-					fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s }; (%s.vt->m_fmt)(%s.data, %s); }\n",
-						e.cType(ty), tv, valS, tf, bufExpr, tv, tv, tf)
-					return
+			slots := []string{"fmt"}
+			if spec.Trait == "?" {
+				slots = []string{"fmt_debug", "fmt"}
+			}
+			for _, want := range slots {
+				for _, m := range dtDef.Methods {
+					if m.Name == want {
+						tv, tf := e.nextTmp(), e.nextTmp()
+						fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s }; (%s.vt->m_%s)(%s.data, %s); }\n",
+							e.cType(ty), tv, valS, tf, bufExpr, tv, want, tv, tf)
+						return
+					}
 				}
 			}
 		}
 		e.emitFormatValueRaw(out, bufExpr, valS, ty, spec.Trait == "?")
 	case mir.TyStruct, mir.TyEnum:
+		if spec.Trait == "" {
+			if msg := stdErrorDisplay(ty, valS); msg != "" {
+				fmt.Fprintf(out, "    gr_fmt_push_padded(%s, %s, '%c', %d, %d, '<');\n", bufExpr, msg, fillC, alignC, width)
+				return
+			}
+		}
 		// User `impl fmt::Display` (including generic impls like `impl<B> Display for Cow<B>`) for `{}`.
 		if spec.Trait == "" {
 			if matched := e.userFmtFn(ty, "Display"); matched != "" {
@@ -2974,6 +2941,24 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 			return
 		}
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.Name+">"))
+	case mir.TyDynTrait:
+		if dtDef := e.dynByKey[ty.Name]; dtDef != nil {
+			slots := []string{"fmt"}
+			if debugMode {
+				slots = []string{"fmt_debug", "fmt"}
+			}
+			for _, want := range slots {
+				for _, m := range dtDef.Methods {
+					if m.Name == want {
+						tv, tf := e.nextTmp(), e.nextTmp()
+						fmt.Fprintf(out, "      { %s %s = %s; gr_fmt %s = { %s }; (%s.vt->m_%s)(%s.data, %s); }\n",
+							e.cType(ty), tv, exprS, tf, bufExpr, tv, want, tv, tf)
+						return
+					}
+				}
+			}
+		}
+		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.String()+">"))
 	default:
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.String()+">"))
 	}
@@ -3433,6 +3418,18 @@ func (e *emitter) emitVTable(out *strings.Builder, vt *mir.VTableDef) {
 				fmt.Fprintf(out, "    if (s->len > 0) { s->len--; r.is_some = true; r.val = %s; }\n", backExpr)
 			}
 			out.WriteString("    return r;\n")
+		} else if (m.Name == "fmt_debug" || m.Name == "fmt") && len(m.Params) == 1 && m.Params[0].Kind == mir.TyFormatter && vt.ImplType != nil {
+			// Derived Debug (or a missing Display) through dyn: format the
+			// concrete value directly.
+			e.emitFormatValueRaw(out, "(_a0).buf", fmt.Sprintf("(*(%s *)_p)", implC), vt.ImplType, m.Name == "fmt_debug")
+			if !isVoid {
+				fmt.Fprintf(out, "    %s r; memset(&r, 0, sizeof(r)); r.is_ok = true; return r;\n", retC)
+			}
+		} else if (m.Name == "source" || m.Name == "cause") && m.Ret != nil && m.Ret.Kind == mir.TyOption {
+			// Error's default source()/cause(): None.
+			fmt.Fprintf(out, "    %s r; memset(&r, 0, sizeof(r)); return r;\n", retC)
+		} else if m.Name == "description" && m.Ret != nil && m.Ret.Kind == mir.TyStr {
+			out.WriteString("    return gr_str_lit(\"description() is deprecated; use Display\", 41);\n")
 		} else {
 			out.WriteString("    gr_panic(\"unimplemented dyn trait method\");\n")
 		}

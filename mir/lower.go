@@ -1173,7 +1173,9 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return U64Ty
 	case "Formatter":
 		return FormatterTy
-	case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError":
+	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError":
+		return l.stdErrorType(name)
+	case "Error", "Utf8Error", "FromUtf8Error":
 		return StringTy
 	case "Bytes":
 		return &Type{Kind: TyVec, Elem: U8Ty}
@@ -1522,7 +1524,9 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return U64Ty
 		case "Formatter":
 			return FormatterTy
-		case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError", "TryFromIntError", "TryFromSliceError":
+		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError":
+			return l.stdErrorType(d.Name)
+		case "Error", "Utf8Error", "FromUtf8Error", "TryFromSliceError":
 			return StringTy
 		case "Bytes":
 			return &Type{Kind: TyVec, Elem: U8Ty}

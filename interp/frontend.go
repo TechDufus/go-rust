@@ -221,6 +221,13 @@ func (p *CheckedProgram) EvalConstBig(e syntax.Expr, mod *Module) (*big.Int, boo
 	return out, out != nil
 }
 
+// Supertraits returns tr's direct supertraits, resolving them on first use.
+func (p *CheckedProgram) Supertraits(tr *TraitDef) []*TraitDef {
+	var out []*TraitDef
+	p.quiet(func() { out = p.in.supertraits(tr) })
+	return out
+}
+
 // EvalConstFloat evaluates a floating-point constant expression using the frontend.
 func (p *CheckedProgram) EvalConstFloat(e syntax.Expr, mod *Module) (float64, bool) {
 	var out float64

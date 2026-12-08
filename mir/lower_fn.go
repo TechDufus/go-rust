@@ -857,14 +857,19 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 		if x.Type != nil && !containsInfer(x.Type) {
 			annTy = fb.l.resolveType(x.Type, fb.mod, fb.selfTy, fb.tyArgs)
 		}
-		// `let r: Result<T, _> = v.try_into()` / `s.parse()`: their errors are modelled as String.
+		// `let r: Result<T, _> = v.try_into()` / `s.parse()`: the error is
+		// TryFromIntError / T's parse error.
 		var inferHint *Type
 		if pt, ok := x.Type.(*syntax.PathType); ok && x.Init != nil && pt.Path != nil && len(pt.Path.Segments) > 0 {
 			last := pt.Path.Segments[len(pt.Path.Segments)-1]
 			if mc, isMC := unwrapParens(x.Init).(*syntax.MethodCallExpr); isMC && (mc.Method == "try_into" || mc.Method == "parse") &&
 				last.Name == "Result" && last.Args != nil && len(last.Args.Args) == 2 && last.Args.Args[0].Type != nil && !containsInfer(last.Args.Args[0].Type) {
 				if _, errInfer := last.Args.Args[1].Type.(*syntax.InferType); errInfer {
-					inferHint = &Type{Kind: TyResult, Ok: fb.l.resolveType(last.Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs), Err: StringTy}
+					okTy := fb.l.resolveType(last.Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
+					inferHint = fb.l.parseResultType(okTy)
+					if mc.Method == "try_into" && okTy != nil && okTy.IsInt() {
+						inferHint = &Type{Kind: TyResult, Ok: okTy, Err: fb.l.stdErrorType("TryFromIntError")}
+					}
 				}
 			}
 		}

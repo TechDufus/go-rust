@@ -1,0 +1,41 @@
+TryFromIntError(PosOverflow) | number too large to fit in target type
+TryFromIntError(NegOverflow) | number too small to fit in target type
+ParseIntError { kind: InvalidDigit } | invalid digit found in string | InvalidDigit
+ParseIntError { kind: Empty } | cannot parse integer from empty string | Empty
+ParseIntError { kind: PosOverflow } | number too large to fit in target type | PosOverflow
+ParseIntError { kind: NegOverflow } | number too small to fit in target type | NegOverflow
+ParseIntError { kind: InvalidDigit } | invalid digit found in string | InvalidDigit
+ParseIntError { kind: InvalidDigit } | invalid digit found in string | InvalidDigit
+ok 12
+ok 12
+ParseIntError { kind: InvalidDigit } | invalid digit found in string | InvalidDigit
+ok 0
+Err(ParseIntError { kind: InvalidDigit })
+Err(ParseIntError { kind: PosOverflow })
+Ok(255)
+Err(ParseIntError { kind: InvalidDigit })
+true
+Ok(-255) Ok(1295)
+invalid float literal | ParseFloatError { kind: Invalid }
+cannot parse float from empty string | ParseFloatError { kind: Empty }
+ok 1
+ok 0.5
+ok 1000
+invalid float literal | ParseFloatError { kind: Invalid }
+ok inf
+ok NaN
+invalid float literal | ParseFloatError { kind: Invalid }
+invalid float literal | ParseFloatError { kind: Invalid }
+ok 0.25
+Err(ParseBoolError) Ok(false)
+Err(ParseCharError { kind: TooManyChars }) Err(ParseCharError { kind: EmptyString }) Ok('é')
+Err(TryFromIntError(PosOverflow))
+Err(CharTryFromError(())) Ok('😀')
+ok 42
+err parse: invalid digit found in string / Parse(ParseIntError { kind: InvalidDigit })
+err negative: -4 / Neg(-4)
+Ok(2.5) Err("invalid float literal")
+true
+           invalid digit found in string|
+9
+[Ok(1), Ok(2), Err(ParseIntError { kind: InvalidDigit })]

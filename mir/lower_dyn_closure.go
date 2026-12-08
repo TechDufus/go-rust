@@ -141,7 +141,13 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 				}
 				sort.Strings(names)
 				for _, mn := range names {
-					if seenM[mn] {
+					// Debug::fmt and Display::fmt both name `fmt`: Debug's
+					// slot is `fmt_debug` so `{:?}` through dyn stays distinct.
+					sn := mn
+					if mn == "fmt" && cur.Name == "Debug" {
+						sn = "fmt_debug"
+					}
+					if seenM[sn] {
 						continue
 					}
 					fn := cur.Fns[mn]
@@ -159,7 +165,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 					if hasTyParam {
 						continue
 					}
-					seenM[mn] = true
+					seenM[sn] = true
 					var ps []*Type
 					for _, p := range fn.Item.Sig.Params {
 						ps = append(ps, l.resolveType(p.Type, cur.Mod, nil, sub))
@@ -168,7 +174,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 					if fn.Item.Sig.Ret != nil {
 						ret = l.resolveType(fn.Item.Sig.Ret, cur.Mod, nil, sub)
 					}
-					def.Methods = append(def.Methods, DynMethodSig{Name: mn, Params: ps, Ret: ret})
+					def.Methods = append(def.Methods, DynMethodSig{Name: sn, Params: ps, Ret: ret})
 				}
 				if cur.Item != nil {
 					for _, b := range cur.Item.Supertraits {
@@ -185,7 +191,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 						}
 					}
 				}
-				for _, sup := range cur.Supers {
+				for _, sup := range l.cp.Supertraits(cur) {
 					collectTraitMethods(sup)
 				}
 			}
@@ -248,14 +254,33 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 		var fn *interp.FnDef
 		var st *Type
 		var sub map[string]*Type
-		if len(def.TraitArgs) > 0 {
+		isFmt := m.Name == "fmt" || m.Name == "fmt_debug"
+		if isFmt && implTy.Kind != TyStruct && implTy.Kind != TyEnum {
+			// Built-in types (String, str, numbers) format natively in the
+			// emitter's shim; prelude impls on their stand-ins (fmt::Error is
+			// a String here) do not apply.
+			continue
+		}
+		switch m.Name {
+		case "fmt_debug":
+			fn, st, sub = l.lookupTraitMethod(implTy, "Debug", "fmt")
+		case "fmt":
+			fn, st, sub = l.lookupTraitMethod(implTy, "Display", "fmt")
+		}
+		if fn == nil && m.Name != "fmt_debug" && len(def.TraitArgs) > 0 {
 			fn, st, sub = l.lookupTraitMethodWithTraitArgs(implTy, def.Trait, m.Name, def.TraitArgs)
 		}
-		if fn == nil {
+		if fn == nil && m.Name != "fmt_debug" {
 			fn, st, sub = l.lookupTraitMethod(implTy, def.Trait, m.Name)
 		}
-		if fn == nil {
+		if fn == nil && m.Name != "fmt_debug" {
 			fn, st, sub = l.lookupMethod(implTy, m.Name)
+		}
+		if fn == nil && m.Name == "fmt" {
+			if f := l.stdErrorFmtFn(implTy); f != "" {
+				vt.Methods[i] = f
+				continue
+			}
 		}
 		if fn != nil {
 			mangled, err := l.enqueueFn(fn, st, sub)
