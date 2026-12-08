@@ -40,9 +40,10 @@ type ExternCrateSpec struct {
 }
 
 type CheckOptions struct {
-	CrateType string
-	Cfg       []string
-	Externs   []ExternCrateSpec
+	CrateType  string
+	Cfg        []string
+	Externs    []ExternCrateSpec
+	ProcMacros []ProcMacroSpec
 }
 
 // Check loads a program and checks it statically without running it. It
@@ -75,6 +76,7 @@ func CheckWithOptions(file, src string, ed syntax.Edition, opts CheckOptions, st
 	in.g.crateType = opts.CrateType
 	in.g.cfgFlags = cfgFlags
 	in.g.externSpecs = opts.Externs
+	in.g.procMacroSpecs = opts.ProcMacros
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()

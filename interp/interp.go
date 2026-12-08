@@ -124,14 +124,20 @@ type Global struct {
 	// module).
 	emptyUses []useRecord
 	// deferring delays item macros not yet defined during crate collection.
-	deferring     bool
-	deferred      []deferredMacro
-	inMacroExpand int
-	std           *Crate
-	main          *Crate
-	externSpecs   []ExternCrateSpec
-	externs       map[string]*Crate
-	file          string
+	deferring        bool
+	deferred         []deferredMacro
+	inMacroExpand    int
+	std              *Crate
+	main             *Crate
+	externSpecs      []ExternCrateSpec
+	externs          map[string]*Crate
+	procMacroSpecs   []ProcMacroSpec
+	procMacroDerives map[string]*ProcMacroSpec
+	procMacroAttrs   map[string]*ProcMacroSpec
+	procMacroHelpers map[string]bool
+	procMacroCache   map[string]string
+	fileSources      map[string]string
+	file             string
 	// modBase holds the directory of the file an `include!` read, for the
 	// out-of-line modules it declares (resolved next to that file).
 	modBase map[*syntax.ModItem]string
@@ -448,6 +454,7 @@ func RunWithOptions(file string, src string, ed syntax.Edition, opts CheckOption
 	g := in.g
 	g.cfgFlags = cfgFlags
 	g.externSpecs = opts.Externs
+	g.procMacroSpecs = opts.ProcMacros
 	defer g.Stdout.Flush()
 	g.gil.Lock()
 	g.anyDrop = needsDropTracking(src) || len(opts.Externs) > 0
@@ -519,6 +526,13 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 	if err := in.loadStd(); err != nil {
 		fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
 		return nil, nil, 3
+	}
+	if in.g.fileSources == nil {
+		in.g.fileSources = map[string]string{}
+	}
+	in.g.fileSources[file] = src
+	if len(in.g.procMacroSpecs) > 0 {
+		in.registerProcMacros(in.g.procMacroSpecs)
 	}
 	if len(in.g.externSpecs) > 0 {
 		if in.g.externs == nil {

@@ -33,6 +33,7 @@ func LoadAndCheck(file, src string, ed syntax.Edition, opts CheckOptions, stderr
 	in.g.crateType = opts.CrateType
 	in.g.cfgFlags = cfgFlags
 	in.g.externSpecs = opts.Externs
+	in.g.procMacroSpecs = opts.ProcMacros
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()

@@ -50,6 +50,7 @@ type manifest struct {
 	Build     string // explicit build script path, or "false"
 	LibName   string
 	LibPath   string
+	ProcMacro bool
 	Bins      []binTarget
 	Deps      []depSpec
 	Features  map[string][]string
@@ -200,6 +201,12 @@ func loadManifest(path string) (*manifest, error) {
 		m.LibName = strings.ReplaceAll(strVal(lib, "name"), "-", "_")
 		if lp := strVal(lib, "path"); lp != "" {
 			m.LibPath = filepath.Join(dir, lp)
+		}
+		if pm, ok2 := lib["proc-macro"].(bool); ok2 && pm {
+			m.ProcMacro = true
+		}
+		if pm, ok2 := lib["proc_macro"].(bool); ok2 && pm {
+			m.ProcMacro = true
 		}
 	}
 	if m.LibPath == "" {
@@ -757,8 +764,9 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 
-	// Execute build.rs scripts & collect extern specs + link flags.
+	// Execute build.rs scripts & collect extern specs + proc-macros + link flags.
 	var externs []interp.ExternCrateSpec
+	var procMacros []interp.ProcMacroSpec
 	var linkFlags []string
 	var cleanupDirs []string
 	defer func() {
@@ -776,6 +784,18 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			cleanupDirs = append(cleanupDirs, rc.OutDir)
 		}
 		linkFlags = append(linkFlags, rc.LinkFlags...)
+		if rc.Manifest.ProcMacro {
+			specs, pmDir, err := compileProcMacroCrate(rc, externs, opts.Release, stderr)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: %v\n", err)
+				return 1
+			}
+			if pmDir != "" {
+				cleanupDirs = append(cleanupDirs, pmDir)
+			}
+			procMacros = append(procMacros, specs...)
+			continue
+		}
 		cfgs := append([]string{}, rc.Cfgs...)
 		for f := range rc.Features {
 			cfgs = append(cfgs, fmt.Sprintf(`feature="%s"`, f))
@@ -883,9 +903,10 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			ct = "lib"
 		}
 		return interp.CheckWithOptions(entryFile, string(entrySrc), targetM.Edition, interp.CheckOptions{
-			CrateType: ct,
-			Cfg:       rootCfgs,
-			Externs:   externs,
+			CrateType:  ct,
+			Cfg:        rootCfgs,
+			Externs:    externs,
+			ProcMacros: procMacros,
 		}, stderr)
 
 	case "build":
@@ -907,13 +928,14 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			outPath = filepath.Join(targetDir, binName)
 		}
 		return cgen.Build(entryFile, string(entrySrc), cgen.BuildOptions{
-			Edition:   targetM.Edition,
-			Cfg:       rootCfgs,
-			Externs:   externs,
-			Optimize:  opts.Release,
-			Output:    outPath,
-			Emit:      opts.Emit,
-			LinkFlags: linkFlags,
+			Edition:    targetM.Edition,
+			Cfg:        rootCfgs,
+			Externs:    externs,
+			ProcMacros: procMacros,
+			Optimize:   opts.Release,
+			Output:     outPath,
+			Emit:       opts.Emit,
+			LinkFlags:  linkFlags,
 		}, stdout, stderr)
 
 	case "run":
@@ -933,12 +955,13 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		}
 		outPath := filepath.Join(targetDir, binName)
 		if code := cgen.Build(entryFile, string(entrySrc), cgen.BuildOptions{
-			Edition:   targetM.Edition,
-			Cfg:       rootCfgs,
-			Externs:   externs,
-			Optimize:  opts.Release,
-			Output:    outPath,
-			LinkFlags: linkFlags,
+			Edition:    targetM.Edition,
+			Cfg:        rootCfgs,
+			Externs:    externs,
+			ProcMacros: procMacros,
+			Optimize:   opts.Release,
+			Output:     outPath,
+			LinkFlags:  linkFlags,
 		}, stdout, stderr); code != 0 {
 			return code
 		}

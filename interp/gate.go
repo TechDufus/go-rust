@@ -468,7 +468,7 @@ func (g *gateWalker) attr(a syntax.Attr) {
 		g.cfgTokens(a.Pos, a.Tokens)
 	case a.Path == "used" || a.Path == "link" || a.Path == "doc":
 		g.attrListGates(a)
-	case !strings.Contains(a.Path, "::") && a.Path != "" && !builtinAttrs[a.Path]:
+	case !strings.Contains(a.Path, "::") && a.Path != "" && !builtinAttrs[a.Path] && g.ck.in.g.procMacroAttrs[a.Path] == nil && !g.ck.in.g.procMacroHelpers[a.Path]:
 		g.ck.errorf(attrNamePos(a), "", "cannot find attribute `%s` in this scope", a.Path)
 	case strings.Contains(a.Path, "::"):
 		g.attrPath(a)
@@ -499,6 +499,9 @@ var toolAttrs = map[string]bool{
 // neither a tool nor a crate: an unknown module, or a module of the crate
 // (which cannot define attribute macros) lacking the next segment.
 func (g *gateWalker) attrPath(a syntax.Attr) {
+	if g.ck.in.g.procMacroAttrs[a.Path] != nil {
+		return
+	}
 	segs := strings.Split(a.Path, "::")
 	first := segs[0]
 	switch first {

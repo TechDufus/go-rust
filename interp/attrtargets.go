@@ -81,7 +81,7 @@ func (ck *checker) unknownDerives(a syntax.Attr, ps attrParents) {
 		}
 		if len(h) == 1 && h[0].Kind == syntax.Ident && !h[0].Raw {
 			if !ps.deriveOff {
-				if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && h[0].Pos.Line > 0 {
+				if name := h[0].Text; !stdDerives[name] && !ps.imported[name] && ck.in.g.procMacroDerives[name] == nil && h[0].Pos.Line > 0 {
 					ck.errorf(h[0].Pos, "", "cannot find derive macro `%s` in this scope", name)
 				}
 			}

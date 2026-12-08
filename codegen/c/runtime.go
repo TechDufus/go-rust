@@ -138,6 +138,29 @@ static inline void gr_string_push_str(gr_string *s, gr_str v) {
     gr_string_push_bytes(s, v.ptr, v.len);
 }
 
+static inline gr_string gr_str_replace(gr_str s, gr_str from, gr_str to) {
+    gr_string out = gr_string_new();
+    if (from.len == 0) {
+        gr_string_push_str(&out, to);
+        for (size_t i = 0; i < s.len; i++) {
+            gr_string_push_bytes(&out, s.ptr + i, 1);
+            gr_string_push_str(&out, to);
+        }
+        return out;
+    }
+    size_t i = 0;
+    while (i < s.len) {
+        if (i + from.len <= s.len && memcmp(s.ptr + i, from.ptr, from.len) == 0) {
+            gr_string_push_str(&out, to);
+            i += from.len;
+        } else {
+            gr_string_push_bytes(&out, s.ptr + i, 1);
+            i++;
+        }
+    }
+    return out;
+}
+
 static inline void gr_string_push_cstr(gr_string *s, const char *c) {
     gr_string_push_bytes(s, c, strlen(c));
 }

@@ -3,6 +3,7 @@ package cargo_test
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -185,5 +186,248 @@ fn main() {
 	want := "score=142 magic=777 tag=gorust_cargo_ok pkg=app arg=hello_ws\n"
 	if runOut.String() != want {
 		t.Fatalf("cargo run output:\ngot:  %q\nwant: %q", runOut.String(), want)
+	}
+}
+
+func TestCargoProcMacroWorkspace(t *testing.T) {
+	ws := t.TempDir()
+
+	writeFile(t, filepath.Join(ws, "Cargo.toml"), `
+[workspace]
+members = ["my_macros", "app"]
+`)
+
+	// Crate 1: real proc-macro crate exporting derive, attribute, and function-like macros!
+	writeFile(t, filepath.Join(ws, "my_macros", "Cargo.toml"), `
+[package]
+name = "my_macros"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+`)
+	writeFile(t, filepath.Join(ws, "my_macros", "src", "lib.rs"), `
+extern crate proc_macro;
+use proc_macro::{TokenStream, TokenTree};
+
+#[proc_macro_derive(Describe, attributes(desc))]
+pub fn derive_describe(input: TokenStream) -> TokenStream {
+    let mut name = String::new();
+    let mut desc_text = String::from("\"default\"");
+    let mut after_struct = false;
+    let mut tokens: Vec<TokenTree> = Vec::new();
+    for tt in input {
+        tokens.push(tt);
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let s = tokens[i].to_string();
+        if s == "#" && i + 1 < tokens.len() {
+            if let TokenTree::Group(g) = &tokens[i + 1] {
+                let inner_str = g.stream().to_string();
+                if inner_str.starts_with("desc") {
+                    for sub in g.stream() {
+                        if let TokenTree::Group(ig) = sub {
+                            desc_text = ig.stream().to_string();
+                        }
+                    }
+                }
+            }
+        }
+        if after_struct {
+            name = s;
+            break;
+        }
+        if s == "struct" || s == "enum" {
+            after_struct = true;
+        }
+        i += 1;
+    }
+    let code = format!(
+        "impl Describe for {} {{ fn describe() -> &'static str {{ {} }} fn type_tag() -> &'static str {{ \"{}\" }} }}",
+        name, desc_text, name
+    );
+    code.parse().unwrap()
+}
+
+#[proc_macro_attribute]
+pub fn add_offset(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let offset = attr.to_string();
+    let raw = item.to_string();
+    let mut fn_name = String::new();
+    let mut after_fn = false;
+    for tt in TokenStream::from_raw(raw.clone()) {
+        let s = tt.to_string();
+        if after_fn {
+            fn_name = s;
+            break;
+        }
+        if s == "fn" {
+            after_fn = true;
+        }
+    }
+    let inner_name = format!("__inner_{}", fn_name);
+    let renamed = raw.replace(&format!("fn {}", fn_name), &format!("fn {}", inner_name));
+    let code = format!(
+        "{}\nfn {}() -> i32 {{ {}() + ({}) }}",
+        renamed, fn_name, inner_name, offset
+    );
+    code.parse().unwrap()
+}
+
+#[proc_macro]
+pub fn make_const(input: TokenStream) -> TokenStream {
+    let mut parts: Vec<String> = Vec::new();
+    for tt in input {
+        let s = tt.to_string();
+        if s != "=" {
+            parts.push(s);
+        }
+    }
+    let code = format!("const {}: i32 = {};", parts[0], parts[1]);
+    code.parse().unwrap()
+}
+
+#[proc_macro]
+pub fn double_expr(input: TokenStream) -> TokenStream {
+    format!("(({}) * 2)", input.to_string()).parse().unwrap()
+}
+`)
+
+	// Crate 2: app using all 3 proc-macro kinds!
+	writeFile(t, filepath.Join(ws, "app", "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+my_macros = { path = "../my_macros" }
+`)
+	writeFile(t, filepath.Join(ws, "app", "src", "main.rs"), `
+use my_macros::{Describe, add_offset, make_const, double_expr};
+
+trait Describe {
+    fn describe() -> &'static str;
+    fn type_tag() -> &'static str;
+}
+
+#[derive(Describe)]
+#[desc("a shiny widget")]
+struct Widget {
+    id: i32,
+}
+
+#[add_offset(10)]
+fn compute_base() -> i32 {
+    32
+}
+
+make_const!(MAGIC = 99);
+
+fn main() {
+    let w = Widget { id: 7 };
+    println!("tag={} desc={} id={} offset={} magic={} dbl={}",
+        Widget::type_tag(),
+        Widget::describe(),
+        w.id,
+        compute_base(),
+        MAGIC,
+        double_expr!(21));
+}
+`)
+
+	manifestPath := filepath.Join(ws, "Cargo.toml")
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", manifestPath, "-p", "app"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("proc-macro cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	want := "tag=Widget desc=a shiny widget id=7 offset=42 magic=99 dbl=42\n"
+	if outBuf.String() != want {
+		t.Fatalf("proc-macro output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}
+
+func TestCargoRealCStaticLibFFI(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("cc not found")
+	}
+	if _, err := exec.LookPath("ar"); err != nil {
+		t.Skip("ar not found")
+	}
+	dir := t.TempDir()
+	cLibDir := filepath.Join(dir, "clib")
+	writeFile(t, filepath.Join(cLibDir, "myffi.c"), `
+#include <stdint.h>
+int32_t c_fma(int32_t a, int32_t b, int32_t c) {
+    return a * b + c;
+}
+uint32_t c_xor_sum(const uint8_t *ptr, uint64_t len) {
+    uint32_t acc = 0;
+    for (uint64_t i = 0; i < len; i++) {
+        acc = (acc * 31u) ^ (uint32_t)ptr[i];
+    }
+    return acc;
+}
+`)
+	objPath := filepath.Join(cLibDir, "myffi.o")
+	arcPath := filepath.Join(cLibDir, "libmyffi.a")
+	if out, err := exec.Command("cc", "-O2", "-c", filepath.Join(cLibDir, "myffi.c"), "-o", objPath).CombinedOutput(); err != nil {
+		t.Fatalf("cc -c failed: %v\n%s", err, string(out))
+	}
+	if out, err := exec.Command("ar", "rcs", arcPath, objPath).CombinedOutput(); err != nil {
+		t.Fatalf("ar rcs failed: %v\n%s", err, string(out))
+	}
+
+	writeFile(t, filepath.Join(dir, "Cargo.toml"), `
+[package]
+name = "ffi_app"
+version = "0.1.0"
+edition = "2021"
+`)
+	writeFile(t, filepath.Join(dir, "build.rs"), `
+fn main() {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-search=native={}/clib", dir);
+    println!("cargo:rustc-link-lib=static=myffi");
+}
+`)
+	writeFile(t, filepath.Join(dir, "src", "main.rs"), `
+extern "C" {
+    fn c_fma(a: i32, b: i32, c: i32) -> i32;
+    fn c_xor_sum(ptr: *const u8, len: u64) -> u32;
+}
+
+fn main() {
+    let data = b"hello C FFI";
+    let (r1, r2) = unsafe {
+        (c_fma(6, 7, 100), c_xor_sum(data.as_ptr(), data.len() as u64))
+    };
+    println!("fma={} hash={:#x}", r1, r2);
+}
+`)
+
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(dir, "Cargo.toml"), "--release"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("C FFI cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	// Compute expected hash independently
+	var acc uint32
+	for _, b := range []byte("hello C FFI") {
+		acc = (acc * 31) ^ uint32(b)
+	}
+	want := "fma=142 hash=0x" + strings.ToLower(strings.TrimPrefix(
+		func() string {
+			const hex = "0123456789abcdef"
+			var b [8]byte
+			for i := 7; i >= 0; i-- {
+				b[i] = hex[acc&0xf]
+				acc >>= 4
+			}
+			return strings.TrimLeft(string(b[:]), "0")
+		}(), "")) + "\n"
+	if outBuf.String() != want {
+		t.Fatalf("C FFI output:\ngot:  %q\nwant: %q", outBuf.String(), want)
 	}
 }

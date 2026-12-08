@@ -148,6 +148,9 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	if !in.cfgAttrs(attrs) || hasAttr(attrs, "test") {
 		return
 	}
+	if in.expandAttrProcMacro(m, it) {
+		return
+	}
 	if m.Crate.Name != "std" {
 		if name, bits := privateDecl(it); bits != 0 {
 			m.markPrivate(name, bits)
@@ -181,8 +184,10 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		if it.Kind != syntax.NamedFields {
 			m.Values[it.Name] = def
 		}
+		in.expandDeriveProcMacros(m, it)
 	case *syntax.EnumItem:
 		m.Types[it.Name] = in.newEnumDef(m, it)
+		in.expandDeriveProcMacros(m, it)
 	case *syntax.TraitItem:
 		m.Types[it.Name] = in.newTraitDef(m, it)
 	case *syntax.ImplItem:
@@ -329,6 +334,10 @@ func (in *Interp) loadModFile(parent, child *Module, it *syntax.ModItem) {
 		if err != nil {
 			continue
 		}
+		if in.g.fileSources == nil {
+			in.g.fileSources = map[string]string{}
+		}
+		in.g.fileSources[c] = string(src)
 		f, err := syntax.ParseFile(c, string(src), in.g.edition)
 		if err != nil {
 			panic(err)

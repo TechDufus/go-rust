@@ -2978,6 +2978,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			if bty.Kind == TyString {
 				s = fb.coerce(s, StrTy)
 			}
+			if target != nil && (target.Kind == TyStruct || target.Kind == TyEnum) {
+				if fn, st, sub := fb.l.lookupTraitMethod(target, "FromStr", "from_str"); fn != nil {
+					return fb.emitUserCallOps(fn, st, sub, nil, []Operand{s}, want, e.Pos)
+				}
+			}
 			rt := &Type{Kind: TyResult, Ok: target, Err: StringTy}
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_parse", Elems: []Operand{s}, TyArgs: []*Type{target}, Type: rt})
@@ -3422,6 +3427,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
+	case "is_ascii", "is_alphabetic", "is_alphanumeric", "is_numeric", "is_whitespace",
+		"is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_digit", "is_ascii_hexdigit", "is_ascii_whitespace",
+		"is_uppercase", "is_lowercase", "is_ascii_uppercase", "is_ascii_lowercase":
+		if (bty.Kind == TyChar || bty.Kind == TyU8) && len(e.Args) == 0 {
+			tmp := fb.newTemp(BoolTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "char_" + e.Method, Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: BoolTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
 	case "wrapping_neg":
 		if bty.IsInt() && len(e.Args) == 0 {
 			tmp := fb.newTemp(bty)
@@ -3674,6 +3688,17 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			refP := fb.refOfPlace(base, true)
 			tmp := fb.newTemp(bty)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_replace", Elems: []Operand{{Kind: OpCopy, Place: refP}, {Kind: OpCopy, Place: someTmp}}, Type: bty})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+		if (bty.Kind == TyStr || bty.Kind == TyString) && len(e.Args) == 2 {
+			s := Operand{Kind: OpCopy, Place: base}
+			if bty.Kind == TyString {
+				s = fb.coerce(s, StrTy)
+			}
+			from := fb.coerce(fb.lowerExpr(e.Args[0], StrTy), StrTy)
+			to := fb.coerce(fb.lowerExpr(e.Args[1], StrTy), StrTy)
+			tmp := fb.newTemp(StringTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_replace", Elems: []Operand{s, from, to}, Type: StringTy})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 

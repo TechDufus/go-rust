@@ -10,10 +10,11 @@ import (
 
 // MacroDef is a macro_rules! definition, a builtin macro, or an import of one.
 type MacroDef struct {
-	Name    string
-	rules   []*macroRule
-	mod     *Module
-	builtin string
+	Name      string
+	rules     []*macroRule
+	mod       *Module
+	builtin   string
+	procMacro *ProcMacroSpec
 
 	importPath []string
 	importFrom *Module
@@ -401,6 +402,17 @@ func (mm *macroMatcher) matchFrag(kind string, toks []syntax.Token, pos, end int
 
 // expandUser expands a macro_rules! invocation into tokens.
 func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token {
+	if md.procMacro != nil {
+		out := in.invokeProcMacro(md.procMacro, "", tokensToSource(mac.Tokens))
+		toks, err := syntax.Lex(in.g.file, out, in.g.edition)
+		if err != nil {
+			failNoCode(mac.Pos, "proc-macro `%s!` produced invalid tokens: %v", md.Name, err)
+		}
+		if len(toks) > 0 && toks[len(toks)-1].Kind == syntax.EOF {
+			toks = toks[:len(toks)-1]
+		}
+		return toks
+	}
 	if md.item != nil && in.g.invalidMacros[md.item] {
 		panic(&CompileError{Pos: mac.Path.Pos, Msg: "invocation of an invalid macro", Opaque: true})
 	}

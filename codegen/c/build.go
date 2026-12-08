@@ -15,14 +15,15 @@ import (
 
 // BuildOptions configures `gorust build`.
 type BuildOptions struct {
-	Edition   syntax.Edition
-	Cfg       []string
-	Externs   []interp.ExternCrateSpec
-	Optimize  bool     // -O / --release (-O3)
-	Output    string   // -o <path>
-	Emit      string   // "bin" (default), "mir", "c"
-	CC        string   // C compiler override (default: $CC or "cc")
-	LinkFlags []string // extra linker flags, e.g. -lfoo, -Ldir
+	Edition    syntax.Edition
+	Cfg        []string
+	Externs    []interp.ExternCrateSpec
+	ProcMacros []interp.ProcMacroSpec
+	Optimize   bool     // -O / --release (-O3)
+	Output     string   // -o <path>
+	Emit       string   // "bin" (default), "mir", "c"
+	CC         string   // C compiler override (default: $CC or "cc")
+	LinkFlags  []string // extra linker flags, e.g. -lfoo, -Ldir
 }
 
 // Build loads, statically checks, lowers to MIR, emits C11, and compiles to a
@@ -36,9 +37,10 @@ func Build(file, src string, opts BuildOptions, stdout, stderr io.Writer) int {
 	}
 
 	cp, code := interp.LoadAndCheck(file, src, opts.Edition, interp.CheckOptions{
-		CrateType: "bin",
-		Cfg:       opts.Cfg,
-		Externs:   opts.Externs,
+		CrateType:  "bin",
+		Cfg:        opts.Cfg,
+		Externs:    opts.Externs,
+		ProcMacros: opts.ProcMacros,
 	}, stderr)
 	if code != 0 || cp == nil {
 		return code

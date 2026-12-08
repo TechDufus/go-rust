@@ -1380,6 +1380,31 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = gr_str_starts_with(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "str_ends_with":
 		fmt.Fprintf(out, "    %s = gr_str_ends_with(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "str_replace":
+		fmt.Fprintf(out, "    %s = gr_str_replace(%s, %s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2]))
+	case "char_is_ascii":
+		fmt.Fprintf(out, "    %s = ((uint32_t)(%s) <= 0x7Fu);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "char_is_alphabetic", "char_is_ascii_alphabetic":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = ((_c >= 'a' && _c <= 'z') || (_c >= 'A' && _c <= 'Z') || _c >= 0x80u); }\n", a, dst)
+	case "char_is_alphanumeric", "char_is_ascii_alphanumeric":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = ((_c >= 'a' && _c <= 'z') || (_c >= 'A' && _c <= 'Z') || (_c >= '0' && _c <= '9') || _c >= 0x80u); }\n", a, dst)
+	case "char_is_numeric", "char_is_ascii_digit":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = (_c >= '0' && _c <= '9'); }\n", a, dst)
+	case "char_is_ascii_hexdigit":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = ((_c >= '0' && _c <= '9') || (_c >= 'a' && _c <= 'f') || (_c >= 'A' && _c <= 'F')); }\n", a, dst)
+	case "char_is_whitespace", "char_is_ascii_whitespace":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = (_c == ' ' || _c == '\\t' || _c == '\\n' || _c == '\\r' || _c == '\\x0c'); }\n", a, dst)
+	case "char_is_uppercase", "char_is_ascii_uppercase":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = (_c >= 'A' && _c <= 'Z'); }\n", a, dst)
+	case "char_is_lowercase", "char_is_ascii_lowercase":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = (_c >= 'a' && _c <= 'z'); }\n", a, dst)
 	case "mem_size_of":
 		if rv.TyArgs[0].IsZeroSized() {
 			fmt.Fprintf(out, "    %s = 0;\n", dst)
