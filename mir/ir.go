@@ -51,6 +51,10 @@ const (
 	TyOption    // std::option::Option<T>
 	TyResult    // std::result::Result<T, E>
 	TyHashMap   // std::collections::HashMap<K, V>
+	TyHashSet   // std::collections::HashSet<T>
+	TyRc        // std::rc::Rc<T> / std::sync::Arc<T>
+	TyRefCell   // std::cell::RefCell<T>
+	TyCell      // std::cell::Cell<T>
 	TyFile      // std::fs::File
 	TyBufReader // std::io::BufReader<T>
 	TyInstant   // std::time::Instant

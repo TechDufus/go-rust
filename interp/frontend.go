@@ -63,20 +63,28 @@ func LoadAndCheck(file, src string, ed syntax.Edition, opts CheckOptions, stderr
 	return prog, code
 }
 
+func (p *CheckedProgram) quiet(fn func()) {
+	saved := p.in.g.Stderr
+	p.in.g.Stderr = io.Discard
+	defer func() { p.in.g.Stderr = saved }()
+	p.in.protect(func() int {
+		fn()
+		return 0
+	})
+}
+
 // ResolveValue resolves a path in the value namespace from module mod.
 func (p *CheckedProgram) ResolveValue(path *syntax.Path, mod *Module) (ent any) {
-	p.in.protect(func() int {
+	p.quiet(func() {
 		ent = p.in.resolvePathIn(path, nsValue, mod, nil)
-		return 0
 	})
 	return ent
 }
 
 // ResolveType resolves a path in the type namespace from module mod.
 func (p *CheckedProgram) ResolveType(path *syntax.Path, mod *Module) (ent any) {
-	p.in.protect(func() int {
+	p.quiet(func() {
 		ent = p.in.resolvePathIn(path, nsType, mod, nil)
-		return 0
 	})
 	return ent
 }
@@ -85,11 +93,10 @@ func (p *CheckedProgram) ResolveType(path *syntax.Path, mod *Module) (ent any) {
 // builtin macro (e.g. "println", "vec", "matches"), else "".
 func (p *CheckedProgram) BuiltinMacroName(mac *syntax.MacroCall, mod *Module) string {
 	var name string
-	p.in.protect(func() int {
+	p.quiet(func() {
 		if md := p.in.macroFor(mac, mod); md != nil {
 			name = md.builtin
 		}
-		return 0
 	})
 	return name
 }
@@ -97,19 +104,18 @@ func (p *CheckedProgram) BuiltinMacroName(mac *syntax.MacroCall, mod *Module) st
 // ExpandExprMacro expands mac in expression position within mod.
 func (p *CheckedProgram) ExpandExprMacro(mac *syntax.MacroCall, mod *Module) syntax.Expr {
 	var e syntax.Expr
-	p.in.protect(func() int {
+	p.quiet(func() {
 		if cached, ok := p.in.g.macroCache[mac]; ok {
 			if ex, ok2 := cached.(syntax.Expr); ok2 {
 				e = ex
-				return 0
+				return
 			}
 			if se, ok2 := cached.(stmtExpansion); ok2 {
 				e = se.expr
-				return 0
+				return
 			}
 		}
 		e = p.in.expandExprMacro(mac, &Frame{mod: mod})
-		return 0
 	})
 	return e
 }
@@ -118,11 +124,10 @@ func (p *CheckedProgram) ExpandExprMacro(mac *syntax.MacroCall, mod *Module) syn
 func (p *CheckedProgram) ExpandStmtMacro(mac *syntax.MacroCall, mod *Module) (syntax.Expr, []syntax.Stmt) {
 	var e syntax.Expr
 	var stmts []syntax.Stmt
-	p.in.protect(func() int {
+	p.quiet(func() {
 		ex := p.in.expandStmtMacro(mac, &Frame{mod: mod})
 		e = ex.expr
 		stmts = ex.stmts
-		return 0
 	})
 	return e, stmts
 }
@@ -130,9 +135,8 @@ func (p *CheckedProgram) ExpandStmtMacro(mac *syntax.MacroCall, mod *Module) (sy
 // ExpandPatMacro expands mac in pattern position within mod.
 func (p *CheckedProgram) ExpandPatMacro(mac *syntax.MacroCall, mod *Module) syntax.Pat {
 	var pat syntax.Pat
-	p.in.protect(func() int {
+	p.quiet(func() {
 		pat = p.in.expandPatMacro(mac, &Frame{mod: mod})
-		return 0
 	})
 	return pat
 }
@@ -140,9 +144,8 @@ func (p *CheckedProgram) ExpandPatMacro(mac *syntax.MacroCall, mod *Module) synt
 // ExpandTypeMacro expands mac in type position within mod.
 func (p *CheckedProgram) ExpandTypeMacro(mac *syntax.MacroCall, mod *Module) syntax.Type {
 	var t syntax.Type
-	p.in.protect(func() int {
+	p.quiet(func() {
 		t = p.in.expandTypeMacro(mac, mod)
-		return 0
 	})
 	return t
 }
@@ -151,13 +154,12 @@ func (p *CheckedProgram) ExpandTypeMacro(mac *syntax.MacroCall, mod *Module) syn
 func (p *CheckedProgram) EvalConstInt(e syntax.Expr, mod *Module) (int64, bool) {
 	var out int64
 	var ok bool
-	p.in.protect(func() int {
+	p.quiet(func() {
 		v := p.in.evalConstExpr(e, mod, nil)
 		if v.T == VInt {
 			out = v.Int64()
 			ok = true
 		}
-		return 0
 	})
 	return out, ok
 }
@@ -166,7 +168,7 @@ func (p *CheckedProgram) EvalConstInt(e syntax.Expr, mod *Module) (int64, bool) 
 func (p *CheckedProgram) EvalConstFloat(e syntax.Expr, mod *Module) (float64, bool) {
 	var out float64
 	var ok bool
-	p.in.protect(func() int {
+	p.quiet(func() {
 		v := p.in.evalConstExpr(e, mod, nil)
 		if v.T == VFloat {
 			out = v.Float()
@@ -175,7 +177,6 @@ func (p *CheckedProgram) EvalConstFloat(e syntax.Expr, mod *Module) (float64, bo
 			out = float64(v.Int64())
 			ok = true
 		}
-		return 0
 	})
 	return out, ok
 }
@@ -184,13 +185,12 @@ func (p *CheckedProgram) EvalConstFloat(e syntax.Expr, mod *Module) (float64, bo
 func (p *CheckedProgram) EvalConstBool(e syntax.Expr, mod *Module) (bool, bool) {
 	var out bool
 	var ok bool
-	p.in.protect(func() int {
+	p.quiet(func() {
 		v := p.in.evalConstExpr(e, mod, nil)
 		if v.T == VBool {
 			out = v.N != 0
 			ok = true
 		}
-		return 0
 	})
 	return out, ok
 }
@@ -199,13 +199,12 @@ func (p *CheckedProgram) EvalConstBool(e syntax.Expr, mod *Module) (bool, bool) 
 func (p *CheckedProgram) EvalConstStr(e syntax.Expr, mod *Module) (string, bool) {
 	var out string
 	var ok bool
-	p.in.protect(func() int {
+	p.quiet(func() {
 		v := p.in.evalConstExpr(e, mod, nil)
 		if v.T == VStr || v.T == VString {
 			out = v.Str()
 			ok = true
 		}
-		return 0
 	})
 	return out, ok
 }

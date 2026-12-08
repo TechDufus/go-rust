@@ -183,3 +183,82 @@ func TestEmitMIRAndC(t *testing.T) {
 		t.Fatalf("unexpected C output:\n%s", cBuf.String())
 	}
 }
+
+func TestBuildWave1Features(t *testing.T) {
+	src := `
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+struct Node {
+    val: i32,
+    grad: Cell<f64>,
+    children: Vec<Rc<Node>>,
+}
+
+enum Expr {
+    Add(i32, i32),
+    Sub(i32, i32),
+    Lit(i32),
+}
+
+fn main() {
+    // Nested recursive local fn + const
+    const BASE: i32 = 10;
+    fn fact(n: i32) -> i32 {
+        if n <= 1 { 1 } else { n * fact(n - 1) }
+    }
+    println!("fact={} base={}", fact(6), BASE);
+
+    // Rc + Cell + HashSet<*const Node>
+    let leaf = Rc::new(Node { val: 7, grad: Cell::new(0.0), children: vec![] });
+    let root = Rc::new(Node { val: 1, grad: Cell::new(1.0), children: vec![leaf.clone(), leaf.clone()] });
+    let mut visited: HashSet<*const Node> = HashSet::new();
+    let mut sum = 0;
+    fn dfs(n: &Rc<Node>, visited: &mut HashSet<*const Node>, sum: &mut i32) {
+        let ptr = Rc::as_ptr(n);
+        if visited.insert(ptr) {
+            *sum += n.val;
+            n.grad.set(n.grad.get() + 2.5);
+            for ch in &n.children {
+                dfs(ch, visited, sum);
+            }
+        }
+    }
+    dfs(&root, &mut visited, &mut sum);
+    println!("dag sum={} count={} leaf_grad={:.1}", sum, visited.len(), leaf.grad.get());
+
+    // RefCell
+    let rc_vec = Rc::new(RefCell::new(vec![1i32, 2, 3]));
+    rc_vec.borrow_mut().push(4);
+    println!("refcell len={}", rc_vec.borrow().len());
+
+    // Slice patterns + OrPat with bindings
+    let arr = [10, 20, 30, 40];
+    let ends = match arr.as_slice() {
+        [first, .., last] => first + last,
+        _ => 0,
+    };
+    let e = Expr::Sub(9, 4);
+    let pair_sum = match e {
+        Expr::Add(a, b) | Expr::Sub(a, b) => a + b,
+        Expr::Lit(v) => v,
+    };
+    println!("ends={} pair_sum={}", ends, pair_sum);
+
+    // Composable iterator pipelines + rev ranges + mem/cmp
+    let evens: Vec<i32> = (0..10).rev().filter(|x| x % 2 == 0).map(|x| x * 3).collect();
+    let total: i32 = evens.iter().sum();
+    let map: HashMap<usize, i32> = evens.iter().copied().enumerate().collect();
+    let mut x = 5i32;
+    let mut y = 9i32;
+    std::mem::swap(&mut x, &mut y);
+    let old = std::mem::replace(&mut x, 100);
+    println!(
+        "evens_len={} total={} map0={} swap=({},{},{}) minmax=({},{})",
+        evens.len(), total, map[&0], x, y, old, std::cmp::min(x, y), std::cmp::max(x, y)
+    );
+}
+`
+	assertMatchesInterp(t, "wave1_opt", src, true)
+}

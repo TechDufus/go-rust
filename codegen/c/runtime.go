@@ -44,6 +44,25 @@ static inline bool gr_str_eq(gr_str a, gr_str b) {
     return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, a.len) == 0);
 }
 
+static inline uint64_t gr_hash_u64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+static inline uint64_t gr_hash_bytes(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static inline int gr_str_cmp(gr_str a, gr_str b) {
     size_t m = a.len < b.len ? a.len : b.len;
     int c = m ? memcmp(a.ptr, b.ptr, m) : 0;
@@ -57,6 +76,39 @@ static inline gr_str gr_str_trim(gr_str s) {
     while (b > a && isspace((unsigned char)s.ptr[b - 1])) b--;
     gr_str r = { s.ptr + a, b - a };
     return r;
+}
+
+static inline bool gr_str_starts_with(gr_str s, gr_str pat) {
+    return pat.len <= s.len && (pat.len == 0 || memcmp(s.ptr, pat.ptr, pat.len) == 0);
+}
+
+static inline bool gr_str_ends_with(gr_str s, gr_str pat) {
+    return pat.len <= s.len && (pat.len == 0 || memcmp(s.ptr + s.len - pat.len, pat.ptr, pat.len) == 0);
+}
+
+static inline bool gr_str_contains(gr_str s, gr_str pat) {
+    if (pat.len == 0) return true;
+    if (pat.len > s.len) return false;
+    for (size_t i = 0; i + pat.len <= s.len; i++) {
+        if (memcmp(s.ptr + i, pat.ptr, pat.len) == 0) return true;
+    }
+    return false;
+}
+
+static inline char *gr_cstr_dup(gr_str s) {
+    char *p = (char *)malloc(s.len + 1);
+    if (!p) gr_panic("oom");
+    if (s.len > 0) memcpy(p, s.ptr, s.len);
+    p[s.len] = '\0';
+    return p;
+}
+
+static inline bool gr_path_exists(gr_str p) {
+    char *cp = gr_cstr_dup(p);
+    FILE *f = fopen(cp, "rb");
+    free(cp);
+    if (f) { fclose(f); return true; }
+    return false;
 }
 
 static inline gr_string gr_string_new(void) {
@@ -74,8 +126,10 @@ static inline void gr_string_reserve(gr_string *s, size_t add) {
 }
 
 static inline void gr_string_push_bytes(gr_string *s, const char *p, size_t n) {
+    if (n == 0 || !p) return;
+    if (n > (size_t)PTRDIFF_MAX) gr_panic("string allocation overflow");
     gr_string_reserve(s, n);
-    if (n > 0) memcpy(s->ptr + s->len, p, n);
+    memcpy(s->ptr + s->len, p, n);
     s->len += n;
     s->ptr[s->len] = '\0';
 }
@@ -116,6 +170,35 @@ static inline gr_str gr_string_as_str(gr_string s) {
 
 static inline bool gr_string_eq(gr_string a, gr_string b) {
     return gr_str_eq(gr_string_as_str(a), gr_string_as_str(b));
+}
+
+static inline bool gr_fs_read_all(gr_str p, gr_string *out) {
+    char *cp = gr_cstr_dup(p);
+    FILE *f = fopen(cp, "rb");
+    free(cp);
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    *out = gr_string_new();
+    if (sz > 0) {
+        gr_string_reserve(out, (size_t)sz);
+        size_t n = fread(out->ptr, 1, (size_t)sz, f);
+        out->len = n;
+        out->ptr[n] = '\0';
+    }
+    fclose(f);
+    return true;
+}
+
+static inline bool gr_fs_write_all(gr_str p, gr_str data) {
+    char *cp = gr_cstr_dup(p);
+    FILE *f = fopen(cp, "wb");
+    free(cp);
+    if (!f) return false;
+    bool ok = (data.len == 0) || (fwrite(data.ptr, 1, data.len, f) == data.len);
+    fclose(f);
+    return ok;
 }
 
 static inline void gr_print_str(gr_str s) {

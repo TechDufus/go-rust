@@ -95,6 +95,14 @@ func (t *Type) String() string {
 		return fmt.Sprintf("Result<%s, %s>", t.Ok.String(), t.Err.String())
 	case TyHashMap:
 		return fmt.Sprintf("HashMap<%s, %s>", t.Key.String(), t.Val.String())
+	case TyHashSet:
+		return "HashSet<" + t.Elem.String() + ">"
+	case TyRc:
+		return "Rc<" + t.Elem.String() + ">"
+	case TyRefCell:
+		return "RefCell<" + t.Elem.String() + ">"
+	case TyCell:
+		return "Cell<" + t.Elem.String() + ">"
 	case TyBufReader:
 		return "BufReader<" + t.Elem.String() + ">"
 	case TyRange:
@@ -203,6 +211,14 @@ func (t *Type) Mangle() string {
 		return "res_" + t.Ok.Mangle() + "__" + t.Err.Mangle()
 	case TyHashMap:
 		return "map_" + t.Key.Mangle() + "__" + t.Val.Mangle()
+	case TyHashSet:
+		return "set_" + t.Elem.Mangle()
+	case TyRc:
+		return "rc_" + t.Elem.Mangle()
+	case TyRefCell:
+		return "refcell_" + t.Elem.Mangle()
+	case TyCell:
+		return "cell_" + t.Elem.Mangle()
 	case TyBufReader:
 		return "bufr_" + t.Elem.Mangle()
 	case TyRange:
@@ -236,7 +252,7 @@ func TypeEq(a, b *Type) bool {
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)
 	case TyArray:
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
-	case TyVec, TyBox, TyOption, TyBufReader:
+	case TyVec, TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell:
 		return TypeEq(a.Elem, b.Elem)
 	case TyRange:
 		return a.Inclusive == b.Inclusive && TypeEq(a.Elem, b.Elem)

@@ -17,18 +17,20 @@ type loopTarget struct {
 }
 
 type fnBuilder struct {
-	l      *lowerer
-	fn     *Function
-	mod    *interp.Module
-	selfTy *Type
-	tyArgs map[string]*Type
-	cur    BlockID
-	scopes []map[string]LocalID
-	loops  []loopTarget
-	// Track known-empty Vec/HashMap locals whose element type is inferred on first push/insert.
-	// Also track closures bound to local names (inline expansion for simple closures).
-	closures map[LocalID]*syntax.ClosureExpr
-	err      error
+	l           *lowerer
+	fn          *Function
+	mod         *interp.Module
+	selfTy      *Type
+	tyArgs      map[string]*Type
+	cur         BlockID
+	scopes      []map[string]LocalID
+	loops       []loopTarget
+	terminated  map[BlockID]bool
+	closures    map[LocalID]*syntax.ClosureExpr
+	localFns    map[string]*interp.FnDef
+	localConsts map[string]*syntax.ConstItem
+	localTypes  map[string]*interp.TypeDef
+	err         error
 }
 
 func (l *lowerer) lowerFn(w monoWork) error {
@@ -40,12 +42,16 @@ func (l *lowerer) lowerFn(w monoWork) error {
 		return nil
 	}
 	fb := &fnBuilder{
-		l:        l,
-		fn:       mfn,
-		mod:      w.fn.Mod,
-		selfTy:   w.selfTy,
-		tyArgs:   w.tyArgs,
-		closures: map[LocalID]*syntax.ClosureExpr{},
+		l:           l,
+		fn:          mfn,
+		mod:         w.fn.Mod,
+		selfTy:      w.selfTy,
+		tyArgs:      w.tyArgs,
+		terminated:  map[BlockID]bool{},
+		closures:    map[LocalID]*syntax.ClosureExpr{},
+		localFns:    map[string]*interp.FnDef{w.fn.Name: w.fn},
+		localConsts: map[string]*syntax.ConstItem{},
+		localTypes:  map[string]*interp.TypeDef{},
 	}
 	fb.cur = fb.newBlock()
 	fb.pushScope()
@@ -102,20 +108,17 @@ func (fb *fnBuilder) block() *BasicBlock {
 }
 
 func (fb *fnBuilder) isTerminated() bool {
-	k := fb.block().Term.Kind
-	return k != TermUnreachable || len(fb.block().Stmts) > 0 && fb.termSet(fb.cur)
+	return fb.terminated[fb.cur]
 }
 
 func (fb *fnBuilder) termSet(id BlockID) bool {
-	// We mark unset blocks by leaving Term.Kind == TermUnreachable AND checking explicit flag?
-	// Even cleaner: use a sentinel or track terminated blocks. Let's check: only explicit
-	// terminate() calls should mark a block terminated!
-	return fb.fn.Blocks[id].Term.Kind != TermUnreachable
+	return fb.terminated[id]
 }
 
 func (fb *fnBuilder) terminate(t Terminator) {
-	if fb.block().Term.Kind == TermUnreachable {
+	if !fb.terminated[fb.cur] {
 		fb.block().Term = t
+		fb.terminated[fb.cur] = true
 	}
 }
 
@@ -269,20 +272,29 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
-	// &T -> *const T or &mut T -> *mut T
-	if want.Kind == TyPtr && got.Kind == TyRef {
+	// &T -> T when Copy / deref needed (MUST run before `&T -> *const T` so `&(*const T) -> *const T` derefs!)
+	if got.Kind == TyRef && got.Elem != nil {
+		if TypeEq(got.Elem, want) {
+			p := fb.toPlace(op)
+			dp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjDeref, Type: got.Elem}), Type: got.Elem}
+			return Operand{Kind: OpCopy, Place: dp}
+		}
+		if (got.Elem.IsInt() && want.IsInt()) || (got.Elem.IsFloat() && want.IsFloat()) {
+			p := fb.toPlace(op)
+			dp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjDeref, Type: got.Elem}), Type: got.Elem}
+			tmp := fb.newTemp(want)
+			fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: dp}, CastTy: want, Type: want})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+	}
+	// &T -> *const T or &mut T -> *mut T (only when T == want.Elem!)
+	if want.Kind == TyPtr && got.Kind == TyRef && TypeEq(got.Elem, want.Elem) {
 		tmp := fb.newTemp(want)
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
 	// &&T -> &T auto-deref
 	if want.Kind == TyRef && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TyRef && TypeEq(got.Elem.Elem, want.Elem) {
-		p := fb.toPlace(op)
-		dp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjDeref, Type: got.Elem}), Type: got.Elem}
-		return Operand{Kind: OpCopy, Place: dp}
-	}
-	// &T -> T when Copy / deref needed
-	if got.Kind == TyRef && TypeEq(got.Elem, want) {
 		p := fb.toPlace(op)
 		dp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjDeref, Type: got.Elem}), Type: got.Elem}
 		return Operand{Kind: OpCopy, Place: dp}
@@ -417,7 +429,65 @@ func (fb *fnBuilder) lowerStmt(s syntax.Stmt) {
 		}
 
 	case *syntax.ItemStmt:
-		// Nested `fn` or `const` inside block: already registered in module or handled on demand.
+		switch it := x.Item.(type) {
+		case *syntax.FnItem:
+			fd := &interp.FnDef{Name: it.Name, Item: it, Mod: fb.mod}
+			fb.localFns[it.Name] = fd
+		case *syntax.ConstItem:
+			fb.localConsts[it.Name] = it
+		case *syntax.StructItem:
+			td := &interp.TypeDef{
+				Name:     it.Name,
+				Path:     fb.fn.Name + "__" + it.Name,
+				Kind:     interp.TDStruct,
+				Mod:      fb.mod,
+				Item:     it,
+				SKind:    it.Kind,
+				FieldIdx: map[string]int{},
+			}
+			for _, gp := range it.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					td.Generics = append(td.Generics, gp.Name)
+				}
+			}
+			for i, f := range it.Fields {
+				fname := f.Name
+				if fname == "" {
+					fname = fmt.Sprintf("%d", i)
+				}
+				td.Fields = append(td.Fields, interp.FieldDef{Name: fname, Type: f.Type})
+				td.FieldIdx[fname] = i
+			}
+			fb.localTypes[it.Name] = td
+		case *syntax.EnumItem:
+			td := &interp.TypeDef{
+				Name:       it.Name,
+				Path:       fb.fn.Name + "__" + it.Name,
+				Kind:       interp.TDEnum,
+				Mod:        fb.mod,
+				Item:       it,
+				VariantIdx: map[string]int{},
+			}
+			for _, gp := range it.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					td.Generics = append(td.Generics, gp.Name)
+				}
+			}
+			for vi, v := range it.Variants {
+				vd := &interp.VariantDef{Def: td, Name: v.Name, Idx: vi, Kind: v.Kind, Disc: int64(vi), FieldIdx: map[string]int{}}
+				for fi, f := range v.Fields {
+					fname := f.Name
+					if fname == "" {
+						fname = fmt.Sprintf("%d", fi)
+					}
+					vd.Fields = append(vd.Fields, interp.FieldDef{Name: fname, Type: f.Type})
+					vd.FieldIdx[fname] = fi
+				}
+				td.Variants = append(td.Variants, vd)
+				td.VariantIdx[v.Name] = vi
+			}
+			fb.localTypes[it.Name] = td
+		}
 	}
 }
 
@@ -639,6 +709,58 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 					}
 				}
 			}
+		}
+	case *syntax.SlicePat:
+		p = fb.derefPlaceIfRef(p)
+		elemTy := fb.iterElemType(p)
+		restIdx := -1
+		for i, ep := range x.Elems {
+			if _, ok := ep.(*syntax.RestPat); ok {
+				restIdx = i
+				break
+			}
+			if ip, ok := ep.(*syntax.IdentPat); ok {
+				if _, ok2 := ip.Sub.(*syntax.RestPat); ok2 {
+					restIdx = i
+					break
+				}
+			}
+		}
+		if restIdx < 0 {
+			for i, ep := range x.Elems {
+				idxT := fb.newTemp(UsizeTy)
+				fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+				fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
+				fb.bindPat(ep, fp)
+			}
+			return
+		}
+		for i := 0; i < restIdx; i++ {
+			idxT := fb.newTemp(UsizeTy)
+			fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
+			fb.bindPat(x.Elems[i], fp)
+		}
+		after := len(x.Elems) - 1 - restIdx
+		lenP := fb.newTemp(UsizeTy)
+		fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: p, Type: UsizeTy})
+		if ip, ok := x.Elems[restIdx].(*syntax.IdentPat); ok {
+			hiT := fb.newTemp(UsizeTy)
+			fb.emitAssign(hiT, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(int64(after), UsizeTy), Type: UsizeTy})
+			st := &Type{Kind: TySlice, Elem: elemTy}
+			slTmp := fb.newTemp(st)
+			fb.emitAssign(slTmp, Rvalue{Kind: RvSlice, Place: p, Left: fb.intOp(int64(restIdx), UsizeTy), Right: Operand{Kind: OpCopy, Place: hiT}, HasLo: true, HasHi: true, Type: st})
+			id := fb.newLocal(ip.Name, st, ip.Mut)
+			fb.emitAssign(Place{Local: id, Type: st}, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: slTmp}, Type: st})
+			fb.bindName(ip.Name, id)
+		}
+		for j := 0; j < after; j++ {
+			ep := x.Elems[restIdx+1+j]
+			off := int64(after - j)
+			idxT := fb.newTemp(UsizeTy)
+			fb.emitAssign(idxT, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(off, UsizeTy), Type: UsizeTy})
+			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
+			fb.bindPat(ep, fp)
 		}
 	}
 }
@@ -999,6 +1121,36 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 			}
 		}
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
+	case *syntax.SlicePat:
+		s := fb.derefPlaceIfRef(scrut)
+		restIdx := -1
+		for i, ep := range x.Elems {
+			if _, ok := ep.(*syntax.RestPat); ok {
+				restIdx = i
+				break
+			}
+			if ip, ok := ep.(*syntax.IdentPat); ok {
+				if _, ok2 := ip.Sub.(*syntax.RestPat); ok2 {
+					restIdx = i
+					break
+				}
+			}
+		}
+		lenP := fb.newTemp(UsizeTy)
+		fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: s, Type: UsizeTy})
+		cmp := fb.newTemp(BoolTy)
+		if restIdx < 0 {
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(int64(len(x.Elems)), UsizeTy), Type: BoolTy})
+		} else {
+			minLen := int64(len(x.Elems) - 1)
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: ">=", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(minLen, UsizeTy), Type: BoolTy})
+		}
+		fb.terminate(Terminator{
+			Kind:      TermSwitchInt,
+			Discr:     Operand{Kind: OpCopy, Place: cmp},
+			Targets:   []SwitchTarget{{Value: 1, Target: matchBB}},
+			Otherwise: failBB,
+		})
 	default:
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	}

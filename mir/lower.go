@@ -314,7 +314,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			errT = gargs[1]
 		}
 		return &Type{Kind: TyResult, Ok: okT, Err: errT}
-	case "HashMap":
+	case "HashMap", "BTreeMap":
 		kT, vT := StrTy, I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			kT = gargs[0]
@@ -323,6 +323,34 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			vT = gargs[1]
 		}
 		return &Type{Kind: TyHashMap, Key: kT, Val: vT}
+	case "HashSet", "BTreeSet":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyHashSet, Elem: elem}
+	case "Rc", "Arc":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRc, Elem: elem}
+	case "RefCell":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRefCell, Elem: elem}
+	case "Cell":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyCell, Elem: elem}
+	case "Path":
+		return StrTy
+	case "PathBuf":
+		return StringTy
 	case "File":
 		return FileTy
 	case "BufReader":
@@ -438,7 +466,7 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 				errT = gargs[1]
 			}
 			return &Type{Kind: TyResult, Ok: okT, Err: errT}
-		case "HashMap":
+		case "HashMap", "BTreeMap":
 			kT, vT := StrTy, I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
 				kT = gargs[0]
@@ -447,6 +475,34 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 				vT = gargs[1]
 			}
 			return &Type{Kind: TyHashMap, Key: kT, Val: vT}
+		case "HashSet", "BTreeSet":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyHashSet, Elem: elem}
+		case "Rc", "Arc":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRc, Elem: elem}
+		case "RefCell":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRefCell, Elem: elem}
+		case "Cell":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyCell, Elem: elem}
+		case "Path":
+			return StrTy
+		case "PathBuf":
+			return StringTy
 		case "File":
 			return FileTy
 		case "BufReader":
@@ -658,7 +714,7 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 // lookupMethod finds an inherent or trait method `name` on concrete receiver type recvTy.
 func (l *lowerer) lookupMethod(recvTy *Type, name string) (*interp.FnDef, *Type, map[string]*Type) {
 	base := recvTy
-	for base != nil && (base.Kind == TyRef || base.Kind == TyBox) {
+	for base != nil && (base.Kind == TyRef || base.Kind == TyBox || base.Kind == TyRc) {
 		base = base.Elem
 	}
 	if base == nil {
@@ -683,16 +739,19 @@ func (l *lowerer) lookupMethod(recvTy *Type, name string) (*interp.FnDef, *Type,
 				}
 			}
 		}
-		// Then trait impls.
+		// Then trait impls (including default trait methods!).
 		for _, im := range td.Impls {
 			if im.Trait != nil {
 				if fn, ok := im.Fns[name]; ok {
 					return fn, base, copyTyMap(sub)
 				}
+				if tf, ok := im.Trait.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
+					return tf, base, copyTyMap(sub)
+				}
 			}
 		}
 	}
-	// Check primitive / user-defined trait impls in crate root (e.g. `impl FromBytes for f32` in llama2.rs!).
+	// Check primitive / user-defined trait impls in crate root (e.g. `impl FromBytes for f32`, `impl Trait for String`).
 	if fn, st := l.lookupTraitImplInMod(l.cp.Crate.Root, base, name); fn != nil {
 		return fn, st, nil
 	}
@@ -706,11 +765,15 @@ func (l *lowerer) lookupTraitImplInMod(mod *interp.Module, target *Type, methodN
 	for _, t := range mod.Types {
 		if tr, ok := t.(*interp.TraitDef); ok {
 			for _, im := range tr.Impls {
+				st := l.resolveType(im.SelfAST, im.Mod, nil, nil)
+				if !TypeEq(st, target) {
+					continue
+				}
 				if fn, ok := im.Fns[methodName]; ok {
-					st := l.resolveType(im.SelfAST, im.Mod, nil, nil)
-					if TypeEq(st, target) {
-						return fn, st
-					}
+					return fn, st
+				}
+				if tf, ok := tr.Fns[methodName]; ok && tf.Item != nil && tf.Item.Body != nil {
+					return tf, st
 				}
 			}
 		}

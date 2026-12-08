@@ -42,6 +42,7 @@ type emitter struct {
 	emittedHelp map[string]bool
 	visiting    map[string]bool
 	typeDecls   strings.Builder
+	rcDecls     strings.Builder
 	helperDecls strings.Builder
 	tmpSeq      int
 }
@@ -93,8 +94,9 @@ func (e *emitter) emitProgram() (string, error) {
 	}
 	out.WriteByte('\n')
 
-	// Concrete composite type definitions.
+	// Concrete composite type definitions, followed by Rc box structs (which may hold recursive struct values).
 	out.WriteString(e.typeDecls.String())
+	out.WriteString(e.rcDecls.String())
 	out.WriteByte('\n')
 
 	// Typed runtime helpers (Vec, HashMap, etc.)
@@ -215,8 +217,10 @@ func (e *emitter) cType(t *mir.Type) string {
 		return e.cType(t.Elem) + " *"
 	case mir.TyStruct, mir.TyEnum:
 		return t.Name
-	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyBufReader, mir.TyRange, mir.TyFnPtr:
+	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyHashSet, mir.TyRefCell, mir.TyCell, mir.TyBufReader, mir.TyRange, mir.TyFnPtr:
 		return "gr_t_" + t.Mangle()
+	case mir.TyRc:
+		return "gr_t_" + t.Mangle() + " *"
 	default:
 		return "gr_unit"
 	}
@@ -400,6 +404,39 @@ func (e *emitter) ensureType(t *mir.Type) {
 		e.emittedTys[cname] = true
 		e.emitHashMapHelpers(t, cname, kC, vC)
 		return
+	case mir.TyHashSet:
+		cname := e.cType(t)
+		if e.emittedTys[cname] {
+			return
+		}
+		e.ensureType(t.Elem)
+		elemC := e.cType(t.Elem)
+		fmt.Fprintf(&e.typeDecls, "typedef struct { %s *ptr; size_t len; size_t cap; size_t *buckets; size_t bcap; } %s;\n", elemC, cname)
+		e.emittedTys[cname] = true
+		e.emitHashSetHelpers(t, cname, elemC)
+		return
+	case mir.TyRc:
+		boxName := "gr_t_" + t.Mangle()
+		if e.emittedTys[boxName] {
+			return
+		}
+		// Forward-declare Rc box in typeDecls and emit body in rcDecls AFTER all structs so
+		// self-referential `struct Value { children: Vec<Rc<Value>> }` always compiles cleanly!
+		fmt.Fprintf(&e.typeDecls, "typedef struct %s %s;\n", boxName, boxName)
+		e.emittedTys[boxName] = true
+		e.ensureType(t.Elem)
+		elemC := e.cType(t.Elem)
+		fmt.Fprintf(&e.rcDecls, "struct %s { size_t strong; %s val; };\n", boxName, elemC)
+		return
+	case mir.TyRefCell, mir.TyCell:
+		cname := e.cType(t)
+		if e.emittedTys[cname] {
+			return
+		}
+		e.ensureType(t.Elem)
+		fmt.Fprintf(&e.typeDecls, "typedef struct { %s val; } %s;\n", e.cType(t.Elem), cname)
+		e.emittedTys[cname] = true
+		return
 	case mir.TyFnPtr:
 		cname := e.cType(t)
 		if e.emittedTys[cname] {
@@ -499,15 +536,93 @@ static inline %s *%s_get_or_insert_zero(%s *m, %s key) {
     m->ptr[m->len].key = key;
     return &m->ptr[m->len++].val;
 }
-static inline %s *%s_index(const %s *m, %s key) {
+static inline %s *%s_find(const %s *m, %s key) {
     for (size_t i = 0; i < m->len; i++) {
         if (%s) return &m->ptr[i].val;
     }
-    gr_panic("no entry found for key");
+    return NULL;
+}
+static inline %s *%s_index(const %s *m, %s key) {
+    %s *p = %s_find(m, key);
+    if (!p) gr_panic("no entry found for key");
+    return p;
 }
 `, cname, cname, cname,
 		vC, cname, cname, kC, eqExpr, cname, cname, cname,
-		vC, cname, cname, kC, eqExpr)
+		vC, cname, cname, kC, eqExpr,
+		vC, cname, cname, kC, vC, cname)
+}
+
+func (e *emitter) emitHashSetHelpers(st *mir.Type, cname, elemC string) {
+	if e.emittedHelp[cname] {
+		return
+	}
+	e.emittedHelp[cname] = true
+	eqExpr := "s->ptr[idx] == val"
+	hashExpr := "gr_hash_u64((uint64_t)(uintptr_t)val)"
+	if st.Elem.Kind == mir.TyStr {
+		eqExpr = "gr_str_eq(s->ptr[idx], val)"
+		hashExpr = "gr_hash_bytes(val.ptr, val.len)"
+	} else if st.Elem.Kind == mir.TyString {
+		eqExpr = "gr_string_eq(s->ptr[idx], val)"
+		hashExpr = "gr_hash_bytes(val.ptr, val.len)"
+	} else if !st.Elem.IsInt() && st.Elem.Kind != mir.TyChar && st.Elem.Kind != mir.TyBool && st.Elem.Kind != mir.TyPtr && st.Elem.Kind != mir.TyRef {
+		hashExpr = fmt.Sprintf("gr_hash_bytes(&val, sizeof(%s))", elemC)
+	}
+	fmt.Fprintf(&e.helperDecls, `static inline %s %s_new(void) { %s s = { NULL, 0, 0, NULL, 0 }; return s; }
+static inline uint64_t %s_hash(%s val) { return %s; }
+static inline void %s_rehash(%s *s, size_t nbc) {
+    size_t *nb = (size_t *)calloc(nbc, sizeof(size_t));
+    if (!nb) gr_panic("oom");
+    size_t mask = nbc - 1;
+    for (size_t i = 0; i < s->len; i++) {
+        size_t pos = (size_t)%s_hash(s->ptr[i]) & mask;
+        while (nb[pos] != 0) pos = (pos + 1) & mask;
+        nb[pos] = i + 1;
+    }
+    free(s->buckets);
+    s->buckets = nb;
+    s->bcap = nbc;
+}
+static inline bool %s_contains(const %s *s, %s val) {
+    if (s->bcap == 0) return false;
+    size_t mask = s->bcap - 1;
+    size_t pos = (size_t)%s_hash(val) & mask;
+    while (s->buckets[pos] != 0) {
+        size_t idx = s->buckets[pos] - 1;
+        if (%s) return true;
+        pos = (pos + 1) & mask;
+    }
+    return false;
+}
+static inline bool %s_insert(%s *s, %s val) {
+    if (s->bcap == 0 || (s->len + 1) * 10 >= s->bcap * 7) {
+        size_t nbc = s->bcap ? s->bcap * 2 : 32;
+        %s_rehash(s, nbc);
+    }
+    size_t mask = s->bcap - 1;
+    size_t pos = (size_t)%s_hash(val) & mask;
+    while (s->buckets[pos] != 0) {
+        size_t idx = s->buckets[pos] - 1;
+        if (%s) return false;
+        pos = (pos + 1) & mask;
+    }
+    if (s->len >= s->cap) {
+        size_t nc = s->cap ? s->cap * 2 : 16;
+        s->ptr = (%s *)realloc(s->ptr, nc * sizeof(%s));
+        if (!s->ptr) gr_panic("oom");
+        s->cap = nc;
+    }
+    s->ptr[s->len] = val;
+    s->buckets[pos] = s->len + 1;
+    s->len++;
+    return true;
+}
+`, cname, cname, cname,
+		cname, elemC, hashExpr,
+		cname, cname, cname,
+		cname, cname, elemC, cname, eqExpr,
+		cname, cname, elemC, cname, cname, eqExpr, elemC, elemC)
 }
 
 func (e *emitter) fnSignature(fn *mir.Function) string {
@@ -568,9 +683,14 @@ func (e *emitter) emitPlace(fn *mir.Function, p mir.Place) string {
 	for _, pr := range p.Projs {
 		switch pr.Kind {
 		case mir.ProjDeref:
-			s = fmt.Sprintf("(*(%s))", s)
-			if curTy != nil && (curTy.Kind == mir.TyRef || curTy.Kind == mir.TyPtr || curTy.Kind == mir.TyBox) {
+			if curTy != nil && curTy.Kind == mir.TyRc {
+				s = fmt.Sprintf("((%s)->val)", s)
 				curTy = curTy.Elem
+			} else {
+				s = fmt.Sprintf("(*(%s))", s)
+				if curTy != nil && (curTy.Kind == mir.TyRef || curTy.Kind == mir.TyPtr || curTy.Kind == mir.TyBox) {
+					curTy = curTy.Elem
+				}
 			}
 		case mir.ProjDowncast:
 			s = fmt.Sprintf("(%s).u.v%d", s, pr.VariantIdx)
@@ -590,7 +710,7 @@ func (e *emitter) emitPlace(fn *mir.Function, p mir.Place) string {
 			switch {
 			case curTy != nil && curTy.Kind == mir.TyArray:
 				s = fmt.Sprintf("(%s).data[_%d]", s, pr.IndexLocal)
-			case curTy != nil && (curTy.Kind == mir.TyVec || curTy.Kind == mir.TySlice):
+			case curTy != nil && (curTy.Kind == mir.TyVec || curTy.Kind == mir.TySlice || curTy.Kind == mir.TyHashSet):
 				s = fmt.Sprintf("(%s).ptr[_%d]", s, pr.IndexLocal)
 			case curTy != nil && (curTy.Kind == mir.TyStr || curTy.Kind == mir.TyString):
 				s = fmt.Sprintf("((const uint8_t *)(%s).ptr)[_%d]", s, pr.IndexLocal)
@@ -742,7 +862,7 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 			switch {
 			case pt != nil && pt.Kind == mir.TyArray:
 				fmt.Fprintf(out, "    %s = %d;\n", dst, pt.Len)
-			case pt != nil && (pt.Kind == mir.TyVec || pt.Kind == mir.TySlice || pt.Kind == mir.TyStr || pt.Kind == mir.TyString || pt.Kind == mir.TyHashMap):
+			case pt != nil && (pt.Kind == mir.TyVec || pt.Kind == mir.TySlice || pt.Kind == mir.TyStr || pt.Kind == mir.TyString || pt.Kind == mir.TyHashMap || pt.Kind == mir.TyHashSet):
 				fmt.Fprintf(out, "    %s = (%s).len;\n", dst, ps)
 			default:
 				fmt.Fprintf(out, "    %s = 0;\n", dst)
@@ -867,6 +987,48 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		vt := rv.Elems[0].Type().Elem
 		cname := e.cType(vt)
 		fmt.Fprintf(out, "    %s_push(%s, %s);\n", cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "vec_extend":
+		vt := rv.Elems[0].Type().Elem
+		cname := e.cType(vt)
+		ts, ti := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; for (size_t %s = 0; %s < %s.len; %s++) %s_push(%s, %s.ptr[%s]); }\n",
+			e.cType(rv.Elems[1].Type()), ts, e.emitOp(fn, rv.Elems[1]), ti, ti, ts, ti, cname, e.emitOp(fn, rv.Elems[0]), ts, ti)
+	case "vec_dedup":
+		vt := rv.Elems[0].Type().Elem
+		vp, tw, tr := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		eqExpr := fmt.Sprintf("(%s->ptr[%s] == %s->ptr[%s - 1])", vp, tr, vp, tw)
+		if vt.Elem.Kind == mir.TyStr {
+			eqExpr = fmt.Sprintf("gr_str_eq(%s->ptr[%s], %s->ptr[%s - 1])", vp, tr, vp, tw)
+		} else if vt.Elem.Kind == mir.TyString {
+			eqExpr = fmt.Sprintf("gr_string_eq(%s->ptr[%s], %s->ptr[%s - 1])", vp, tr, vp, tw)
+		}
+		fmt.Fprintf(out, "    { %s *%s = %s; if (%s->len > 1) { size_t %s = 1; for (size_t %s = 1; %s < %s->len; %s++) { if (!(%s)) %s->ptr[%s++] = %s->ptr[%s]; } %s->len = %s; } }\n",
+			e.cType(vt), vp, e.emitOp(fn, rv.Elems[0]), vp, tw, tr, tr, vp, tr, eqExpr, vp, tw, vp, tr, vp, tw)
+	case "vec_sort":
+		vt := rv.Elems[0].Type().Elem
+		elemC := e.cType(vt.Elem)
+		vp, ti, tj, tk := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
+		cmpExpr := fmt.Sprintf("(%s->ptr[_p] > %s)", vp, tk)
+		if vt.Elem.Kind == mir.TyStr {
+			cmpExpr = fmt.Sprintf("(gr_str_cmp(%s->ptr[_p], %s) > 0)", vp, tk)
+		} else if vt.Elem.Kind == mir.TyString {
+			cmpExpr = fmt.Sprintf("(gr_str_cmp(gr_string_as_str(%s->ptr[_p]), gr_string_as_str(%s)) > 0)", vp, tk)
+		}
+		fmt.Fprintf(out, "    { %s *%s = %s; for (size_t %s = 1; %s < %s->len; %s++) { %s %s = %s->ptr[%s]; size_t %s = %s; while (%s > 0) { size_t _p = %s - 1; if (!(%s)) break; %s->ptr[%s] = %s->ptr[_p]; %s = _p; } %s->ptr[%s] = %s; } }\n",
+			e.cType(vt), vp, e.emitOp(fn, rv.Elems[0]), ti, ti, vp, ti, elemC, tk, vp, ti, tj, ti, tj, tj,
+			cmpExpr, vp, tj, vp, tj, vp, tj, tk)
+	case "vec_reverse":
+		vt := rv.Elems[0].Type().Elem
+		elemC := e.cType(vt.Elem)
+		vp, ti, tk := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s *%s = %s; for (size_t %s = 0; %s < %s->len / 2; %s++) { %s %s = %s->ptr[%s]; %s->ptr[%s] = %s->ptr[%s->len - 1 - %s]; %s->ptr[%s->len - 1 - %s] = %s; } }\n",
+			e.cType(vt), vp, e.emitOp(fn, rv.Elems[0]), ti, ti, vp, ti, elemC, tk, vp, ti, vp, ti, vp, vp, ti, vp, vp, ti, tk)
+	case "vec_swap":
+		vt := rv.Elems[0].Type().Elem
+		elemC := e.cType(vt.Elem)
+		vp, ta, tb, tk := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s *%s = %s; size_t %s = (size_t)(%s), %s = (size_t)(%s); %s %s = %s->ptr[%s]; %s->ptr[%s] = %s->ptr[%s]; %s->ptr[%s] = %s; }\n",
+			e.cType(vt), vp, e.emitOp(fn, rv.Elems[0]), ta, e.emitOp(fn, rv.Elems[1]), tb, e.emitOp(fn, rv.Elems[2]), elemC, tk, vp, ta, vp, ta, vp, tb, vp, tb, tk)
 	case "vec_clone":
 		cname := e.cType(rv.Type)
 		fmt.Fprintf(out, "    %s = %s_clone(%s);\n", dst, cname, e.emitOp(fn, rv.Elems[0]))
@@ -1008,6 +1170,118 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		ht := rv.Elems[0].Type().Elem
 		cname := e.cType(ht)
 		fmt.Fprintf(out, "    %s = %s_index(%s, %s);\n", dst, cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "hashmap_get":
+		ht := rv.Elems[0].Type().Elem
+		cname := e.cType(ht)
+		tp := e.nextTmp()
+		fmt.Fprintf(out, "    { %s *%s = %s_find(%s, %s); if (%s) { (%s).is_some = true; (%s).val = %s; } else { (%s).is_some = false; } }\n",
+			e.cType(ht.Val), tp, cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), tp, dst, dst, tp, dst)
+	case "hashmap_contains_key":
+		ht := rv.Elems[0].Type().Elem
+		cname := e.cType(ht)
+		fmt.Fprintf(out, "    %s = (%s_find(%s, %s) != NULL);\n", dst, cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "hashset_new":
+		fmt.Fprintf(out, "    %s = %s_new();\n", dst, e.cType(rv.Type))
+	case "hashset_insert":
+		st := rv.Elems[0].Type().Elem
+		fmt.Fprintf(out, "    %s = %s_insert(%s, %s);\n", dst, e.cType(st), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "hashset_contains":
+		st := rv.Elems[0].Type().Elem
+		fmt.Fprintf(out, "    %s = %s_contains(%s, %s);\n", dst, e.cType(st), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "rc_new":
+		boxName := "gr_t_" + rv.Type.Mangle()
+		fmt.Fprintf(out, "    %s = (%s *)malloc(sizeof(%s)); %s->strong = 1; %s->val = %s;\n", dst, boxName, boxName, dst, dst, e.emitOp(fn, rv.Elems[0]))
+	case "rc_clone":
+		rop := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = %s; if (%s) (%s)->strong++;\n", dst, rop, dst, dst)
+	case "rc_as_ptr":
+		fmt.Fprintf(out, "    %s = &((%s)->val);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "rc_strong_count":
+		fmt.Fprintf(out, "    %s = (%s)->strong;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "refcell_new", "cell_new":
+		fmt.Fprintf(out, "    (%s).val = %s;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "refcell_borrow", "refcell_borrow_mut":
+		fmt.Fprintf(out, "    %s = &((%s)->val);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "cell_get":
+		fmt.Fprintf(out, "    %s = (%s)->val;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "cell_set":
+		fmt.Fprintf(out, "    (%s)->val = %s;\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "path_exists":
+		fmt.Fprintf(out, "    %s = gr_path_exists(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "fs_exists":
+		fmt.Fprintf(out, "    (%s).is_ok = true; (%s).u.ok = gr_path_exists(%s);\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
+	case "fs_read_to_string":
+		ts := e.nextTmp()
+		fmt.Fprintf(out, "    { gr_string %s; if (gr_fs_read_all(%s, &%s)) { (%s).is_ok = true; (%s).u.ok = %s; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } }\n",
+			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, ts, dst, dst)
+	case "fs_read":
+		ts := e.nextTmp()
+		vname := e.cType(rv.Type.Ok)
+		fmt.Fprintf(out, "    { gr_string %s; if (gr_fs_read_all(%s, &%s)) { (%s).is_ok = true; (%s).u.ok = %s_with_cap(%s.len); if (%s.len > 0) memcpy((%s).u.ok.ptr, %s.ptr, %s.len); (%s).u.ok.len = %s.len; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } }\n",
+			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, vname, ts, ts, dst, ts, ts, dst, ts, dst, dst)
+	case "fs_write":
+		fmt.Fprintf(out, "    if (gr_fs_write_all(%s, %s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"write failed\", 12)); }\n",
+			e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst, dst, dst, dst)
+	case "str_lines":
+		ts, ti, tstart := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		vname := e.cType(rv.Type)
+		fmt.Fprintf(out, "    { gr_str %s = %s; %s = %s_new(); size_t %s = 0; for (size_t %s = 0; %s < %s.len; %s++) { if (%s.ptr[%s] == '\\n') { size_t _end = %s; if (_end > %s && %s.ptr[_end-1] == '\\r') _end--; %s_push(&%s, gr_str_lit(%s.ptr + %s, _end - %s)); %s = %s + 1; } } if (%s < %s.len) %s_push(&%s, gr_str_lit(%s.ptr + %s, %s.len - %s)); }\n",
+			ts, e.emitOp(fn, rv.Elems[0]), dst, vname, tstart, ti, ti, ts, ti, ts, ti, ti, tstart, ts, vname, dst, ts, tstart, tstart, tstart, ti, tstart, ts, vname, dst, ts, tstart, ts, tstart)
+	case "str_chars":
+		ts, ti := e.nextTmp(), e.nextTmp()
+		vname := e.cType(rv.Type)
+		fmt.Fprintf(out, "    { gr_str %s = %s; %s = %s_new(); for (size_t %s = 0; %s < %s.len; ) { uint8_t _b = (uint8_t)%s.ptr[%s]; uint32_t _cp = _b; size_t _step = 1; if ((_b & 0xE0) == 0xC0 && %s+1 < %s.len) { _cp = ((_b & 0x1F) << 6) | ((uint8_t)%s.ptr[%s+1] & 0x3F); _step = 2; } else if ((_b & 0xF0) == 0xE0 && %s+2 < %s.len) { _cp = ((_b & 0x0F) << 12) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+2] & 0x3F); _step = 3; } else if ((_b & 0xF8) == 0xF0 && %s+3 < %s.len) { _cp = ((_b & 0x07) << 18) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 12) | (((uint8_t)%s.ptr[%s+2] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+3] & 0x3F); _step = 4; } %s_push(&%s, _cp); %s += _step; } }\n",
+			ts, e.emitOp(fn, rv.Elems[0]), dst, vname, ti, ti, ts, ts, ti, ti, ts, ts, ti, ti, ts, ts, ti, ts, ti, ti, ts, ts, ti, ts, ti, ts, ti, vname, dst, ti)
+	case "str_contains":
+		fmt.Fprintf(out, "    %s = gr_str_contains(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "str_starts_with":
+		fmt.Fprintf(out, "    %s = gr_str_starts_with(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "str_ends_with":
+		fmt.Fprintf(out, "    %s = gr_str_ends_with(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "mem_size_of":
+		if rv.TyArgs[0].IsZeroSized() {
+			fmt.Fprintf(out, "    %s = 0;\n", dst)
+		} else {
+			fmt.Fprintf(out, "    %s = sizeof(%s);\n", dst, e.cType(rv.TyArgs[0]))
+		}
+	case "mem_align_of":
+		if rv.TyArgs[0].IsZeroSized() {
+			fmt.Fprintf(out, "    %s = 1;\n", dst)
+		} else {
+			fmt.Fprintf(out, "    %s = _Alignof(%s);\n", dst, e.cType(rv.TyArgs[0]))
+		}
+	case "mem_swap":
+		elemC := e.cType(rv.Elems[0].Type().Elem)
+		tk := e.nextTmp()
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    { %s %s = *(%s); *(%s) = *(%s); *(%s) = %s; }\n", elemC, tk, a, a, b, b, tk)
+	case "mem_replace":
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    %s = *(%s); *(%s) = %s;\n", dst, a, a, b)
+	case "mem_transmute":
+		ts := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; memcpy(&%s, &%s, sizeof(%s) < sizeof(%s) ? sizeof(%s) : sizeof(%s)); }\n",
+			e.cType(rv.Elems[0].Type()), ts, e.emitOp(fn, rv.Elems[0]), dst, ts, dst, ts, dst, ts)
+	case "float_is_nan":
+		fmt.Fprintf(out, "    %s = isnan(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "float_is_infinite":
+		fmt.Fprintf(out, "    %s = isinf(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "float_is_finite":
+		fmt.Fprintf(out, "    %s = isfinite(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "math_tan", "math_tanh":
+		cfn := strings.TrimPrefix(rv.Intrinsic, "math_")
+		if rv.Type.Kind == mir.TyF32 {
+			cfn += "f"
+		}
+		fmt.Fprintf(out, "    %s = %s(%s);\n", dst, cfn, e.emitOp(fn, rv.Elems[0]))
+	case "int_count_ones":
+		fmt.Fprintf(out, "    %s = (uint32_t)__builtin_popcountll((uint64_t)(%s));\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "int_leading_zeros":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)(__builtin_clzll((uint64_t)(%s)) - (64 - (int)(sizeof(%s)*8)));\n", dst, a, a, a, a)
+	case "int_trailing_zeros":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)__builtin_ctzll((uint64_t)(%s));\n", dst, a, a, a)
 	case "hashmap_entry_or_default_push":
 		ht := rv.Elems[0].Type().Elem
 		cname := e.cType(ht)
