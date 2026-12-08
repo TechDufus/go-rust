@@ -1134,6 +1134,14 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 			ls := e.emitOp(fn, rv.Left)
 			if lt != nil && lt.Kind == mir.TyEnum && rv.CastTy != nil && rv.CastTy.IsInt() {
 				fmt.Fprintf(out, "    %s = (%s)((%s).tag);\n", dst, e.cType(rv.CastTy), ls)
+			} else if lt != nil && (lt.Kind == mir.TySlice || lt.Kind == mir.TyStr) && rv.CastTy != nil && (rv.CastTy.Kind == mir.TySlice || rv.CastTy.Kind == mir.TyStr) {
+				tv := e.nextTmp()
+				ptrC := "const char *"
+				if rv.CastTy.Kind == mir.TySlice {
+					ptrC = e.cType(rv.CastTy.Elem) + " *"
+				}
+				fmt.Fprintf(out, "    { %s %s = %s; (%s).ptr = (%s)((%s).ptr); (%s).len = (%s).len; }\n",
+					e.cType(lt), tv, ls, dst, ptrC, tv, dst, tv)
 			} else if lt != nil && (lt.Kind == mir.TySlice || lt.Kind == mir.TyStr) && rv.CastTy != nil && (rv.CastTy.Kind == mir.TyPtr || rv.CastTy.IsInt()) {
 				fmt.Fprintf(out, "    %s = (%s)((%s).ptr);\n", dst, e.cType(rv.CastTy), ls)
 			} else {
@@ -1328,6 +1336,21 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		vt := rv.Elems[0].Type().Elem
 		cname := e.cType(vt)
 		fmt.Fprintf(out, "    %s = %s_remove(%s, (size_t)(%s));\n", dst, cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "vec_insert":
+		vt := rv.Elems[0].Type().Elem
+		cname := e.cType(vt)
+		elemC := e.cType(vt.Elem)
+		vp, ti, tv := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s *%s = %s; size_t %s = (size_t)(%s); %s %s = %s; if (%s > %s->len) gr_panic(\"vec insert index out of bounds\"); %s_push(%s, %s); if (%s + 1 < %s->len) { memmove(&%s->ptr[%s + 1], &%s->ptr[%s], (%s->len - 1 - %s) * sizeof(%s)); %s->ptr[%s] = %s; } }\n",
+			cname, vp, e.emitOp(fn, rv.Elems[0]), ti, e.emitOp(fn, rv.Elems[1]), elemC, tv, e.emitOp(fn, rv.Elems[2]),
+			ti, vp, cname, vp, tv, ti, vp, vp, ti, vp, ti, vp, ti, elemC, vp, ti, tv)
+	case "vec_swap_remove":
+		vt := rv.Elems[0].Type().Elem
+		cname := e.cType(vt)
+		vp, ti := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s *%s = %s; size_t %s = (size_t)(%s); if (%s >= %s->len) gr_panic(\"vec swap_remove index out of bounds\"); %s = %s->ptr[%s]; %s->len--; if (%s < %s->len) %s->ptr[%s] = %s->ptr[%s->len]; }\n",
+			cname, vp, e.emitOp(fn, rv.Elems[0]), ti, e.emitOp(fn, rv.Elems[1]),
+			ti, vp, dst, vp, ti, vp, ti, vp, vp, ti, vp, vp)
 	case "vec_clear":
 		fmt.Fprintf(out, "    (%s)->len = 0;\n", e.emitOp(fn, rv.Elems[0]))
 	case "vec_truncate":
@@ -1375,6 +1398,13 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		ts := e.nextTmp()
 		fmt.Fprintf(out, "    { %s %s = %s; if (%s.len > 0) { (%s).is_some = true; (%s).val = &%s.ptr[0]; } else { (%s).is_some = false; } }\n",
 			e.cType(rv.Elems[0].Type()), ts, sop, ts, dst, dst, ts, dst)
+	case "slice_sub":
+		sl := e.emitOp(fn, rv.Elems[0])
+		lo := e.emitOp(fn, rv.Elems[1])
+		hi := e.emitOp(fn, rv.Elems[2])
+		ts, tl, th := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; size_t %s = (size_t)(%s); size_t %s = (size_t)(%s); (%s).ptr = %s.ptr + %s; (%s).len = (%s >= %s) ? (%s - %s) : 0; }\n",
+			e.cType(rv.Type), ts, sl, tl, lo, th, hi, dst, ts, tl, dst, th, tl, th, tl)
 	case "slice_get_range", "slice_get_range_inclusive":
 		sop := e.emitOp(fn, rv.Elems[0])
 		loOp := e.emitOp(fn, rv.Elems[1])
@@ -1571,6 +1601,18 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			fmt.Fprintf(out, "      long long _v = strtoll(%s, &%s, 10); if (%s == %s || *%s != '\\0') { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"parse int error\", 15)); } else { (%s).is_ok = true; (%s).u.ok = (%s)_v; } }\n",
 				tb, te, te, tb, te, dst, dst, dst, dst, e.cType(target))
 		}
+	case "alloc_alloc":
+		sz := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (uint8_t*)malloc((size_t)(%s) ? (size_t)(%s) : 1);\n", dst, sz, sz)
+	case "alloc_zeroed":
+		sz := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (uint8_t*)calloc(1, (size_t)(%s) ? (size_t)(%s) : 1);\n", dst, sz, sz)
+	case "alloc_realloc":
+		ptr := e.emitOp(fn, rv.Elems[0])
+		sz := e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    %s = (uint8_t*)realloc(%s, (size_t)(%s) ? (size_t)(%s) : 1);\n", dst, ptr, sz, sz)
+	case "alloc_dealloc":
+		fmt.Fprintf(out, "    free(%s);\n", e.emitOp(fn, rv.Elems[0]))
 	case "box_new":
 		elemC := e.cType(rv.Type.Elem)
 		fmt.Fprintf(out, "    %s = (%s *)malloc(sizeof(%s)); *(%s) = %s;\n", dst, elemC, elemC, dst, e.emitOp(fn, rv.Elems[0]))
@@ -1622,6 +1664,20 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    (%s).is_ok = true; (%s).u.ok = %s;\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
 	case "result_err":
 		fmt.Fprintf(out, "    (%s).is_ok = false; (%s).u.err = %s;\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
+	case "result_is_ok":
+		op := e.emitOp(fn, rv.Elems[0])
+		if rv.Elems[0].Type() != nil && rv.Elems[0].Type().Kind == mir.TyRef {
+			fmt.Fprintf(out, "    %s = (%s)->is_ok;\n", dst, op)
+		} else {
+			fmt.Fprintf(out, "    %s = (%s).is_ok;\n", dst, op)
+		}
+	case "result_is_err":
+		op := e.emitOp(fn, rv.Elems[0])
+		if rv.Elems[0].Type() != nil && rv.Elems[0].Type().Kind == mir.TyRef {
+			fmt.Fprintf(out, "    %s = !(%s)->is_ok;\n", dst, op)
+		} else {
+			fmt.Fprintf(out, "    %s = !(%s).is_ok;\n", dst, op)
+		}
 	case "result_unwrap":
 		op := e.emitOp(fn, rv.Elems[0])
 		if len(rv.Elems) >= 2 {
@@ -1844,6 +1900,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		a := e.emitOp(fn, rv.Elems[0])
 		r := e.emitOp(fn, rv.Elems[1])
 		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); uint32_t _rad = (uint32_t)(%s); if (_rad < 2 || _rad > 36) gr_panic(\"is_digit: radix out of range\"); uint32_t _d = 99; if (_c >= '0' && _c <= '9') _d = _c - '0'; else if (_c >= 'a' && _c <= 'z') _d = _c - 'a' + 10; else if (_c >= 'A' && _c <= 'Z') _d = _c - 'A' + 10; %s = (_d < _rad); }\n", a, r, dst)
+	case "bytes_is_ascii":
+		a := e.emitOp(fn, rv.Elems[0])
+		ts, ti := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; bool _ok = true; for (size_t %s = 0; %s < %s.len; %s++) { if (%s.ptr[%s] > 0x7Fu) { _ok = false; break; } } %s = _ok; }\n",
+			e.cType(rv.Elems[0].Type()), ts, a, ti, ti, ts, ti, ts, ti, dst)
 	case "char_is_ascii":
 		fmt.Fprintf(out, "    %s = ((uint32_t)(%s) <= 0x7Fu);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "char_is_alphabetic", "char_is_ascii_alphabetic":
@@ -1991,15 +2052,41 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			e.cType(rv.Elems[1].Type()), tb, bop, tn, tb, tb, fpExpr, tn, tb, dst, dst, dst, dst)
 	case "instant_now":
 		fmt.Fprintf(out, "    %s = gr_instant_now();\n", dst)
+	case "system_time_now":
+		fmt.Fprintf(out, "    { gr_instant _ins; clock_gettime(CLOCK_REALTIME, &_ins.ts); %s = _ins; }\n", dst)
+	case "unix_epoch":
+		fmt.Fprintf(out, "    { gr_instant _ins = { { 0, 0 } }; %s = _ins; }\n", dst)
+	case "instant_add", "instant_sub":
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		sign := "+"
+		if rv.Intrinsic == "instant_sub" {
+			sign = "-"
+		}
+		fmt.Fprintf(out, "    { gr_instant _t = %s; double _d = (double)(%s); int64_t _ds = (int64_t)floor(_d); int64_t _dn = (int64_t)llround((_d - (double)_ds) * 1e9); _t.ts.tv_sec %s= _ds; _t.ts.tv_nsec %s= _dn; while (_t.ts.tv_nsec >= 1000000000LL) { _t.ts.tv_sec++; _t.ts.tv_nsec -= 1000000000LL; } while (_t.ts.tv_nsec < 0) { _t.ts.tv_sec--; _t.ts.tv_nsec += 1000000000LL; } %s = _t; }\n",
+			a, b, sign, sign, dst)
+	case "instant_duration_since":
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    { gr_instant _a = %s; gr_instant _b = %s; double _d = (double)(_a.ts.tv_sec - _b.ts.tv_sec) + (double)(_a.ts.tv_nsec - _b.ts.tv_nsec) * 1e-9; if (_d < 0.0) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"second time provided was later than self\", 40)); } else { (%s).is_ok = true; (%s).u.ok = _d; } }\n",
+			a, b, dst, dst, dst, dst)
+	case "instant_cmp_==", "instant_cmp_!=", "instant_cmp_<", "instant_cmp_<=", "instant_cmp_>", "instant_cmp_>=":
+		op := strings.TrimPrefix(rv.Intrinsic, "instant_cmp_")
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    { gr_instant _a = %s; gr_instant _b = %s; int64_t _ds = (int64_t)_a.ts.tv_sec - (int64_t)_b.ts.tv_sec; int64_t _cmp = _ds != 0 ? _ds : ((int64_t)_a.ts.tv_nsec - (int64_t)_b.ts.tv_nsec); %s = (_cmp %s 0); }\n",
+			a, b, dst, op)
 	case "instant_elapsed":
 		fmt.Fprintf(out, "    %s = gr_instant_elapsed(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "dur_subsec_millis":
 		a := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    %s = (uint32_t)(((%s) - floor(%s)) * 1000.0);\n", dst, a, a)
+	case "dur_subsec_nanos":
+		a := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (uint32_t)llround(((%s) - floor(%s)) * 1e9);\n", dst, a, a)
 	case "stdout_flush":
 		out.WriteString("    fflush(stdout);\n")
 	case "process_exit":
 		fmt.Fprintf(out, "    exit((int)(%s));\n", e.emitOp(fn, rv.Elems[0]))
+	case "process_abort":
+		fmt.Fprintf(out, "    abort();\n")
 	case "usize_min":
 		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
 		fmt.Fprintf(out, "    %s = (%s) < (%s) ? (%s) : (%s);\n", dst, a, b, a, b)
@@ -2157,6 +2244,8 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = (%s)%s(%s, %s);\n", dst, e.cType(rv.Type), cfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "static_load":
 		fmt.Fprintf(out, "    %s = %s;\n", dst, rv.AggName)
+	case "static_addr":
+		fmt.Fprintf(out, "    %s = &%s;\n", dst, rv.AggName)
 	case "static_store":
 		fmt.Fprintf(out, "    %s = %s;\n", rv.AggName, e.emitOp(fn, rv.Elems[0]))
 	case "dyn_make":
@@ -2896,6 +2985,28 @@ func (e *emitter) emitVTable(out *strings.Builder, vt *mir.VTableDef) {
 			} else {
 				fmt.Fprintf(out, "    return %s(%s);\n", vt.Methods[i], strings.Join(allArgs, ", "))
 			}
+		} else if (m.Name == "next" || m.Name == "next_back") && m.Ret != nil && m.Ret.Kind == mir.TyOption && vt.ImplType != nil && vt.ImplType.Kind == mir.TyVec {
+			fmt.Fprintf(out, "    %s *v = (%s *)_p; %s r; memset(&r, 0, sizeof(r));\n", implC, implC, retC)
+			if m.Name == "next" {
+				fmt.Fprintf(out, "    if (v->len > 0) { r.is_some = true; r.val = %s_remove(v, 0); }\n", implC)
+			} else {
+				fmt.Fprintf(out, "    if (v->len > 0) { r.is_some = true; r.val = v->ptr[--v->len]; }\n")
+			}
+			out.WriteString("    return r;\n")
+		} else if (m.Name == "next" || m.Name == "next_back") && m.Ret != nil && m.Ret.Kind == mir.TyOption && vt.ImplType != nil && vt.ImplType.Kind == mir.TySlice {
+			fmt.Fprintf(out, "    %s *s = (%s *)_p; %s r; memset(&r, 0, sizeof(r));\n", implC, implC, retC)
+			valExpr := "&s->ptr[0]"
+			backExpr := "&s->ptr[s->len]"
+			if m.Ret.Elem != nil && m.Ret.Elem.Kind != mir.TyRef {
+				valExpr = "s->ptr[0]"
+				backExpr = "s->ptr[s->len]"
+			}
+			if m.Name == "next" {
+				fmt.Fprintf(out, "    if (s->len > 0) { r.is_some = true; r.val = %s; s->ptr++; s->len--; }\n", valExpr)
+			} else {
+				fmt.Fprintf(out, "    if (s->len > 0) { s->len--; r.is_some = true; r.val = %s; }\n", backExpr)
+			}
+			out.WriteString("    return r;\n")
 		} else {
 			out.WriteString("    gr_panic(\"unimplemented dyn trait method\");\n")
 		}

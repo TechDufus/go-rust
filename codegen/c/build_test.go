@@ -941,3 +941,196 @@ fn main() {
 		}
 	}
 }
+
+func TestBuildWave7Features(t *testing.T) {
+	// Comprehensive Wave 7 regression test:
+	// - Deref/DerefMut auto-deref methods, indexing, slicing, and .len()
+	// - Inductive generic associated consts + QSelf <() as Trait>::ASSOC
+	// - SystemTime / UNIX_EPOCH / Duration::new / subsec_nanos / duration_since
+	// - core::num::Wrapping<T> (aliased import, ops, .0)
+	// - NonNull + alloc/dealloc/Layout + &STATIC vtable (non-dangling!)
+	// - ManuallyDrop + by-value self + ptr::write exact Drop count
+	// - IIFE closures with `return` + `?` + Result::unwrap_or_else
+	// - Borrow::borrow, AsMut::as_mut, chunks_exact_mut/into_remainder, slice::splitn
+	// - String::extend, String::from_utf8_lossy -> Cow<str>, String + &str, String += &str
+	// - u128::to_be_bytes, checked_shl/shr, is_ascii, slice::from_ref, mem::needs_drop
+	// - Vec::insert / Vec::swap_remove, for x in &mut dyn Iterator
+	// - Impl method calling same-named free function
+	src := `
+use std::alloc::{alloc, dealloc, Layout};
+use std::borrow::{Borrow, Cow};
+use std::marker::PhantomData;
+use std::mem::{self, ManuallyDrop};
+use std::num::Wrapping as W;
+use std::ops::{Deref, DerefMut};
+use std::ptr::{self, NonNull};
+use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+struct Buf([u8; 4]);
+impl Deref for Buf {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+impl DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut [u8] { &mut self.0 }
+}
+
+trait Unsigned { const USIZE: usize; }
+struct UTerm;
+struct B0;
+struct B1;
+struct UInt<U, B>(PhantomData<(U, B)>);
+impl Unsigned for UTerm { const USIZE: usize = 0; }
+impl<U: Unsigned> Unsigned for UInt<U, B0> { const USIZE: usize = U::USIZE * 2; }
+impl<U: Unsigned> Unsigned for UInt<U, B1> { const USIZE: usize = U::USIZE * 2 + 1; }
+type U5 = UInt<UInt<UInt<UTerm, B1>, B0>, B1>;
+
+trait UnitConst { const TAG: i32; }
+impl UnitConst for () { const TAG: i32 = 99; }
+
+struct Vtable { f: fn(i32) -> i32 }
+fn add_ten(x: i32) -> i32 { x + 10 }
+static VT: Vtable = Vtable { f: add_ten };
+fn get_vt() -> &'static Vtable { &VT }
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+struct Guard { id: i32 }
+impl Drop for Guard {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl Guard {
+    fn consume(self) -> i32 {
+        let g = ManuallyDrop::new(self);
+        g.id
+    }
+}
+
+fn helper(x: &mut i32, d: i32) { *x += d; }
+struct Counter { val: i32 }
+impl Counter {
+    fn helper(&mut self, d: i32) -> &mut Self {
+        helper(&mut self.val, d);
+        self
+    }
+}
+
+fn sum_dyn(it: &mut dyn Iterator<Item = i32>) -> i32 {
+    let mut s = 0;
+    for x in it { s += x; }
+    s
+}
+
+fn main() {
+    // 1. Deref / DerefMut
+    let mut b = Buf([1, 2, 3, 4]);
+    b.copy_from_slice(&[10, 20, 30, 40]);
+    let deref_v = (b.len(), b[2], b[1..3].len());
+
+    // 2. Inductive generic assoc const + <() as Trait>::TAG
+    let u5 = U5::USIZE;
+    let utag = <() as UnitConst>::TAG;
+
+    // 3. SystemTime / UNIX_EPOCH / Duration
+    let t = UNIX_EPOCH + Duration::new(100, 500_000_000);
+    let dur = t.duration_since(UNIX_EPOCH).unwrap();
+    let tm = (dur.as_secs(), dur.subsec_nanos(), t > UNIX_EPOCH);
+
+    // 4. Wrapping<u32>
+    let mut w = W(0xFFFF_FFFEu32);
+    w += W(5u32);
+    let w2 = (w ^ (w << 1)).0;
+
+    // 5. NonNull + alloc/dealloc/Layout + &STATIC vtable
+    let vt_res = (get_vt().f)(32);
+    let raw_b = unsafe {
+        let lay = Layout::from_size_align(4, 1).unwrap();
+        let p = NonNull::new(alloc(lay)).unwrap();
+        p.as_ptr().write(77u8);
+        let v = *p.as_ref();
+        dealloc(p.as_ptr(), lay);
+        v
+    };
+
+    // 6. ManuallyDrop + by-value self + ptr::write exact drop count
+    let g1 = Guard { id: 5 };
+    let gid = g1.consume();
+    let drops_after_consume = DROPS.load(Ordering::SeqCst);
+    {
+        let mut slot = mem::MaybeUninit::<Guard>::uninit();
+        unsafe {
+            ptr::write(slot.as_mut_ptr(), Guard { id: 9 });
+            let g2 = slot.assume_init();
+            assert_eq!(g2.id, 9);
+        }
+    }
+    let drops_after_scope = DROPS.load(Ordering::SeqCst);
+
+    // 7. IIFE closure with return + unwrap_or_else
+    let iife_ok: i32 = (|| {
+        if false { return Err("bad"); }
+        return Ok(123i32);
+    })().unwrap_or_else(|_| -1);
+    let iife_err: i32 = (|| {
+        if true { return Err("bad"); }
+        return Ok(123i32);
+    })().unwrap_or_else(|_| -7);
+
+    // 8. Borrow, AsMut, chunks_exact_mut/into_remainder, slice::splitn
+    let pair = ("k", "v");
+    let (pk, pv) = pair.borrow();
+    let mut arr = [0u8; 6];
+    let mut ch = arr.as_mut().chunks_exact_mut(4);
+    for c in &mut ch { c.copy_from_slice(&[1, 2, 3, 4]); }
+    ch.into_remainder().copy_from_slice(&[5, 6]);
+    let raw: &[u8] = b"a=b=c";
+    let mut sp = raw.splitn(2, |&x| x == b'=');
+    let sp1 = std::str::from_utf8(sp.next().unwrap()).unwrap();
+    let sp2 = std::str::from_utf8(sp.next().unwrap()).unwrap();
+
+    // 9. String::extend, from_utf8_lossy -> Cow, String + &str / += &str
+    let mut s = String::from("hi");
+    s += " ";
+    let mut s2 = s + "there";
+    s2.extend(["!", "?"]);
+    let cow_tag = match String::from_utf8_lossy(b"ok") {
+        Cow::Borrowed(x) => x,
+        Cow::Owned(_) => "owned",
+    };
+
+    // 10. u128::to_be_bytes, checked_shl/shr, is_ascii, slice::from_ref, needs_drop, Vec insert/swap_remove
+    let be128 = 1u128.to_be_bytes();
+    let sh = (1usize.checked_shl(3).unwrap(), 1usize.checked_shl(100).is_none());
+    let asc = "abc".is_ascii();
+    let fref = slice::from_ref(&be128[15])[0];
+    let nd = (mem::needs_drop::<i32>(), mem::needs_drop::<Guard>());
+    let mut v = vec![10, 30, 40];
+    v.insert(1, 20);
+    let sr = v.swap_remove(0);
+
+    // 11. dyn Iterator + same-named free fn
+    let dsum = sum_dyn(&mut vec![1, 2, 3, 4].into_iter());
+    let mut ctr = Counter { val: 5 };
+    ctr.helper(7);
+
+    println!("deref={:?} u5={} utag={} tm={:?} w=({},{}) vt={} raw={} g=({},{},{}) iife=({},{}) p={}{} arr={:?} sp={}|{} s={} cow={} be128=({},{}) sh={:?} asc={} fref={} nd={:?} v=({},{:?}) dsum={} ctr={}",
+        deref_v, u5, utag, tm, w.0, w2, vt_res, raw_b, gid, drops_after_consume, drops_after_scope,
+        iife_ok, iife_err, pk, pv, arr, sp1, sp2, s2, cow_tag, be128.len(), be128[15], sh, asc, fref, nd,
+        sr, v, dsum, ctr.val);
+}
+`
+	want := "deref=(4, 30, 2) u5=5 utag=99 tm=(100, 500000000, true) w=(3,5) vt=42 raw=77 g=(5,0,1) iife=(123,-7) p=kv arr=[1, 2, 3, 4, 5, 6] sp=a|b=c s=hi there!? cow=ok be128=(16,1) sh=(8, true) asc=true fref=1 nd=(false, true) v=(10,[40, 20, 30]) dsum=10 ctr=12\n"
+	for _, opt := range []bool{false, true} {
+		name := "wave7_dbg"
+		if opt {
+			name = "wave7_opt"
+		}
+		got, code := buildAndRun(t, name, src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("%s mismatch (code=%d):\ngot:  %q\nwant: %q", name, code, got, want)
+		}
+	}
+}

@@ -521,3 +521,50 @@ fn main() {
 		t.Fatalf("wave6 cargo output:\ngot:  %q\nwant: %q", outBuf.String(), want)
 	}
 }
+
+func TestCargoTargetCfgDeps(t *testing.T) {
+	dir := t.TempDir()
+
+	// Helper crate only active on unix/windows target cfg
+	unixDepDir := filepath.Join(dir, "unixdep")
+	writeFile(t, filepath.Join(unixDepDir, "Cargo.toml"), `
+[package]
+name = "unixdep"
+version = "0.1.0"
+edition = "2021"
+`)
+	writeFile(t, filepath.Join(unixDepDir, "src", "lib.rs"), `
+pub fn tag() -> &'static str { "unix_dep_ok" }
+`)
+
+	appDir := filepath.Join(dir, "app")
+	writeFile(t, filepath.Join(appDir, "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(unix)'.dependencies]
+unixdep = { path = "../unixdep" }
+
+[target.'cfg(target_os = "nonexistent_os")'.dependencies]
+missing_dep = { path = "../does_not_exist" }
+`)
+	writeFile(t, filepath.Join(appDir, "src", "main.rs"), `
+fn main() {
+    #[cfg(unix)]
+    println!("{}", unixdep::tag());
+    #[cfg(not(unix))]
+    println!("non_unix");
+}
+`)
+
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(appDir, "Cargo.toml")}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("target cfg deps cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	want := "unix_dep_ok\n"
+	if outBuf.String() != want {
+		t.Fatalf("target cfg deps output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}

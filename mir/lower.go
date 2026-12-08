@@ -35,6 +35,7 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		usedFnNames:     map[string]int{},
 		staticNames:     map[*interp.ConstDef]string{},
 		usedStaticNames: map[string]int{},
+		resolvingAssoc:  map[string]bool{},
 	}
 	// Collect extern "C" functions, traits, and statics across user + extern + std crates.
 	l.collectTraits(cp.Crate.Root)
@@ -136,9 +137,34 @@ type lowerer struct {
 	usedFnNames     map[string]int
 	staticNames     map[*interp.ConstDef]string
 	usedStaticNames map[string]int
+	resolvingAssoc  map[string]bool
 	curConstArgs    map[string]int64
 	queue           []monoWork
 	closureSeq      int
+}
+
+func (l *lowerer) ensureWrappingStruct(elem *Type) *Type {
+	if elem == nil {
+		elem = I32Ty
+	}
+	name := "gr_ty_std__Wrapping__" + elem.Mangle()
+	if _, exists := l.structMap[name]; !exists {
+		sd := &StructDef{
+			Name:  name,
+			Rust:  "Wrapping",
+			Tuple: true,
+			Fields: []Field{
+				{Name: "0", Type: elem},
+			},
+		}
+		l.structMap[name] = sd
+		l.prog.Structs = append(l.prog.Structs, sd)
+	}
+	return &Type{Kind: TyStruct, Name: name}
+}
+
+func isWrappingType(t *Type) bool {
+	return t != nil && t.Kind == TyStruct && strings.HasPrefix(t.Name, "gr_ty_std__Wrapping__")
 }
 
 func (l *lowerer) collectTraits(mod *interp.Module) {
@@ -1029,7 +1055,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			inner = gargs[0]
 		}
 		return &Type{Kind: TyBufReader, Elem: inner}
-	case "Instant":
+	case "Instant", "SystemTime":
 		return InstantTy
 	case "Formatter":
 		return FormatterTy
@@ -1052,6 +1078,20 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			return gargs[0]
 		}
 		return UnitTy
+	case "NonNull":
+		elem := U8Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyPtr, Elem: elem, Mut: true}
+	case "Layout":
+		return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
+	case "Wrapping":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return l.ensureWrappingStruct(elem)
 	case "Mutex":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1336,7 +1376,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				inner = gargs[0]
 			}
 			return &Type{Kind: TyBufReader, Elem: inner}
-		case "Instant":
+		case "Instant", "SystemTime":
 			return InstantTy
 		case "Formatter":
 			return FormatterTy
@@ -1359,6 +1399,20 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				return gargs[0]
 			}
 			return UnitTy
+		case "NonNull":
+			elem := U8Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyPtr, Elem: elem, Mut: true}
+		case "Layout":
+			return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
+		case "Wrapping":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return l.ensureWrappingStruct(elem)
 		case "Mutex":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1970,6 +2024,12 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 			return &Type{Kind: TyVec, Elem: base.Elem}
 		}
 	}
+	rkey := base.Mangle() + "|" + traitName + "|" + assocName
+	if l.resolvingAssoc[rkey] {
+		return UnitTy
+	}
+	l.resolvingAssoc[rkey] = true
+	defer delete(l.resolvingAssoc, rkey)
 	// Try exact base first, then dereferenced base if not found.
 	candidates := []*Type{base}
 	cur := base
@@ -2350,6 +2410,7 @@ func (l *lowerer) hasMultipleTraitImpls(target *Type, name string) bool {
 	} else if target.Kind == TyEnum {
 		td = l.enumDefs[target.Name]
 	}
+	seen := map[*interp.Impl]bool{}
 	count := 0
 	if td != nil {
 		for _, im := range td.Impls {
@@ -2358,19 +2419,26 @@ func (l *lowerer) hasMultipleTraitImpls(target *Type, name string) bool {
 					return false
 				}
 			} else if _, ok := im.Fns[name]; ok {
-				count++
-				if count >= 2 {
-					return true
+				if !seen[im] {
+					seen[im] = true
+					count++
+					if count >= 2 {
+						return true
+					}
 				}
 			}
 		}
 	}
 	for _, tr := range l.allTraits {
 		for _, im := range tr.Impls {
+			if seen[im] {
+				continue
+			}
 			if _, ok := im.Fns[name]; !ok {
 				continue
 			}
 			if _, ok := l.matchImplSelf(im, target); ok {
+				seen[im] = true
 				count++
 				if count >= 2 {
 					return true
@@ -2441,13 +2509,16 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 				}
 			}
 		}
-		// Then trait impls (preferring traits in scope in callerMod first!).
-		scopePasses := 1
-		if callerMod != nil {
-			scopePasses = 2
-		}
-		for sp := 0; sp < scopePasses; sp++ {
-			requireScope := callerMod != nil && sp == 0
+		// Inherent impls checked above; trait impls checked below (in-scope traits first across both td.Impls and allTraits).
+	}
+	// Check trait impls (preferring traits in scope in callerMod across both td.Impls and allTraits!).
+	scopePasses := 1
+	if callerMod != nil {
+		scopePasses = 2
+	}
+	for sp := 0; sp < scopePasses; sp++ {
+		requireScope := callerMod != nil && sp == 0
+		if td != nil {
 			for _, im := range td.Impls {
 				if im.Trait == nil {
 					continue
@@ -2467,17 +2538,41 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 				}
 			}
 		}
-	}
-	// Check primitive / user-defined / blanket trait impls across user crate (NOT std builtins which MIR handles directly!).
-	for pass := 0; pass < 2; pass++ {
-		for _, tr := range l.allTraits {
-			if tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std" {
-				// Only check user-crate impls of std traits (plus std's RangeBounds on tuples/ranges),
-				// NOT std's own internal trait impls on primitives/collections.
-				for _, im := range tr.Impls {
-					if im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" && tr.Name != "RangeBounds" {
-						continue
+		for pass := 0; pass < 2; pass++ {
+			for _, tr := range l.allTraits {
+				if requireScope && !l.traitInScope(tr, callerMod) {
+					continue
+				}
+				if tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std" {
+					// Only check user-crate impls of std traits (plus std's RangeBounds on tuples/ranges),
+					// NOT std's own internal trait impls on primitives/collections.
+					for _, im := range tr.Impls {
+						if im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" && tr.Name != "RangeBounds" {
+							continue
+						}
+						if (pass == 0) == isBlanketImpl(im) {
+							continue
+						}
+						if sub, ok := l.matchImplSelf(im, recvTy); ok {
+							if fn, ok2 := im.Fns[name]; ok2 {
+								return fn, recvTy, sub
+							}
+							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+								return tf, recvTy, sub
+							}
+						}
+						if sub, ok := l.matchImplSelf(im, base); ok {
+							if fn, ok2 := im.Fns[name]; ok2 {
+								return fn, base, sub
+							}
+							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+								return tf, base, sub
+							}
+						}
 					}
+					continue
+				}
+				for _, im := range tr.Impls {
 					if (pass == 0) == isBlanketImpl(im) {
 						continue
 					}
@@ -2498,29 +2593,19 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 						}
 					}
 				}
-				continue
 			}
-			for _, im := range tr.Impls {
-				if (pass == 0) == isBlanketImpl(im) {
-					continue
-				}
-				if sub, ok := l.matchImplSelf(im, recvTy); ok {
-					if fn, ok2 := im.Fns[name]; ok2 {
-						return fn, recvTy, sub
-					}
-					if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-						return tf, recvTy, sub
-					}
-				}
-				if sub, ok := l.matchImplSelf(im, base); ok {
-					if fn, ok2 := im.Fns[name]; ok2 {
-						return fn, base, sub
-					}
-					if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-						return tf, base, sub
-					}
-				}
-			}
+		}
+	}
+	// Deref/unsized method lookup: [T; N] / Vec<T> -> [T], String -> str
+	if (base.Kind == TyArray || base.Kind == TyVec) && base.Elem != nil {
+		slTy := &Type{Kind: TySlice, Elem: base.Elem}
+		if fn, st, sub := l.lookupMethodIn(slTy, name, callerMod); fn != nil {
+			return fn, st, sub
+		}
+	}
+	if base.Kind == TyString {
+		if fn, st, sub := l.lookupMethodIn(StrTy, name, callerMod); fn != nil {
+			return fn, st, sub
 		}
 	}
 	return nil, nil, nil

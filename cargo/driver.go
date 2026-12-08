@@ -257,6 +257,23 @@ func loadManifest(path string) (*manifest, error) {
 	if bdeps, ok := doc["build_dependencies"].(map[string]any); ok {
 		m.BuildDeps = append(m.BuildDeps, parseDepTable(bdeps)...)
 	}
+	if targets, ok := doc["target"].(map[string]any); ok {
+		for tkey, tv := range targets {
+			tm, ok2 := tv.(map[string]any)
+			if !ok2 || !targetCfgMatchesHost(tkey) {
+				continue
+			}
+			if td, ok3 := tm["dependencies"].(map[string]any); ok3 {
+				m.Deps = append(m.Deps, parseDepTable(td)...)
+			}
+			if tbd, ok3 := tm["build-dependencies"].(map[string]any); ok3 {
+				m.BuildDeps = append(m.BuildDeps, parseDepTable(tbd)...)
+			}
+			if tbd, ok3 := tm["build_dependencies"].(map[string]any); ok3 {
+				m.BuildDeps = append(m.BuildDeps, parseDepTable(tbd)...)
+			}
+		}
+	}
 	if feats, ok := doc["features"].(map[string]any); ok {
 		for k, v := range feats {
 			m.Features[k] = strSlice(v)
@@ -789,6 +806,22 @@ func hostTriple() string {
 	default:
 		return arch + "-unknown-linux-gnu"
 	}
+}
+
+func targetCfgMatchesHost(spec string) bool {
+	spec = strings.TrimSpace(spec)
+	if spec == hostTriple() {
+		return true
+	}
+	if strings.HasPrefix(spec, "cfg(") && strings.HasSuffix(spec, ")") {
+		inner := spec[4 : len(spec)-1]
+		toks, err := syntax.Lex("Cargo.toml", inner, syntax.Edition2021)
+		if err != nil {
+			return false
+		}
+		return syntax.EvalCfg(toks)
+	}
+	return false
 }
 
 // RunCommand executes `gorust cargo <build|run|check> [flags...]`.

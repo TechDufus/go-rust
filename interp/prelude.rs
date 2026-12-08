@@ -1110,6 +1110,18 @@ pub mod borrow {
             Cow::Owned(s)
         }
     }
+
+    impl<'a, T: Clone> From<&'a [T]> for Cow<'a, [T]> {
+        fn from(s: &'a [T]) -> Cow<'a, [T]> {
+            Cow::Borrowed(s)
+        }
+    }
+
+    impl<'a, T: Clone> From<crate::vec::Vec<T>> for Cow<'a, [T]> {
+        fn from(v: crate::vec::Vec<T>) -> Cow<'a, [T]> {
+            Cow::Owned(v)
+        }
+    }
 }
 
 pub mod iter {

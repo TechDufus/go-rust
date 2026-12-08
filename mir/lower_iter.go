@@ -580,6 +580,131 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 	return fb.unitOp(), true
 }
 
+// lowerChainedForEach lowers `iter.enumerate().map(...).filter(...).for_each(f)` (any chained iterator ending in for_each).
+func (fb *fnBuilder) lowerChainedForEach(recv syntax.Expr, bodyFn syntax.Expr, pos syntax.Pos) (Operand, bool) {
+	root, stages := peelIterChain(recv)
+	if len(stages) == 0 {
+		return Operand{}, false
+	}
+	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
+	if !ok {
+		if base.Type != nil {
+			if op, cok := fb.lowerCustomIterTerminal(base, stages, "for_each", bodyFn, nil, UnitTy, pos); cok {
+				return op, true
+			}
+		}
+		return Operand{}, false
+	}
+	srcElem := fb.collElemType(base.Type)
+
+	isRev := false
+	var active []iterStage
+	for _, st := range stages {
+		if st.kind == "rev" {
+			isRev = !isRev
+		} else {
+			active = append(active, st)
+		}
+	}
+
+	lenP := fb.newTemp(UsizeTy)
+	fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: base, Type: UsizeTy})
+	idxVar := fb.newTemp(UsizeTy)
+	fb.emitAssign(idxVar, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+	enumVar := fb.newTemp(UsizeTy)
+	fb.emitAssign(enumVar, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+	stageCounters := fb.initStageCounters(active)
+
+	condBB := fb.newBlock()
+	bodyBB := fb.newBlock()
+	stepBB := fb.newBlock()
+	exitBB := fb.newBlock()
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+
+	fb.cur = condBB
+	cmp := fb.newTemp(BoolTy)
+	fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idxVar}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+
+	fb.cur = bodyBB
+	realIdx := idxVar
+	if isRev {
+		t1 := fb.newTemp(UsizeTy)
+		fb.emitAssign(t1, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+		realIdx = fb.newTemp(UsizeTy)
+		fb.emitAssign(realIdx, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: t1}, Right: Operand{Kind: OpCopy, Place: idxVar}, Type: UsizeTy})
+	}
+	elemP := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjIndex, IndexLocal: realIdx.Local, Type: srcElem}), Type: srcElem}
+	if yieldRef {
+		elemP = fb.refOfPlace(elemP, yieldMut)
+	}
+	item := Operand{Kind: OpCopy, Place: elemP}
+
+	for si, st := range active {
+		switch st.kind {
+		case "cloned", "copied":
+			if item.Type() != nil && item.Type().Kind == TyRef {
+				item = fb.coerce(item, item.Type().Elem)
+			}
+		case "enumerate":
+			tt := &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, item.Type()}}
+			tup := fb.newTemp(tt)
+			fb.emitAssign(tup, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: []Operand{{Kind: OpCopy, Place: enumVar}, item}, Type: tt})
+			nxtE := fb.newTemp(UsizeTy)
+			fb.emitAssign(nxtE, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: enumVar}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(enumVar, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxtE}, Type: UsizeTy})
+			item = Operand{Kind: OpCopy, Place: tup}
+		case "skip":
+			rem := stageCounters[si]
+			hasRem := fb.newTemp(BoolTy)
+			fb.emitAssign(hasRem, Rvalue{Kind: RvBinary, Op: ">", Left: Operand{Kind: OpCopy, Place: rem}, Right: fb.intOp(0, UsizeTy), Type: BoolTy})
+			decBB, keepBB := fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: hasRem}, Targets: []SwitchTarget{{Value: 1, Target: decBB}}, Otherwise: keepBB})
+			fb.cur = decBB
+			dec := fb.newTemp(UsizeTy)
+			fb.emitAssign(dec, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: rem}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(rem, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: dec}, Type: UsizeTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+			fb.cur = keepBB
+		case "take":
+			rem := stageCounters[si]
+			isZero := fb.newTemp(BoolTy)
+			fb.emitAssign(isZero, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: rem}, Right: fb.intOp(0, UsizeTy), Type: BoolTy})
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: isZero}, Targets: []SwitchTarget{{Value: 1, Target: exitBB}}, Otherwise: keepBB})
+			fb.cur = keepBB
+			dec := fb.newTemp(UsizeTy)
+			fb.emitAssign(dec, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: rem}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(rem, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: dec}, Type: UsizeTy})
+		case "filter":
+			pred := fb.applyMapper(st.arg, item, BoolTy, pos)
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			fb.cur = keepBB
+		case "take_while":
+			pred := fb.applyMapper(st.arg, item, BoolTy, pos)
+			keepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			fb.cur = keepBB
+		case "map":
+			item = fb.applyMapper(st.arg, item, nil, pos)
+		}
+	}
+
+	fb.applyMapper(bodyFn, item, UnitTy, pos)
+	if !fb.termSet(fb.cur) {
+		fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+	}
+	fb.cur = stepBB
+	nxt := fb.newTemp(UsizeTy)
+	fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idxVar}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+	fb.emitAssign(idxVar, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+
+	fb.cur = exitBB
+	return fb.unitOp(), true
+}
+
 func (fb *fnBuilder) initStageCounters(stages []iterStage) map[int]Place {
 	var counters map[int]Place
 	for si, st := range stages {
@@ -800,6 +925,50 @@ func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want
 }
 
 func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stages []iterStage) (Operand, bool) {
+	// Support `for x in dyn_iter` where `dyn_iter: &mut dyn Iterator<Item = T>` or `Box<dyn Iterator<Item = T>>`
+	dynP := base
+	for dynP.Type != nil && (dynP.Type.Kind == TyRef || dynP.Type.Kind == TyBox) {
+		dynP = fb.derefPlace(dynP)
+	}
+	if dynP.Type != nil && dynP.Type.Kind == TyDynTrait && len(stages) == 0 {
+		if def := fb.l.dynMap[dynP.Type.Name]; def != nil {
+			for _, m := range def.Methods {
+				if m.Name == "next" && m.Ret != nil && m.Ret.Kind == TyOption {
+					loopBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+					fb.terminate(Terminator{Kind: TermGoto, Target: loopBB})
+					fb.cur = loopBB
+					dynVal := Operand{Kind: OpCopy, Place: dynP}
+					optP := fb.newTemp(m.Ret)
+					afterCallBB := fb.newBlock()
+					fb.terminate(Terminator{
+						Kind:      TermCall,
+						DynRecv:   &dynVal,
+						DynMethod: "next",
+						Dest:      &optP,
+						Next:      afterCallBB,
+					})
+					fb.cur = afterCallBB
+					disc := fb.newTemp(I32Ty)
+					fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: optP, Type: I32Ty})
+					fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+					fb.cur = bodyBB
+					itemTy := m.Ret.Elem
+					itemP := Place{Local: optP.Local, Projs: []Projection{{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: itemTy}}, Type: itemTy}
+					fb.loops = append(fb.loops, loopTarget{label: x.Label, continueBB: loopBB, breakBB: exitBB})
+					fb.pushScope()
+					fb.bindPat(x.Pat, itemP)
+					fb.lowerBlock(x.Body, UnitTy)
+					fb.popScope()
+					fb.loops = fb.loops[:len(fb.loops)-1]
+					if !fb.isTerminated() {
+						fb.terminate(Terminator{Kind: TermGoto, Target: loopBB})
+					}
+					fb.cur = exitBB
+					return fb.unitOp(), true
+				}
+			}
+		}
+	}
 	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveCustomIter(base, x.Pos)
 	if !ok {
 		return Operand{}, false
