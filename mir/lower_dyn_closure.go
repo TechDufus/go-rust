@@ -1,0 +1,1000 @@
+package mir
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/TechDufus/go-rust/interp"
+	"github.com/TechDufus/go-rust/syntax"
+)
+
+// ClosureInfo records the generated environment struct and call function of a capturing closure.
+type ClosureInfo struct {
+	EnvName string
+	CallFn  string
+	Params  []*Type
+	Ret     *Type
+}
+
+// ensureDynTrait builds or retrieves a DynTraitDef for `dyn Trait` / `dyn Fn(A) -> R`.
+func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, selfTy *Type, tyArgs map[string]*Type) *Type {
+	if dt == nil || len(dt.Bounds) == 0 {
+		return &Type{Kind: TyDynTrait, Name: "gr_dyn_Any"}
+	}
+	// Pick the primary non-auto trait bound (skip Send/Sync/'static).
+	var primary *syntax.Path
+	for _, b := range dt.Bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		nm := b.Trait.Segments[len(b.Trait.Segments)-1].Name
+		if primary == nil {
+			primary = b.Trait
+		}
+		if nm != "Send" && nm != "Sync" && nm != "Unpin" && nm != "Sized" {
+			primary = b.Trait
+			break
+		}
+	}
+	if primary == nil {
+		return l.ensureEmptyDynTrait("Any")
+	}
+	last := primary.Segments[len(primary.Segments)-1]
+	tname := last.Name
+
+	// Special case: `dyn Fn(...) -> R`, `dyn FnMut(...) -> R`, `dyn FnOnce(...) -> R`
+	if tname == "Fn" || tname == "FnMut" || tname == "FnOnce" {
+		var params []*Type
+		ret := UnitTy
+		if last.Args != nil && last.Args.Paren {
+			for _, pt := range last.Args.Inputs {
+				params = append(params, l.resolveType(pt, mod, selfTy, tyArgs))
+			}
+			if last.Args.Output != nil {
+				ret = l.resolveType(last.Args.Output, mod, selfTy, tyArgs)
+			}
+		}
+		var mb strings.Builder
+		mb.WriteString("gr_dyn_Fn")
+		for _, pt := range params {
+			mb.WriteString("__")
+			mb.WriteString(pt.Mangle())
+		}
+		mb.WriteString("_r_")
+		mb.WriteString(ret.Mangle())
+		dynName := mb.String()
+		if _, exists := l.dynMap[dynName]; !exists {
+			def := &DynTraitDef{
+				Name:  dynName,
+				Trait: "Fn",
+				Methods: []DynMethodSig{
+					{Name: "call", Params: params, Ret: ret},
+				},
+			}
+			l.dynMap[dynName] = def
+			l.prog.DynTraits = append(l.prog.DynTraits, def)
+		}
+		return &Type{Kind: TyDynTrait, Name: dynName, Elems: params, Ret: ret}
+	}
+
+	// Resolve TraitDef in type namespace.
+	var tr *interp.TraitDef
+	if ent := l.cp.ResolveType(primary, mod); ent != nil {
+		if td, ok := ent.(*interp.TraitDef); ok {
+			tr = td
+		}
+	}
+	// Resolve trait generic arguments if any (`dyn MyTrait<i32>`).
+	sub := map[string]*Type{}
+	var gsuffix strings.Builder
+	if last.Args != nil && tr != nil {
+		gi := 0
+		for _, a := range last.Args.Args {
+			if a.Type != nil {
+				ct := l.resolveType(a.Type, mod, selfTy, tyArgs)
+				if gi < len(tr.Params) {
+					sub[tr.Params[gi]] = ct
+				}
+				gsuffix.WriteString("__")
+				gsuffix.WriteString(ct.Mangle())
+				gi++
+			}
+		}
+	}
+	keyPath := tname
+	if tr != nil && tr.Path != "" {
+		keyPath = tr.Path
+	}
+	dynName := "gr_dyn_" + sanitizeIdent(keyPath) + gsuffix.String()
+	if _, exists := l.dynMap[dynName]; !exists {
+		def := &DynTraitDef{
+			Name:  dynName,
+			Trait: tname,
+		}
+		// Register early before resolving method signatures so recursive traits
+		// like `Error::source(&self) -> Option<&(dyn Error + 'static)>` terminate cleanly!
+		l.dynMap[dynName] = def
+		l.prog.DynTraits = append(l.prog.DynTraits, def)
+		if tr != nil {
+			// Collect object-safe methods from trait + supertraits in deterministic order.
+			seenM := map[string]bool{}
+			var collectTraitMethods func(cur *interp.TraitDef)
+			collectTraitMethods = func(cur *interp.TraitDef) {
+				if cur == nil {
+					return
+				}
+				var names []string
+				for mn := range cur.Fns {
+					names = append(names, mn)
+				}
+				sort.Strings(names)
+				for _, mn := range names {
+					if seenM[mn] {
+						continue
+					}
+					fn := cur.Fns[mn]
+					if fn.Item == nil || fn.Item.Sig.SelfParam == nil {
+						continue
+					}
+					// Skip generic methods (not object-safe)
+					hasTyParam := false
+					for _, gp := range fn.Item.Sig.Generics.Params {
+						if gp.Kind == syntax.TypeParam {
+							hasTyParam = true
+							break
+						}
+					}
+					if hasTyParam {
+						continue
+					}
+					seenM[mn] = true
+					var ps []*Type
+					for _, p := range fn.Item.Sig.Params {
+						ps = append(ps, l.resolveType(p.Type, cur.Mod, nil, sub))
+					}
+					ret := UnitTy
+					if fn.Item.Sig.Ret != nil {
+						ret = l.resolveType(fn.Item.Sig.Ret, cur.Mod, nil, sub)
+					}
+					def.Methods = append(def.Methods, DynMethodSig{Name: mn, Params: ps, Ret: ret})
+				}
+				for _, sup := range cur.Supers {
+					collectTraitMethods(sup)
+				}
+			}
+			collectTraitMethods(tr)
+		}
+	}
+	return &Type{Kind: TyDynTrait, Name: dynName}
+}
+
+func (l *lowerer) ensureEmptyDynTrait(traitName string) *Type {
+	dynName := "gr_dyn_" + sanitizeIdent(traitName)
+	if _, exists := l.dynMap[dynName]; !exists {
+		def := &DynTraitDef{Name: dynName, Trait: traitName}
+		l.dynMap[dynName] = def
+		l.prog.DynTraits = append(l.prog.DynTraits, def)
+	}
+	return &Type{Kind: TyDynTrait, Name: dynName}
+}
+
+// ensureVTable builds or retrieves the concrete VTableDef pairing `dynTy` with `implTy`.
+func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
+	def := l.dynMap[dynTy.Name]
+	if def == nil {
+		def = &DynTraitDef{Name: dynTy.Name, Trait: dynTy.Name}
+		l.dynMap[dynTy.Name] = def
+		l.prog.DynTraits = append(l.prog.DynTraits, def)
+	}
+	vtName := "gr_vt_" + sanitizeIdent(dynTy.Name) + "__for__" + implTy.Mangle()
+	if vt, exists := l.vtMap[vtName]; exists {
+		return vt
+	}
+	vt := &VTableDef{
+		Name:     vtName,
+		DynName:  dynTy.Name,
+		ImplType: implTy,
+		Methods:  make([]string, len(def.Methods)),
+		ByVal:    make([]bool, len(def.Methods)),
+	}
+	if l.needsDrop(implTy) {
+		vt.DropFn = l.ensureDropGlue(implTy)
+	}
+	// Register early to break recursion.
+	l.vtMap[vtName] = vt
+	l.prog.VTables = append(l.prog.VTables, vt)
+
+	if def.Trait == "Fn" && len(def.Methods) == 1 && def.Methods[0].Name == "call" {
+		if implTy.Kind == TyFnPtr {
+			vt.IsFnPtr = true
+			return vt
+		}
+		if implTy.Kind == TyStruct {
+			if ci, ok := l.closureTypes[implTy.Name]; ok {
+				vt.Methods[0] = ci.CallFn
+				return vt
+			}
+		}
+	}
+
+	for i, m := range def.Methods {
+		fn, st, sub := l.lookupTraitMethod(implTy, def.Trait, m.Name)
+		if fn == nil {
+			fn, st, sub = l.lookupMethod(implTy, m.Name)
+		}
+		if fn != nil {
+			mangled, err := l.enqueueFn(fn, st, sub)
+			if err == nil {
+				vt.Methods[i] = mangled
+				if fn.Item != nil && fn.Item.Sig.SelfParam != nil && !fn.Item.Sig.SelfParam.Ref {
+					vt.ByVal[i] = true
+				}
+			}
+		}
+	}
+	return vt
+}
+
+// coerceToDynTrait converts `&T`, `&mut T`, `Box<T>`, or `Rc<T>` into a `TyDynTrait` fat pointer.
+func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
+	got := op.Type()
+	if got == nil || dynTy == nil {
+		return op
+	}
+	if got.Kind == TyDynTrait && got.Name == dynTy.Name {
+		return op
+	}
+	var dataOp Operand
+	var implTy *Type
+	switch got.Kind {
+	case TyRef, TyBox, TyPtr:
+		implTy = got.Elem
+		dataOp = op
+	case TyRc:
+		implTy = got.Elem
+		p := fb.derefPlace(fb.toPlace(op))
+		dataOp = Operand{Kind: OpCopy, Place: fb.refOfPlace(p, false)}
+	default:
+		// Value coerced directly (e.g. unsized coercion from local) -> take address
+		implTy = got
+		p := fb.toPlace(op)
+		dataOp = Operand{Kind: OpCopy, Place: fb.refOfPlace(p, false)}
+	}
+	if implTy == nil {
+		implTy = UnitTy
+	}
+	// If implTy itself is already TyDynTrait (e.g. `&Box<dyn T>` -> `&dyn T`), just deref!
+	if implTy.Kind == TyDynTrait && implTy.Name == dynTy.Name {
+		dp := fb.derefPlace(fb.toPlace(op))
+		return Operand{Kind: OpCopy, Place: dp}
+	}
+	vt := fb.l.ensureVTable(dynTy, implTy)
+	tmp := fb.newTemp(dynTy)
+	fb.emitAssign(tmp, Rvalue{
+		Kind:      RvIntrinsic,
+		Intrinsic: "dyn_make",
+		AggName:   vt.Name,
+		Elems:     []Operand{dataOp},
+		Type:      dynTy,
+	})
+	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// ---------------------------------------------------------------------------
+// Capturing Closures
+// ---------------------------------------------------------------------------
+
+// collectFreeVars walks an AST expression and collects free identifier references
+// (and which of them are mutated) not shadowed by `bound`.
+func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string]bool) {
+	seen := map[string]bool{}
+	mutated := map[string]bool{}
+	var order []string
+	addRef := func(name string, mut bool) {
+		if bound[name] || name == "_" || name == "self" {
+			return
+		}
+		if !seen[name] {
+			seen[name] = true
+			order = append(order, name)
+		}
+		if mut {
+			mutated[name] = true
+		}
+	}
+	var bindPatNames func(p syntax.Pat, m map[string]bool)
+	bindPatNames = func(p syntax.Pat, m map[string]bool) {
+		if p == nil {
+			return
+		}
+		switch x := p.(type) {
+		case *syntax.IdentPat:
+			if x.Name != "_" && x.Name != "None" && (len(x.Name) == 0 || x.Name[0] < 'A' || x.Name[0] > 'Z') {
+				m[x.Name] = true
+			}
+			bindPatNames(x.Sub, m)
+		case *syntax.ParenPat:
+			bindPatNames(x.Elem, m)
+		case *syntax.RefPat:
+			bindPatNames(x.Elem, m)
+		case *syntax.TuplePat:
+			for _, el := range x.Elems {
+				bindPatNames(el, m)
+			}
+		case *syntax.TupleStructPat:
+			for _, el := range x.Elems {
+				bindPatNames(el, m)
+			}
+		case *syntax.StructPat:
+			for _, f := range x.Fields {
+				if f.Pat != nil {
+					bindPatNames(f.Pat, m)
+				} else {
+					m[f.Name] = true
+				}
+			}
+		case *syntax.SlicePat:
+			for _, el := range x.Elems {
+				bindPatNames(el, m)
+			}
+		case *syntax.OrPat:
+			if len(x.Alts) > 0 {
+				bindPatNames(x.Alts[0], m)
+			}
+		}
+	}
+	var rootIdent func(ex syntax.Expr) string
+	rootIdent = func(ex syntax.Expr) string {
+		switch x := unwrapParens(ex).(type) {
+		case *syntax.PathExpr:
+			if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
+				return x.Path.Segments[0].Name
+			}
+		case *syntax.FieldExpr:
+			return rootIdent(x.X)
+		case *syntax.IndexExpr:
+			return rootIdent(x.X)
+		case *syntax.UnaryExpr:
+			if x.Op == "*" {
+				return rootIdent(x.X)
+			}
+		}
+		return ""
+	}
+	copyMap := func(m map[string]bool) map[string]bool {
+		c := make(map[string]bool, len(m))
+		for k, v := range m {
+			c[k] = v
+		}
+		return c
+	}
+	var walk func(ex syntax.Expr, scope map[string]bool)
+	walk = func(ex syntax.Expr, scope map[string]bool) {
+		if ex == nil {
+			return
+		}
+		switch x := ex.(type) {
+		case *syntax.ParenExpr:
+			walk(x.X, scope)
+		case *syntax.PathExpr:
+			if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
+				addRef(x.Path.Segments[0].Name, false)
+			}
+		case *syntax.UnaryExpr:
+			walk(x.X, scope)
+		case *syntax.RefExpr:
+			if x.Mut {
+				if nm := rootIdent(x.X); nm != "" {
+					addRef(nm, true)
+				}
+			}
+			walk(x.X, scope)
+		case *syntax.BinaryExpr:
+			walk(x.L, scope)
+			walk(x.R, scope)
+		case *syntax.AssignExpr:
+			if nm := rootIdent(x.L); nm != "" {
+				addRef(nm, true)
+			}
+			walk(x.L, scope)
+			walk(x.R, scope)
+		case *syntax.CastExpr:
+			walk(x.X, scope)
+		case *syntax.TupleExpr:
+			for _, el := range x.Elems {
+				walk(el, scope)
+			}
+		case *syntax.ArrayExpr:
+			for _, el := range x.Elems {
+				walk(el, scope)
+			}
+		case *syntax.ArrayRepeatExpr:
+			walk(x.Elem, scope)
+			walk(x.Len, scope)
+		case *syntax.StructExpr:
+			for _, f := range x.Fields {
+				if f.Value != nil {
+					walk(f.Value, scope)
+				} else {
+					addRef(f.Name, false)
+				}
+			}
+			walk(x.Base, scope)
+		case *syntax.FieldExpr:
+			walk(x.X, scope)
+		case *syntax.IndexExpr:
+			walk(x.X, scope)
+			walk(x.Index, scope)
+		case *syntax.RangeExpr:
+			walk(x.Lo, scope)
+			walk(x.Hi, scope)
+		case *syntax.CallExpr:
+			walk(x.Fn, scope)
+			for _, a := range x.Args {
+				walk(a, scope)
+			}
+		case *syntax.MethodCallExpr:
+			// Conservatively mark receiver mutated on common mutating methods.
+			switch x.Method {
+			case "push", "pop", "insert", "remove", "clear", "extend", "push_str", "sort", "reverse", "swap", "dedup", "fill", "copy_from_slice", "borrow_mut", "set", "take", "replace":
+				if nm := rootIdent(x.Recv); nm != "" {
+					addRef(nm, true)
+				}
+			}
+			walk(x.Recv, scope)
+			for _, a := range x.Args {
+				walk(a, scope)
+			}
+		case *syntax.BlockExpr:
+			if x == nil {
+				return
+			}
+			sc := copyMap(scope)
+			for _, st := range x.Stmts {
+				switch s := st.(type) {
+				case *syntax.LetStmt:
+					walk(s.Init, sc)
+					if s.Else != nil {
+						walk(s.Else, sc)
+					}
+					bindPatNames(s.Pat, sc)
+				case *syntax.ExprStmt:
+					walk(s.Expr, sc)
+				case *syntax.MacroStmt:
+					walkMacroTokens(s.Mac, sc, addRef)
+				}
+			}
+		case *syntax.IfExpr:
+			sc := copyMap(scope)
+			if le, ok := x.Cond.(*syntax.LetExpr); ok {
+				walk(le.X, sc)
+				bindPatNames(le.Pat, sc)
+			} else {
+				walk(x.Cond, sc)
+			}
+			if x.Then != nil {
+				walk(x.Then, sc)
+			}
+			if x.Else != nil {
+				walk(x.Else, scope)
+			}
+		case *syntax.MatchExpr:
+			walk(x.X, scope)
+			for _, arm := range x.Arms {
+				sc := copyMap(scope)
+				bindPatNames(arm.Pat, sc)
+				walk(arm.Guard, sc)
+				walk(arm.Body, sc)
+			}
+		case *syntax.WhileExpr:
+			sc := copyMap(scope)
+			if le, ok := x.Cond.(*syntax.LetExpr); ok {
+				walk(le.X, sc)
+				bindPatNames(le.Pat, sc)
+			} else {
+				walk(x.Cond, sc)
+			}
+			if x.Body != nil {
+				walk(x.Body, sc)
+			}
+		case *syntax.LoopExpr:
+			if x.Body != nil {
+				walk(x.Body, scope)
+			}
+		case *syntax.ForExpr:
+			walk(x.Iter, scope)
+			sc := copyMap(scope)
+			bindPatNames(x.Pat, sc)
+			if x.Body != nil {
+				walk(x.Body, sc)
+			}
+		case *syntax.ReturnExpr:
+			walk(x.X, scope)
+		case *syntax.BreakExpr:
+			walk(x.X, scope)
+		case *syntax.TryExpr:
+			walk(x.X, scope)
+		case *syntax.ClosureExpr:
+			sc := copyMap(scope)
+			for _, p := range x.Params {
+				bindPatNames(p.Pat, sc)
+			}
+			walk(x.Body, sc)
+		case *syntax.MacroExpr:
+			walkMacroTokens(x.Mac, scope, addRef)
+		}
+	}
+	walk(e, copyMap(bound))
+	return order, mutated
+}
+
+func walkMacroTokens(mac *syntax.MacroCall, scope map[string]bool, addRef func(string, bool)) {
+	if mac == nil {
+		return
+	}
+	for _, tok := range mac.Tokens {
+		if tok.Kind == syntax.Ident && !scope[tok.Text] {
+			addRef(tok.Text, false)
+		}
+	}
+}
+
+func isCopySimple(t *Type) bool {
+	if t == nil {
+		return true
+	}
+	switch t.Kind {
+	case TyUnit, TyNever, TyBool, TyChar, TyStr, TyPtr, TyFnPtr:
+		return true
+	case TyRef:
+		return !t.Mut
+	}
+	return t.IsNumeric()
+}
+
+// lowerCapturingClosure lowers a closure expression (with or without captures).
+func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) Operand {
+	// Determine bound parameter names.
+	bound := map[string]bool{}
+	for _, p := range cl.Params {
+		if ip, ok := p.Pat.(*syntax.IdentPat); ok {
+			bound[ip.Name] = true
+		}
+	}
+	freeNames, mutSet := collectFreeVars(cl.Body, bound)
+	// Filter to names actually bound as locals (or captured places) in enclosing function!
+	type capItem struct {
+		name  string
+		place Place
+		byRef bool
+		isMut bool
+	}
+	var caps []capItem
+	for _, nm := range freeNames {
+		if p, ok := fb.lookupVarPlace(nm); ok {
+			if _, isCl := fb.closures[p.Local]; isCl && len(p.Projs) == 0 {
+				continue
+			}
+			isMut := mutSet[nm]
+			byRef := !cl.Move && (isMut || !isCopySimple(p.Type))
+			caps = append(caps, capItem{name: nm, place: p, byRef: byRef, isMut: isMut})
+		}
+	}
+	if len(caps) == 0 {
+		return fb.lowerStandaloneClosure(cl, want)
+	}
+
+	// Build concrete environment struct `gr_env_N`.
+	fb.l.closureSeq++
+	seq := fb.l.closureSeq
+	envName := fmt.Sprintf("gr_env_%d", seq)
+	callName := fmt.Sprintf("gr_closure_%d", seq)
+	envDef := &StructDef{Name: envName, Rust: envName}
+	envElems := make([]Operand, len(caps))
+	for i, c := range caps {
+		ft := c.place.Type
+		if c.byRef {
+			ft = &Type{Kind: TyRef, Elem: c.place.Type, Mut: c.isMut}
+			rp := fb.refOfPlace(c.place, c.isMut)
+			envElems[i] = Operand{Kind: OpCopy, Place: rp}
+		} else {
+			envElems[i] = Operand{Kind: OpCopy, Place: c.place}
+		}
+		envDef.Fields = append(envDef.Fields, Field{Name: c.name, Type: ft})
+	}
+	fb.l.structMap[envName] = envDef
+	fb.l.prog.Structs = append(fb.l.prog.Structs, envDef)
+	envTy := &Type{Kind: TyStruct, Name: envName}
+	envPtrTy := &Type{Kind: TyRef, Elem: envTy, Mut: true}
+
+	// Determine parameter and return types from annotations or `want` (TyFnPtr or TyDynTrait Fn).
+	var wantParams []*Type
+	var wantRet *Type
+	if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) {
+		wantParams = want.Elems
+		wantRet = want.Ret
+	}
+	var paramTys []*Type
+	for i, p := range cl.Params {
+		var pt *Type
+		if p.Type != nil {
+			pt = fb.l.resolveType(p.Type, fb.mod, fb.selfTy, fb.tyArgs)
+		} else if i < len(wantParams) && wantParams[i] != nil {
+			pt = wantParams[i]
+		} else {
+			pt = I32Ty
+		}
+		paramTys = append(paramTys, pt)
+	}
+	retTy := UnitTy
+	if cl.Ret != nil {
+		retTy = fb.l.resolveType(cl.Ret, fb.mod, fb.selfTy, fb.tyArgs)
+	} else if wantRet != nil {
+		retTy = wantRet
+	}
+
+	mfn := &Function{Name: callName, Rust: callName, RetType: retTy}
+	mfn.Locals = append(mfn.Locals, Local{ID: 0, Name: "_ret", Type: retTy, Mut: true})
+	// Param 0: `_env: &mut gr_env_N`
+	mfn.Locals = append(mfn.Locals, Local{ID: 1, Name: "_env", Type: envPtrTy, Mut: true})
+	mfn.Params = append(mfn.Params, 1)
+	for i, pt := range paramTys {
+		pname := fmt.Sprintf("arg%d", i)
+		if ip, ok := cl.Params[i].Pat.(*syntax.IdentPat); ok {
+			pname = ip.Name
+		}
+		id := LocalID(len(mfn.Locals))
+		mfn.Locals = append(mfn.Locals, Local{ID: id, Name: pname, Type: pt, Mut: false})
+		mfn.Params = append(mfn.Params, id)
+	}
+
+	sub := &fnBuilder{
+		l:              fb.l,
+		fn:             mfn,
+		mod:            fb.mod,
+		selfTy:         fb.selfTy,
+		tyArgs:         fb.tyArgs,
+		terminated:     map[BlockID]bool{},
+		closures:       map[LocalID]*syntax.ClosureExpr{},
+		capturedPlaces: map[string]Place{},
+		localFns:       fb.localFns,
+		localConsts:    fb.localConsts,
+		localTypes:     fb.localTypes,
+	}
+	sub.cur = sub.newBlock()
+	sub.pushScope()
+	// Bind captured places into `sub.capturedPlaces` projecting through `_env` (Local 1)!
+	for i, c := range caps {
+		ft := envDef.Fields[i].Type
+		p := Place{
+			Local: 1,
+			Projs: []Projection{
+				{Kind: ProjDeref, Type: envTy},
+				{Kind: ProjField, FieldIdx: i, FieldName: c.name, Type: ft},
+			},
+			Type: ft,
+		}
+		if c.byRef {
+			p.Projs = append(p.Projs, Projection{Kind: ProjDeref, Type: c.place.Type})
+			p.Type = c.place.Type
+		}
+		sub.capturedPlaces[c.name] = p
+	}
+	for i, p := range cl.Params {
+		pid := mfn.Params[i+1]
+		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
+	}
+	v := sub.lowerExpr(cl.Body, retTy)
+	if mfn.RetType == UnitTy && v.Type() != nil && v.Type().Kind != TyUnit && v.Type().Kind != TyNever {
+		mfn.RetType = v.Type()
+		mfn.Locals[0].Type = v.Type()
+	}
+	if !sub.termSet(sub.cur) {
+		if mfn.RetType.Kind != TyUnit && mfn.RetType.Kind != TyNever {
+			sub.emitAssign(Place{Local: 0, Type: mfn.RetType}, Rvalue{Kind: RvUse, Left: sub.coerce(v, mfn.RetType), Type: mfn.RetType})
+		}
+		sub.terminate(Terminator{Kind: TermReturn})
+	}
+	sub.popScope()
+	if sub.err != nil && fb.err == nil {
+		fb.err = sub.err
+	}
+
+	fb.l.fnMap[callName] = mfn
+	fb.l.prog.Functions = append(fb.l.prog.Functions, mfn)
+	fb.l.closureTypes[envName] = &ClosureInfo{
+		EnvName: envName,
+		CallFn:  callName,
+		Params:  paramTys,
+		Ret:     mfn.RetType,
+	}
+
+	tmp := fb.newTemp(envTy)
+	fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: envName, Elems: envElems, Type: envTy})
+	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// ---------------------------------------------------------------------------
+// Drop Glue Synthesis
+// ---------------------------------------------------------------------------
+
+// needsDrop reports whether dropping a value of type `ty` runs any user Drop::drop impl.
+func (l *lowerer) needsDrop(ty *Type) bool {
+	return l.needsDropSeen(ty, map[string]bool{})
+}
+
+func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
+	if ty == nil {
+		return false
+	}
+	switch ty.Kind {
+	case TyStruct:
+		if seen[ty.Name] {
+			return false
+		}
+		seen[ty.Name] = true
+		if fn, _, _ := l.lookupTraitMethod(ty, "Drop", "drop"); fn != nil {
+			return true
+		}
+		if st := l.structMap[ty.Name]; st != nil {
+			for _, f := range st.Fields {
+				if l.needsDropSeen(f.Type, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	case TyEnum:
+		if seen[ty.Name] {
+			return false
+		}
+		seen[ty.Name] = true
+		if fn, _, _ := l.lookupTraitMethod(ty, "Drop", "drop"); fn != nil {
+			return true
+		}
+		if en := l.enumMap[ty.Name]; en != nil {
+			for _, v := range en.Variants {
+				for _, f := range v.Fields {
+					if l.needsDropSeen(f.Type, seen) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case TyTuple:
+		for _, el := range ty.Elems {
+			if l.needsDropSeen(el, seen) {
+				return true
+			}
+		}
+		return false
+	case TyArray, TyVec, TyBox, TyOption:
+		return l.needsDropSeen(ty.Elem, seen)
+	case TyResult:
+		return l.needsDropSeen(ty.Ok, seen) || l.needsDropSeen(ty.Err, seen)
+	case TyDynTrait:
+		return true
+	}
+	return false
+}
+
+// ensureDropGlue synthesizes `gr_drop_<T.Mangle()>(T *self)` running Drop::drop + recursive field drops.
+func (l *lowerer) ensureDropGlue(ty *Type) string {
+	name := "gr_drop_" + ty.Mangle()
+	if _, exists := l.fnMap[name]; exists {
+		return name
+	}
+	ptrTy := &Type{Kind: TyRef, Elem: ty, Mut: true}
+	mfn := &Function{
+		Name:    name,
+		Rust:    "drop_in_place<" + ty.String() + ">",
+		RetType: UnitTy,
+		Locals: []Local{
+			{ID: 0, Name: "_ret", Type: UnitTy, Mut: true},
+			{ID: 1, Name: "_p", Type: ptrTy, Mut: true},
+		},
+		Params: []LocalID{1},
+	}
+	// Register before lowering body to handle recursive types cleanly.
+	l.fnMap[name] = mfn
+	l.prog.Functions = append(l.prog.Functions, mfn)
+
+	fb := &fnBuilder{
+		l:          l,
+		fn:         mfn,
+		mod:        l.cp.Crate.Root,
+		terminated: map[BlockID]bool{},
+	}
+	fb.cur = fb.newBlock()
+	selfVal := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}}, Type: ty}
+
+	// 1. Run user `impl Drop for T` first (parent drops before fields in Rust!).
+	if ty.Kind == TyStruct || ty.Kind == TyEnum {
+		if fn, st, sub := l.lookupTraitMethod(ty, "Drop", "drop"); fn != nil {
+			if mangled, err := l.enqueueFn(fn, st, sub); err == nil {
+				nextBB := fb.newBlock()
+				fb.terminate(Terminator{
+					Kind:   TermCall,
+					Callee: mangled,
+					Args:   []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}},
+					Next:   nextBB,
+				})
+				fb.cur = nextBB
+			}
+		}
+	}
+
+	emitFieldDrop := func(fp Place) {
+		if !l.needsDrop(fp.Type) {
+			return
+		}
+		dg := l.ensureDropGlue(fp.Type)
+		rp := fb.refOfPlace(fp, true)
+		nextBB := fb.newBlock()
+		fb.terminate(Terminator{
+			Kind:   TermCall,
+			Callee: dg,
+			Args:   []Operand{{Kind: OpCopy, Place: rp}},
+			Next:   nextBB,
+		})
+		fb.cur = nextBB
+	}
+
+	// 2. Recursively drop fields/elements in declaration order.
+	switch ty.Kind {
+	case TyStruct:
+		if st := l.structMap[ty.Name]; st != nil {
+			for fi, f := range st.Fields {
+				if l.needsDrop(f.Type) {
+					fp := Place{
+						Local: 1,
+						Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: fi, FieldName: f.Name, Type: f.Type}},
+						Type:  f.Type,
+					}
+					emitFieldDrop(fp)
+				}
+			}
+		}
+	case TyTuple:
+		for i, et := range ty.Elems {
+			if l.needsDrop(et) {
+				fp := Place{
+					Local: 1,
+					Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: i, Type: et}},
+					Type:  et,
+				}
+				emitFieldDrop(fp)
+			}
+		}
+	case TyBox:
+		if l.needsDrop(ty.Elem) {
+			fp := Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjDeref, Type: ty.Elem}},
+				Type:  ty.Elem,
+			}
+			emitFieldDrop(fp)
+		}
+	case TyArray:
+		if l.needsDrop(ty.Elem) && ty.Len > 0 {
+			idx := fb.newTemp(UsizeTy)
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+			condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = condBB
+			cmp := fb.newTemp(BoolTy)
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(ty.Len, UsizeTy), Type: BoolTy})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+			fb.cur = bodyBB
+			fp := Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjIndex, IndexLocal: idx.Local, Type: ty.Elem}},
+				Type:  ty.Elem,
+			}
+			emitFieldDrop(fp)
+			nxt := fb.newTemp(UsizeTy)
+			fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = exitBB
+		}
+	case TyVec:
+		if l.needsDrop(ty.Elem) {
+			lenP := fb.newTemp(UsizeTy)
+			fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: selfVal, Type: UsizeTy})
+			idx := fb.newTemp(UsizeTy)
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+			condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = condBB
+			cmp := fb.newTemp(BoolTy)
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+			fb.cur = bodyBB
+			fp := Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjIndex, IndexLocal: idx.Local, Type: ty.Elem}},
+				Type:  ty.Elem,
+			}
+			emitFieldDrop(fp)
+			nxt := fb.newTemp(UsizeTy)
+			fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = exitBB
+		}
+	case TyOption:
+		if l.needsDrop(ty.Elem) {
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
+			someBB, exitBB := fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: exitBB})
+			fb.cur = someBB
+			fp := Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: ty.Elem}},
+				Type:  ty.Elem,
+			}
+			emitFieldDrop(fp)
+			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+			fb.cur = exitBB
+		}
+	case TyEnum:
+		if en := l.enumMap[ty.Name]; en != nil {
+			disc := fb.newTemp(I64Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I64Ty})
+			exitBB := fb.newBlock()
+			var targets []SwitchTarget
+			var varBBs []struct {
+				vi int
+				bb BlockID
+			}
+			for vi, v := range en.Variants {
+				anyDrop := false
+				for _, f := range v.Fields {
+					if l.needsDrop(f.Type) {
+						anyDrop = true
+						break
+					}
+				}
+				if anyDrop {
+					vbb := fb.newBlock()
+					targets = append(targets, SwitchTarget{Value: v.Disc, Target: vbb})
+					varBBs = append(varBBs, struct {
+						vi int
+						bb BlockID
+					}{vi, vbb})
+				}
+			}
+			if len(targets) > 0 {
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: targets, Otherwise: exitBB})
+				for _, vb := range varBBs {
+					fb.cur = vb.bb
+					v := en.Variants[vb.vi]
+					for fi, f := range v.Fields {
+						if l.needsDrop(f.Type) {
+							fp := Place{
+								Local: 1,
+								Projs: []Projection{
+									{Kind: ProjDeref, Type: ty},
+									{Kind: ProjDowncast, VariantIdx: vb.vi, Type: ty},
+									{Kind: ProjField, FieldIdx: fi, FieldName: f.Name, Type: f.Type},
+								},
+								Type: f.Type,
+							}
+							emitFieldDrop(fp)
+						}
+					}
+					fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+				}
+				fb.cur = exitBB
+			}
+		}
+	case TyDynTrait:
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "dyn_drop", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
+	}
+	fb.terminate(Terminator{Kind: TermReturn})
+	return name
+}

@@ -9,6 +9,8 @@ import "github.com/TechDufus/go-rust/syntax"
 type Program struct {
 	Structs   []*StructDef
 	Enums     []*EnumDef
+	DynTraits []*DynTraitDef
+	VTables   []*VTableDef
 	Statics   []*StaticDef
 	Externs   []*ExternFn
 	Functions []*Function
@@ -62,6 +64,7 @@ const (
 	TyRange     // Range<T> / RangeInclusive<T>
 	TyFnPtr     // fn(Args...) -> Ret
 	TyFormatter // &mut std::fmt::Formatter
+	TyDynTrait  // &dyn Trait / &mut dyn Trait / Box<dyn Trait> / Rc<dyn Trait> fat pointer
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -183,6 +186,31 @@ type EnumVariant struct {
 	Disc   int64
 	Tuple  bool
 	Fields []Field
+}
+
+// DynTraitDef describes a trait-object fat pointer & vtable layout.
+type DynTraitDef struct {
+	Name    string // mangled C struct name: e.g. gr_dyn_Foo
+	Trait   string // Rust trait name
+	Methods []DynMethodSig
+}
+
+// DynMethodSig is one object-safe method slot in a trait-object vtable.
+type DynMethodSig struct {
+	Name   string
+	Params []*Type // excluding self (void *)
+	Ret    *Type
+}
+
+// VTableDef is a concrete vtable instance pairing a DynTraitDef with an implementing type.
+type VTableDef struct {
+	Name     string   // mangled C vtable symbol: gr_vt_<Dyn>__for__<Impl>
+	DynName  string   // DynTraitDef.Name
+	ImplType *Type    // concrete implementing type
+	DropFn   string   // optional drop function taking *ImplType
+	Methods  []string // mangled concrete fn name per DynTraitDef.Methods slot
+	ByVal    []bool   // whether concrete method takes `self` by value
+	IsFnPtr  bool     // true if concrete type is a bare TyFnPtr (closure with no env)
 }
 
 // StaticDef is a module-level static variable.
@@ -407,12 +435,14 @@ type Terminator struct {
 	Targets   []SwitchTarget
 	Otherwise BlockID
 	// TermCall fields
-	Callee   string   // mangled function name (or extern C name)
-	IsExtern bool     // calls an ExternFn directly
-	Indirect *Operand // non-nil for indirect call via fn pointer
-	Args     []Operand
-	Dest     *Place
-	Next     BlockID
+	Callee    string   // mangled function name (or extern C name)
+	IsExtern  bool     // calls an ExternFn directly
+	Indirect  *Operand // non-nil for indirect call via fn pointer
+	DynRecv   *Operand // non-nil for dynamic dispatch through TyDynTrait vtable
+	DynMethod string   // method slot name in vtable
+	Args      []Operand
+	Dest      *Place
+	Next      BlockID
 	// TermPanic fields
 	PanicMsg Operand
 }

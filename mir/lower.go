@@ -12,17 +12,20 @@ import (
 // Lower lowers a loaded and statically checked Rust crate into monomorphized MIR.
 func Lower(cp *interp.CheckedProgram) (*Program, error) {
 	l := &lowerer{
-		cp:         cp,
-		prog:       &Program{},
-		structMap:  map[string]*StructDef{},
-		enumMap:    map[string]*EnumDef{},
-		fnMap:      map[string]*Function{},
-		externMap:  map[string]*ExternFn{},
-		staticMap:  map[string]*StaticDef{},
-		structDefs: map[string]*interp.TypeDef{},
-		enumDefs:   map[string]*interp.TypeDef{},
-		structSubs: map[string]map[string]*Type{},
-		enumSubs:   map[string]map[string]*Type{},
+		cp:           cp,
+		prog:         &Program{},
+		structMap:    map[string]*StructDef{},
+		enumMap:      map[string]*EnumDef{},
+		fnMap:        map[string]*Function{},
+		externMap:    map[string]*ExternFn{},
+		staticMap:    map[string]*StaticDef{},
+		dynMap:       map[string]*DynTraitDef{},
+		vtMap:        map[string]*VTableDef{},
+		closureTypes: map[string]*ClosureInfo{},
+		structDefs:   map[string]*interp.TypeDef{},
+		enumDefs:     map[string]*interp.TypeDef{},
+		structSubs:   map[string]map[string]*Type{},
+		enumSubs:     map[string]map[string]*Type{},
 	}
 	// Collect extern "C" functions, traits, and statics across user crate modules.
 	l.collectTraits(cp.Crate.Root)
@@ -83,21 +86,24 @@ type monoWork struct {
 }
 
 type lowerer struct {
-	cp         *interp.CheckedProgram
-	prog       *Program
-	structMap  map[string]*StructDef
-	enumMap    map[string]*EnumDef
-	fnMap      map[string]*Function
-	externMap  map[string]*ExternFn
-	staticMap  map[string]*StaticDef
-	staticDefs []staticEntry
-	allTraits  []*interp.TraitDef
-	structDefs map[string]*interp.TypeDef
-	enumDefs   map[string]*interp.TypeDef
-	structSubs map[string]map[string]*Type
-	enumSubs   map[string]map[string]*Type
-	queue      []monoWork
-	closureSeq int
+	cp           *interp.CheckedProgram
+	prog         *Program
+	structMap    map[string]*StructDef
+	enumMap      map[string]*EnumDef
+	fnMap        map[string]*Function
+	externMap    map[string]*ExternFn
+	staticMap    map[string]*StaticDef
+	staticDefs   []staticEntry
+	allTraits    []*interp.TraitDef
+	dynMap       map[string]*DynTraitDef
+	vtMap        map[string]*VTableDef
+	closureTypes map[string]*ClosureInfo
+	structDefs   map[string]*interp.TypeDef
+	enumDefs     map[string]*interp.TypeDef
+	structSubs   map[string]map[string]*Type
+	enumSubs     map[string]map[string]*Type
+	queue        []monoWork
+	closureSeq   int
 }
 
 func (l *lowerer) collectTraits(mod *interp.Module) {
@@ -368,9 +374,20 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		if st, ok := x.Elem.(*syntax.SliceType); ok {
 			return &Type{Kind: TySlice, Elem: l.resolveType(st.Elem, mod, selfTy, tyArgs), Mut: x.Mut}
 		}
+		if dt, ok := x.Elem.(*syntax.DynTraitType); ok {
+			d := l.ensureDynTrait(dt, mod, selfTy, tyArgs)
+			cp := *d
+			cp.Mut = x.Mut
+			return &cp
+		}
 		elem := l.resolveType(x.Elem, mod, selfTy, tyArgs)
 		if elem != nil && elem.Kind == TyFormatter {
 			return FormatterTy
+		}
+		if elem != nil && elem.Kind == TyDynTrait {
+			cp := *elem
+			cp.Mut = x.Mut
+			return &cp
 		}
 		return &Type{Kind: TyRef, Elem: elem, Mut: x.Mut}
 	case *syntax.PtrType:
@@ -391,8 +408,9 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		}
 		return &Type{Kind: TyFnPtr, Elems: ps, Ret: ret}
 	case *syntax.DynTraitType:
-		// `Box<dyn Error>` etc. represented as opaque string/error handle in vertical slice.
-		return StringTy
+		return l.ensureDynTrait(x, mod, selfTy, tyArgs)
+	case *syntax.ImplTraitType:
+		return l.ensureDynTrait(&syntax.DynTraitType{Pos: x.Pos, Bounds: x.Bounds}, mod, selfTy, tyArgs)
 	case *syntax.PathType:
 		return l.resolvePathType(x.Path, mod, selfTy, tyArgs)
 	}
@@ -477,13 +495,13 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 
 	// Collect generic type arguments on the final segment.
 	var gargs []*Type
-	isDynBoxArg := false
+	var dynArg *syntax.DynTraitType
 	if last.Args != nil {
 		for i, a := range last.Args.Args {
 			if a.Type != nil {
 				if i == 0 {
-					if _, isDyn := a.Type.(*syntax.DynTraitType); isDyn {
-						isDynBoxArg = true
+					if dt, isDyn := a.Type.(*syntax.DynTraitType); isDyn {
+						dynArg = dt
 					}
 				}
 				gargs = append(gargs, l.resolveType(a.Type, mod, selfTy, tyArgs))
@@ -491,9 +509,9 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 	}
 
-	// Special case: `Box<dyn Trait>` -> opaque error/string handle for now.
-	if name == "Box" && isDynBoxArg {
-		return StringTy
+	// `Box<dyn Trait>`, `Rc<dyn Trait>`, `Arc<dyn Trait>` -> TyDynTrait fat pointer!
+	if (name == "Box" || name == "Rc" || name == "Arc") && dynArg != nil {
+		return l.ensureDynTrait(dynArg, mod, selfTy, tyArgs)
 	}
 
 	// Resolve entity in type namespace.
@@ -872,6 +890,13 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 				}
 			}
 		}
+		for i := range fn.Item.Sig.Params {
+			key := fmt.Sprintf("__apit_%d", i)
+			if t, ok := tyArgs[key]; ok && t != nil {
+				b.WriteString("__")
+				b.WriteString(t.Mangle())
+			}
+		}
 	}
 	return b.String()
 }
@@ -917,7 +942,15 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	// Regular parameters.
 	if fn.Item != nil {
 		for i, p := range fn.Item.Sig.Params {
-			pt := l.resolveType(p.Type, fn.Mod, selfTy, tyArgs)
+			var pt *Type
+			if _, isAPIT := p.Type.(*syntax.ImplTraitType); isAPIT && tyArgs != nil {
+				if subT, ok := tyArgs[fmt.Sprintf("__apit_%d", i)]; ok && subT != nil {
+					pt = subT
+				}
+			}
+			if pt == nil {
+				pt = l.resolveType(p.Type, fn.Mod, selfTy, tyArgs)
+			}
 			pname := fmt.Sprintf("arg%d", i)
 			isMut := false
 			if ip, ok := p.Pat.(*syntax.IdentPat); ok {
@@ -998,6 +1031,12 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			return false
 		}
 		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
+	case *syntax.DynTraitType:
+		if concrete.Kind != TyDynTrait {
+			return false
+		}
+		dt := l.ensureDynTrait(x, mod, nil, nil)
+		return dt.Name == concrete.Name
 	case *syntax.PathType:
 		if x.Path == nil || len(x.Path.Segments) == 0 {
 			return false

@@ -10,22 +10,37 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
+// EmitOptions controls C11 codegen behavior.
+type EmitOptions struct {
+	DebugOverflow bool // check integer arithmetic overflow and panic (exit 101)
+}
+
 // Emit lowers a monomorphized MIR program to standalone C11 source code.
 func Emit(prog *mir.Program) (string, error) {
+	return EmitWithOptions(prog, EmitOptions{})
+}
+
+// EmitWithOptions lowers a monomorphized MIR program to standalone C11 source code.
+func EmitWithOptions(prog *mir.Program, opts EmitOptions) (string, error) {
 	e := &emitter{
-		prog:        prog,
-		structByKey: map[string]*mir.StructDef{},
-		enumByKey:   map[string]*mir.EnumDef{},
-		fnByName:    map[string]*mir.Function{},
-		emittedTys:  map[string]bool{},
-		emittedHelp: map[string]bool{},
-		visiting:    map[string]bool{},
+		prog:          prog,
+		debugOverflow: opts.DebugOverflow,
+		structByKey:   map[string]*mir.StructDef{},
+		enumByKey:     map[string]*mir.EnumDef{},
+		dynByKey:      map[string]*mir.DynTraitDef{},
+		fnByName:      map[string]*mir.Function{},
+		emittedTys:    map[string]bool{},
+		emittedHelp:   map[string]bool{},
+		visiting:      map[string]bool{},
 	}
 	for _, st := range prog.Structs {
 		e.structByKey[st.Name] = st
 	}
 	for _, en := range prog.Enums {
 		e.enumByKey[en.Name] = en
+	}
+	for _, dt := range prog.DynTraits {
+		e.dynByKey[dt.Name] = dt
 	}
 	for _, fn := range prog.Functions {
 		e.fnByName[fn.Name] = fn
@@ -34,19 +49,21 @@ func Emit(prog *mir.Program) (string, error) {
 }
 
 type emitter struct {
-	prog        *mir.Program
-	structByKey map[string]*mir.StructDef
-	enumByKey   map[string]*mir.EnumDef
-	fnByName    map[string]*mir.Function
-	emittedTys  map[string]bool
-	emittedHelp map[string]bool
-	visiting    map[string]bool
-	typeDecls   strings.Builder
-	rcDecls     strings.Builder
-	helperDecls strings.Builder
-	eqDecls     strings.Builder
-	eqFwdDecls  strings.Builder
-	tmpSeq      int
+	prog          *mir.Program
+	debugOverflow bool
+	structByKey   map[string]*mir.StructDef
+	enumByKey     map[string]*mir.EnumDef
+	dynByKey      map[string]*mir.DynTraitDef
+	fnByName      map[string]*mir.Function
+	emittedTys    map[string]bool
+	emittedHelp   map[string]bool
+	visiting      map[string]bool
+	typeDecls     strings.Builder
+	rcDecls       strings.Builder
+	helperDecls   strings.Builder
+	eqDecls       strings.Builder
+	eqFwdDecls    strings.Builder
+	tmpSeq        int
 }
 
 func (e *emitter) nextTmp() string {
@@ -61,6 +78,17 @@ func (e *emitter) emitProgram() (string, error) {
 	}
 	for _, en := range e.prog.Enums {
 		e.ensureType(&mir.Type{Kind: mir.TyEnum, Name: en.Name})
+	}
+	for _, dt := range e.prog.DynTraits {
+		for _, m := range dt.Methods {
+			e.ensureType(m.Ret)
+			for _, pt := range m.Params {
+				e.ensureType(pt)
+			}
+		}
+	}
+	for _, vt := range e.prog.VTables {
+		e.ensureType(vt.ImplType)
 	}
 	for _, sd := range e.prog.Statics {
 		e.ensureType(sd.Type)
@@ -99,18 +127,39 @@ func (e *emitter) emitProgram() (string, error) {
 	var out strings.Builder
 	out.WriteString(runtimeC)
 
-	// Forward declarations for user structs and enums (so pointers/refs work anywhere).
+	// Forward declarations for user structs, enums, and dyn trait fat pointers.
 	for _, st := range e.prog.Structs {
 		fmt.Fprintf(&out, "typedef struct %s %s;\n", st.Name, st.Name)
 	}
 	for _, en := range e.prog.Enums {
 		fmt.Fprintf(&out, "typedef struct %s %s;\n", en.Name, en.Name)
 	}
+	for _, dt := range e.prog.DynTraits {
+		fmt.Fprintf(&out, "typedef struct %s_vt %s_vt;\n", dt.Name, dt.Name)
+		fmt.Fprintf(&out, "typedef struct { void *data; const %s_vt *vt; } %s;\n", dt.Name, dt.Name)
+	}
 	out.WriteByte('\n')
 
 	// Concrete composite type definitions, followed by Rc box structs (which may hold recursive struct values).
 	out.WriteString(e.typeDecls.String())
 	out.WriteString(e.rcDecls.String())
+	// VTable struct layouts (after all parameter/return types are defined).
+	for _, dt := range e.prog.DynTraits {
+		fmt.Fprintf(&out, "struct %s_vt {\n", dt.Name)
+		out.WriteString("    void (*drop_fn)(void *);\n")
+		for _, m := range dt.Methods {
+			retC := e.cType(m.Ret)
+			if m.Ret == nil || m.Ret.Kind == mir.TyUnit || m.Ret.Kind == mir.TyNever {
+				retC = "void"
+			}
+			ps := []string{"void *"}
+			for _, pt := range m.Params {
+				ps = append(ps, e.cType(pt))
+			}
+			fmt.Fprintf(&out, "    %s (*m_%s)(%s);\n", retC, m.Name, strings.Join(ps, ", "))
+		}
+		out.WriteString("};\n")
+	}
 	out.WriteByte('\n')
 
 	// Typed runtime helpers (Vec, HashMap, etc.) and structural equality helpers.
@@ -157,6 +206,14 @@ func (e *emitter) emitProgram() (string, error) {
 		out.WriteString(";\n")
 	}
 	out.WriteByte('\n')
+
+	// Concrete VTable trampolines & static instances.
+	for _, vt := range e.prog.VTables {
+		e.emitVTable(&out, vt)
+	}
+	if len(e.prog.VTables) > 0 {
+		out.WriteByte('\n')
+	}
 
 	// Function definitions.
 	out.WriteString(fnDefs.String())
@@ -233,7 +290,7 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_fmt"
 	case mir.TyRef, mir.TyPtr, mir.TyBox:
 		return e.cType(t.Elem) + " *"
-	case mir.TyStruct, mir.TyEnum:
+	case mir.TyStruct, mir.TyEnum, mir.TyDynTrait:
 		return t.Name
 	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyHashSet, mir.TyRefCell, mir.TyCell, mir.TyBufReader, mir.TyRange, mir.TyFnPtr:
 		return "gr_t_" + t.Mangle()
@@ -874,6 +931,8 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 					fnm = "fmodf"
 				}
 				fmt.Fprintf(out, "    %s = %s(%s, %s);\n", dst, fnm, ls, rs)
+			} else if e.debugOverflow && lt != nil && lt.IsInt() && (rv.Op == "+" || rv.Op == "-" || rv.Op == "*" || rv.Op == "/" || rv.Op == "%" || rv.Op == "<<" || rv.Op == ">>") {
+				e.emitCheckedIntBinop(out, dst, rv.Op, lt, ls, rs)
 			} else {
 				fmt.Fprintf(out, "    %s = (%s)((%s) %s (%s));\n", dst, e.cType(rv.Type), ls, rv.Op, rs)
 			}
@@ -1465,6 +1524,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = %s;\n", dst, rv.AggName)
 	case "static_store":
 		fmt.Fprintf(out, "    %s = %s;\n", rv.AggName, e.emitOp(fn, rv.Elems[0]))
+	case "dyn_make":
+		fmt.Fprintf(out, "    (%s).data = (void *)(%s); (%s).vt = &%s;\n", dst, e.emitOp(fn, rv.Elems[0]), dst, rv.AggName)
+	case "dyn_drop":
+		dop := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    if ((%s).vt && (%s).vt->drop_fn) (%s).vt->drop_fn((%s).data);\n", dop, dop, dop, dop)
 	case "range_new":
 		fmt.Fprintf(out, "    (%s).start = %s; (%s).end = %s;\n", dst, e.emitOp(fn, rv.Elems[0]), dst, e.emitOp(fn, rv.Elems[1]))
 	default:
@@ -1647,69 +1711,94 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); } }\n", bufExpr)
 	case mir.TyStruct:
 		if stDef := e.structByKey[ty.Name]; stDef != nil {
-			tv := e.nextTmp()
-			if len(stDef.Fields) == 0 {
-				fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(stDef.Rust))
-			} else if stDef.Tuple {
-				fmt.Fprintf(out, "      { %s %s = %s; gr_string_push_cstr(%s, %s);\n", e.cType(ty), tv, exprS, bufExpr, cQuote(stDef.Rust+"("))
-				for fi, fld := range stDef.Fields {
-					if fi > 0 {
-						fmt.Fprintf(out, "        gr_string_push_cstr(%s, \", \");\n", bufExpr)
-					}
-					e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.f_%s", tv, fld.Name), fld.Type, true)
-				}
-				fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); }\n", bufExpr)
-			} else {
-				fmt.Fprintf(out, "      { %s %s = %s; gr_string_push_cstr(%s, %s);\n", e.cType(ty), tv, exprS, bufExpr, cQuote(stDef.Rust+" { "))
-				for fi, fld := range stDef.Fields {
-					if fi > 0 {
-						fmt.Fprintf(out, "        gr_string_push_cstr(%s, \", \");\n", bufExpr)
-					}
-					fmt.Fprintf(out, "        gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(fld.Name+": "))
-					e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.f_%s", tv, fld.Name), fld.Type, true)
-				}
-				fmt.Fprintf(out, "        gr_string_push_cstr(%s, \" }\"); }\n", bufExpr)
-			}
+			fnName := e.ensureDbgHelper(ty)
+			fmt.Fprintf(out, "      %s(%s, %s);\n", fnName, bufExpr, exprS)
 			return
 		}
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.Name+">"))
 	case mir.TyEnum:
 		if enDef := e.enumByKey[ty.Name]; enDef != nil {
-			tv := e.nextTmp()
-			fmt.Fprintf(out, "      { %s %s = %s; switch (%s.tag) {\n", e.cType(ty), tv, exprS, tv)
-			for vi, v := range enDef.Variants {
-				fmt.Fprintf(out, "        case %dLL:\n", v.Disc)
-				if len(v.Fields) == 0 {
-					fmt.Fprintf(out, "          gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(v.Name))
-				} else if v.Tuple {
-					fmt.Fprintf(out, "          gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(v.Name+"("))
-					for fi, fld := range v.Fields {
-						if fi > 0 {
-							fmt.Fprintf(out, "          gr_string_push_cstr(%s, \", \");\n", bufExpr)
-						}
-						e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.u.v%d.f_%s", tv, vi, fld.Name), fld.Type, true)
-					}
-					fmt.Fprintf(out, "          gr_string_push_cstr(%s, \")\");\n", bufExpr)
-				} else {
-					fmt.Fprintf(out, "          gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(v.Name+" { "))
-					for fi, fld := range v.Fields {
-						if fi > 0 {
-							fmt.Fprintf(out, "          gr_string_push_cstr(%s, \", \");\n", bufExpr)
-						}
-						fmt.Fprintf(out, "          gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote(fld.Name+": "))
-						e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.u.v%d.f_%s", tv, vi, fld.Name), fld.Type, true)
-					}
-					fmt.Fprintf(out, "          gr_string_push_cstr(%s, \" }\");\n", bufExpr)
-				}
-				fmt.Fprintf(out, "          break;\n")
-			}
-			fmt.Fprintf(out, "      } }\n")
+			fnName := e.ensureDbgHelper(ty)
+			fmt.Fprintf(out, "      %s(%s, %s);\n", fnName, bufExpr, exprS)
 			return
 		}
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.Name+">"))
 	default:
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.String()+">"))
 	}
+}
+
+func (e *emitter) ensureDbgHelper(ty *mir.Type) string {
+	e.ensureType(ty)
+	fnName := "gr_dbg_" + ty.Mangle()
+	if e.emittedHelp[fnName] {
+		return fnName
+	}
+	e.emittedHelp[fnName] = true
+	ct := e.cType(ty)
+	fmt.Fprintf(&e.eqFwdDecls, "static void %s(gr_string *buf, %s val);\n", fnName, ct)
+
+	var body strings.Builder
+	fmt.Fprintf(&body, "static void %s(gr_string *buf, %s val) {\n", fnName, ct)
+	switch ty.Kind {
+	case mir.TyStruct:
+		stDef := e.structByKey[ty.Name]
+		if len(stDef.Fields) == 0 {
+			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust))
+		} else if stDef.Tuple {
+			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust+"("))
+			for fi, fld := range stDef.Fields {
+				if fi > 0 {
+					body.WriteString("    gr_string_push_cstr(buf, \", \");\n")
+				}
+				e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.f_%s", fld.Name), fld.Type, true)
+			}
+			body.WriteString("    gr_string_push_cstr(buf, \")\");\n")
+		} else {
+			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust+" { "))
+			for fi, fld := range stDef.Fields {
+				if fi > 0 {
+					body.WriteString("    gr_string_push_cstr(buf, \", \");\n")
+				}
+				fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(fld.Name+": "))
+				e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.f_%s", fld.Name), fld.Type, true)
+			}
+			body.WriteString("    gr_string_push_cstr(buf, \" }\");\n")
+		}
+	case mir.TyEnum:
+		enDef := e.enumByKey[ty.Name]
+		body.WriteString("    switch (val.tag) {\n")
+		for vi, v := range enDef.Variants {
+			fmt.Fprintf(&body, "    case %dLL:\n", v.Disc)
+			if len(v.Fields) == 0 {
+				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name))
+			} else if v.Tuple {
+				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name+"("))
+				for fi, fld := range v.Fields {
+					if fi > 0 {
+						body.WriteString("        gr_string_push_cstr(buf, \", \");\n")
+					}
+					e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.u.v%d.f_%s", vi, fld.Name), fld.Type, true)
+				}
+				body.WriteString("        gr_string_push_cstr(buf, \")\");\n")
+			} else {
+				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name+" { "))
+				for fi, fld := range v.Fields {
+					if fi > 0 {
+						body.WriteString("        gr_string_push_cstr(buf, \", \");\n")
+					}
+					fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(fld.Name+": "))
+					e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.u.v%d.f_%s", vi, fld.Name), fld.Type, true)
+				}
+				body.WriteString("        gr_string_push_cstr(buf, \" }\");\n")
+			}
+			body.WriteString("        break;\n")
+		}
+		body.WriteString("    }\n")
+	}
+	body.WriteString("}\n")
+	e.eqDecls.WriteString(body.String())
+	return fnName
 }
 
 func (e *emitter) needsStructuralEq(lt, rt *mir.Type) bool {
@@ -1871,7 +1960,11 @@ func (e *emitter) emitTerm(out *strings.Builder, fn *mir.Function, t mir.Termina
 			callee = "gr_ext_" + callee
 		}
 		callExpr := fmt.Sprintf("%s(%s)", callee, strings.Join(args, ", "))
-		if t.Indirect != nil {
+		if t.DynRecv != nil {
+			recvS := e.emitOp(fn, *t.DynRecv)
+			dynArgs := append([]string{fmt.Sprintf("(%s).data", recvS)}, args...)
+			callExpr = fmt.Sprintf("((%s).vt->m_%s)(%s)", recvS, t.DynMethod, strings.Join(dynArgs, ", "))
+		} else if t.Indirect != nil {
 			callExpr = fmt.Sprintf("(%s)(%s)", e.emitOp(fn, *t.Indirect), strings.Join(args, ", "))
 		}
 		if t.Dest != nil && t.Dest.Type != nil && t.Dest.Type.Kind != mir.TyUnit && t.Dest.Type.Kind != mir.TyNever {
@@ -1892,4 +1985,101 @@ func (e *emitter) emitTerm(out *strings.Builder, fn *mir.Function, t mir.Termina
 		fmt.Fprintf(out, "    gr_panic_str(%s);\n", e.emitOp(fn, t.PanicMsg))
 	}
 	return nil
+}
+
+func (e *emitter) emitVTable(out *strings.Builder, vt *mir.VTableDef) {
+	dt := e.dynByKey[vt.DynName]
+	if dt == nil {
+		return
+	}
+	implC := e.cType(vt.ImplType)
+	dropName := "NULL"
+	if vt.DropFn != "" {
+		dropName = vt.Name + "_drop"
+		fmt.Fprintf(out, "static void %s(void *_p) { %s((%s *)_p); }\n", dropName, vt.DropFn, implC)
+	}
+	var slots []string
+	slots = append(slots, dropName)
+	for i, m := range dt.Methods {
+		trampName := fmt.Sprintf("%s_m%d", vt.Name, i)
+		retC := e.cType(m.Ret)
+		isVoid := m.Ret == nil || m.Ret.Kind == mir.TyUnit || m.Ret.Kind == mir.TyNever
+		if isVoid {
+			retC = "void"
+		}
+		ps := []string{"void *_p"}
+		var callArgs []string
+		for pi, pt := range m.Params {
+			an := fmt.Sprintf("_a%d", pi)
+			ps = append(ps, fmt.Sprintf("%s %s", e.cType(pt), an))
+			callArgs = append(callArgs, an)
+		}
+		fmt.Fprintf(out, "static %s %s(%s) {\n", retC, trampName, strings.Join(ps, ", "))
+		if vt.IsFnPtr && i == 0 {
+			if isVoid {
+				fmt.Fprintf(out, "    (*(%s *)_p)(%s);\n", implC, strings.Join(callArgs, ", "))
+			} else {
+				fmt.Fprintf(out, "    return (*(%s *)_p)(%s);\n", implC, strings.Join(callArgs, ", "))
+			}
+		} else if i < len(vt.Methods) && vt.Methods[i] != "" {
+			selfExpr := fmt.Sprintf("(%s *)_p", implC)
+			if i < len(vt.ByVal) && vt.ByVal[i] {
+				selfExpr = fmt.Sprintf("(*(%s *)_p)", implC)
+			}
+			allArgs := append([]string{selfExpr}, callArgs...)
+			if isVoid {
+				fmt.Fprintf(out, "    %s(%s);\n", vt.Methods[i], strings.Join(allArgs, ", "))
+			} else {
+				fmt.Fprintf(out, "    return %s(%s);\n", vt.Methods[i], strings.Join(allArgs, ", "))
+			}
+		} else {
+			out.WriteString("    gr_panic(\"unimplemented dyn trait method\");\n")
+		}
+		out.WriteString("}\n")
+		slots = append(slots, trampName)
+	}
+	fmt.Fprintf(out, "static const %s_vt %s = { %s };\n", dt.Name, vt.Name, strings.Join(slots, ", "))
+}
+
+func (e *emitter) emitCheckedIntBinop(out *strings.Builder, dst, op string, ty *mir.Type, ls, rs string) {
+	ct := e.cType(ty)
+	tl, tr := e.nextTmp(), e.nextTmp()
+	switch op {
+	case "+":
+		fmt.Fprintf(out, "    { %s %s = (%s)(%s); %s %s = (%s)(%s); if (__builtin_add_overflow(%s, %s, &(%s))) gr_panic(\"attempt to add with overflow\"); }\n",
+			ct, tl, ct, ls, ct, tr, ct, rs, tl, tr, dst)
+	case "-":
+		fmt.Fprintf(out, "    { %s %s = (%s)(%s); %s %s = (%s)(%s); if (__builtin_sub_overflow(%s, %s, &(%s))) gr_panic(\"attempt to subtract with overflow\"); }\n",
+			ct, tl, ct, ls, ct, tr, ct, rs, tl, tr, dst)
+	case "*":
+		fmt.Fprintf(out, "    { %s %s = (%s)(%s); %s %s = (%s)(%s); if (__builtin_mul_overflow(%s, %s, &(%s))) gr_panic(\"attempt to multiply with overflow\"); }\n",
+			ct, tl, ct, ls, ct, tr, ct, rs, tl, tr, dst)
+	case "/", "%":
+		fmt.Fprintf(out, "    { %s %s = (%s)(%s); %s %s = (%s)(%s); if (%s == 0) gr_panic(\"attempt to divide by zero\"); ",
+			ct, tl, ct, ls, ct, tr, ct, rs, tr)
+		if ty.IsSignedInt() {
+			minExpr := ""
+			switch ty.Kind {
+			case mir.TyI8:
+				minExpr = "INT8_MIN"
+			case mir.TyI16:
+				minExpr = "INT16_MIN"
+			case mir.TyI32:
+				minExpr = "INT32_MIN"
+			case mir.TyI64:
+				minExpr = "INT64_MIN"
+			case mir.TyIsize:
+				minExpr = "PTRDIFF_MIN"
+			}
+			if minExpr != "" {
+				fmt.Fprintf(out, "if (%s == %s && %s == -1) gr_panic(\"attempt to divide with overflow\"); ", tl, minExpr, tr)
+			}
+		}
+		fmt.Fprintf(out, "%s = (%s)(%s %s %s); }\n", dst, ct, tl, op, tr)
+	case "<<", ">>":
+		fmt.Fprintf(out, "    { %s %s = (%s)(%s); uint64_t %s = (uint64_t)(%s); if (%s >= sizeof(%s) * 8) gr_panic(\"attempt to shift with overflow\"); %s = (%s)(%s %s %s); }\n",
+			ct, tl, ct, ls, tr, rs, tr, ct, dst, ct, tl, op, tr)
+	default:
+		fmt.Fprintf(out, "    %s = (%s)((%s) %s (%s));\n", dst, ct, ls, op, rs)
+	}
 }

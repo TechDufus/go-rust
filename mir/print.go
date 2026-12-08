@@ -83,7 +83,7 @@ func (t *Type) String() string {
 			return "(" + parts[0] + ",)"
 		}
 		return "(" + strings.Join(parts, ", ") + ")"
-	case TyStruct, TyEnum:
+	case TyStruct, TyEnum, TyDynTrait:
 		return t.Name
 	case TyVec:
 		return "Vec<" + t.Elem.String() + ">"
@@ -199,7 +199,7 @@ func (t *Type) Mangle() string {
 			parts[i] = e.Mangle()
 		}
 		return fmt.Sprintf("t%d_%s", len(parts), strings.Join(parts, "_"))
-	case TyStruct, TyEnum:
+	case TyStruct, TyEnum, TyDynTrait:
 		return sanitizeIdent(t.Name)
 	case TyVec:
 		return "vec_" + t.Elem.Mangle()
@@ -246,7 +246,7 @@ func TypeEq(a, b *Type) bool {
 		return false
 	}
 	switch a.Kind {
-	case TyStruct, TyEnum:
+	case TyStruct, TyEnum, TyDynTrait:
 		return a.Name == b.Name
 	case TyRef, TyPtr, TySlice:
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)

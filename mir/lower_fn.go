@@ -17,21 +17,24 @@ type loopTarget struct {
 }
 
 type fnBuilder struct {
-	l            *lowerer
-	fn           *Function
-	mod          *interp.Module
-	selfTy       *Type
-	tyArgs       map[string]*Type
-	cur          BlockID
-	scopes       []map[string]LocalID
-	loops        []loopTarget
-	terminated   map[BlockID]bool
-	closures     map[LocalID]*syntax.ClosureExpr
-	localFns     map[string]*interp.FnDef
-	localConsts  map[string]*syntax.ConstItem
-	localTypes   map[string]*interp.TypeDef
-	inStaticInit bool
-	err          error
+	l              *lowerer
+	fn             *Function
+	mod            *interp.Module
+	selfTy         *Type
+	tyArgs         map[string]*Type
+	cur            BlockID
+	scopes         []map[string]LocalID
+	scopeDropVars  [][]LocalID
+	movedLocals    map[LocalID]bool
+	loops          []loopTarget
+	terminated     map[BlockID]bool
+	closures       map[LocalID]*syntax.ClosureExpr
+	capturedPlaces map[string]Place
+	localFns       map[string]*interp.FnDef
+	localConsts    map[string]*syntax.ConstItem
+	localTypes     map[string]*interp.TypeDef
+	inStaticInit   bool
+	err            error
 }
 
 func (l *lowerer) lowerFn(w monoWork) error {
@@ -43,16 +46,18 @@ func (l *lowerer) lowerFn(w monoWork) error {
 		return nil
 	}
 	fb := &fnBuilder{
-		l:           l,
-		fn:          mfn,
-		mod:         w.fn.Mod,
-		selfTy:      w.selfTy,
-		tyArgs:      w.tyArgs,
-		terminated:  map[BlockID]bool{},
-		closures:    map[LocalID]*syntax.ClosureExpr{},
-		localFns:    map[string]*interp.FnDef{w.fn.Name: w.fn},
-		localConsts: map[string]*syntax.ConstItem{},
-		localTypes:  map[string]*interp.TypeDef{},
+		l:              l,
+		fn:             mfn,
+		mod:            w.fn.Mod,
+		selfTy:         w.selfTy,
+		tyArgs:         w.tyArgs,
+		movedLocals:    map[LocalID]bool{},
+		terminated:     map[BlockID]bool{},
+		closures:       map[LocalID]*syntax.ClosureExpr{},
+		capturedPlaces: map[string]Place{},
+		localFns:       map[string]*interp.FnDef{w.fn.Name: w.fn},
+		localConsts:    map[string]*syntax.ConstItem{},
+		localTypes:     map[string]*interp.TypeDef{},
 	}
 	fb.cur = fb.newBlock()
 	fb.pushScope()
@@ -82,11 +87,14 @@ func (l *lowerer) lowerFn(w monoWork) error {
 		if mfn.RetType.Kind != TyUnit && mfn.RetType.Kind != TyNever {
 			retPlace := Place{Local: 0, Type: mfn.RetType}
 			if val.Type() != nil && val.Type().Kind != TyNever {
+				fb.markMoved(val)
 				val = fb.coerce(val, mfn.RetType)
 				fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: val, Type: mfn.RetType})
 			}
 		}
+		fb.popScope()
 		fb.terminate(Terminator{Kind: TermReturn})
+		return fb.err
 	}
 	fb.popScope()
 	return fb.err
@@ -139,11 +147,68 @@ func (fb *fnBuilder) newTemp(ty *Type) Place {
 
 func (fb *fnBuilder) pushScope() {
 	fb.scopes = append(fb.scopes, map[string]LocalID{})
+	fb.scopeDropVars = append(fb.scopeDropVars, nil)
 }
 
 func (fb *fnBuilder) popScope() {
-	if len(fb.scopes) > 0 {
-		fb.scopes = fb.scopes[:len(fb.scopes)-1]
+	if len(fb.scopes) == 0 {
+		return
+	}
+	topDrops := fb.scopeDropVars[len(fb.scopeDropVars)-1]
+	fb.scopes = fb.scopes[:len(fb.scopes)-1]
+	fb.scopeDropVars = fb.scopeDropVars[:len(fb.scopeDropVars)-1]
+	if !fb.termSet(fb.cur) && len(topDrops) > 0 {
+		for i := len(topDrops) - 1; i >= 0; i-- {
+			fb.emitDropLocal(topDrops[i])
+		}
+	}
+}
+
+func (fb *fnBuilder) emitDropLocal(id LocalID) {
+	if fb.movedLocals != nil && fb.movedLocals[id] {
+		return
+	}
+	ty := fb.fn.Locals[id].Type
+	if !fb.l.needsDrop(ty) {
+		return
+	}
+	fb.emitDropPlace(Place{Local: id, Type: ty})
+}
+
+func (fb *fnBuilder) emitDropPlace(p Place) {
+	if p.Type == nil || !fb.l.needsDrop(p.Type) || fb.termSet(fb.cur) {
+		return
+	}
+	dg := fb.l.ensureDropGlue(p.Type)
+	rp := fb.refOfPlace(p, true)
+	nextBB := fb.newBlock()
+	fb.terminate(Terminator{
+		Kind:   TermCall,
+		Callee: dg,
+		Args:   []Operand{{Kind: OpCopy, Place: rp}},
+		Next:   nextBB,
+	})
+	fb.cur = nextBB
+}
+
+func (fb *fnBuilder) markMoved(op Operand) {
+	if op.Kind == OpConst || len(op.Place.Projs) != 0 {
+		return
+	}
+	if fb.movedLocals != nil && fb.l.needsDrop(op.Place.Type) {
+		fb.movedLocals[op.Place.Local] = true
+	}
+}
+
+func (fb *fnBuilder) emitScopeDropsFrom(minDepth int) {
+	if fb.termSet(fb.cur) {
+		return
+	}
+	for d := len(fb.scopeDropVars) - 1; d >= minDepth; d-- {
+		vars := fb.scopeDropVars[d]
+		for i := len(vars) - 1; i >= 0; i-- {
+			fb.emitDropLocal(vars[i])
+		}
 	}
 }
 
@@ -152,6 +217,21 @@ func (fb *fnBuilder) bindName(name string, id LocalID) {
 		return
 	}
 	fb.scopes[len(fb.scopes)-1][name] = id
+	if len(fb.scopeDropVars) > 0 && fb.l.needsDrop(fb.fn.Locals[id].Type) {
+		fb.scopeDropVars[len(fb.scopeDropVars)-1] = append(fb.scopeDropVars[len(fb.scopeDropVars)-1], id)
+	}
+}
+
+func (fb *fnBuilder) lookupVarPlace(name string) (Place, bool) {
+	if id, ok := fb.lookupLocal(name); ok {
+		return Place{Local: id, Type: fb.fn.Locals[id].Type}, true
+	}
+	if fb.capturedPlaces != nil {
+		if p, ok := fb.capturedPlaces[name]; ok {
+			return p, true
+		}
+	}
+	return Place{}, false
 }
 
 func (fb *fnBuilder) lookupLocal(name string) (LocalID, bool) {
@@ -236,6 +316,10 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		if want.IsFloat() && op.Const.Kind == ConstFloat {
 			return fb.floatOp(op.Const.Float, want)
 		}
+	}
+	// Unsized coercion to dyn Trait (`&T` / `&mut T` / `Box<T>` / `Rc<T>` -> `TyDynTrait`)!
+	if want.Kind == TyDynTrait {
+		return fb.coerceToDynTrait(op, want)
 	}
 	// &String / &&String -> &str
 	if want.Kind == TyStr {
@@ -356,15 +440,21 @@ func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 		}
 		if i == lastIdx {
 			if es, ok := s.(*syntax.ExprStmt); ok && !es.Semi {
-				return fb.lowerExpr(es.Expr, want)
+				v := fb.lowerExpr(es.Expr, want)
+				fb.markMoved(v)
+				return v
 			}
 			if ms, ok := s.(*syntax.MacroStmt); ok && !ms.Semi {
 				if bname := fb.l.cp.BuiltinMacroName(ms.Mac, fb.mod); bname != "" {
-					return fb.lowerBuiltinMacro(bname, ms.Mac, want)
+					v := fb.lowerBuiltinMacro(bname, ms.Mac, want)
+					fb.markMoved(v)
+					return v
 				}
 				expExpr, expStmts := fb.l.cp.ExpandStmtMacro(ms.Mac, fb.mod)
 				if expExpr != nil {
-					return fb.lowerExpr(expExpr, want)
+					v := fb.lowerExpr(expExpr, want)
+					fb.markMoved(v)
+					return v
 				}
 				for j, es2 := range expStmts {
 					if j == len(expStmts)-1 {
@@ -399,13 +489,26 @@ func (fb *fnBuilder) lowerStmt(s syntax.Stmt) {
 			}
 			return
 		}
-		// Track closure let-bindings so direct calls work seamlessly.
+		// Track unannotated closure let-bindings so direct calls work seamlessly;
+		// typed/capturing closures can also materialize cleanly on demand.
 		if cl, ok := x.Init.(*syntax.ClosureExpr); ok {
 			if ip, ok2 := x.Pat.(*syntax.IdentPat); ok2 {
-				id := fb.newLocal(ip.Name, UnitTy, ip.Mut)
-				fb.closures[id] = cl
-				fb.bindName(ip.Name, id)
-				return
+				allTyped := annTy != nil
+				if !allTyped {
+					allTyped = true
+					for _, cp := range cl.Params {
+						if cp.Type == nil {
+							allTyped = false
+							break
+						}
+					}
+				}
+				if !allTyped {
+					id := fb.newLocal(ip.Name, UnitTy, ip.Mut)
+					fb.closures[id] = cl
+					fb.bindName(ip.Name, id)
+					return
+				}
 			}
 		}
 		val := fb.lowerExpr(x.Init, annTy)
@@ -415,6 +518,7 @@ func (fb *fnBuilder) lowerStmt(s syntax.Stmt) {
 		if annTy != nil {
 			val = fb.coerce(val, annTy)
 		}
+		fb.markMoved(val)
 		if x.Else != nil {
 			// let PAT = init else { diverge };
 			scrut := fb.toPlace(val)

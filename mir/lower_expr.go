@@ -171,6 +171,9 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		if toTy != nil && toTy.Kind == TySlice {
 			return fb.coerce(v, toTy)
 		}
+		if toTy != nil && toTy.Kind == TyDynTrait {
+			return fb.coerceToDynTrait(v, toTy)
+		}
 		if toTy != nil && TypeEq(v.Type(), toTy) {
 			return v
 		}
@@ -283,9 +286,11 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 	case *syntax.ReturnExpr:
 		if x.X != nil {
 			v := fb.lowerExpr(x.X, fb.fn.RetType)
+			fb.markMoved(v)
 			v = fb.coerce(v, fb.fn.RetType)
 			fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: v, Type: fb.fn.RetType})
 		}
+		fb.emitScopeDropsFrom(0)
 		fb.terminate(Terminator{Kind: TermReturn})
 		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
 
@@ -361,8 +366,7 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		return fb.unitOp()
 
 	case *syntax.ClosureExpr:
-		// Standalone closure lowered as a synthetic non-capturing function pointer when possible.
-		return fb.lowerStandaloneClosure(x, want)
+		return fb.lowerCapturingClosure(x, want)
 
 	default:
 		fb.fail(e.ExprPos(), "unsupported expression %T in MIR lowering", e)
@@ -429,7 +433,15 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 	if len(p.Segments) == 1 && p.QSelf == nil {
 		name := p.Segments[0].Name
 		if id, ok := fb.lookupLocal(name); ok {
+			if cl, isCl := fb.closures[id]; isCl {
+				return fb.lowerCapturingClosure(cl, want)
+			}
 			return Operand{Kind: OpCopy, Place: Place{Local: id, Type: fb.fn.Locals[id].Type}}
+		}
+		if fb.capturedPlaces != nil {
+			if cp, ok := fb.capturedPlaces[name]; ok {
+				return Operand{Kind: OpCopy, Place: cp}
+			}
 		}
 		if ci, ok := fb.localConsts[name]; ok {
 			ty := fb.l.resolveType(ci.Type, fb.mod, fb.selfTy, fb.tyArgs)
@@ -632,6 +644,11 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 		if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
 			if id, ok := fb.lookupLocal(x.Path.Segments[0].Name); ok {
 				return Place{Local: id, Type: fb.fn.Locals[id].Type}
+			}
+			if fb.capturedPlaces != nil {
+				if cp, ok := fb.capturedPlaces[x.Path.Segments[0].Name]; ok {
+					return cp
+				}
 			}
 		}
 		return fb.toPlace(fb.lowerExpr(x, nil))
@@ -972,13 +989,24 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 	}
 	dst := fb.lowerPlace(x.L)
 	rhs := fb.lowerExpr(x.R, dst.Type)
+	wasLateInit := false
 	// Late-initialized unannotated `let mut x; x = val;`: adopt rhs's concrete type!
 	if len(dst.Projs) == 0 && (dst.Type == nil || dst.Type.Kind == TyUnit) && rhs.Type() != nil && rhs.Type().Kind != TyUnit && rhs.Type().Kind != TyNever {
 		dst.Type = rhs.Type()
 		fb.fn.Locals[dst.Local].Type = rhs.Type()
+		wasLateInit = true
 	}
 	rhs = fb.coerce(rhs, dst.Type)
 	if x.Op == "=" {
+		fb.markMoved(rhs)
+		if !wasLateInit && fb.l.needsDrop(dst.Type) {
+			if len(dst.Projs) > 0 || (fb.movedLocals == nil || !fb.movedLocals[dst.Local]) {
+				fb.emitDropPlace(dst)
+			}
+		}
+		if len(dst.Projs) == 0 && fb.movedLocals != nil {
+			delete(fb.movedLocals, dst.Local)
+		}
 		fb.emitAssign(dst, Rvalue{Kind: RvUse, Left: rhs, Type: dst.Type})
 		return fb.unitOp()
 	}

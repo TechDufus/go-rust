@@ -359,3 +359,79 @@ fn main() {
 `
 	assertMatchesInterp(t, "wave2_opt", src, true)
 }
+
+func TestBuildWave3Features(t *testing.T) {
+	src := `
+trait Speak {
+    fn speak(&self) -> i32;
+}
+
+struct Dog { n: i32 }
+struct Cat { n: i32 }
+
+impl Speak for Dog {
+    fn speak(&self) -> i32 { self.n * 2 }
+}
+impl Speak for Cat {
+    fn speak(&self) -> i32 { self.n + 10 }
+}
+
+fn call_dyn(s: &dyn Speak) -> i32 {
+    s.speak()
+}
+
+fn call_apit(s: impl Speak) -> i32 {
+    s.speak()
+}
+
+struct Track(&'static str);
+impl Drop for Track {
+    fn drop(&mut self) {
+        println!("drop {}", self.0);
+    }
+}
+
+fn main() {
+    // 1. Real dyn Trait fat pointers (&dyn Trait and Box<dyn Trait>) + APIT
+    let d = Dog { n: 5 };
+    let c = Cat { n: 7 };
+    let boxed: Vec<Box<dyn Speak>> = vec![Box::new(Dog { n: 3 }), Box::new(Cat { n: 4 })];
+    println!("dyn ref=({},{}) apit={} box=({},{})",
+        call_dyn(&d), call_dyn(&c), call_apit(Dog { n: 9 }), boxed[0].speak(), boxed[1].speak());
+
+    // 2. Capturing closures (move, FnMut, and Box<dyn Fn>)
+    let factor = 10;
+    let mul = move |x: i32| x * factor;
+    let mut acc = 0;
+    let mut add_to = |v: i32| { acc += v; acc };
+    let a1 = add_to(5);
+    let a2 = add_to(7);
+    let dyn_fn: Box<dyn Fn(i32) -> i32> = Box::new(move |x: i32| x + factor);
+    println!("closures mul={} acc=({},{}) dyn_fn={}", mul(4), a1, a2, dyn_fn(32));
+
+    // 3. Drop order (scope exit, explicit drop, reassignment, Vec element drops)
+    let _a = Track("a");
+    {
+        let _b = Track("b");
+        println!("inner");
+    }
+    let c_tr = Track("c");
+    drop(c_tr);
+    let mut r = Track("r1");
+    r = Track("r2");
+    println!("r={}", r.0);
+}
+`
+	assertMatchesInterp(t, "wave3_dbg", src, false)
+	assertMatchesInterp(t, "wave3_opt", src, true)
+
+	// 4. Debug mode checked integer overflow panics with exit code 101 (matching rustc!)
+	ovSrc := `
+fn add(a: u8, b: u8) -> u8 { a + b }
+fn main() { println!("{}", add(200, 100)); }
+`
+	_, dbgCode := buildAndRun(t, "wave3_overflow_dbg", ovSrc, false)
+	if dbgCode != 101 {
+		t.Fatalf("expected debug overflow panic exit 101, got %d", dbgCode)
+	}
+}

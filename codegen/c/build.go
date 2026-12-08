@@ -61,7 +61,7 @@ func Build(file, src string, opts BuildOptions, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	cSrc, err := Emit(prog)
+	cSrc, err := EmitWithOptions(prog, EmitOptions{DebugOverflow: !opts.Optimize})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
