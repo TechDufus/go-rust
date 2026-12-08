@@ -38,6 +38,8 @@ impl<T> [T] {
     fn last_mut(&mut self) -> Option<&mut T>;
     fn split_first(&self) -> Option<(&T, &[T])>;
     fn split_last(&self) -> Option<(&T, &[T])>;
+    fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])>;
+    fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])>;
     fn split_at(&self, mid: usize) -> (&[T], &[T]);
     fn contains(&self, x: &T) -> bool;
     fn starts_with(&self, needle: &[T]) -> bool;

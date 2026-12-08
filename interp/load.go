@@ -116,7 +116,16 @@ func (in *Interp) loadCrateWithEnvs(name string, f *syntax.File, path string, en
 		pending := in.g.deferred
 		in.g.deferred = nil
 		for _, d := range pending {
-			if in.findMacro(d.it.Mac.Path, d.m) != nil {
+			ready := false
+			switch it := d.it.(type) {
+			case *syntax.MacroItem:
+				ready = in.findMacro(it.Mac.Path, d.m) != nil
+			case *syntax.ImplItem:
+				ready = !in.hasUnresolvedItemMacro(d.m, it.Items)
+			case *syntax.TraitItem:
+				ready = !in.hasUnresolvedItemMacro(d.m, it.Items)
+			}
+			if ready {
 				progress = true
 			}
 			in.collectItem(d.m, d.it)
@@ -194,8 +203,16 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		m.Types[it.Name] = in.newEnumDef(m, it)
 		in.expandDeriveProcMacros(m, it)
 	case *syntax.TraitItem:
+		if in.g.deferring && in.hasUnresolvedItemMacro(m, it.Items) {
+			in.g.deferred = append(in.g.deferred, deferredMacro{m, it})
+			return
+		}
 		m.Types[it.Name] = in.newTraitDef(m, it)
 	case *syntax.ImplItem:
+		if in.g.deferring && in.hasUnresolvedItemMacro(m, it.Items) {
+			in.g.deferred = append(in.g.deferred, deferredMacro{m, it})
+			return
+		}
 		m.pendingImpls = append(m.pendingImpls, in.newImpl(m, it))
 	case *syntax.TypeAliasItem:
 		ta := &TypeAlias{Name: it.Name, Item: it, Mod: m}
@@ -315,10 +332,10 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	}
 }
 
-// deferredMacro is an item macro whose definition was not yet visible.
+// deferredMacro is an item whose macro definition was not yet visible.
 type deferredMacro struct {
 	m  *Module
-	it *syntax.MacroItem
+	it syntax.Item
 }
 
 func attrString(attrs []syntax.Attr, name string) string {
@@ -421,6 +438,16 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 		name = t.Rename
 	}
 	if name == "_" {
+		return
+	}
+	isProcMacroCrate := false
+	if len(importPath) >= 2 {
+		if ext, ok := in.g.externs[importPath[0]]; ok && ext != nil && ext.Root != nil && len(ext.Root.Types) == 0 && len(ext.Root.Values) == 0 && len(ext.Root.Macros) > 0 {
+			isProcMacroCrate = true
+		}
+	}
+	if isProcMacroCrate {
+		m.Macros[name] = &MacroDef{Name: name, importPath: importPath, importFrom: m}
 		return
 	}
 	var bits uint8
@@ -864,6 +891,20 @@ func (in *Interp) filterFnParams(fn *syntax.FnItem) {
 		kept = append(kept, p)
 	}
 	fn.Sig.Params = kept
+}
+
+func (in *Interp) hasUnresolvedItemMacro(m *Module, items []syntax.Item) bool {
+	for _, sub := range items {
+		if !in.cfgAttrs(itemAttrs(sub)) {
+			continue
+		}
+		if mi, ok := sub.(*syntax.MacroItem); ok {
+			if in.findMacro(mi.Mac.Path, m) == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {

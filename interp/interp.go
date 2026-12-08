@@ -137,10 +137,12 @@ type Global struct {
 	procMacroHelpers map[string]bool
 	procMacroCache   map[string]string
 	fileSources      map[string]string
+	itemSources      map[syntax.Item]string
 	file             string
 	// modBase holds the directory of the file an `include!` read, for the
 	// out-of-line modules it declares (resolved next to that file).
-	modBase map[*syntax.ModItem]string
+	modBase     map[*syntax.ModItem]string
+	includeBase map[*syntax.MacroCall]string
 	// cfgOffMods are out-of-line modules whose file is configured away by
 	// an inner `#![cfg(..)]`: they do not exist.
 	cfgOffMods map[*syntax.ModItem]bool

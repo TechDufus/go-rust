@@ -65,6 +65,22 @@ func (in *Interp) registerProcMacros(specs []ProcMacroSpec) {
 	}
 }
 
+func splitAttrPath(attrPath string) *syntax.Path {
+	global := strings.HasPrefix(attrPath, "::")
+	trimmed := strings.TrimPrefix(attrPath, "::")
+	parts := strings.Split(trimmed, "::")
+	segs := make([]syntax.PathSegment, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			segs = append(segs, syntax.PathSegment{Name: p})
+		}
+	}
+	if len(segs) == 0 {
+		return nil
+	}
+	return &syntax.Path{Global: global, Segments: segs}
+}
+
 func (in *Interp) findAttrProcMacro(m *Module, attrPath string) *ProcMacroSpec {
 	if len(in.g.procMacroAttrs) == 0 {
 		return nil
@@ -72,9 +88,11 @@ func (in *Interp) findAttrProcMacro(m *Module, attrPath string) *ProcMacroSpec {
 	if sp := in.g.procMacroAttrs[attrPath]; sp != nil {
 		return sp
 	}
-	if !strings.Contains(attrPath, "::") && m != nil {
-		if md := in.findMacro(&syntax.Path{Segments: []syntax.PathSegment{{Name: attrPath}}}, m); md != nil && md.procMacro != nil && md.procMacro.Kind == "attr" {
-			return md.procMacro
+	if m != nil {
+		if path := splitAttrPath(attrPath); path != nil {
+			if md := in.findMacro(path, m); md != nil && md.procMacro != nil && md.procMacro.Kind == "attr" {
+				return md.procMacro
+			}
 		}
 	}
 	return nil
@@ -87,9 +105,11 @@ func (in *Interp) findDeriveProcMacro(m *Module, pathStr string) *ProcMacroSpec 
 	if sp := in.g.procMacroDerives[pathStr]; sp != nil {
 		return sp
 	}
-	if !strings.Contains(pathStr, "::") && m != nil {
-		if md := in.findMacro(&syntax.Path{Segments: []syntax.PathSegment{{Name: pathStr}}}, m); md != nil && md.procMacro != nil && md.procMacro.Kind == "derive" {
-			return md.procMacro
+	if m != nil {
+		if path := splitAttrPath(pathStr); path != nil {
+			if md := in.findMacro(path, m); md != nil && md.procMacro != nil && md.procMacro.Kind == "derive" {
+				return md.procMacro
+			}
 		}
 	}
 	return nil
@@ -212,7 +232,10 @@ func (in *Interp) extractItemSource(m *Module, it syntax.Item, stripAttr string)
 		prefix.WriteByte('\n')
 	}
 	var src string
-	if m != nil && m.File != "" && in.g.fileSources != nil {
+	if in.g.itemSources != nil {
+		src = in.g.itemSources[it]
+	}
+	if src == "" && m != nil && m.File != "" && in.g.fileSources != nil {
 		src = in.g.fileSources[m.File]
 	}
 	if src == "" && in.g.fileSources != nil {
@@ -277,7 +300,11 @@ func (in *Interp) expandAttrProcMacro(m *Module, it syntax.Item) bool {
 			}
 			in.g.inMacroExpand++
 			defer func() { in.g.inMacroExpand-- }()
+			if in.g.itemSources == nil {
+				in.g.itemSources = map[syntax.Item]string{}
+			}
 			for _, sub := range f.Items {
+				in.g.itemSources[sub] = expanded
 				in.collectItem(m, sub)
 			}
 			return true

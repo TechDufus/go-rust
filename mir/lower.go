@@ -1154,6 +1154,11 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyVec, Elem: CharTy}
 	case "CharIndices":
 		return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, CharTy}}}
+	case "Split", "RSplit", "SplitN", "RSplitN", "SplitTerminator", "RSplitTerminator", "SplitInclusive", "SplitWhitespace", "SplitAsciiWhitespace", "Lines", "Matches":
+		if len(p.Segments) >= 2 && p.Segments[len(p.Segments)-2].Name == "slice" && len(gargs) > 0 && gargs[0] != nil {
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TySlice, Elem: gargs[0]}}
+		}
+		return &Type{Kind: TyVec, Elem: StrTy}
 	case "Iter":
 		elem := U8Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1490,7 +1495,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return U64Ty
 		case "Formatter":
 			return FormatterTy
-		case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError":
+		case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError", "TryFromIntError", "TryFromSliceError":
 			return StringTy
 		case "Bytes":
 			return &Type{Kind: TyVec, Elem: U8Ty}
@@ -1498,6 +1503,11 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return &Type{Kind: TyVec, Elem: CharTy}
 		case "CharIndices":
 			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, CharTy}}}
+		case "Split", "RSplit", "SplitN", "RSplitN", "SplitTerminator", "RSplitTerminator", "SplitInclusive", "SplitWhitespace", "SplitAsciiWhitespace", "Lines", "Matches":
+			if d.Mod != nil && d.Mod.Name == "slice" && len(gargs) > 0 && gargs[0] != nil {
+				return &Type{Kind: TyVec, Elem: &Type{Kind: TySlice, Elem: gargs[0]}}
+			}
+			return &Type{Kind: TyVec, Elem: StrTy}
 		case "Iter":
 			elem := U8Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1941,6 +1951,27 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 			ccopy[k] = v
 		}
 	}
+	// `impl<T, const N: usize> Trait for [T; N]`: bind the impl's const params from the concrete Self.
+	if fn.Impl != nil && fn.Impl.Item != nil && fn.Impl.SelfAST != nil && selfTy != nil {
+		cset := map[string]bool{}
+		for _, gp := range fn.Impl.Item.Generics.Params {
+			if gp.Kind == syntax.ConstParam {
+				cset[gp.Name] = true
+			}
+		}
+		if len(cset) > 0 {
+			inferred := map[string]int64{}
+			inferConstParamsFromAST(fn.Impl.SelfAST, selfTy, cset, inferred)
+			for k, v := range inferred {
+				if ccopy == nil {
+					ccopy = map[string]int64{}
+				}
+				if _, ok := ccopy[k]; !ok {
+					ccopy[k] = v
+				}
+			}
+		}
+	}
 	l.queue = append(l.queue, monoWork{
 		mangled:   mangled,
 		fn:        fn,
@@ -1991,6 +2022,9 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			return l.matchTypePattern(st.Elem, mod, concrete.Elem, paramSet, sub)
 		}
 		if concrete.Kind != TyRef {
+			return false
+		}
+		if x.Mut && !concrete.Mut {
 			return false
 		}
 		if x.Mut && !concrete.Mut {
@@ -2298,11 +2332,21 @@ func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
 	defer delete(l.checkingTrait, key)
 
 	if tr.Name == "Iterator" {
-		if ty.Kind == TySlice || ty.Kind == TyRange {
+		// Std iterator adapters (Chars, Map, Filter, ...) are materialized as Vec in MIR.
+		if ty.Kind == TySlice || ty.Kind == TyRange || ty.Kind == TyVec {
 			return true
 		}
 		if ty.Kind == TyStruct && (strings.HasPrefix(ty.Name, "gr_ty_std__Range") || l.rangeMapFns[ty.Name] != nil) {
 			return true
+		}
+		if ty.Kind == TyDynTrait {
+			if def := l.dynMap[ty.Name]; def != nil {
+				for _, m := range def.Methods {
+					if m.Name == "next" {
+						return true
+					}
+				}
+			}
 		}
 	}
 	// Check concrete impls attached to the TypeDef (if struct/enum).
@@ -2901,6 +2945,38 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 	}
 	for sp := 0; sp < scopePasses; sp++ {
 		requireScope := callerMod != nil && sp == 0
+		// Before dereferencing `&T` -> `T`, check non-blanket trait impls directly on `&T` / `&mut T`
+		// (e.g. `impl<'a, T, P> IntoIterator for &'a Punctuated<T, P>` takes priority over owned `Punctuated<T, P>`).
+		if recvTy.Kind == TyRef {
+			for mutPass := 0; mutPass < 2; mutPass++ {
+				for _, tr := range l.allTraits {
+					if requireScope && !l.traitInScope(tr, callerMod) {
+						continue
+					}
+					isStdTr := tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std"
+					for _, im := range tr.Impls {
+						if isStdTr && im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" && tr.Name != "RangeBounds" {
+							continue
+						}
+						rt, isRefSelf := im.SelfAST.(*syntax.RefType)
+						if !isRefSelf || isBlanketImpl(im) {
+							continue
+						}
+						if mutPass == 0 && rt.Mut != recvTy.Mut {
+							continue
+						}
+						if sub, ok := l.matchImplSelf(im, recvTy); ok {
+							if fn, ok2 := im.Fns[name]; ok2 {
+								return fn, recvTy, sub
+							}
+							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+								return tf, recvTy, sub
+							}
+						}
+					}
+				}
+			}
+		}
 		if td != nil {
 			for _, im := range td.Impls {
 				if im.Trait == nil {
@@ -2994,8 +3070,8 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 	return nil, nil, nil
 }
 
-// lookupDisplayImpl finds `impl fmt::Display for ty`.
-func (l *lowerer) lookupDisplayImpl(ty *Type) (*interp.FnDef, *Type, map[string]*Type) {
+// lookupFmtImpl finds the user `impl fmt::<trait> for ty` (trait "Display" or "Debug").
+func (l *lowerer) lookupFmtImpl(ty *Type, trait string) (*interp.FnDef, *Type, map[string]*Type) {
 	base := ty
 	for base != nil && base.Kind == TyRef {
 		base = base.Elem
@@ -3015,7 +3091,7 @@ func (l *lowerer) lookupDisplayImpl(ty *Type) (*interp.FnDef, *Type, map[string]
 	}
 	if td != nil {
 		for _, im := range td.Impls {
-			if im.Trait != nil && im.Trait.Name == "Display" {
+			if im.Trait != nil && im.Trait.Name == trait {
 				if fn, ok := im.Fns["fmt"]; ok {
 					return fn, base, copyTyMap(sub)
 				}
@@ -3023,6 +3099,50 @@ func (l *lowerer) lookupDisplayImpl(ty *Type) (*interp.FnDef, *Type, map[string]
 		}
 	}
 	return nil, nil, nil
+}
+
+// enqueueDebugImpls monomorphizes the user `impl fmt::Debug` of every type `{:?}`
+// of t reaches: t itself, or the elements and fields derived Debug walks into.
+func (l *lowerer) enqueueDebugImpls(t *Type, seen map[string]bool) {
+	if t == nil {
+		return
+	}
+	key := t.Mangle()
+	if seen[key] {
+		return
+	}
+	seen[key] = true
+	if fn, st, sub := l.lookupFmtImpl(t, "Debug"); fn != nil {
+		_, _ = l.enqueueFn(fn, st, sub)
+		return
+	}
+	for _, el := range t.Elems {
+		l.enqueueDebugImpls(el, seen)
+	}
+	switch t.Kind {
+	case TyRef, TyBox, TyRc, TyOption, TyVec, TySlice, TyArray, TyHashSet, TyRefCell, TyCell:
+		l.enqueueDebugImpls(t.Elem, seen)
+	case TyResult:
+		l.enqueueDebugImpls(t.Ok, seen)
+		l.enqueueDebugImpls(t.Err, seen)
+	case TyHashMap:
+		l.enqueueDebugImpls(t.Key, seen)
+		l.enqueueDebugImpls(t.Val, seen)
+	case TyStruct:
+		if sd := l.structMap[t.Name]; sd != nil {
+			for _, f := range sd.Fields {
+				l.enqueueDebugImpls(f.Type, seen)
+			}
+		}
+	case TyEnum:
+		if en := l.enumMap[t.Name]; en != nil {
+			for _, v := range en.Variants {
+				for _, f := range v.Fields {
+					l.enqueueDebugImpls(f.Type, seen)
+				}
+			}
+		}
+	}
 }
 
 func copyTyMap(m map[string]*Type) map[string]*Type {

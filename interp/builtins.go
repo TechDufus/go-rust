@@ -249,7 +249,7 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return builtinExpr(pos, "none")
 	case "include_str", "include_bytes":
 		path := in.literalText(toks, pos, m)
-		data, err := os.ReadFile(in.srcPath(m, path))
+		data, err := os.ReadFile(in.srcPathFor(m, mac, path))
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
@@ -259,20 +259,31 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitByteStr, Val: string(data)}
 	case "include":
 		path := in.literalText(toks, pos, m)
-		data, err := os.ReadFile(in.srcPath(m, path))
+		full := in.srcPathFor(m, mac, path)
+		data, err := os.ReadFile(full)
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
-		ltoks, err := syntax.Lex(path, string(data), in.g.edition)
+		ltoks, err := syntax.Lex(full, string(data), in.g.edition)
 		if err != nil {
 			fail(pos, "%v", err)
 		}
 		// rustc parses one expression and only lints what follows it
 		// (incomplete_include).
-		e, _, err := syntax.NewParser(in.g.file, ltoks).ParseExprPrefix()
+		e, _, err := syntax.NewParser(full, ltoks).ParseExprPrefix()
 		if err != nil {
 			fail(pos, "%v", err)
 		}
+		incDir := filepath.Dir(full)
+		visitSyntax(e, func(n any) bool {
+			if mc, ok := n.(*syntax.MacroCall); ok {
+				if in.g.includeBase == nil {
+					in.g.includeBase = map[*syntax.MacroCall]string{}
+				}
+				in.g.includeBase[mc] = incDir
+			}
+			return true
+		})
 		return e
 	case "dbg":
 		var exprs []syntax.Expr
@@ -526,24 +537,34 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 		fail(pos, "%s", in.literalText(mac.Tokens, pos, m))
 	case "include":
 		path := in.literalText(mac.Tokens, pos, m)
-		full := in.srcPath(m, path)
+		full := in.srcPathFor(m, mac, path)
 		data, err := os.ReadFile(full)
 		if err != nil {
 			fail(pos, "couldn't read `%s`: %v", path, err)
 		}
-		f, err := syntax.ParseFile(path, string(data), in.g.edition)
+		f, err := syntax.ParseFile(full, string(data), in.g.edition)
 		if err != nil {
 			fail(pos, "%v", err)
 		}
-		// Out-of-line modules declared by the included items are found
-		// next to the included file.
+		// Out-of-line modules and nested `include!` macros declared by the
+		// included items are resolved next to the included file.
+		incDir := filepath.Dir(full)
 		for _, it := range f.Items {
 			if mi, ok := it.(*syntax.ModItem); ok && !mi.Inline {
 				if in.g.modBase == nil {
 					in.g.modBase = map[*syntax.ModItem]string{}
 				}
-				in.g.modBase[mi] = filepath.Dir(full)
+				in.g.modBase[mi] = incDir
 			}
+			visitSyntax(it, func(n any) bool {
+				if mc, ok := n.(*syntax.MacroCall); ok {
+					if in.g.includeBase == nil {
+						in.g.includeBase = map[*syntax.MacroCall]string{}
+					}
+					in.g.includeBase[mc] = incDir
+				}
+				return true
+			})
 		}
 		return f.Items
 	case "macro_rules":
@@ -555,6 +576,18 @@ func (in *Interp) expandBuiltinItems(name string, mac *syntax.MacroCall, m *Modu
 
 // srcPath resolves a path written in an `include!`-family macro of module
 // m: relative to the file m's items are written in.
+func (in *Interp) srcPathFor(m *Module, mac *syntax.MacroCall, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	if mac != nil && in.g.includeBase != nil {
+		if base := in.g.includeBase[mac]; base != "" {
+			return filepath.Join(base, path)
+		}
+	}
+	return in.srcPath(m, path)
+}
+
 func (in *Interp) srcPath(m *Module, path string) string {
 	if filepath.IsAbs(path) {
 		return path

@@ -966,7 +966,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 
-	// Determine which non-proc-macro crates are reachable from the target crate (excluding proc-macro-only build deps like proc-macro2/quote/syn).
+	// Helper to compute which non-proc-macro crates are reachable from a manifest.
 	byPkg := map[string]*resolvedCrate{}
 	for _, rc := range ordered {
 		byPkg[rc.Manifest.Name] = rc
@@ -974,29 +974,34 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			byPkg[rc.Alias] = rc
 		}
 	}
-	targetReachable := map[*resolvedCrate]bool{}
-	var markReachable func(m *manifest, feats map[string]bool)
-	markReachable = func(m *manifest, feats map[string]bool) {
-		_, optDeps := expandFeatures(m, feats)
-		for _, dep := range m.Deps {
-			if dep.Optional && !optDeps[dep.Alias] && !optDeps[dep.Package] {
-				continue
+	reachableFrom := func(root *manifest, feats map[string]bool) map[*resolvedCrate]bool {
+		vis := map[*resolvedCrate]bool{}
+		var walk func(m *manifest, f map[string]bool)
+		walk = func(m *manifest, f map[string]bool) {
+			_, optDeps := expandFeatures(m, f)
+			for _, dep := range m.Deps {
+				if dep.Optional && !optDeps[dep.Alias] && !optDeps[dep.Package] {
+					continue
+				}
+				rc := byPkg[dep.Package]
+				if rc == nil {
+					rc = byPkg[dep.Alias]
+				}
+				if rc == nil || rc.Manifest.ProcMacro || vis[rc] {
+					continue
+				}
+				vis[rc] = true
+				walk(rc.Manifest, rc.Features)
 			}
-			rc := byPkg[dep.Package]
-			if rc == nil {
-				rc = byPkg[dep.Alias]
-			}
-			if rc == nil || rc.Manifest.ProcMacro || targetReachable[rc] {
-				continue
-			}
-			targetReachable[rc] = true
-			markReachable(rc.Manifest, rc.Features)
 		}
+		walk(root, feats)
+		return vis
 	}
-	markReachable(targetM, rootFeats)
+	targetReachable := reachableFrom(targetM, rootFeats)
 
 	// Execute build.rs scripts & collect extern specs + proc-macros + link flags.
 	var allExterns []interp.ExternCrateSpec
+	externByRC := map[*resolvedCrate]interp.ExternCrateSpec{}
 	var externs []interp.ExternCrateSpec
 	var procMacros []interp.ProcMacroSpec
 	var linkFlags []string
@@ -1019,7 +1024,16 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		}
 		linkFlags = append(linkFlags, rc.LinkFlags...)
 		if rc.Manifest.ProcMacro {
-			specs, pmDir, err := compileProcMacroCrate(rc, allExterns, opts.Release, stderr)
+			pmReach := reachableFrom(rc.Manifest, rc.Features)
+			var pmExterns []interp.ExternCrateSpec
+			for _, depRC := range ordered {
+				if pmReach[depRC] {
+					if sp, ok := externByRC[depRC]; ok {
+						pmExterns = append(pmExterns, sp)
+					}
+				}
+			}
+			specs, pmDir, err := compileProcMacroCrate(rc, pmExterns, opts.Release, stderr)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
@@ -1033,11 +1047,13 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		if rc.Manifest.LibPath != "" {
 			spec := crateToExternSpec(rc)
 			allExterns = append(allExterns, spec)
+			externByRC[rc] = spec
 			if targetReachable[rc] {
 				externs = append(externs, spec)
 			}
 		}
 	}
+	_ = allExterns
 
 	// If the target package itself has a lib.rs AND we are building a bin, expose the package's own lib as an extern crate!
 	rootRC := &resolvedCrate{Manifest: targetM, Alias: targetM.LibName, Features: rootFeats, Envs: map[string]string{}}

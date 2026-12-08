@@ -610,6 +610,65 @@ static inline int gr_tcp_connect_fd(gr_str addr) {
 }
 #endif
 
+static inline bool gr_parse_u128_radix(gr_str s, uint32_t radix, __uint128_t max_val, __uint128_t *out) {
+    if (s.len == 0 || radix < 2 || radix > 36) return false;
+    size_t i = 0;
+    if (s.ptr[0] == '+') { i = 1; if (i == s.len) return false; }
+    __uint128_t acc = 0;
+    for (; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        uint32_t d = 99;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        if (d >= radix) return false;
+        if (acc > (max_val - d) / radix) return false;
+        acc = acc * radix + d;
+    }
+    *out = acc;
+    return true;
+}
+
+static inline bool gr_parse_i128_radix(gr_str s, uint32_t radix, __int128_t min_val, __int128_t max_val, __int128_t *out) {
+    if (s.len == 0 || radix < 2 || radix > 36) return false;
+    size_t i = 0;
+    bool neg = false;
+    if (s.ptr[0] == '-') { neg = true; i = 1; }
+    else if (s.ptr[0] == '+') { i = 1; }
+    if (i == s.len) return false;
+    __uint128_t limit = neg ? ((__uint128_t)(-(min_val + 1)) + 1) : (__uint128_t)max_val;
+    __uint128_t acc = 0;
+    for (; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        uint32_t d = 99;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
+        if (d >= radix) return false;
+        if (acc > (limit - d) / radix) return false;
+        acc = acc * radix + d;
+    }
+    *out = neg ? (__int128_t)(-(__uint128_t)acc) : (__int128_t)acc;
+    return true;
+}
+
+static inline void gr_string_replace_range(gr_string *s, size_t lo, size_t hi, gr_str rep) {
+    if (lo > s->len) lo = s->len;
+    if (hi > s->len) hi = s->len;
+    if (hi < lo) hi = lo;
+    size_t old_span = hi - lo;
+    size_t tail_len = s->len - hi;
+    size_t new_len = s->len - old_span + rep.len;
+    if (new_len > s->cap) gr_string_reserve(s, new_len);
+    if (tail_len > 0 && rep.len != old_span) {
+        memmove(s->ptr + lo + rep.len, s->ptr + hi, tail_len);
+    }
+    if (rep.len > 0) {
+        memcpy(s->ptr + lo, rep.ptr, rep.len);
+    }
+    s->len = new_len;
+}
+
 static inline gr_string gr_path_join(gr_str a, gr_str b) {
     if (b.len > 0 && b.ptr[0] == '/') return gr_string_from_str(b);
     gr_string out = gr_string_from_str(a);
@@ -617,6 +676,25 @@ static inline gr_string gr_path_join(gr_str a, gr_str b) {
         gr_string_push_cstr(&out, "/");
     }
     gr_string_push_str(&out, b);
+    return out;
+}
+
+static inline gr_string gr_path_with_extension(gr_str a, gr_str ext) {
+    size_t slash = a.len;
+    for (size_t i = a.len; i > 0; i--) {
+        if (a.ptr[i - 1] == '/') { slash = i; break; }
+    }
+    size_t fname_start = (slash == a.len) ? 0 : slash;
+    if (fname_start == a.len) return gr_string_from_str(a);
+    size_t dot = a.len;
+    for (size_t i = a.len; i > fname_start + 1; i--) {
+        if (a.ptr[i - 1] == '.') { dot = i - 1; break; }
+    }
+    gr_string out = gr_string_from_str(gr_str_lit(a.ptr, dot));
+    if (ext.len > 0) {
+        gr_string_push_cstr(&out, ".");
+        gr_string_push_str(&out, ext);
+    }
     return out;
 }
 

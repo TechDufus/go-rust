@@ -1374,6 +1374,15 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		if m := in.tryLookupMethod(args[0], a.Name); m != nil {
 			return in.invokeMethod(m, args[0], args[1:], want, pos)
 		}
+		// Blanket `impl<T> From<T> for T` and `impl<T, U: Into<T>> TryFrom<U> for T`.
+		if len(args) == 1 && (a.Trait == nil || a.Trait.Name == "From" || a.Trait.Name == "TryFrom") {
+			switch a.Name {
+			case "from":
+				return args[0]
+			case "try_from":
+				return okV(args[0])
+			}
+		}
 	}
 	if a.Name == "default" && len(argExprs) == 0 {
 		return in.defaultFor(t, pos)

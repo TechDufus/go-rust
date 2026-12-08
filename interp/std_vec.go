@@ -631,6 +631,20 @@ func init() {
 			}
 			return someV(tupleV(refV(&e[len(e)-1], false), sliceV(e[:len(e)-1], false)))
 		},
+		"split_first_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(tupleV(refV(&e[0], true), sliceV(e[1:], true)))
+		},
+		"split_last_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			if len(e) == 0 {
+				return noneV()
+			}
+			return someV(tupleV(refV(&e[len(e)-1], true), sliceV(e[:len(e)-1:len(e)-1], true)))
+		},
 		"split_at": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
 			m := args[0].Int()

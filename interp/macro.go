@@ -763,6 +763,15 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 					return r
 				}
 			}
+			for _, g := range scope.Globs {
+				if gm, ok := in.resolveImport(g, nsType).(*Module); ok && gm != nil && gm != scope {
+					if md, ok2 := gm.Macros[name]; ok2 {
+						if r := in.resolveMacroDef(md); r != nil {
+							return r
+						}
+					}
+				}
+			}
 		}
 		if md, ok := m.Crate.Root.Macros[name]; ok {
 			if r := in.resolveMacroDef(md); r != nil {
@@ -844,6 +853,16 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 	name := path[len(path)-1]
 	var target *Module
 	if len(path) == 1 {
+		if md.importFrom != nil {
+			if r := in.resolveMacroDef(md.importFrom.Macros[name]); r != nil {
+				return r
+			}
+			if md.importFrom.Crate != nil {
+				if r := in.resolveMacroDef(md.importFrom.Crate.Root.Macros[name]); r != nil {
+					return r
+				}
+			}
+		}
 		return nil
 	}
 	lookupModMacro := func(m *Module, nm string) *MacroDef {

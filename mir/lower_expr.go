@@ -105,6 +105,18 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 						}
 					}
 				}
+				// `&*s` with `s: String` / `s: Vec<T>` derefs to `str` / `[T]`, so the
+				// reference is `&str` / `&[T]` (inner place is pure: a path or field chain).
+				switch unwrapParens(inner.X).(type) {
+				case *syntax.PathExpr, *syntax.FieldExpr:
+					ip := fb.lowerPlace(inner.X)
+					if ip.Type != nil && ip.Type.Kind == TyString {
+						return fb.coerce(Operand{Kind: OpCopy, Place: ip}, StrTy)
+					}
+					if ip.Type != nil && ip.Type.Kind == TyVec {
+						return fb.coerce(Operand{Kind: OpCopy, Place: ip}, &Type{Kind: TySlice, Elem: ip.Type.Elem, Mut: x.Mut})
+					}
+				}
 				p = fb.lowerPlace(x.X)
 			} else {
 				isRvalue = true
@@ -224,6 +236,11 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		}
 		if toTy != nil && TypeEq(v.Type(), toTy) {
 			return v
+		}
+		if toTy != nil && toTy.Kind == TyPtr {
+			if op, ok := fb.wrapSliceNewtype(v, toTy); ok {
+				return op
+			}
 		}
 		tmp := fb.newTemp(toTy)
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: v, CastTy: toTy, Type: toTy})
@@ -754,6 +771,13 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				td = fb.l.structDefs[t.Name]
 			} else if t.Kind == TyEnum {
 				td = fb.l.enumDefs[t.Name]
+				if td != nil {
+					if vi, okV := td.VariantIdx[constName]; okV && len(td.Variants[vi].Fields) == 0 {
+						tmp := fb.newTemp(t)
+						fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggEnum, AggName: t.Name, VariantIdx: vi, Type: t})
+						return Operand{Kind: OpCopy, Place: tmp}
+					}
+				}
 			}
 			evalAssocConst := func(ci *syntax.ConstItem, mod *interp.Module, sub map[string]*Type) (Operand, bool) {
 				if ci == nil || ci.Value == nil {
@@ -775,30 +799,72 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				fb.selfTy, fb.mod, fb.tyArgs = savedSelf, savedMod, savedArgs
 				return v, true
 			}
-			if td != nil {
-				for _, im := range td.Impls {
-					if ci, ok := im.Consts[constName]; ok {
-						sub, mok := fb.l.matchImplSelf(im, t)
-						if !mok {
-							continue
-						}
-						if v, ok2 := evalAssocConst(ci, im.Mod, sub); ok2 {
-							return v
-						}
+			// `T::CONST` on a generic param (or `<T as Tr>::CONST`) resolves through the
+			// named/bounding traits first: a type may define same-named consts in
+			// several traits (icu's EnumeratedProperty vs NamedEnumeratedProperty::SINGLETON).
+			var boundTraits map[string]bool
+			if p.QTrait != nil && len(p.QTrait.Segments) > 0 {
+				boundTraits = map[string]bool{p.QTrait.Segments[len(p.QTrait.Segments)-1].Name: true}
+			} else if p.QSelf == nil && len(p.Segments) == 2 && fb.tyArgs != nil && fb.tyArgs[p.Segments[0].Name] != nil {
+				for _, b := range fb.typeParamBounds(p.Segments[0].Name) {
+					if boundTraits == nil {
+						boundTraits = map[string]bool{}
 					}
+					boundTraits[b.traitName] = true
 				}
 			}
-			for _, tr := range fb.l.allTraits {
-				for _, im := range tr.Impls {
-					if sub, mok := fb.l.matchImplSelf(im, t); mok {
+			traitAllowed := func(tr *interp.TraitDef, strict bool) bool {
+				if !strict || boundTraits == nil {
+					return true
+				}
+				if tr == nil {
+					return false
+				}
+				if boundTraits[tr.Name] {
+					return true
+				}
+				for _, tr2 := range fb.l.allTraits {
+					if boundTraits[tr2.Name] && traitInheritsMIR(tr2, tr) {
+						return true
+					}
+				}
+				return false
+			}
+			for _, strict := range []bool{true, false} {
+				if !strict && boundTraits == nil {
+					break
+				}
+				if td != nil {
+					for _, im := range td.Impls {
+						if !traitAllowed(im.Trait, strict) {
+							continue
+						}
 						if ci, ok := im.Consts[constName]; ok {
+							sub, mok := fb.l.matchImplSelf(im, t)
+							if !mok {
+								continue
+							}
 							if v, ok2 := evalAssocConst(ci, im.Mod, sub); ok2 {
 								return v
 							}
 						}
-						if ci, ok := tr.Consts[constName]; ok {
-							if v, ok2 := evalAssocConst(ci, tr.Mod, sub); ok2 {
-								return v
+					}
+				}
+				for _, tr := range fb.l.allTraits {
+					if !traitAllowed(tr, strict) {
+						continue
+					}
+					for _, im := range tr.Impls {
+						if sub, mok := fb.l.matchImplSelf(im, t); mok {
+							if ci, ok := im.Consts[constName]; ok {
+								if v, ok2 := evalAssocConst(ci, im.Mod, sub); ok2 {
+									return v
+								}
+							}
+							if ci, ok := tr.Consts[constName]; ok {
+								if v, ok2 := evalAssocConst(ci, tr.Mod, sub); ok2 {
+									return v
+								}
 							}
 						}
 					}
@@ -910,6 +976,15 @@ func (fb *fnBuilder) primAssocConst(t *Type, name string) (Operand, bool) {
 		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUint, Type: ty, Uint: v}}
 	}
 	switch t.Kind {
+	case TyChar:
+		switch name {
+		case "MAX":
+			return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstChar, Type: CharTy, Char: '\U0010FFFF'}}, true
+		case "MIN":
+			return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstChar, Type: CharTy, Char: 0}}, true
+		case "REPLACEMENT_CHARACTER":
+			return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstChar, Type: CharTy, Char: '\uFFFD'}}, true
+		}
 	case TyF32:
 		switch name {
 		case "MANTISSA_DIGITS":
@@ -1058,6 +1133,60 @@ func (fb *fnBuilder) primAssocConst(t *Type, name string) (Operand, bool) {
 		}
 	}
 	return Operand{}, false
+}
+
+// isSliceNewtype reports whether t is a single-field struct whose field is an
+// unsized slice or str (`struct ZeroSlice<T>([T::ULE])`, `struct Path(str)`).
+func (l *lowerer) isSliceNewtype(t *Type) bool {
+	if t == nil || t.Kind != TyStruct {
+		return false
+	}
+	sd, td := l.structMap[t.Name], l.structDefs[t.Name]
+	if sd == nil || len(sd.Fields) != 1 || td == nil {
+		return false
+	}
+	si, ok := td.Item.(*syntax.StructItem)
+	if !ok || len(si.Fields) != 1 {
+		return false
+	}
+	switch ft := si.Fields[0].Type.(type) {
+	case *syntax.SliceType:
+		return true
+	case *syntax.PathType:
+		return ft.Path != nil && len(ft.Path.Segments) == 1 && ft.Path.Segments[0].Name == "str" && ft.Path.QSelf == nil
+	}
+	return false
+}
+
+// wrapSliceNewtype converts a `&[T]`/`&str` fat pointer into a pointer or
+// reference to a slice newtype (`slice as *const Newtype`, `transmute`). MIR
+// stores the newtype's unsized field as a fat pointer, so the newtype is
+// materialized on the heap around the borrowed slice.
+func (fb *fnBuilder) wrapSliceNewtype(v Operand, ptrTy *Type) (Operand, bool) {
+	vt := v.Type()
+	if vt == nil || (vt.Kind != TySlice && vt.Kind != TyStr) || ptrTy == nil || (ptrTy.Kind != TyPtr && ptrTy.Kind != TyRef) || !fb.l.isSliceNewtype(ptrTy.Elem) {
+		return Operand{}, false
+	}
+	st := ptrTy.Elem
+	fieldTy := fb.l.structMap[st.Name].Fields[0].Type
+	if fieldTy.Kind != vt.Kind {
+		return Operand{}, false
+	}
+	agg := fb.newTemp(st)
+	fb.emitAssign(agg, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: st.Name, Elems: []Operand{fb.coerce(v, fieldTy)}, Type: st})
+	tmp := fb.newTemp(ptrTy)
+	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{{Kind: OpCopy, Place: agg}}, Type: ptrTy})
+	return Operand{Kind: OpCopy, Place: tmp}, true
+}
+
+// traitInheritsMIR reports whether trait t has super as a (transitive) supertrait.
+func traitInheritsMIR(t, super *interp.TraitDef) bool {
+	for _, s := range t.Supers {
+		if s == super || traitInheritsMIR(s, super) {
+			return true
+		}
+	}
+	return false
 }
 
 func pathString(p *syntax.Path) string {
@@ -1659,7 +1788,7 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 	}
 	dst := fb.lowerPlace(x.L)
 	rhsWant := dst.Type
-	if len(dst.Projs) == 0 && x.Op == "=" && isDefaultGenericTy(dst.Type) {
+	if len(dst.Projs) == 0 && x.Op == "=" && (dst.Type == nil || dst.Type.Kind == TyUnit || isDefaultGenericTy(dst.Type)) {
 		rhsWant = nil
 	}
 	rhs := fb.lowerExpr(x.R, rhsWant)
@@ -2024,10 +2153,14 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		}
 		if !handledIntoOpt {
 			var scrutWant *Type
-			if tp, isTP := le.Pat.(*syntax.TupleStructPat); isTP && tp.Path != nil && len(tp.Path.Segments) > 0 && len(tp.Elems) == 1 && x.Then != nil {
+			if tp, isTP := le.Pat.(*syntax.TupleStructPat); isTP && tp.Path != nil && len(tp.Path.Segments) > 0 && len(tp.Elems) == 1 {
 				nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
 				if nm == "Ok" || nm == "Some" {
-					if ih := fb.inferPatHintFromStmts(tp.Elems[0], x.Then.Stmts); ih != nil {
+					ih := fb.inferEnumTypeFromPat(tp.Elems[0])
+					if ih == nil && x.Then != nil {
+						ih = fb.inferPatHintFromStmts(tp.Elems[0], x.Then.Stmts)
+					}
+					if ih != nil {
 						if nm == "Ok" {
 							scrutWant = &Type{Kind: TyResult, Ok: ih, Err: StringTy}
 						} else {
@@ -2035,6 +2168,9 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 						}
 					}
 				}
+			}
+			if scrutWant == nil {
+				scrutWant = fb.inferEnumTypeFromPat(le.Pat)
 			}
 			scrutOp = fb.lowerExpr(le.X, scrutWant)
 		}
@@ -2540,7 +2676,22 @@ func (fb *fnBuilder) lowerWhile(x *syntax.WhileExpr) Operand {
 	if le, ok := x.Cond.(*syntax.LetExpr); ok {
 		letPat = le.Pat
 		var patHint *Type
-		if x.Body != nil {
+		if tp, isTP := le.Pat.(*syntax.TupleStructPat); isTP && tp.Path != nil && len(tp.Path.Segments) > 0 && len(tp.Elems) == 1 {
+			nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
+			if nm == "Ok" || nm == "Some" {
+				if ih := fb.inferEnumTypeFromPat(tp.Elems[0]); ih != nil {
+					if nm == "Ok" {
+						patHint = &Type{Kind: TyResult, Ok: ih, Err: StringTy}
+					} else {
+						patHint = &Type{Kind: TyOption, Elem: ih}
+					}
+				}
+			}
+		}
+		if patHint == nil {
+			patHint = fb.inferEnumTypeFromPat(le.Pat)
+		}
+		if patHint == nil && x.Body != nil {
 			patHint = fb.inferPatHintFromStmts(le.Pat, x.Body.Stmts)
 		}
 		letScrut = fb.toPlace(fb.lowerExpr(le.X, patHint))
@@ -2609,7 +2760,21 @@ func (fb *fnBuilder) lowerFor(x *syntax.ForExpr) Operand {
 		}
 	}
 	// Case 2: `for (i, v) in expr.iter().enumerate()` or `expr.iter_mut().enumerate()`
+	// (let `lowerCustomIterFor` handle lazy custom-iterator chains like `segments.by_ref().take(pos).enumerate()` first!)
 	if mc, ok := unwrapParens(x.Iter).(*syntax.MethodCallExpr); ok && mc.Method == "enumerate" && len(mc.Args) == 0 {
+		_, stgs := peelIterChain(x.Iter)
+		hasLazy := false
+		for _, st := range stgs {
+			if st.kind == "by_ref" || st.kind == "take" || st.kind == "take_while" {
+				hasLazy = true
+				break
+			}
+		}
+		if hasLazy {
+			if op, ok2 := fb.lowerCustomIterFor(x); ok2 {
+				return op
+			}
+		}
 		return fb.lowerForEnumerate(x, mc.Recv)
 	}
 	// Case 3: `for (a, b) in iter1.zip(iter2)` (with optional trailing `.skip(n)` / `.take(n)`)
@@ -3004,6 +3169,12 @@ func (fb *fnBuilder) iterElemType(base Place) *Type {
 
 func (fb *fnBuilder) lowerForSliceLike(x *syntax.ForExpr, iterExpr syntax.Expr) Operand {
 	base, yieldRef, yieldMut := fb.resolveIterableCollection(iterExpr)
+	return fb.lowerForSlicePlace(x, base, yieldRef, yieldMut)
+}
+
+// lowerForSlicePlace loops over the elements of an indexable collection place,
+// binding each element (or a reference to it when yieldRef) to the loop pattern.
+func (fb *fnBuilder) lowerForSlicePlace(x *syntax.ForExpr, base Place, yieldRef, yieldMut bool) Operand {
 	elemTy := fb.iterElemType(base)
 
 	lenPlace := fb.newTemp(UsizeTy)
@@ -3381,11 +3552,18 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 
 func (fb *fnBuilder) lowerFormatArgs(fa *syntax.FormatArgsExpr) Operand {
 	args := make([]Operand, len(fa.Args))
+	debugSeen := map[string]bool{}
 	for i, a := range fa.Args {
 		args[i] = fb.lowerExpr(a, nil)
-		// If an arg has a user Display impl, enqueue it now so codegen has it ready!
-		if fn, st, sub := fb.l.lookupDisplayImpl(args[i].Type()); fn != nil {
+		// Enqueue user Display/Debug impls the format pieces reach so codegen has them ready.
+		if fn, st, sub := fb.l.lookupFmtImpl(args[i].Type(), "Display"); fn != nil {
 			_, _ = fb.l.enqueueFn(fn, st, sub)
+		}
+		for _, pc := range fa.Pieces {
+			if pc.IsArg && pc.Arg == i && pc.Spec.Trait == "?" {
+				fb.l.enqueueDebugImpls(args[i].Type(), debugSeen)
+				break
+			}
 		}
 	}
 	tmp := fb.newTemp(StringTy)

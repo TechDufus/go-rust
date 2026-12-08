@@ -1335,3 +1335,213 @@ fn main() {
 		}
 	}
 }
+
+// Wave 9: url/idna/icu crate-graph features — slice-newtype DSTs, impl Iterator
+// adapters, const-generic impls, checked integer conversions, inherent-vs-trait
+// method priority, derived ordering, user Debug impls through containers.
+func TestBuildWave9Features(t *testing.T) {
+	src := `use std::convert::TryFrom;
+use std::fmt;
+use std::mem::MaybeUninit;
+use std::net::Ipv6Addr;
+use std::ops::{Deref, DerefMut};
+
+trait Array {
+    fn size() -> usize;
+}
+impl<T, const N: usize> Array for [T; N] {
+    fn size() -> usize {
+        N
+    }
+}
+fn cap<A: Array>() -> usize {
+    A::size()
+}
+
+struct Small<T> {
+    data: Vec<T>,
+}
+impl<T> Deref for Small<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.data
+    }
+}
+impl<T> DerefMut for Small<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+}
+impl<'a, T> IntoIterator for &'a mut Small<T> {
+    type IntoIter = std::slice::IterMut<'a, T>;
+    type Item = &'a mut T;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[repr(transparent)]
+struct Zs([u16]);
+impl Zs {
+    const fn from_slice(s: &[u16]) -> &Zs {
+        unsafe { &*(s as *const [u16] as *const Zs) }
+    }
+    fn split_first(&self) -> Option<(u16, &Zs)> {
+        match self.0.split_first() {
+            Some((f, rest)) => Some((*f, Zs::from_slice(rest))),
+            None => None,
+        }
+    }
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        self.0.iter().copied()
+    }
+}
+const EMPTY: &Zs = Zs::from_slice(&[]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Ccc(u8);
+
+#[derive(Debug, PartialEq, PartialOrd)]
+enum Ev {
+    A(i32),
+    B { s: String },
+}
+
+struct Hex(u8);
+impl fmt::Debug for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "0x{:02x}", self.0)
+    }
+}
+
+struct Input<'i> {
+    chars: std::str::Chars<'i>,
+}
+impl Iterator for Input<'_> {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.chars.by_ref().find(|&c| !matches!(c, '\t' | '\n'))
+    }
+}
+
+enum Data<A> {
+    Inline(MaybeUninit<A>),
+}
+
+fn decomp(s: &Zs) -> (u16, usize) {
+    let (starter, tail) = s.split_first().map_or_else(|| (0, EMPTY), |(f, t)| (f, t));
+    let mut buf: Vec<u16> = Vec::new();
+    buf.extend(tail.iter().map(|u| u + 1));
+    (starter, buf.len())
+}
+
+fn main() {
+    // slices, iterators, sorting
+    let mut s = ['a', 'b', 'c'];
+    if let Some((first, rest)) = s.split_first_mut() {
+        *first = 'x';
+        rest[0] = 'y';
+    }
+    if let Some((last, _)) = s.split_last_mut() {
+        *last = 'q';
+    }
+    let v: Vec<u32> = vec![9, 4, 7, 4];
+    let mn = v.iter().map(|&c| c).filter(|&c| c >= 5).min();
+    let mut ins = vec![(Ccc(3), 'a'), (Ccc(1), 'b'), (Ccc(3), 'c'), (Ccc(0), 'd')];
+    ins.sort_by_key(|p| p.0);
+    let mut words = vec!["pear", "fig", "apple"];
+    words.sort_by(|a, b| b.cmp(a));
+    let mut sm = Small { data: vec![(0usize, 'a'), (3, 'b')] };
+    for (idx, _) in &mut sm {
+        *idx += 1;
+    }
+    println!("{:?} {:?} {:?} {:?} {:?} {:?}", s, mn, v.iter().max(), ins, words, sm.data);
+
+    // generics, conversions, consts
+    let n: u32 = <u32>::from_be_bytes([0, 0, 1, 2]);
+    let r: &Ccc = <&Ccc>::try_from(&ins[0].0).unwrap();
+    println!("{} {} {} {:?} {}", cap::<[u8; 8]>(), char::MAX as u32, n, r, char::is_whitespace(' '));
+    println!("{} {:?} {:?}", u8::try_from(300i32).unwrap_err(), u32::try_from(-1i32).is_err(), i8::try_from(-128i64));
+
+    // DST newtype, impl Iterator, tuple hints
+    let data = [65u16, 66, 67];
+    println!("{:?}", decomp(Zs::from_slice(&data)));
+    let all: Vec<u16> = Zs::from_slice(&data).iter().collect();
+    println!("{:?}", all);
+
+    // ordering, Debug, strings
+    println!("{} {} {}", (1, 'a') < (1, 'b'), Ev::A(5) < Ev::B { s: "a".into() }, Some(Ccc(1)) > None);
+    println!("{:?} {:?}", Hex(255), vec![Some(Hex(10))]);
+    let st = String::from("ab/cd e");
+    let bad = |c| matches!(c, '/' | ' ');
+    let sref: &str = &*st;
+    println!("{:?} {:?} {:?} {}", st.find(bad), st.rfind(char::is_whitespace), "z".find(|c: char| c == 'q'), sref.len());
+    let mut it = Input { chars: "a\tb\nc".chars() };
+    let mut out = String::new();
+    while let Some(c) = it.next() {
+        out.push(c);
+    }
+    let d: Data<[u8; 4]> = Data::Inline(unsafe { MaybeUninit::uninit().assume_init() });
+    let inline = matches!(d, Data::Inline(_));
+    println!("{} {} {}", out, inline, Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 1));
+}
+`
+	want := "['x', 'y', 'q'] Some(7) Some(9) [(Ccc(0), 'd'), (Ccc(1), 'b'), (Ccc(3), 'a'), (Ccc(3), 'c')] [\"pear\", \"fig\", \"apple\"] [(1, 'a'), (4, 'b')]\n8 1114111 258 Ccc(0) true\nnumber too large to fit in target type true Ok(-128)\n(65, 2)\n[65, 66, 67]\ntrue true true\n0xff [Some(0x0a)]\nSome(2) Some(5) None 7\nabc true ::ffff:192.168.0.1\n"
+	for _, opt := range []bool{false, true} {
+		name := "wave9_dbg"
+		if opt {
+			name = "wave9_opt"
+		}
+		got, code := buildAndRun(t, name, src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("%s mismatch (code=%d):\ngot:  %q\nwant: %q", name, code, got, want)
+		}
+	}
+	assertMatchesInterp(t, "wave9_interp", src, false)
+}
+
+// A by-value pattern binding moves the payload out of the matched local; the
+// local must not be dropped again, including late-initialized `let x;` locals.
+func TestBuildPatternMoveNoDoubleDrop(t *testing.T) {
+	src := `
+struct Good(usize);
+impl Drop for Good {
+    fn drop(&mut self) {
+        println!("dropping Good({})", self.0);
+    }
+}
+
+enum E {
+    Never(Good),
+    Fine(Good),
+}
+
+fn main() {
+    let next = E::Fine(Good(1));
+    match next {
+        E::Never(_) => println!("never"),
+        E::Fine(_good) => println!("fine"),
+    }
+    let mut go = true;
+    loop {
+        let later;
+        match go {
+            true => later = E::Fine(Good(2)),
+            false => break,
+        }
+        match later {
+            E::Never(_) => break,
+            E::Fine(_g) => go = false,
+        }
+    }
+    println!("end");
+}
+`
+	want := "fine\ndropping Good(1)\ndropping Good(2)\nend\n"
+	for _, opt := range []bool{false, true} {
+		got, code := buildAndRun(t, "pattern_move_drop", src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("opt=%v mismatch (code=%d):\ngot:  %q\nwant: %q", opt, code, got, want)
+		}
+	}
+}

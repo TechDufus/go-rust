@@ -1579,22 +1579,124 @@ pub mod panic {
 }
 pub mod fs {}
 pub mod net {
-    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub trait ToSocketAddrs {
+        type Iter;
+        fn to_socket_addrs(&self) -> crate::io::Result<Self::Iter>;
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Ipv4Addr([u8; 4]);
     impl Ipv4Addr {
         pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr([a, b, c, d]) }
         pub const fn octets(&self) -> [u8; 4] { self.0 }
+        pub const fn from_bits(bits: u32) -> Ipv4Addr { Ipv4Addr(bits.to_be_bytes()) }
+        pub const fn to_bits(self) -> u32 { u32::from_be_bytes(self.0) }
     }
     impl crate::convert::From<[u8; 4]> for Ipv4Addr {
         fn from(octets: [u8; 4]) -> Ipv4Addr { Ipv4Addr(octets) }
     }
-    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    impl crate::convert::From<u32> for Ipv4Addr {
+        fn from(ip: u32) -> Ipv4Addr { Ipv4Addr(ip.to_be_bytes()) }
+    }
+    impl crate::fmt::Display for Ipv4Addr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let [a, b, c, d] = self.0;
+            write!(f, "{}.{}.{}.{}", a, b, c, d)
+        }
+    }
+    impl crate::fmt::Debug for Ipv4Addr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            crate::fmt::Display::fmt(self, f)
+        }
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Ipv6Addr([u8; 16]);
     impl Ipv6Addr {
+        pub const fn new(a: u16, b: u16, c: u16, d: u16, e: u16, f: u16, g: u16, h: u16) -> Ipv6Addr {
+            let [a0, a1] = a.to_be_bytes();
+            let [b0, b1] = b.to_be_bytes();
+            let [c0, c1] = c.to_be_bytes();
+            let [d0, d1] = d.to_be_bytes();
+            let [e0, e1] = e.to_be_bytes();
+            let [f0, f1] = f.to_be_bytes();
+            let [g0, g1] = g.to_be_bytes();
+            let [h0, h1] = h.to_be_bytes();
+            Ipv6Addr([a0, a1, b0, b1, c0, c1, d0, d1, e0, e1, f0, f1, g0, g1, h0, h1])
+        }
         pub const fn octets(&self) -> [u8; 16] { self.0 }
+        pub const fn segments(&self) -> [u16; 8] {
+            let o = self.0;
+            [
+                u16::from_be_bytes([o[0], o[1]]),
+                u16::from_be_bytes([o[2], o[3]]),
+                u16::from_be_bytes([o[4], o[5]]),
+                u16::from_be_bytes([o[6], o[7]]),
+                u16::from_be_bytes([o[8], o[9]]),
+                u16::from_be_bytes([o[10], o[11]]),
+                u16::from_be_bytes([o[12], o[13]]),
+                u16::from_be_bytes([o[14], o[15]]),
+            ]
+        }
+        pub const fn from_bits(bits: u128) -> Ipv6Addr { Ipv6Addr(bits.to_be_bytes()) }
+        pub const fn to_bits(self) -> u128 { u128::from_be_bytes(self.0) }
     }
     impl crate::convert::From<[u8; 16]> for Ipv6Addr {
         fn from(octets: [u8; 16]) -> Ipv6Addr { Ipv6Addr(octets) }
+    }
+    impl crate::convert::From<[u16; 8]> for Ipv6Addr {
+        fn from(s: [u16; 8]) -> Ipv6Addr { Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]) }
+    }
+    impl crate::convert::From<u128> for Ipv6Addr {
+        fn from(ip: u128) -> Ipv6Addr { Ipv6Addr(ip.to_be_bytes()) }
+    }
+    impl crate::fmt::Display for Ipv6Addr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let s = self.segments();
+            if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+                let o = self.0;
+                return write!(f, "::ffff:{}.{}.{}.{}", o[12], o[13], o[14], o[15]);
+            }
+            let mut best_start: usize = 8;
+            let mut best_len: usize = 0;
+            let mut cur_start: usize = 0;
+            let mut cur_len: usize = 0;
+            let mut i: usize = 0;
+            while i < 8 {
+                if s[i] == 0 {
+                    if cur_len == 0 { cur_start = i; }
+                    cur_len += 1;
+                    if cur_len > best_len {
+                        best_start = cur_start;
+                        best_len = cur_len;
+                    }
+                } else {
+                    cur_len = 0;
+                }
+                i += 1;
+            }
+            if best_len < 2 {
+                best_start = 8;
+                best_len = 0;
+            }
+            let mut idx: usize = 0;
+            while idx < 8 {
+                if idx == best_start {
+                    f.write_str("::")?;
+                    idx += best_len;
+                    continue;
+                }
+                if idx > 0 && idx != best_start + best_len {
+                    f.write_str(":")?;
+                }
+                write!(f, "{:x}", s[idx])?;
+                idx += 1;
+            }
+            Ok(())
+        }
+    }
+    impl crate::fmt::Debug for Ipv6Addr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            crate::fmt::Display::fmt(self, f)
+        }
     }
     #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
     pub enum IpAddr {

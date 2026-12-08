@@ -33,18 +33,21 @@ type closureReturnTarget struct {
 }
 
 type fnBuilder struct {
-	l              *lowerer
-	fn             *Function
-	def            *interp.FnDef
-	mod            *interp.Module
-	selfTy         *Type
-	tyArgs         map[string]*Type
-	constArgs      map[string]int64
-	cur            BlockID
-	scopes         []map[string]LocalID
-	scopeDropVars  [][]LocalID
-	movedLocals    map[LocalID]bool
-	noDropLocals   map[LocalID]bool
+	l             *lowerer
+	fn            *Function
+	def           *interp.FnDef
+	mod           *interp.Module
+	selfTy        *Type
+	tyArgs        map[string]*Type
+	constArgs     map[string]int64
+	cur           BlockID
+	scopes        []map[string]LocalID
+	scopeDropVars [][]LocalID
+	movedLocals   map[LocalID]bool
+	noDropLocals  map[LocalID]bool
+	// arrayLitInit is set while inferring the hint of a `let` initialized by an
+	// array literal, the only initializer an element-only array hint can type.
+	arrayLitInit   bool
 	loops          []loopTarget
 	closureRets    []*closureReturnTarget
 	terminated     map[BlockID]bool
@@ -87,7 +90,7 @@ func (l *lowerer) lowerFn(w monoWork) error {
 		localConsts:    map[string]*syntax.ConstItem{},
 		localTypes:     map[string]*interp.TypeDef{},
 	}
-	if w.fn.Impl == nil {
+	if w.fn.Impl == nil && w.fn.Trait == nil {
 		fb.localFns[w.fn.Name] = w.fn
 	}
 	fb.cur = fb.newBlock()
@@ -753,6 +756,32 @@ func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 		}
 		stmts = filtered
 	}
+	// Rust block-scoped items (`fn`, `const`, `struct`, `enum`) are visible throughout the entire
+	// enclosing block, including statements appearing before the item declaration (e.g. `syn::error::new2`).
+	if hasItem {
+		for _, s := range stmts {
+			if is, ok := s.(*syntax.ItemStmt); ok {
+				switch it := is.Item.(type) {
+				case *syntax.FnItem:
+					if fd, ok := fb.mod.Values[it.Name].(*interp.FnDef); ok {
+						fb.localFns[it.Name] = fd
+					} else {
+						fb.localFns[it.Name] = &interp.FnDef{Name: it.Name, Item: it, Mod: fb.mod}
+					}
+				case *syntax.ConstItem:
+					fb.localConsts[it.Name] = it
+				case *syntax.StructItem:
+					if td, ok := fb.mod.Types[it.Name].(*interp.TypeDef); ok {
+						fb.localTypes[it.Name] = td
+					}
+				case *syntax.EnumItem:
+					if td, ok := fb.mod.Types[it.Name].(*interp.TypeDef); ok {
+						fb.localTypes[it.Name] = td
+					}
+				}
+			}
+		}
+	}
 
 	lastIdx := len(stmts) - 1
 	for i, s := range stmts {
@@ -828,10 +857,41 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 		if x.Type != nil && !containsInfer(x.Type) {
 			annTy = fb.l.resolveType(x.Type, fb.mod, fb.selfTy, fb.tyArgs)
 		}
+		// `let r: Result<T, _> = v.try_into()` / `s.parse()`: their errors are modelled as String.
+		var inferHint *Type
+		if pt, ok := x.Type.(*syntax.PathType); ok && x.Init != nil && pt.Path != nil && len(pt.Path.Segments) > 0 {
+			last := pt.Path.Segments[len(pt.Path.Segments)-1]
+			if mc, isMC := unwrapParens(x.Init).(*syntax.MethodCallExpr); isMC && (mc.Method == "try_into" || mc.Method == "parse") &&
+				last.Name == "Result" && last.Args != nil && len(last.Args.Args) == 2 && last.Args.Args[0].Type != nil && !containsInfer(last.Args.Args[0].Type) {
+				if _, errInfer := last.Args.Args[1].Type.(*syntax.InferType); errInfer {
+					inferHint = &Type{Kind: TyResult, Ok: fb.l.resolveType(last.Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs), Err: StringTy}
+				}
+			}
+		}
 		if x.Init == nil {
 			if ip, ok := x.Pat.(*syntax.IdentPat); ok {
-				id := fb.newLocal(ip.Name, annTy, ip.Mut)
-				fb.bindNameMarked(ip.Name, ip.Mark, id)
+				inferred := false
+				if annTy == nil && len(rest) > 0 {
+					annTy = fb.inferLetHintFromStmts(ip.Name, rest, blockWant)
+					inferred = annTy != nil
+				}
+				var id LocalID
+				if inferred {
+					// Like an unhinted late-init local (typed at its first assignment), a
+					// hinted one is not scope-dropped: without drop flags it may be
+					// uninitialized or moved-from on some exit paths.
+					id = fb.newLocal(ip.Name, nil, ip.Mut)
+					fb.bindNameMarked(ip.Name, ip.Mark, id)
+					fb.fn.Locals[id].Type = annTy
+				} else {
+					id = fb.newLocal(ip.Name, annTy, ip.Mut)
+					fb.bindNameMarked(ip.Name, ip.Mark, id)
+				}
+				// Declared but uninitialized: the first assignment must not drop a prior value.
+				if fb.movedLocals == nil {
+					fb.movedLocals = map[LocalID]bool{}
+				}
+				fb.movedLocals[id] = true
 			}
 			return
 		}
@@ -858,14 +918,24 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			}
 		}
 		initHint := annTy
+		if initHint == nil {
+			initHint = inferHint
+		}
 		if initHint == nil && len(rest) > 0 {
 			switch pat := x.Pat.(type) {
 			case *syntax.IdentPat:
+				switch unwrapParens(x.Init).(type) {
+				case *syntax.ArrayExpr, *syntax.ArrayRepeatExpr:
+					fb.arrayLitInit = true
+				}
 				initHint = fb.inferLetHintFromStmts(pat.Name, rest, blockWant)
+				fb.arrayLitInit = false
 				if initHint == nil {
 					initHint = fb.inferGenericBuilderHint(pat.Name, x.Init, rest)
 				}
 			case *syntax.TuplePat:
+				// Partial hints (unknown elements nil) still drive tuple literals,
+				// if/match arms and generic return inference (`Kind::split_blocks(x)`).
 				elemHints := make([]*Type, len(pat.Elems))
 				anyHint := false
 				for i, ep := range pat.Elems {
@@ -1095,6 +1165,12 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			val = Operand{Kind: OpCopy, Place: tmp}
 		} else {
 			val = Operand{Kind: OpCopy, Place: p}
+			// Binding a droppable field/payload by value moves it out of the
+			// matched local (`match e { E::Fine(g) => .. }`): the local must not
+			// be dropped again at scope end.
+			if len(p.Projs) > 0 {
+				fb.markMoved(val)
+			}
 		}
 		id := fb.newLocal(x.Name, ty, x.Mut)
 		fb.emitAssign(Place{Local: id, Type: ty}, Rvalue{Kind: RvUse, Left: val, Type: ty})
@@ -2158,6 +2234,14 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				}
 			}
 		}
+		// `x[i]` (element use) hints the element type of an array literal `x`.
+		if ix, ok := e.(*syntax.IndexExpr); ok {
+			if _, isRange := unwrapParens(ix.Index).(*syntax.RangeExpr); !isRange {
+				if pe, ok2 := unwrapParens(ix.X).(*syntax.PathExpr); ok2 && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == varName {
+					return 4
+				}
+			}
+		}
 		return 0
 	}
 
@@ -2179,6 +2263,9 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			if paramTy.Kind == TyRef && paramTy.Elem != nil {
 				return &Type{Kind: TyBox, Elem: paramTy.Elem}
 			}
+		case 4:
+			// Len -1 marks an element-only hint, valid only for array-literal initializers.
+			return &Type{Kind: TyArray, Elem: paramTy, Len: -1}
 		}
 		return nil
 	}
@@ -2372,6 +2459,8 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 		switch x := e.(type) {
 		case *syntax.ParenExpr:
 			return scanExpr(x.X)
+		case *syntax.TryExpr:
+			return scanExpr(x.X)
 		case *syntax.BlockExpr:
 			if x != nil {
 				return scanStmts(x.Stmts)
@@ -2393,11 +2482,22 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					last := pe.Path.Segments[len(pe.Path.Segments)-1].Name
 					typePath := &syntax.Path{Segments: pe.Path.Segments[:len(pe.Path.Segments)-1]}
 					if ent := fb.l.cp.ResolveType(typePath, fb.mod); ent != nil {
-						if td, ok2 := ent.(*interp.TypeDef); ok2 && len(td.Generics) == 0 {
-							st := fb.l.instantiateTypeDef(td, nil)
-							if fd, _, _ := fb.l.lookupMethod(st, last); fd != nil {
-								fn = fd
-								fnSelf = st
+						if td, ok2 := ent.(*interp.TypeDef); ok2 {
+							if len(td.Generics) == 0 {
+								st := fb.l.instantiateTypeDef(td, nil)
+								if fd, _, _ := fb.l.lookupMethod(st, last); fd != nil {
+									fn = fd
+									fnSelf = st
+								}
+							} else {
+								for _, im := range td.Impls {
+									if im.Trait == nil {
+										if fd, okF := im.Fns[last]; okF {
+											fn = fd
+											break
+										}
+									}
+								}
 							}
 						}
 					}
@@ -2631,6 +2731,12 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					return lty
 				}
 			}
+			// `x = Some(d as u16)` / `x = 5u8` / `x = other_local`: the assigned value's type.
+			if x.Op == "=" && matchVarUse(x.L) == 1 {
+				if rt := fb.syntacticExprType(x.R); rt != nil {
+					return rt
+				}
+			}
 			if h := scanExpr(x.R); h != nil {
 				return h
 			}
@@ -2812,7 +2918,11 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 		return nil
 	}
 
-	return scanStmts(rest)
+	h := scanStmts(rest)
+	if h != nil && h.Kind == TyArray && h.Len < 0 && !fb.arrayLitInit {
+		return nil
+	}
+	return h
 }
 
 func patBindsName(pat syntax.Pat, name string) bool {
@@ -2977,6 +3087,47 @@ func (fb *fnBuilder) inferEnumTypeFromPat(pat syntax.Pat) *Type {
 					return fb.l.instantiateTypeDef(td, nil)
 				}
 			}
+		}
+	}
+	return nil
+}
+
+// syntacticExprType returns the type of e when it is evident without lowering:
+// casts, suffixed literals, locals in scope, references to them, and
+// `Some(..)` / `Box::new(..)` around such expressions.
+func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.CastExpr:
+		if !containsInfer(x.Type) {
+			return fb.l.resolveType(x.Type, fb.mod, fb.selfTy, fb.tyArgs)
+		}
+	case *syntax.LitExpr:
+		if x.Suffix != "" {
+			if t := primTypeByName(x.Suffix); t != nil {
+				return t
+			}
+		}
+	case *syntax.PathExpr:
+		if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
+			if rp, found := fb.lookupVarPlace(x.Path.Segments[0].Name); found && rp.Type != nil && rp.Type.Kind != TyUnit {
+				return rp.Type
+			}
+		}
+	case *syntax.CallExpr:
+		pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+		if !ok || len(x.Args) != 1 {
+			return nil
+		}
+		segs := pe.Path.Segments
+		inner := fb.syntacticExprType(x.Args[0])
+		if inner == nil {
+			return nil
+		}
+		switch {
+		case len(segs) == 1 && segs[0].Name == "Some":
+			return &Type{Kind: TyOption, Elem: inner}
+		case len(segs) == 2 && segs[0].Name == "Box" && segs[1].Name == "new":
+			return &Type{Kind: TyBox, Elem: inner}
 		}
 	}
 	return nil
