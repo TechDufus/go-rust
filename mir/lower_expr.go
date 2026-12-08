@@ -53,6 +53,15 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 			return Operand{Kind: OpCopy, Place: p}
 		}
 		v := fb.lowerExpr(x.X, want)
+		if x.Op == "-" && v.Kind == OpConst && (v.Const.Kind == ConstInt || v.Const.Kind == ConstUint) && v.Type() != nil && v.Type().Kind == TyI128 {
+			if lit, ok := unwrapParens(x.X).(*syntax.LitExpr); ok && lit.Kind == syntax.LitInt {
+				// `-170141183460469231731687303715884105728i128` is i128::MIN:
+				// negating the literal 2^127 in C would overflow.
+				if n, ok := parseBigIntLit(lit.Text); ok {
+					return Operand{Kind: OpConst, Const: const128(n.Neg(n), v.Type())}
+				}
+			}
+		}
 		if v.Type() != nil && v.Type().Kind == TyRef && (v.Type().Elem.IsNumeric() || v.Type().Elem.Kind == TyBool) {
 			v = fb.coerce(v, v.Type().Elem)
 		}
@@ -462,7 +471,8 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 	}
 }
 
-func parseBigInt128(text string) (hi, lo uint64, ok bool) {
+// parseBigIntLit parses a Rust integer literal (no suffix) of any width.
+func parseBigIntLit(text string) (*big.Int, bool) {
 	s := strings.ReplaceAll(text, "_", "")
 	base := 10
 	switch {
@@ -476,13 +486,8 @@ func parseBigInt128(text string) (hi, lo uint64, ok bool) {
 		base = 2
 		s = s[2:]
 	}
-	v, parsed := new(big.Int).SetString(s, base)
-	if !parsed || v.Sign() < 0 {
-		return 0, 0, false
-	}
-	lo = v.Uint64()
-	hi = new(big.Int).Rsh(v, 64).Uint64()
-	return hi, lo, true
+	v, ok := new(big.Int).SetString(s, base)
+	return v, ok && v.Sign() >= 0
 }
 
 func (fb *fnBuilder) lowerLitExpr(x *syntax.LitExpr, want *Type) Operand {
@@ -501,19 +506,8 @@ func (fb *fnBuilder) lowerLitExpr(x *syntax.LitExpr, want *Type) Operand {
 	case syntax.LitInt:
 		s, u, ty := parseIntLit(x.Text+x.Suffix, want)
 		if ty.Kind == TyU128 || ty.Kind == TyI128 {
-			if hi, lo, ok := parseBigInt128(x.Text); ok && hi != 0 {
-				hiOp := Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUint, Type: U128Ty, Uint: hi}}
-				loOp := Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUint, Type: U128Ty, Uint: lo}}
-				sh := fb.newTemp(U128Ty)
-				fb.emitAssign(sh, Rvalue{Kind: RvBinary, Op: "<<", Left: hiOp, Right: fb.intOp(64, U32Ty), Type: U128Ty})
-				comb := fb.newTemp(U128Ty)
-				fb.emitAssign(comb, Rvalue{Kind: RvBinary, Op: "|", Left: Operand{Kind: OpCopy, Place: sh}, Right: loOp, Type: U128Ty})
-				if ty.Kind == TyI128 {
-					cast := fb.newTemp(I128Ty)
-					fb.emitAssign(cast, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: comb}, CastTy: I128Ty, Type: I128Ty})
-					return Operand{Kind: OpCopy, Place: cast}
-				}
-				return Operand{Kind: OpCopy, Place: comb}
+			if v, ok := parseBigIntLit(x.Text); ok {
+				return Operand{Kind: OpConst, Const: const128(v, ty)}
 			}
 		}
 		if ty.IsUnsignedInt() {
@@ -1125,11 +1119,17 @@ func (fb *fnBuilder) primAssocConst(t *Type, name string) (Operand, bool) {
 			return uop(128, U32Ty), true
 		case "MIN":
 			return uop(0, U128Ty), true
+		case "MAX":
+			return Operand{Kind: OpConst, Const: const128(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)), U128Ty)}, true
 		}
 	case TyI128:
 		switch name {
 		case "BITS":
 			return uop(128, U32Ty), true
+		case "MIN":
+			return Operand{Kind: OpConst, Const: const128(new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 127)), I128Ty)}, true
+		case "MAX":
+			return Operand{Kind: OpConst, Const: const128(new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1)), I128Ty)}, true
 		}
 	}
 	return Operand{}, false

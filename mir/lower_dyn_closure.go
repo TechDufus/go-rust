@@ -3,6 +3,7 @@ package mir
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
@@ -75,7 +76,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 			l.dynMap[dynName] = def
 			l.prog.DynTraits = append(l.prog.DynTraits, def)
 		}
-		return &Type{Kind: TyDynTrait, Name: dynName, Elems: params, Ret: ret}
+		return &Type{Kind: TyDynTrait, Name: dynName, Elems: params, Ret: ret, FnOnce: tname == "FnOnce"}
 	}
 
 	// Resolve TraitDef in type namespace.
@@ -331,10 +332,13 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 // ---------------------------------------------------------------------------
 
 // collectFreeVars walks an AST expression and collects free identifier references
-// (and which of them are mutated) not shadowed by `bound`.
-func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string]bool) {
+// not shadowed by `bound`, which of them are mutated, and which are used by
+// value (moved: passed as an argument, stored into an aggregate or `let`, or
+// returned), which makes a non-Copy capture by-value as in Rust.
+func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string]bool, map[string]bool) {
 	seen := map[string]bool{}
 	mutated := map[string]bool{}
+	moved := map[string]bool{}
 	var order []string
 	addRef := func(name string, mut bool) {
 		if bound[name] || name == "_" {
@@ -415,6 +419,15 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 		return c
 	}
 	var walk func(ex syntax.Expr, scope map[string]bool)
+	// use walks ex where its value is consumed: a bare free variable there moves.
+	use := func(ex syntax.Expr, scope map[string]bool) {
+		if pe, ok := unwrapParens(ex).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil {
+			if nm := pe.Path.Segments[0].Name; !scope[nm] && !bound[nm] {
+				moved[nm] = true
+			}
+		}
+		walk(ex, scope)
+	}
 	walk = func(ex syntax.Expr, scope map[string]bool) {
 		if ex == nil {
 			return
@@ -448,11 +461,11 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 			walk(x.X, scope)
 		case *syntax.TupleExpr:
 			for _, el := range x.Elems {
-				walk(el, scope)
+				use(el, scope)
 			}
 		case *syntax.ArrayExpr:
 			for _, el := range x.Elems {
-				walk(el, scope)
+				use(el, scope)
 			}
 		case *syntax.ArrayRepeatExpr:
 			walk(x.Elem, scope)
@@ -460,9 +473,12 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 		case *syntax.StructExpr:
 			for _, f := range x.Fields {
 				if f.Value != nil {
-					walk(f.Value, scope)
+					use(f.Value, scope)
 				} else {
 					addRef(f.Name, false)
+					if !scope[f.Name] && !bound[f.Name] {
+						moved[f.Name] = true
+					}
 				}
 			}
 			walk(x.Base, scope)
@@ -477,7 +493,7 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 		case *syntax.CallExpr:
 			walk(x.Fn, scope)
 			for _, a := range x.Args {
-				walk(a, scope)
+				use(a, scope)
 			}
 		case *syntax.MethodCallExpr:
 			// Conservatively mark receiver mutated on common mutating methods.
@@ -489,7 +505,7 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 			}
 			walk(x.Recv, scope)
 			for _, a := range x.Args {
-				walk(a, scope)
+				use(a, scope)
 			}
 		case *syntax.BlockExpr:
 			if x == nil {
@@ -499,7 +515,7 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 			for _, st := range x.Stmts {
 				switch s := st.(type) {
 				case *syntax.LetStmt:
-					walk(s.Init, sc)
+					use(s.Init, sc)
 					if s.Else != nil {
 						walk(s.Else, sc)
 					}
@@ -555,9 +571,9 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 				walk(x.Body, sc)
 			}
 		case *syntax.ReturnExpr:
-			walk(x.X, scope)
+			use(x.X, scope)
 		case *syntax.BreakExpr:
-			walk(x.X, scope)
+			use(x.X, scope)
 		case *syntax.TryExpr:
 			walk(x.X, scope)
 		case *syntax.ClosureExpr:
@@ -570,8 +586,8 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 			walkMacroTokens(x.Mac, scope, addRef)
 		}
 	}
-	walk(e, copyMap(bound))
-	return order, mutated
+	use(e, copyMap(bound))
+	return order, mutated, moved
 }
 
 func walkMacroTokens(mac *syntax.MacroCall, scope map[string]bool, addRef func(string, bool)) {
@@ -607,13 +623,19 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 			bound[ip.Name] = true
 		}
 	}
-	freeNames, mutSet := collectFreeVars(cl.Body, bound)
+	freeNames, mutSet, movedSet := collectFreeVars(cl.Body, bound)
 	// Filter to names actually bound as locals (or captured places) in enclosing function!
 	type capItem struct {
-		name  string
-		place Place
-		byRef bool
-		isMut bool
+		name     string
+		place    Place
+		byRef    bool
+		isMut    bool
+		moves    bool // consumed by the body: moved into the environment
+		copyOnly bool // only Copy fields are read: a non-owning copy (edition 2021 field capture)
+	}
+	var fieldUses map[string][]string
+	if cl.Move && fb.mod != nil && fb.mod.Crate != nil && fb.mod.Crate.Edition >= syntax.Edition2021 {
+		fieldUses = syntax.FieldOnlyUses(cl.Body)
 	}
 	var caps []capItem
 	for _, nm := range freeNames {
@@ -622,8 +644,16 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 				continue
 			}
 			isMut := mutSet[nm]
-			byRef := !cl.Move && (isMut || !isCopySimple(p.Type))
-			caps = append(caps, capItem{name: nm, place: p, byRef: byRef, isMut: isMut})
+			// A non-Copy value the body consumes is captured by value (Rust's
+			// by-move capture); borrowing it would dangle once the closure
+			// outlives the frame (`fn parser(logic: F) -> impl Parser { |i| f(i, logic) }`).
+			movesIn := movedSet[nm] && !isCopySimple(p.Type) && p.Type.Kind != TyRef
+			byRef := !cl.Move && !movesIn && (isMut || !isCopySimple(p.Type))
+			// Edition 2021 captures `x.f` rather than `x`: a move closure that
+			// only reads Copy fields copies them and leaves `x` owned (and
+			// dropped) by the enclosing scope.
+			copyOnly := !byRef && !movesIn && !isMut && fb.copyFieldsOnly(p.Type, fieldUses[nm])
+			caps = append(caps, capItem{name: nm, place: p, byRef: byRef, isMut: isMut, moves: movesIn, copyOnly: copyOnly})
 		}
 	}
 	if len(caps) == 0 {
@@ -643,13 +673,36 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 			ft = &Type{Kind: TyRef, Elem: c.place.Type, Mut: c.isMut}
 			rp := fb.refOfPlace(c.place, c.isMut)
 			envElems[i] = Operand{Kind: OpCopy, Place: rp}
+		} else if c.copyOnly {
+			// The aggregate below consumes its operands: hand it a
+			// non-owning copy so the variable stays owned by this scope.
+			nt := *ft
+			nt.NoDrop = true
+			ft = &nt
+			tmp := fb.newTemp(ft)
+			fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: c.place}, Type: ft})
+			envElems[i] = Operand{Kind: OpCopy, Place: tmp}
 		} else {
 			envElems[i] = Operand{Kind: OpCopy, Place: c.place}
-			if cl.Move {
+			if cl.Move || c.moves {
 				fb.markMoved(envElems[i])
 			}
 		}
 		envDef.Fields = append(envDef.Fields, Field{Name: c.name, Type: ft})
+	}
+	// A body that consumes an owned capture can only run once (FnOnce): it
+	// takes every owned capture out of the environment, flagged so that
+	// dropping the environment afterwards does not drop them again.
+	consuming := false
+	for _, c := range caps {
+		if c.moves && fb.l.needsDrop(c.place.Type) {
+			consuming = true
+		}
+	}
+	if consuming {
+		envDef.Fields = append(envDef.Fields, Field{Name: "__once", Type: BoolTy})
+		envDef.OnceFlag = true
+		envElems = append(envElems, fb.boolOp(false))
 	}
 	fb.l.structMap[envName] = envDef
 	fb.l.prog.Structs = append(fb.l.prog.Structs, envDef)
@@ -731,6 +784,24 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 		}
 		sub.capturedPlaces[c.name] = p
 	}
+	if consuming {
+		// FnOnce body: own every by-value capture as a local (declared in
+		// reverse so scope exit drops the leftovers in field order, as
+		// dropping the closure would), then flag the environment as taken.
+		for i := len(caps) - 1; i >= 0; i-- {
+			c := caps[i]
+			if c.byRef || c.copyOnly || !fb.l.needsDrop(c.place.Type) {
+				continue
+			}
+			src := sub.capturedPlaces[c.name]
+			id := sub.newLocal(c.name, src.Type, true)
+			sub.emitAssign(Place{Local: id, Type: src.Type}, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: src}, Type: src.Type})
+			sub.bindName(c.name, id)
+		}
+		fi := len(envDef.Fields) - 1
+		flag := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: envTy}, {Kind: ProjField, FieldIdx: fi, FieldName: "__once", Type: BoolTy}}, Type: BoolTy}
+		sub.emitAssign(flag, Rvalue{Kind: RvUse, Left: sub.boolOp(true), Type: BoolTy})
+	}
 	for i, p := range cl.Params {
 		pid := mfn.Params[i+1]
 		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
@@ -779,6 +850,35 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	tmp := fb.newTemp(envTy)
 	fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: envName, Elems: envElems, Type: envTy})
 	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// copyFieldsOnly reports whether fields (the fields of a value of type t a
+// closure reads, none bare) are all Copy, so the closure needs only copies.
+func (fb *fnBuilder) copyFieldsOnly(t *Type, fields []string) bool {
+	if len(fields) == 0 || t == nil {
+		return false
+	}
+	for _, f := range fields {
+		var ft *Type
+		switch t.Kind {
+		case TyStruct:
+			if st := fb.l.structMap[t.Name]; st != nil {
+				for _, sf := range st.Fields {
+					if sf.Name == f {
+						ft = sf.Type
+					}
+				}
+			}
+		case TyTuple:
+			if i, err := strconv.Atoi(f); err == nil && i < len(t.Elems) {
+				ft = t.Elems[i]
+			}
+		}
+		if ft == nil || !isCopySimple(ft) {
+			return false
+		}
+	}
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -914,6 +1014,15 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 	switch ty.Kind {
 	case TyStruct:
 		if st := l.structMap[ty.Name]; st != nil {
+			if st.OnceFlag && len(st.Fields) > 0 {
+				fi := len(st.Fields) - 1
+				flag := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: fi, FieldName: st.Fields[fi].Name, Type: BoolTy}}, Type: BoolTy}
+				dropBB, doneBB := fb.newBlock(), fb.newBlock()
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: flag}, Targets: []SwitchTarget{{Value: 1, Target: doneBB}}, Otherwise: dropBB})
+				fb.cur = doneBB
+				fb.terminate(Terminator{Kind: TermReturn})
+				fb.cur = dropBB
+			}
 			for fi, f := range st.Fields {
 				if l.needsDrop(f.Type) {
 					fp := Place{

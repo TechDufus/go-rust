@@ -349,7 +349,7 @@ func (in *Interp) dropValue(v Value) {
 		c := v.R.(*Callable)
 		if c.Kind == CClosure && c.Closure.expr.Move {
 			for _, b := range c.Closure.captured {
-				if !isMoved(*b.cell) {
+				if !isMoved(*b.cell) && !c.Closure.unowned[b.cell] {
 					in.dropValue(*b.cell)
 				}
 			}

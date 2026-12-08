@@ -3,6 +3,7 @@ package mir
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"sort"
 	"strings"
 
@@ -274,7 +275,13 @@ func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
 }
 
 func (l *lowerer) tryEvalConstScalar(e syntax.Expr, mod *interp.Module, want *Type) (ConstVal, bool) {
-	if want == nil || e == nil || want.Kind == TyU128 || want.Kind == TyI128 {
+	if want == nil || e == nil {
+		return ConstVal{}, false
+	}
+	if want.Kind == TyU128 || want.Kind == TyI128 {
+		if v, ok := l.cp.EvalConstBig(e, mod); ok {
+			return const128(v, want), true
+		}
 		return ConstVal{}, false
 	}
 	switch {
@@ -553,6 +560,11 @@ func (l *lowerer) evalConst(e syntax.Expr, mod *interp.Module, want *Type) Const
 			return ConstVal{Kind: ConstStr, Type: StrTy, Str: s}
 		}
 	}
+	if want != nil && (want.Kind == TyU128 || want.Kind == TyI128) {
+		if v, ok := l.cp.EvalConstBig(e, mod); ok {
+			return const128(v, want)
+		}
+	}
 	if n, ok := l.cp.EvalConstInt(e, mod); ok {
 		if want == nil {
 			want = I32Ty
@@ -575,6 +587,21 @@ func (l *lowerer) evalConst(e syntax.Expr, mod *interp.Module, want *Type) Const
 		return ConstVal{Kind: ConstBool, Type: BoolTy, Bool: b}
 	}
 	return ConstVal{Kind: ConstInt, Type: I32Ty, Int: 0}
+}
+
+// const128 is the constant v of the 128-bit integer type ty (wrapped to 128
+// bits): Hi carries the high word when v does not fit 64 bits.
+func const128(v *big.Int, ty *Type) ConstVal {
+	m := new(big.Int).And(v, new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1)))
+	lo := m.Uint64()
+	hi := new(big.Int).Rsh(m, 64).Uint64()
+	if ty.Kind == TyU128 {
+		return ConstVal{Kind: ConstUint, Type: ty, Uint: lo, Hi: hi}
+	}
+	if v.IsInt64() {
+		return ConstVal{Kind: ConstInt, Type: ty, Int: v.Int64()}
+	}
+	return ConstVal{Kind: ConstInt, Type: ty, Int: int64(lo), Hi: hi}
 }
 
 // containsInfer reports whether a syntax.Type contains any `_` wildcard (`*syntax.InferType`).

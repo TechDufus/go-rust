@@ -321,6 +321,9 @@ type Frame struct {
 	drops  []dropEntry
 	temps  []*Value
 	ext    []dropEntry // extended temporaries awaiting the `let` that owns them (see flushExt)
+	// once holds the cells of bindings declared as FnOnce (`f: impl FnOnce()`,
+	// `F: FnOnce`, `Box<dyn FnOnce()>`): calling one consumes it.
+	once map[*Value]bool
 }
 
 func (in *Interp) panicf(pos syntax.Pos, format string, args ...any) {
@@ -708,6 +711,58 @@ func (fr *Frame) bindCell(name string, mark uint32, cell *Value) {
 	fr.vars = append(fr.vars, binding{name: name, mark: mark, cell: cell})
 }
 
+// markOnce records cell as an FnOnce binding (see Frame.once).
+func (fr *Frame) markOnce(cell *Value) {
+	if cell == nil {
+		return
+	}
+	if fr.once == nil {
+		fr.once = map[*Value]bool{}
+	}
+	fr.once[cell] = true
+}
+
+// fnOnceType reports whether a binding declared with type t is called by
+// value: `impl FnOnce(..)`, `Box<dyn FnOnce(..)>`, or a type parameter of g
+// bounded by FnOnce.
+func fnOnceType(t syntax.Type, g *syntax.Generics) bool {
+	isOnce := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "FnOnce" {
+				return true
+			}
+		}
+		return false
+	}
+	switch x := t.(type) {
+	case *syntax.ImplTraitType:
+		return isOnce(x.Bounds)
+	case *syntax.PathType:
+		if x.Path == nil || len(x.Path.Segments) == 0 {
+			return false
+		}
+		last := x.Path.Segments[len(x.Path.Segments)-1]
+		if last.Name == "Box" && last.Args != nil && len(last.Args.Args) == 1 {
+			if dt, ok := last.Args.Args[0].Type.(*syntax.DynTraitType); ok {
+				return isOnce(dt.Bounds)
+			}
+		}
+		if g != nil && len(x.Path.Segments) == 1 && last.Args == nil {
+			for _, gp := range g.Params {
+				if gp.Kind == syntax.TypeParam && gp.Name == last.Name && isOnce(gp.Bounds) {
+					return true
+				}
+			}
+			for _, wp := range g.Where {
+				if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == last.Name && isOnce(wp.Bounds) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // ---------------------------------------------------------------------------
 // Blocks and statements
 
@@ -962,8 +1017,11 @@ func (in *Interp) execLet(s *syntax.LetStmt, fr *Frame, hint *Ty) {
 			v = in.coerce(v, ty)
 		}
 		in.flushExt(fr, ext0)
-		if _, isIdent := s.Pat.(*syntax.IdentPat); isIdent && s.Else == nil {
+		if ip, isIdent := s.Pat.(*syntax.IdentPat); isIdent && s.Else == nil {
 			in.bindPatValue(s.Pat, v, fr, s.Pos)
+			if s.Type != nil && fnOnceType(s.Type, nil) {
+				fr.markOnce(in.lookupVar(fr, ip.Name, ip.Mark))
+			}
 			return
 		}
 		if in.g.anyDrop && patHasRef(s.Pat) {

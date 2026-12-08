@@ -107,6 +107,7 @@ type Type struct {
 	Inclusive bool    // for TyRange
 	DynOwned  bool    // for TyDynTrait: true only for owned Box<dyn Trait>
 	NoDrop    bool    // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
+	FnOnce    bool    // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
 }
 
 // Common singleton primitive types.
@@ -196,6 +197,10 @@ type StructDef struct {
 	Tuple   bool
 	IsUnion bool
 	Fields  []Field
+	// OnceFlag marks a closure environment whose body consumes captures
+	// (FnOnce): its last field is a bool set when the body has run and moved
+	// the captures out, after which dropping the environment drops nothing.
+	OnceFlag bool
 }
 
 // Field is a struct or enum variant field.
@@ -347,12 +352,15 @@ const (
 
 // ConstVal is a typed compile-time constant.
 type ConstVal struct {
-	Kind  ConstKind
-	Type  *Type
-	Bool  bool
-	Char  rune
-	Int   int64
-	Uint  uint64
+	Kind ConstKind
+	Type *Type
+	Bool bool
+	Char rune
+	Int  int64
+	Uint uint64
+	// Hi is the high 64 bits of a 128-bit integer that does not fit 64 bits
+	// (Int/Uint then hold the low 64 bits); 0 otherwise.
+	Hi    uint64
 	Float float64
 	Str   string
 	Fn    string // mangled function name for ConstFnPtr

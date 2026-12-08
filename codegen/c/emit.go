@@ -1016,6 +1016,9 @@ func (e *emitter) emitConst(c mir.ConstVal) string {
 	case mir.ConstChar:
 		return fmt.Sprintf("((uint32_t)%d)", c.Char)
 	case mir.ConstInt:
+		if c.Hi != 0 {
+			return fmt.Sprintf("((%s)(((unsigned __int128)0x%xULL << 64) | 0x%xULL))", e.cType(c.Type), c.Hi, uint64(c.Int))
+		}
 		if c.Type != nil && c.Type.Kind == mir.TyI64 {
 			if c.Int == math.MinInt64 {
 				return "(-9223372036854775807LL - 1)"
@@ -1024,6 +1027,9 @@ func (e *emitter) emitConst(c mir.ConstVal) string {
 		}
 		return fmt.Sprintf("((%s)%dLL)", e.cType(c.Type), c.Int)
 	case mir.ConstUint:
+		if c.Hi != 0 {
+			return fmt.Sprintf("((%s)(((unsigned __int128)0x%xULL << 64) | 0x%xULL))", e.cType(c.Type), c.Hi, c.Uint)
+		}
 		return fmt.Sprintf("((%s)%dULL)", e.cType(c.Type), c.Uint)
 	case mir.ConstFloat:
 		if math.IsNaN(c.Float) {

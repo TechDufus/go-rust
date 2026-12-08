@@ -3,6 +3,7 @@ package interp
 import (
 	"fmt"
 	"io"
+	"math/big"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -206,6 +207,18 @@ func (p *CheckedProgram) EvalConstInt(e syntax.Expr, mod *Module) (int64, bool) 
 		}
 	})
 	return out, ok
+}
+
+// EvalConstBig evaluates an integer constant expression of any width
+// (128-bit ones included) using the frontend.
+func (p *CheckedProgram) EvalConstBig(e syntax.Expr, mod *Module) (*big.Int, bool) {
+	var out *big.Int
+	p.quiet(func() {
+		if v := p.in.evalConstExpr(e, mod, nil); v.T == VInt {
+			out = new(big.Int).Set(v.Big())
+		}
+	})
+	return out, out != nil
 }
 
 // EvalConstFloat evaluates a floating-point constant expression using the frontend.

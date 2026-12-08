@@ -455,9 +455,17 @@ func formatOp(o Operand) string {
 			return fmt.Sprintf("const %v", c.Bool)
 		case ConstChar:
 			return fmt.Sprintf("const %q", c.Char)
-		case ConstInt:
-			return fmt.Sprintf("const %d_%s", c.Int, c.Type)
-		case ConstUint:
+		case ConstInt, ConstUint:
+			lo := c.Uint
+			if c.Kind == ConstInt {
+				lo = uint64(c.Int)
+			}
+			if c.Hi != 0 {
+				return fmt.Sprintf("const 0x%016x%016x_%s", c.Hi, lo, c.Type)
+			}
+			if c.Kind == ConstInt {
+				return fmt.Sprintf("const %d_%s", c.Int, c.Type)
+			}
 			return fmt.Sprintf("const %d_%s", c.Uint, c.Type)
 		case ConstFloat:
 			return fmt.Sprintf("const %g_%s", c.Float, c.Type)

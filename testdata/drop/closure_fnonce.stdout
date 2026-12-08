@@ -1,0 +1,21 @@
+consume p 65
+drop p
+130
+<tag>
+5
+peek 8
+consume a
+drop a
+keep k
+after call
+1
+after generic call
+2
+after fn calls
+6
+end
+drop zzz
+drop yy
+drop x
+drop k
+drop borrowed

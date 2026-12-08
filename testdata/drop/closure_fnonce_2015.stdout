@@ -1,0 +1,12 @@
+drop a
+after call
+1
+drop bb
+after generic call
+2
+after fn calls
+drop ccc
+6
+keep d
+drop d
+end

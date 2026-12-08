@@ -41,6 +41,9 @@ type Closure struct {
 	retTy    *Ty
 	paramTys []*Ty
 	defFr    *Frame // defining frame, for lazy generic binding
+	// unowned holds captured cells the closure only reads Copy fields of
+	// (edition 2021 field capture): copies it does not drop.
+	unowned map[*Value]bool
 	// native closures (e.g. produced by std functions)
 	native NativeFn
 }
@@ -235,6 +238,9 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 			v = in.coerce(v, in.resolveTy(params[j].Type, fr))
 		}
 		in.bindPatValue(params[j].Pat, v, fr, pos)
+		if ip, ok := params[j].Pat.(*syntax.IdentPat); ok && fnOnceType(params[j].Type, &sig.Generics) {
+			fr.markOnce(in.lookupVar(fr, ip.Name, ip.Mark))
+		}
 	}
 	if sig.VarArgs != nil {
 		// `mut ap: ...`: the remaining arguments, C-promoted.
@@ -868,7 +874,14 @@ func (in *Interp) evalCall(e *syntax.CallExpr, fr *Frame, want *Ty) Value {
 				if in.ctl != ctlNone {
 					return unitV
 				}
-				return in.callValue(f, args, want, e.Pos)
+				res := in.callValue(f, args, want, e.Pos)
+				if fr.once[c] && !isMoved(*c) {
+					// Calling an FnOnce consumes it: what it still owns drops now.
+					v := *c
+					*c = movedV
+					in.dropValue(v)
+				}
+				return res
 			}
 		}
 		if !local {

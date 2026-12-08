@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -906,9 +907,15 @@ func addWords(words map[string]bool, s string) {
 
 // moveCaptures settles ownership after a `move` closure copied the frame:
 // variables the closure mentions move into it (the originals are marked
-// moved); variables it does not mention are not owned by the closure.
+// moved); variables it does not mention are not owned by the closure. In
+// edition 2021 a variable read only through Copy fields stays with the frame:
+// the closure keeps a copy it does not drop.
 func (in *Interp) moveCaptures(c *Closure, e *syntax.ClosureExpr, fr *Frame) {
 	used := closureWords(e)
+	var fieldUses map[string][]string
+	if fr.mod != nil && fr.mod.Crate != nil && fr.mod.Crate.Edition >= syntax.Edition2021 {
+		fieldUses = syntax.FieldOnlyUses(e.Body)
+	}
 	seen := map[string]bool{}
 	for i := len(fr.vars) - 1; i >= 0; i-- {
 		b := fr.vars[i]
@@ -919,11 +926,72 @@ func (in *Interp) moveCaptures(c *Closure, e *syntax.ClosureExpr, fr *Frame) {
 			continue
 		}
 		if visible && used[b.name] {
+			if copyFieldsOnly(*cp, fieldUses[b.name]) {
+				if c.unowned == nil {
+					c.unowned = map[*Value]bool{}
+				}
+				c.unowned[cp] = true
+				continue
+			}
 			*b.cell = movedV
 		} else {
 			*cp = movedV
 		}
 	}
+}
+
+// copyFieldsOnly reports whether the fields of v named by fields (none when
+// the closure uses v bare) all hold Copy values.
+func copyFieldsOnly(v Value, fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	for _, f := range fields {
+		var fv Value
+		switch v.T {
+		case VStruct:
+			s := v.Struct()
+			i, ok := s.Def.FieldIdx[f]
+			if !ok || i >= len(s.F) {
+				return false
+			}
+			fv = s.F[i]
+		case VTuple:
+			i, err := strconv.Atoi(f)
+			if err != nil || i >= len(v.List().E) {
+				return false
+			}
+			fv = v.List().E[i]
+		default:
+			return false
+		}
+		if !isCopyValue(fv) {
+			return false
+		}
+	}
+	return true
+}
+
+// isCopyValue reports whether v is certainly of a Copy type.
+func isCopyValue(v Value) bool {
+	switch v.T {
+	case VUnit, VBool, VChar, VInt, VFloat, VStr, VPtr:
+		return true
+	case VRef:
+		return v.K != 1
+	case VStruct:
+		return v.Struct().Def.Derives["Copy"]
+	case VEnum:
+		return v.Enum().Def.Derives["Copy"]
+	case VTuple, VArray:
+		for _, x := range v.List().E {
+			if !isCopyValue(x) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

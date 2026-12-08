@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
@@ -244,7 +245,13 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				return res
 			}
 			callee := Operand{Kind: OpCopy, Place: Place{Local: id, Type: fb.fn.Locals[id].Type}}
-			return fb.lowerIndirectCall(callee, e.Args, want, e.Pos)
+			res := fb.lowerIndirectCall(callee, e.Args, want, e.Pos)
+			if fb.calledByValue(id, name) {
+				// Calling an FnOnce consumes it: what it still owns drops now.
+				fb.emitDropLocal(id)
+				fb.markMoved(callee)
+			}
+			return res
 		}
 		if fb.capturedPlaces != nil {
 			if cp, ok := fb.capturedPlaces[name]; ok {
@@ -4948,6 +4955,45 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 
 	// Builtin std methods!
 	return fb.lowerStdMethod(recvPlace, e, want)
+}
+
+// calledByValue reports whether calling local id (named name) uses FnOnce:
+// a `Box<dyn FnOnce(..)>`, or a parameter typed `impl FnOnce(..)` or by a
+// type parameter bounded by FnOnce.
+func (fb *fnBuilder) calledByValue(id LocalID, name string) bool {
+	if t := fb.fn.Locals[id].Type; t != nil && t.Kind == TyDynTrait && t.FnOnce && t.DynOwned {
+		return true
+	}
+	if fb.def == nil || fb.def.Item == nil || !slices.Contains(fb.fn.Params, id) {
+		return false
+	}
+	isOnce := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "FnOnce" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range fb.def.Item.Sig.Params {
+		if ip, ok := p.Pat.(*syntax.IdentPat); !ok || ip.Name != name {
+			continue
+		}
+		switch pt := p.Type.(type) {
+		case *syntax.ImplTraitType:
+			return isOnce(pt.Bounds)
+		case *syntax.PathType:
+			if pt.Path != nil && len(pt.Path.Segments) == 1 {
+				for _, b := range fb.typeParamBounds(pt.Path.Segments[0].Name) {
+					if b.traitName == "FnOnce" {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	return false
 }
 
 type traitBoundSpec struct {
