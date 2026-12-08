@@ -1,0 +1,30 @@
+ok "hello"
+  lossy "hello"
+ok "héllo €𝄞"
+  lossy "héllo €𝄞"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "��"
+Utf8Error { valid_up_to: 1, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 1 | 1 Some(1)
+  lossy "a�"
+Utf8Error { valid_up_to: 1, error_len: None } | incomplete utf-8 byte sequence from index 1 | 1 None
+  lossy "a�"
+Utf8Error { valid_up_to: 0, error_len: None } | incomplete utf-8 byte sequence from index 0 | 0 None
+  lossy "�"
+Utf8Error { valid_up_to: 0, error_len: Some(2) } | invalid utf-8 sequence of 2 bytes from index 0 | 0 Some(2)
+  lossy "�x"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "���"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "���"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "����"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "����"
+Utf8Error { valid_up_to: 4, error_len: None } | incomplete utf-8 byte sequence from index 4 | 4 None
+  lossy "😀�"
+Utf8Error { valid_up_to: 0, error_len: Some(1) } | invalid utf-8 sequence of 1 bytes from index 0 | 0 Some(1)
+  lossy "��z"
+invalid utf-8 sequence of 1 bytes from index 2 | FromUtf8Error { bytes: [111, 107, 195, 40], error: Utf8Error { valid_up_to: 2, error_len: Some(1) } }
+Utf8Error { valid_up_to: 2, error_len: Some(1) }
+[111, 107, 195, 40]
+Ok("✓")

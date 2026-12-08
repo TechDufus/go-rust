@@ -1557,7 +1557,12 @@ func (in *Interp) evalIf(e *syntax.IfExpr, fr *Frame, want *Ty) Value {
 
 func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 	var place *Value
-	if matchHasRefMut(e) {
+	if sw := in.matchScrutWant(e, want, fr); sw != nil && !isPlaceExpr(e.X) {
+		// `match x.next() { Some(t) => t, None => return .. }`: the arms
+		// pin the scrutinee's type (generic methods infer from it).
+		v := in.eval(e.X, fr, sw)
+		place = &v
+	} else if matchHasRefMut(e) {
 		place = in.evalPlaceMut(e.X, fr)
 	} else {
 		place = in.evalPlace(e.X, fr)
@@ -1629,6 +1634,66 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 	}
 	in.panicf(e.Pos, "internal error: entered unreachable code: no match arm matched %s", in.debugString(*place))
 	return unitV
+}
+
+// matchScrutWant is the type a match's scrutinee must have for the match to
+// produce want: `Some(x) => x` beside a diverging arm makes it Option<want>,
+// `Ok(x) => x` beside `Err(..) => return ..` Result<want, E> with E from the
+// enclosing function's return type. nil when the arms say nothing.
+func (in *Interp) matchScrutWant(e *syntax.MatchExpr, want *Ty, fr *Frame) *Ty {
+	if !want.known() || len(e.Arms) != 2 {
+		return nil
+	}
+	identity, diverge := "", false
+	for _, arm := range e.Arms {
+		if tp, ok := arm.Pat.(*syntax.TupleStructPat); ok && tp.Path != nil && len(tp.Path.Segments) > 0 && len(tp.Elems) == 1 {
+			nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
+			if ip, ok := tp.Elems[0].(*syntax.IdentPat); ok && (nm == "Some" || nm == "Ok") {
+				if pe, ok := unwrapParen(arm.Body).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == ip.Name {
+					identity = nm
+					continue
+				}
+			}
+		}
+		if exprDiverges(arm.Body) {
+			diverge = true
+		}
+	}
+	if !diverge {
+		return nil
+	}
+	switch identity {
+	case "Some":
+		return defTy(optionDef, want)
+	case "Ok":
+		if fr != nil && fr.retTy.known() && fr.retTy.Def == resultDef && len(fr.retTy.Args) == 2 {
+			return defTy(resultDef, want, fr.retTy.Args[1])
+		}
+	}
+	return nil
+}
+
+// exprDiverges reports whether e never yields a value: return, break,
+// continue, a panicking macro, or a block ending in one of those.
+func exprDiverges(e syntax.Expr) bool {
+	switch x := unwrapParen(e).(type) {
+	case *syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr:
+		return true
+	case *syntax.MacroExpr:
+		if x.Mac != nil && x.Mac.Path != nil && len(x.Mac.Path.Segments) > 0 {
+			switch x.Mac.Path.Segments[len(x.Mac.Path.Segments)-1].Name {
+			case "panic", "unreachable", "todo", "unimplemented":
+				return true
+			}
+		}
+	case *syntax.BlockExpr:
+		if n := len(x.Stmts); n > 0 {
+			if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok {
+				return exprDiverges(es.Expr)
+			}
+		}
+	}
+	return false
 }
 
 // loopCtl handles break/continue at the end of a loop iteration. It reports

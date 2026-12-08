@@ -35,7 +35,7 @@ typedef struct { const char *ptr; size_t len; } gr_str;
 typedef struct { char *ptr; size_t len; size_t cap; } gr_string;
 typedef struct { FILE *fp; } gr_file;
 typedef struct { struct timespec ts; } gr_instant;
-typedef struct { gr_string *buf; } gr_fmt;
+typedef struct { gr_string *buf; int alt; } gr_fmt;
 typedef struct { int fd; } gr_tcplistener;
 typedef struct { int fd; } gr_tcpstream;
 typedef struct {
@@ -193,6 +193,79 @@ static inline gr_string gr_str_replace(gr_str s, gr_str from, gr_str to) {
 
 static inline void gr_string_push_cstr(gr_string *s, const char *c) {
     gr_string_push_bytes(s, c, strlen(c));
+}
+
+// Debug builders (core::fmt::builders). gr_dbg_alt is the # flag of the
+// format spec being rendered; derived and std Debug impls inherit it, as
+// they share the parent Formatter in Rust. Pretty ({:#?}) entries are
+// indented like PadAdapter: every newline inside an entry gets 4 spaces.
+static _Thread_local int gr_dbg_alt;
+enum { GR_DBG_STRUCT, GR_DBG_TUPLE, GR_DBG_LIST, GR_DBG_SET, GR_DBG_MAP };
+typedef struct { gr_string *buf; int alt; int kind; int unnamed; size_t n; size_t start; } gr_dbgb;
+static inline gr_dbgb gr_dbgb_new(gr_string *buf, int alt, int kind, gr_str name) {
+    gr_dbgb b = { buf, alt, kind, name.len == 0, 0, 0 };
+    gr_string_push_str(buf, name);
+    if (kind == GR_DBG_LIST) gr_string_push_cstr(buf, "[");
+    else if (kind == GR_DBG_SET || kind == GR_DBG_MAP) gr_string_push_cstr(buf, "{");
+    return b;
+}
+static inline void gr_dbgb_begin(gr_dbgb *b, gr_str label) {
+    if (b->n == 0) {
+        if (b->kind == GR_DBG_STRUCT) gr_string_push_cstr(b->buf, b->alt ? " {" : " { ");
+        else if (b->kind == GR_DBG_TUPLE) gr_string_push_cstr(b->buf, "(");
+    } else if (!b->alt) {
+        gr_string_push_cstr(b->buf, ", ");
+    }
+    if (b->alt) {
+        gr_string_push_cstr(b->buf, "\n    ");
+        b->start = b->buf->len;
+    }
+    if (b->kind == GR_DBG_STRUCT) {
+        gr_string_push_str(b->buf, label);
+        gr_string_push_cstr(b->buf, ": ");
+    }
+}
+static inline void gr_dbgb_end(gr_dbgb *b) {
+    if (b->alt) {
+        gr_string *s = b->buf;
+        size_t nl = 0;
+        for (size_t i = b->start; i < s->len; i++) nl += s->ptr[i] == '\n';
+        if (nl) {
+            gr_string_reserve(s, nl * 4);
+            size_t src = s->len, dst = s->len + nl * 4;
+            s->ptr[dst] = '\0';
+            while (src > b->start) {
+                char c = s->ptr[--src];
+                if (c == '\n') { dst -= 4; memset(s->ptr + dst, ' ', 4); }
+                s->ptr[--dst] = c;
+            }
+            s->len += nl * 4;
+        }
+        gr_string_push_cstr(s, ",");
+    }
+    b->n++;
+}
+static inline void gr_dbgb_finish(gr_dbgb *b) {
+    switch (b->kind) {
+    case GR_DBG_STRUCT:
+        if (b->n) gr_string_push_cstr(b->buf, b->alt ? "\n}" : " }");
+        break;
+    case GR_DBG_TUPLE:
+        if (b->n) {
+            if (b->n == 1 && b->unnamed && !b->alt) gr_string_push_cstr(b->buf, ",");
+            gr_string_push_cstr(b->buf, b->alt ? "\n)" : ")");
+        }
+        break;
+    case GR_DBG_LIST:
+        gr_string_push_cstr(b->buf, b->alt && b->n ? "\n]" : "]");
+        break;
+    default:
+        gr_string_push_cstr(b->buf, b->alt && b->n ? "\n}" : "}");
+    }
+}
+static inline void gr_dbgb_finish_non_exhaustive(gr_dbgb *b) {
+    if (!b->n) gr_string_push_cstr(b->buf, " { .. }");
+    else gr_string_push_cstr(b->buf, b->alt ? "\n    ..\n}" : ", .. }");
 }
 
 static inline void gr_string_push_char(gr_string *s, uint32_t ch) {
@@ -689,6 +762,60 @@ static inline int gr_parse_char(gr_str s, uint32_t *out) {
     return 0;
 }
 
+// gr_utf8_check validates v[0..n) exactly as Rust's from_utf8 does. It
+// returns valid_up_to and sets *err_len to -1 (valid), 0 (input ends inside a
+// sequence: error_len None) or 1..3 (error_len Some).
+static inline size_t gr_utf8_check(const uint8_t *v, size_t n, int *err_len) {
+    size_t i = 0;
+    while (i < n) {
+        size_t old = i;
+        uint8_t first = v[i];
+        if (first < 0x80) { i++; continue; }
+        int w = (first >= 0xC2 && first <= 0xDF) ? 2 : (first >= 0xE0 && first <= 0xEF) ? 3 : (first >= 0xF0 && first <= 0xF4) ? 4 : 0;
+        if (w == 0) { *err_len = 1; return old; }
+        for (int k = 1; k < w; k++) {
+            if (++i >= n) { *err_len = 0; return old; }
+            uint8_t b = v[i];
+            bool ok = (b & 0xC0) == 0x80;
+            if (k == 1) {
+                if (first == 0xE0) ok = b >= 0xA0 && b <= 0xBF;
+                else if (first == 0xED) ok = b >= 0x80 && b <= 0x9F;
+                else if (first == 0xF0) ok = b >= 0x90 && b <= 0xBF;
+                else if (first == 0xF4) ok = b >= 0x80 && b <= 0x8F;
+            }
+            if (!ok) { *err_len = k; return old; }
+        }
+        i++;
+    }
+    *err_len = -1;
+    return n;
+}
+
+// gr_utf8_error_msg is Utf8Error's Display text.
+static inline gr_str gr_utf8_error_msg(size_t valid_up_to, bool has_len, uint8_t len) {
+    static _Thread_local char buf[96];
+    int n = has_len
+        ? snprintf(buf, sizeof(buf), "invalid utf-8 sequence of %u bytes from index %zu", (unsigned)len, valid_up_to)
+        : snprintf(buf, sizeof(buf), "incomplete utf-8 byte sequence from index %zu", valid_up_to);
+    return gr_str_lit(buf, (size_t)n);
+}
+
+
+// gr_utf8_lossy is String::from_utf8_lossy: each invalid sequence (and an
+// incomplete one at the end) becomes U+FFFD.
+static inline gr_string gr_utf8_lossy(const uint8_t *p, size_t n) {
+    gr_string s = gr_string_new();
+    size_t off = 0;
+    while (off < n) {
+        int el;
+        size_t vu = gr_utf8_check(p + off, n - off, &el);
+        gr_string_push_str(&s, gr_str_lit((const char *)p + off, vu));
+        if (el < 0) break;
+        gr_string_push_str(&s, gr_str_lit("\xEF\xBF\xBD", 3));
+        off += vu + (el == 0 ? (n - off - vu) : (size_t)el);
+    }
+    return s;
+}
 static inline void gr_string_replace_range(gr_string *s, size_t lo, size_t hi, gr_str rep) {
     if (lo > s->len) lo = s->len;
     if (hi > s->len) hi = s->len;

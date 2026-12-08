@@ -503,14 +503,14 @@ func init() {
 			return Value{T: VSlice, K: 1, R: recv.R}
 		},
 		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(listOf(recv).E, iterValue))
+			return iterV(newSliceIter(listOf(recv).E, intoIterMode(c, recv)))
 		},
 	}
 	methods("Vec", vecOnly)
 
 	methods("array", map[string]NativeMethod{
 		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(listOf(recv).E, iterValue))
+			return iterV(newSliceIter(listOf(recv).E, intoIterMode(c, recv)))
 		},
 		"map": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			src := listOf(recv).E
@@ -539,7 +539,7 @@ func init() {
 			return iterV(newSliceIter(listOf(recv).E, iterMut))
 		},
 		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			return iterV(newSliceIter(listOf(recv).E, iterRef))
+			return iterV(newSliceIter(listOf(recv).E, intoIterMode(c, recv)))
 		},
 		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e := listOf(recv).E
@@ -1211,4 +1211,17 @@ func (in *Interp) binarySearch(n int, cmp func(i int) int) Value {
 		}
 	}
 	return errV2(usizeV(lo))
+}
+
+// intoIterMode is how IntoIterator::into_iter on a Vec, array or slice
+// yields: by value for an owned receiver, by reference through `&` (and for
+// a shared slice), by mutable reference through `&mut` or a `&mut [T]`.
+func intoIterMode(c *callCtx, recv *Value) iterMode {
+	switch {
+	case c.recvRef == 2 || (recv.T == VSlice && recv.K == 1):
+		return iterMut
+	case c.recvRef == 1 || recv.T == VSlice:
+		return iterRef
+	}
+	return iterValue
 }

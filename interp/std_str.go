@@ -462,6 +462,10 @@ func chEscapedDebug(r rune) bool {
 	return false
 }
 
+// DebugEscapedRanges are the inclusive code point ranges char::escape_debug
+// renders as \u{..} (shared with the native backend).
+func DebugEscapedRanges() [][2]rune { return chEscapedRanges[:] }
+
 // strEscapeDebug is str::escape_debug: only the first character escapes
 // grapheme extenders.
 func strEscapeDebug(s string) string {

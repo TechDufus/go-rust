@@ -50,45 +50,46 @@ const (
 	TyUsize
 	TyF32
 	TyF64
-	TyRef         // &T / &mut T
-	TyPtr         // *const T / *mut T
-	TyStr         // &str (fat pointer: ptr + len)
-	TySlice       // &[T] / &mut [T] (fat pointer: ptr + len)
-	TyArray       // [T; N]
-	TyTuple       // (T0, T1, ...)
-	TyStruct      // monomorphized user struct or closure env
-	TyEnum        // monomorphized user enum (tagged union)
-	TyString      // std::string::String
-	TyVec         // std::vec::Vec<T>
-	TyBox         // std::boxed::Box<T>
-	TyOption      // std::option::Option<T>
-	TyResult      // std::result::Result<T, E>
-	TyHashMap     // std::collections::HashMap<K, V>
-	TyHashSet     // std::collections::HashSet<T>
-	TyRc          // std::rc::Rc<T> / std::sync::Arc<T>
-	TyRefCell     // std::cell::RefCell<T>
-	TyCell        // std::cell::Cell<T>
-	TyUnsafeCell  // std::cell::UnsafeCell<T>
-	TyFile        // std::fs::File
-	TyBufReader   // std::io::BufReader<T>
-	TyInstant     // std::time::Instant
-	TyRange       // Range<T> / RangeInclusive<T>
-	TyFnPtr       // fn(Args...) -> Ret
-	TyFormatter   // &mut std::fmt::Formatter
-	TyDynTrait    // &dyn Trait / &mut dyn Trait / Box<dyn Trait> / Rc<dyn Trait> fat pointer
-	TyMutex       // std::sync::Mutex<T>
-	TyMutexGuard  // std::sync::MutexGuard<T>
-	TyRwLock      // std::sync::RwLock<T>
-	TyRwGuard     // std::sync::RwLockReadGuard<T> / RwLockWriteGuard<T>
-	TyAtomic      // std::sync::atomic::Atomic*
-	TyJoinHandle  // std::thread::JoinHandle<T>
-	TySender      // std::sync::mpsc::Sender<T>
-	TyReceiver    // std::sync::mpsc::Receiver<T>
-	TyTcpListener // std::net::TcpListener
-	TyTcpStream   // std::net::TcpStream
-	TyCommand     // std::process::Command
-	TyOutput      // std::process::Output
-	TyExitStatus  // std::process::ExitStatus
+	TyRef          // &T / &mut T
+	TyPtr          // *const T / *mut T
+	TyStr          // &str (fat pointer: ptr + len)
+	TySlice        // &[T] / &mut [T] (fat pointer: ptr + len)
+	TyArray        // [T; N]
+	TyTuple        // (T0, T1, ...)
+	TyStruct       // monomorphized user struct or closure env
+	TyEnum         // monomorphized user enum (tagged union)
+	TyString       // std::string::String
+	TyVec          // std::vec::Vec<T>
+	TyBox          // std::boxed::Box<T>
+	TyOption       // std::option::Option<T>
+	TyResult       // std::result::Result<T, E>
+	TyHashMap      // std::collections::HashMap<K, V>
+	TyHashSet      // std::collections::HashSet<T>
+	TyRc           // std::rc::Rc<T> / std::sync::Arc<T>
+	TyRefCell      // std::cell::RefCell<T>
+	TyCell         // std::cell::Cell<T>
+	TyUnsafeCell   // std::cell::UnsafeCell<T>
+	TyFile         // std::fs::File
+	TyBufReader    // std::io::BufReader<T>
+	TyInstant      // std::time::Instant
+	TyRange        // Range<T> / RangeInclusive<T>
+	TyFnPtr        // fn(Args...) -> Ret
+	TyFormatter    // &mut std::fmt::Formatter
+	TyDynTrait     // &dyn Trait / &mut dyn Trait / Box<dyn Trait> / Rc<dyn Trait> fat pointer
+	TyMutex        // std::sync::Mutex<T>
+	TyMutexGuard   // std::sync::MutexGuard<T>
+	TyRwLock       // std::sync::RwLock<T>
+	TyRwGuard      // std::sync::RwLockReadGuard<T> / RwLockWriteGuard<T>
+	TyAtomic       // std::sync::atomic::Atomic*
+	TyJoinHandle   // std::thread::JoinHandle<T>
+	TySender       // std::sync::mpsc::Sender<T>
+	TyReceiver     // std::sync::mpsc::Receiver<T>
+	TyTcpListener  // std::net::TcpListener
+	TyTcpStream    // std::net::TcpStream
+	TyCommand      // std::process::Command
+	TyOutput       // std::process::Output
+	TyExitStatus   // std::process::ExitStatus
+	TyDebugBuilder // fmt::DebugStruct/DebugTuple/DebugList/DebugSet/DebugMap; Name is the runtime kind (GR_DBG_*)
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -108,6 +109,7 @@ type Type struct {
 	DynOwned  bool    // for TyDynTrait: true only for owned Box<dyn Trait>
 	NoDrop    bool    // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
 	FnOnce    bool    // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
+	Deque     bool    // for TyVec: std::collections::VecDeque<T> (Vec's layout, a distinct type)
 }
 
 // Common singleton primitive types.

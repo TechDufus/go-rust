@@ -1545,3 +1545,63 @@ fn main() {
 		}
 	}
 }
+
+// A generic method's type parameter that only later uses pin (an
+// unannotated `let` matched through `tri!` and returned in a tuple) is
+// inferred from those uses, as rustc does; output recorded from rustc.
+func TestBuildInferGenericFromLaterUse(t *testing.T) {
+	src := `
+#[derive(Debug, Default)]
+enum Field {
+    #[default]
+    A,
+    B,
+}
+trait Access {
+    fn next_element<T: Default + std::fmt::Debug>(&mut self) -> Result<Option<T>, String>;
+}
+struct S(u8);
+impl Access for S {
+    fn next_element<T: Default + std::fmt::Debug>(&mut self) -> Result<Option<T>, String> {
+        self.0 += 1;
+        if self.0 > 2 { Ok(None) } else { Ok(Some(T::default())) }
+    }
+}
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        }
+    };
+}
+fn visit<A: Access>(mut seq: A) -> Result<(Field, u8), String> {
+    let tag = match tri!(seq.next_element()) {
+        Some(tag) => tag,
+        None => return Err("missing".to_string()),
+    };
+    Ok((tag, 7))
+}
+fn visit_late<A: Access>(mut seq: A) -> Result<(Field, u8), String> {
+    let mut tag = None;
+    while tag.is_none() {
+        tag = tri!(seq.next_element());
+    }
+    match tag {
+        None => Err("none".to_string()),
+        Some(tag) => Ok((tag, 9)),
+    }
+}
+fn main() {
+    println!("{:?} {:?} {:?}", visit(S(0)), visit(S(5)), visit_late(S(0)));
+    let _ = Field::B;
+}
+`
+	want := "Ok((A, 7)) Err(\"missing\") Ok((A, 9))\n"
+	for _, opt := range []bool{false, true} {
+		got, code := buildAndRun(t, "infer_later_use", src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("opt=%v mismatch (code=%d):\ngot:  %q\nwant: %q", opt, code, got, want)
+		}
+	}
+}

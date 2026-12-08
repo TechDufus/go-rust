@@ -333,12 +333,18 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_cmd_output"
 	case mir.TyExitStatus:
 		return "gr_exitstatus"
+	case mir.TyDebugBuilder:
+		return "gr_dbgb"
 	case mir.TyRef, mir.TyPtr, mir.TyBox:
 		return e.cType(t.Elem) + " *"
 	case mir.TyStruct, mir.TyEnum, mir.TyDynTrait:
 		return t.Name
 	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyHashSet, mir.TyRefCell, mir.TyCell, mir.TyUnsafeCell, mir.TyBufReader, mir.TyRange, mir.TyFnPtr,
 		mir.TyMutex, mir.TyMutexGuard, mir.TyRwLock, mir.TyRwGuard, mir.TyAtomic, mir.TyJoinHandle:
+		if t.Kind == mir.TyVec && t.Deque {
+			// VecDeque<T> has Vec<T>'s layout and runtime helpers.
+			return "gr_t_vec_" + t.Elem.Mangle()
+		}
 		return "gr_t_" + t.Mangle()
 	case mir.TyRc:
 		return "gr_t_" + t.Mangle() + " *"
@@ -1299,6 +1305,44 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "std_error_display":
 		self := fmt.Sprintf("(*(%s))", e.emitOp(fn, rv.Elems[0]))
 		fmt.Fprintf(out, "    gr_string_push_str((%s).buf, %s);\n", e.emitOp(fn, rv.Elems[1]), stdErrorDisplay(rv.Elems[0].Type().Elem, self))
+	case "fmt_alternate":
+		fmt.Fprintf(out, "    %s = (%s).alt != 0;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "dbgb_new":
+		f := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = gr_dbgb_new((%s).buf, (%s).alt, %s, %s);\n", dst, f, f, rv.Type.Name, e.emitOp(fn, rv.Elems[1]))
+	case "dbgb_entry", "dbgb_key", "dbgb_value":
+		// One entry rendered with Debug through the builder's Formatter,
+		// which carries the # flag to nested Debug impls.
+		b, sv := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { gr_dbgb *%s = %s;\n", b, e.emitOp(fn, rv.Elems[0]))
+		if rv.Intrinsic != "dbgb_value" {
+			fmt.Fprintf(out, "    gr_dbgb_begin(%s, %s);\n", b, e.emitOp(fn, rv.Elems[1]))
+		}
+		fmt.Fprintf(out, "    int %s = gr_dbg_alt; gr_dbg_alt = %s->alt;\n", sv, b)
+		e.emitFormatValueRaw(out, b+"->buf", e.emitOp(fn, rv.Elems[2]), rv.Elems[2].Type(), true)
+		fmt.Fprintf(out, "    gr_dbg_alt = %s;\n", sv)
+		if rv.Intrinsic == "dbgb_key" {
+			fmt.Fprintf(out, "    gr_string_push_cstr(%s->buf, \": \");\n", b)
+		} else {
+			fmt.Fprintf(out, "    gr_dbgb_end(%s);\n", b)
+		}
+		out.WriteString("    }\n")
+	case "dbgb_finish", "dbgb_finish_non_exhaustive":
+		fmt.Fprintf(out, "    gr_%s(%s);\n", rv.Intrinsic, e.emitOp(fn, rv.Elems[0]))
+	case "slice_to_vec":
+		// Bitwise copy of the slice's elements into a fresh buffer (MIR
+		// clones or moves as ownership requires).
+		s := e.nextTmp()
+		elemC := e.cType(rv.Type.Elem)
+		fmt.Fprintf(out, "    { %s %s = %s; %s.len = %s.len; %s.cap = %s.len; %s.ptr = %s.len ? (%s *)malloc(%s.len * sizeof(%s)) : NULL; if (%s.len) memcpy(%s.ptr, %s.ptr, %s.len * sizeof(%s)); }\n",
+			e.cType(rv.Elems[0].Type()), s, e.emitOp(fn, rv.Elems[0]), dst, s, dst, s, dst, s, elemC, s, elemC, s, dst, s, s, elemC)
+	case "vec_free_buffer":
+		fmt.Fprintf(out, "    free((%s).ptr);\n", e.emitOp(fn, rv.Elems[0]))
+	case "fmt_delegate":
+		f, sv := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { gr_fmt %s = %s; int %s = gr_dbg_alt; gr_dbg_alt = %s.alt;\n", f, e.emitOp(fn, rv.Elems[1]), sv, f)
+		e.emitFormatValue(out, fn, f+".buf", rv.Elems[0], rv.FmtPieces[0].Spec)
+		fmt.Fprintf(out, "    gr_dbg_alt = %s; }\n", sv)
 	case "fmt_write_str":
 		fop := e.emitOp(fn, rv.Elems[0])
 		sop := rv.Elems[1]
@@ -1348,6 +1392,8 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			cmpExpr = fmt.Sprintf("(gr_str_cmp(%s->ptr[_p], %s) > 0)", vp, tk)
 		} else if vt.Elem.Kind == mir.TyString {
 			cmpExpr = fmt.Sprintf("(gr_str_cmp(gr_string_as_str(%s->ptr[_p]), gr_string_as_str(%s)) > 0)", vp, tk)
+		} else if needsStructuralCmp(vt.Elem) {
+			cmpExpr = fmt.Sprintf("(%s > 0)", e.emitStructuralCmpExpr(vt.Elem, vp+"->ptr[_p]", tk))
 		}
 		fmt.Fprintf(out, "    { %s *%s = %s; for (size_t %s = 1; %s < %s->len; %s++) { %s %s = %s->ptr[%s]; size_t %s = %s; while (%s > 0) { size_t _p = %s - 1; if (!(%s)) break; %s->ptr[%s] = %s->ptr[_p]; %s = _p; } %s->ptr[%s] = %s; } }\n",
 			e.cType(vt), vp, e.emitOp(fn, rv.Elems[0]), ti, ti, vp, ti, elemC, tk, vp, ti, tj, ti, tj, tj,
@@ -1633,9 +1679,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			ts, ti, ts, ti, ts, ti, ts, dst)
 	case "str_from_utf8":
 		sop := e.emitOp(fn, rv.Elems[0])
-		ts := e.nextTmp()
-		fmt.Fprintf(out, "    { %s %s = %s; (%s).is_ok = true; (%s).u.ok = gr_str_lit((const char *)%s.ptr, %s.len); }\n",
-			e.cType(rv.Elems[0].Type()), ts, sop, dst, dst, ts, ts)
+		ts, tl := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; int %s; size_t _vu = gr_utf8_check((const uint8_t *)%s.ptr, %s.len, &%s); if (%s < 0) { (%s).is_ok = true; (%s).u.ok = gr_str_lit((const char *)%s.ptr, %s.len); } else { %s } }\n",
+			e.cType(rv.Elems[0].Type()), ts, sop, tl, ts, ts, tl, tl, dst, dst, ts, ts, utf8Err(dst, rv.Type, tl, ""))
 	case "string_from_str":
 		fmt.Fprintf(out, "    %s = gr_string_from_str(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "cstring_new":
@@ -1645,9 +1691,14 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			e.cType(rv.Elems[0].Type()), tv, vop, ti, ti, tv, ti, tv, ti, dst, dst, dst, dst, tv, tv)
 	case "string_from_utf8":
 		vop := e.emitOp(fn, rv.Elems[0])
+		tv, tl := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; int %s; size_t _vu = gr_utf8_check((const uint8_t *)%s.ptr, %s.len, &%s); if (%s < 0) { (%s).is_ok = true; (%s).u.ok = gr_string_from_str(gr_str_lit((const char *)%s.ptr, %s.len)); } else { %s } }\n",
+			e.cType(rv.Elems[0].Type()), tv, vop, tl, tv, tv, tl, tl, dst, dst, tv, tv, utf8Err(dst, rv.Type, tl, tv))
+	case "string_from_utf8_lossy":
+		vop := e.emitOp(fn, rv.Elems[0])
 		tv := e.nextTmp()
-		fmt.Fprintf(out, "    { %s %s = %s; (%s).is_ok = true; (%s).u.ok = gr_string_from_str(gr_str_lit((const char *)%s.ptr, %s.len)); }\n",
-			e.cType(rv.Elems[0].Type()), tv, vop, dst, dst, tv, tv)
+		fmt.Fprintf(out, "    { %s %s = %s; %s = gr_utf8_lossy((const uint8_t *)%s.ptr, %s.len); }\n",
+			e.cType(rv.Elems[0].Type()), tv, vop, dst, tv, tv)
 	case "string_from_utf8_unchecked":
 		vop := e.emitOp(fn, rv.Elems[0])
 		tv := e.nextTmp()
@@ -2461,6 +2512,21 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; %s = %s(_a, _b, &_r) ? (%s) : _r; }\n", ct, a, b, dst, bfn, maxE)
 			}
 		}
+	case "slice_rotate_left", "slice_rotate_right":
+		st := rv.Elems[0].Type()
+		elemC := e.cType(st.Elem)
+		ts := e.nextTmp()
+		arg := "mid"
+		if rv.Intrinsic == "slice_rotate_right" {
+			arg = "k"
+		}
+		// rotate_right(k) is rotate_left(len - k).
+		mid := "_k"
+		if rv.Intrinsic == "slice_rotate_right" {
+			mid = "(_n - _k)"
+		}
+		fmt.Fprintf(out, "    { %s %s = %s; size_t _n = %s.len, _k = (size_t)(%s); if (_k > _n) gr_panic(\"assertion failed: %s <= self.len()\"); size_t _m = %s; if (_m > 0 && _m < _n) { %s *_t = (%s *)malloc(_m * sizeof(%s)); memcpy(_t, %s.ptr, _m * sizeof(%s)); memmove(%s.ptr, %s.ptr + _m, (_n - _m) * sizeof(%s)); memcpy(%s.ptr + (_n - _m), _t, _m * sizeof(%s)); free(_t); } }\n",
+			e.cType(st), ts, e.emitOp(fn, rv.Elems[0]), ts, e.emitOp(fn, rv.Elems[1]), arg, mid, elemC, elemC, elemC, ts, elemC, ts, ts, elemC, ts, elemC)
 	case "int_rotate_right":
 		cfn := "gr_rotr32"
 		if rv.Type.Kind == mir.TyU64 || rv.Type.Kind == mir.TyI64 {
@@ -2723,7 +2789,15 @@ func (e *emitter) emitFormatArgs(out *strings.Builder, fn *mir.Function, dst str
 			continue
 		}
 		arg := rv.Elems[piece.Arg]
+		// The spec's # flag is what nested derived/std Debug impls and user
+		// Formatters see while this argument is rendered.
+		alt := 0
+		if piece.Spec.Alternate {
+			alt = 1
+		}
+		fmt.Fprintf(out, "    { int _alt_sv = gr_dbg_alt; gr_dbg_alt = %d;\n", alt)
 		e.emitFormatValue(out, fn, "&"+dst, arg, piece.Spec)
+		out.WriteString("    gr_dbg_alt = _alt_sv; }\n")
 	}
 }
 
@@ -2761,8 +2835,8 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	case mir.TyChar:
 		tc := e.nextTmp()
 		if spec.Trait == "?" {
-			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); gr_string_push_cstr(&%s, \"'\"); gr_string_push_char(&%s, %s); gr_string_push_cstr(&%s, \"'\"); gr_fmt_push_padded(%s, gr_string_as_str(%s), '%c', %d, %d, '<'); }\n",
-				tc, tc, tc, valS, tc, bufExpr, tc, fillC, alignC, width)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "    gr_fmt_debug_char(%s, %s);\n", bufExpr, valS)
 		} else {
 			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); gr_string_push_char(&%s, %s); gr_fmt_push_padded(%s, gr_string_as_str(%s), '%c', %d, %d, '<'); }\n",
 				tc, tc, valS, bufExpr, tc, fillC, alignC, width)
@@ -2781,13 +2855,15 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 		fmt.Fprintf(out, "    gr_fmt_f64(%s, %s, '%c', %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec)
 	case mir.TyStr:
 		if spec.Trait == "?" {
-			fmt.Fprintf(out, "    gr_string_push_cstr(%s, \"\\\"\"); gr_string_push_str(%s, %s); gr_string_push_cstr(%s, \"\\\"\");\n", bufExpr, bufExpr, valS, bufExpr)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, %s);\n", bufExpr, valS)
 		} else {
 			fmt.Fprintf(out, "    gr_fmt_push_padded(%s, %s, '%c', %d, %d, '<');\n", bufExpr, valS, fillC, alignC, width)
 		}
 	case mir.TyString:
 		if spec.Trait == "?" {
-			fmt.Fprintf(out, "    gr_string_push_cstr(%s, \"\\\"\"); gr_string_push_str(%s, gr_string_as_str(%s)); gr_string_push_cstr(%s, \"\\\"\");\n", bufExpr, bufExpr, valS, bufExpr)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, gr_string_as_str(%s));\n", bufExpr, valS)
 		} else {
 			fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_string_as_str(%s), '%c', %d, %d, '<');\n", bufExpr, valS, fillC, alignC, width)
 		}
@@ -2801,7 +2877,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 				for _, m := range dtDef.Methods {
 					if m.Name == want {
 						tv, tf := e.nextTmp(), e.nextTmp()
-						fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s }; (%s.vt->m_%s)(%s.data, %s); }\n",
+						fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s, gr_dbg_alt }; (%s.vt->m_%s)(%s.data, %s); }\n",
 							e.cType(ty), tv, valS, tf, bufExpr, tv, want, tv, tf)
 						return
 					}
@@ -2820,7 +2896,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 		if spec.Trait == "" {
 			if matched := e.userFmtFn(ty, "Display"); matched != "" {
 				tv, tf := e.nextTmp(), e.nextTmp()
-				fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s }; %s(&%s, %s); }\n",
+				fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s, gr_dbg_alt }; %s(&%s, %s); }\n",
 					e.cType(ty), tv, valS, tf, bufExpr, matched, tv, tf)
 				return
 			}
@@ -2852,7 +2928,8 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		fmt.Fprintf(out, "      gr_fmt_bool(%s, %s, ' ', 0, 0);\n", bufExpr, exprS)
 	case mir.TyChar:
 		if debugMode {
-			fmt.Fprintf(out, "      gr_string_push_cstr(%s, \"'\"); gr_string_push_char(%s, %s); gr_string_push_cstr(%s, \"'\");\n", bufExpr, bufExpr, exprS, bufExpr)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "      gr_fmt_debug_char(%s, %s);\n", bufExpr, exprS)
 		} else {
 			fmt.Fprintf(out, "      gr_string_push_char(%s, %s);\n", bufExpr, exprS)
 		}
@@ -2870,58 +2947,57 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		fmt.Fprintf(out, "      gr_fmt_f64(%s, %s, ' ', 0, 0, -1);\n", bufExpr, exprS)
 	case mir.TyStr:
 		if debugMode {
-			fmt.Fprintf(out, "      gr_string_push_cstr(%s, \"\\\"\"); gr_string_push_str(%s, %s); gr_string_push_cstr(%s, \"\\\"\");\n", bufExpr, bufExpr, exprS, bufExpr)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "      gr_fmt_debug_str(%s, %s);\n", bufExpr, exprS)
 		} else {
 			fmt.Fprintf(out, "      gr_string_push_str(%s, %s);\n", bufExpr, exprS)
 		}
 	case mir.TyString:
 		if debugMode {
-			fmt.Fprintf(out, "      gr_string_push_cstr(%s, \"\\\"\"); gr_string_push_str(%s, gr_string_as_str(%s)); gr_string_push_cstr(%s, \"\\\"\");\n", bufExpr, bufExpr, exprS, bufExpr)
+			e.ensureDebugEscape()
+			fmt.Fprintf(out, "      gr_fmt_debug_str(%s, gr_string_as_str(%s));\n", bufExpr, exprS)
 		} else {
 			fmt.Fprintf(out, "      gr_string_push_str(%s, gr_string_as_str(%s));\n", bufExpr, exprS)
 		}
-	case mir.TyVec, mir.TySlice:
+	case mir.TyVec, mir.TySlice, mir.TyArray:
 		tv, ti := e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "      { %s %s = %s; gr_string_push_cstr(%s, \"[\"); for (size_t %s = 0; %s < %s.len; %s++) { if (%s > 0) gr_string_push_cstr(%s, \", \");\n",
-			e.cType(ty), tv, exprS, bufExpr, ti, ti, tv, ti, ti, bufExpr)
-		e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.ptr[%s]", tv, ti), ty.Elem, true)
-		fmt.Fprintf(out, "      } gr_string_push_cstr(%s, \"]\"); }\n", bufExpr)
-	case mir.TyArray:
-		tv, ti := e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "      { %s %s = %s; gr_string_push_cstr(%s, \"[\"); for (size_t %s = 0; %s < %d; %s++) { if (%s > 0) gr_string_push_cstr(%s, \", \");\n",
-			e.cType(ty), tv, exprS, bufExpr, ti, ti, ty.Len, ti, ti, bufExpr)
-		e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.data[%s]", tv, ti), ty.Elem, true)
-		fmt.Fprintf(out, "      } gr_string_push_cstr(%s, \"]\"); }\n", bufExpr)
+		n, elem := tv+".len", tv+".ptr["+ti+"]"
+		if ty.Kind == mir.TyArray {
+			n, elem = strconv.FormatInt(ty.Len, 10), tv+".data["+ti+"]"
+		}
+		fmt.Fprintf(out, "      { %s %s = %s;\n", e.cType(ty), tv, exprS)
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_LIST", "")
+		fmt.Fprintf(out, "      for (size_t %s = 0; %s < %s; %s++) {\n", ti, ti, n, ti)
+		e.dbgEntry(out, b, "", elem, ty.Elem)
+		fmt.Fprintf(out, "      } gr_dbgb_finish(&%s); }\n", b)
 	case mir.TyTuple:
 		tv := e.nextTmp()
-		fmt.Fprintf(out, "      { %s %s = %s; gr_string_push_cstr(%s, \"(\");\n", e.cType(ty), tv, exprS, bufExpr)
+		fmt.Fprintf(out, "      { %s %s = %s;\n", e.cType(ty), tv, exprS)
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_TUPLE", "")
 		for i, et := range ty.Elems {
-			if i > 0 {
-				fmt.Fprintf(out, "        gr_string_push_cstr(%s, \", \");\n", bufExpr)
-			}
-			e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.f%d", tv, i), et, true)
+			e.dbgEntry(out, b, "", fmt.Sprintf("%s.f%d", tv, i), et)
 		}
-		if len(ty.Elems) == 1 {
-			fmt.Fprintf(out, "        gr_string_push_cstr(%s, \",\");\n", bufExpr)
-		}
-		fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); }\n", bufExpr)
+		fmt.Fprintf(out, "      gr_dbgb_finish(&%s); }\n", b)
 	case mir.TyOption:
 		tv := e.nextTmp()
-		fmt.Fprintf(out, "      { %s %s = %s; if (%s.is_some) { gr_string_push_cstr(%s, \"Some(\");\n", e.cType(ty), tv, exprS, tv, bufExpr)
-		e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.val", tv), ty.Elem, true)
-		fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); } else { gr_string_push_cstr(%s, \"None\"); } }\n", bufExpr, bufExpr)
+		fmt.Fprintf(out, "      { %s %s = %s; if (%s.is_some) {\n", e.cType(ty), tv, exprS, tv)
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_TUPLE", "Some")
+		e.dbgEntry(out, b, "", tv+".val", ty.Elem)
+		fmt.Fprintf(out, "      gr_dbgb_finish(&%s); } else { gr_string_push_cstr(%s, \"None\"); } }\n", b, bufExpr)
 	case mir.TyResult:
 		tv := e.nextTmp()
-		fmt.Fprintf(out, "      { %s %s = %s; if (%s.is_ok) { gr_string_push_cstr(%s, \"Ok(\");\n", e.cType(ty), tv, exprS, tv, bufExpr)
-		e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.u.ok", tv), ty.Ok, true)
-		fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); } else { gr_string_push_cstr(%s, \"Err(\");\n", bufExpr, bufExpr)
-		e.emitFormatValueRaw(out, bufExpr, fmt.Sprintf("%s.u.err", tv), ty.Err, true)
-		fmt.Fprintf(out, "        gr_string_push_cstr(%s, \")\"); } }\n", bufExpr)
+		fmt.Fprintf(out, "      { %s %s = %s; if (%s.is_ok) {\n", e.cType(ty), tv, exprS, tv)
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_TUPLE", "Ok")
+		e.dbgEntry(out, b, "", tv+".u.ok", ty.Ok)
+		fmt.Fprintf(out, "      gr_dbgb_finish(&%s); } else {\n", b)
+		b = e.dbgOpen(out, bufExpr, "GR_DBG_TUPLE", "Err")
+		e.dbgEntry(out, b, "", tv+".u.err", ty.Err)
+		fmt.Fprintf(out, "      gr_dbgb_finish(&%s); } }\n", b)
 	case mir.TyStruct, mir.TyEnum:
 		if debugMode {
 			if userFmt := e.userFmtFn(ty, "Debug"); userFmt != "" {
 				tv, tf := e.nextTmp(), e.nextTmp()
-				fmt.Fprintf(out, "      { %s %s = %s; gr_fmt %s = { %s }; %s(&%s, %s); }\n",
+				fmt.Fprintf(out, "      { %s %s = %s; gr_fmt %s = { %s, gr_dbg_alt }; %s(&%s, %s); }\n",
 					e.cType(ty), tv, exprS, tf, bufExpr, userFmt, tv, tf)
 				return
 			}
@@ -2951,7 +3027,7 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 				for _, m := range dtDef.Methods {
 					if m.Name == want {
 						tv, tf := e.nextTmp(), e.nextTmp()
-						fmt.Fprintf(out, "      { %s %s = %s; gr_fmt %s = { %s }; (%s.vt->m_%s)(%s.data, %s); }\n",
+						fmt.Fprintf(out, "      { %s %s = %s; gr_fmt %s = { %s, gr_dbg_alt }; (%s.vt->m_%s)(%s.data, %s); }\n",
 							e.cType(ty), tv, exprS, tf, bufExpr, tv, want, tv, tf)
 						return
 					}
@@ -3006,60 +3082,61 @@ func (e *emitter) ensureDbgHelper(ty *mir.Type) string {
 		stDef := e.structByKey[ty.Name]
 		if len(stDef.Fields) == 0 {
 			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust))
-		} else if stDef.Tuple {
-			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust+"("))
-			for fi, fld := range stDef.Fields {
-				if fi > 0 {
-					body.WriteString("    gr_string_push_cstr(buf, \", \");\n")
-				}
-				e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.f_%s", fld.Name), fld.Type, true)
-			}
-			body.WriteString("    gr_string_push_cstr(buf, \")\");\n")
 		} else {
-			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust+" { "))
-			for fi, fld := range stDef.Fields {
-				if fi > 0 {
-					body.WriteString("    gr_string_push_cstr(buf, \", \");\n")
-				}
-				fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(fld.Name+": "))
-				e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.f_%s", fld.Name), fld.Type, true)
-			}
-			body.WriteString("    gr_string_push_cstr(buf, \" }\");\n")
+			e.emitDbgFields(&body, stDef.Rust, stDef.Tuple, stDef.Fields, "val.")
 		}
 	case mir.TyEnum:
 		enDef := e.enumByKey[ty.Name]
 		body.WriteString("    switch (val.tag) {\n")
 		for vi, v := range enDef.Variants {
-			fmt.Fprintf(&body, "    case %dLL:\n", v.Disc)
+			fmt.Fprintf(&body, "    case %dLL: {\n", v.Disc)
 			if len(v.Fields) == 0 {
 				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name))
-			} else if v.Tuple {
-				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name+"("))
-				for fi, fld := range v.Fields {
-					if fi > 0 {
-						body.WriteString("        gr_string_push_cstr(buf, \", \");\n")
-					}
-					e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.u.v%d.f_%s", vi, fld.Name), fld.Type, true)
-				}
-				body.WriteString("        gr_string_push_cstr(buf, \")\");\n")
 			} else {
-				fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(v.Name+" { "))
-				for fi, fld := range v.Fields {
-					if fi > 0 {
-						body.WriteString("        gr_string_push_cstr(buf, \", \");\n")
-					}
-					fmt.Fprintf(&body, "        gr_string_push_cstr(buf, %s);\n", cQuote(fld.Name+": "))
-					e.emitFormatValueRaw(&body, "buf", fmt.Sprintf("val.u.v%d.f_%s", vi, fld.Name), fld.Type, true)
-				}
-				body.WriteString("        gr_string_push_cstr(buf, \" }\");\n")
+				e.emitDbgFields(&body, v.Name, v.Tuple, v.Fields, fmt.Sprintf("val.u.v%d.", vi))
 			}
-			body.WriteString("        break;\n")
+			body.WriteString("        break; }\n")
 		}
 		body.WriteString("    }\n")
 	}
 	body.WriteString("}\n")
 	e.eqDecls.WriteString(body.String())
 	return fnName
+}
+
+// emitDbgFields writes derived Debug of a struct or variant named name into
+// buf: debug_tuple for tuple fields, debug_struct for named fields. acc is
+// the C accessor prefix of the fields ("val." or "val.u.vN.").
+func (e *emitter) emitDbgFields(out *strings.Builder, name string, tuple bool, fields []mir.Field, acc string) {
+	kind := "GR_DBG_STRUCT"
+	if tuple {
+		kind = "GR_DBG_TUPLE"
+	}
+	b := e.dbgOpen(out, "buf", kind, name)
+	for _, fld := range fields {
+		label := fld.Name
+		if tuple {
+			label = ""
+		}
+		e.dbgEntry(out, b, label, acc+"f_"+fld.Name, fld.Type)
+	}
+	fmt.Fprintf(out, "      gr_dbgb_finish(&%s);\n", b)
+}
+
+// dbgOpen declares a Debug builder writing to bufExpr with the inherited #
+// flag and returns its C variable.
+func (e *emitter) dbgOpen(out *strings.Builder, bufExpr, kind, name string) string {
+	b := e.nextTmp()
+	fmt.Fprintf(out, "      gr_dbgb %s = gr_dbgb_new(%s, gr_dbg_alt, %s, gr_str_lit(%s, %d));\n", b, bufExpr, kind, cQuote(name), len(name))
+	return b
+}
+
+// dbgEntry emits one builder entry: a field label (named struct fields only)
+// and the Debug of value valS of type ty.
+func (e *emitter) dbgEntry(out *strings.Builder, b, label, valS string, ty *mir.Type) {
+	fmt.Fprintf(out, "      gr_dbgb_begin(&%s, gr_str_lit(%s, %d));\n", b, cQuote(label), len(label))
+	e.emitFormatValueRaw(out, b+".buf", valS, ty, true)
+	fmt.Fprintf(out, "      gr_dbgb_end(&%s);\n", b)
 }
 
 func (e *emitter) needsStructuralEq(lt, rt *mir.Type) bool {

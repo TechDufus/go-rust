@@ -433,9 +433,11 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 	case VFloat:
 		fmtFloat(sb, v, st, true)
 	case VChar:
-		pad(sb, quoteChar(rune(v.N)), st, '<')
+		// Debug of char and str writes the quoted form unpadded (rustc ignores
+		// width/fill for them).
+		sb.WriteString(quoteChar(rune(v.N)))
 	case VStr, VString:
-		pad(sb, quoteStr(v.Str()), st, '<')
+		sb.WriteString(quoteStr(v.Str()))
 	case VTuple:
 		in.debugSeq(sb, "(", ")", v.List().E, st, pos, len(v.List().E) == 1)
 	case VArray, VVec, VSlice:

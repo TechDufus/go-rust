@@ -1,0 +1,100 @@
+[Empty, Circle(Point { x: 1, y: -2 }, 3), Poly { pts: [Point { x: 1, y: -2 }, Point { x: 0, y: 0 }], closed: true }, Poly { pts: [], closed: false }]
+[
+    Empty,
+    Circle(
+        Point {
+            x: 1,
+            y: -2,
+        },
+        3,
+    ),
+    Poly {
+        pts: [
+            Point {
+                x: 1,
+                y: -2,
+            },
+            Point {
+                x: 0,
+                y: 0,
+            },
+        ],
+        closed: true,
+    },
+    Poly {
+        pts: [],
+        closed: false,
+    },
+]
+(
+    1,
+    "a",
+)
+(
+    5,
+) Unit
+Wrap(
+    Some(
+        (
+            7,
+            "x\ny",
+        ),
+    ),
+)
+Ok(
+    [
+        1,
+    ],
+)
+[
+    [
+        1,
+        2,
+    ],
+    [
+        3,
+        4,
+    ],
+]
+Secret { id: 9, tags: ["a", "b"], .. }
+Secret {
+    id: 9,
+    tags: [
+        "a",
+        "b",
+    ],
+    ..
+}
+{"one": 1, "two": 2}
+{
+    "one": 1,
+    "two": 2,
+}
+{3, 1} {}
+[4, 5, "end"]
+[
+    4,
+    "end",
+]
+Tup(1, Point { x: 1, y: -2 })
+Tup(
+    1,
+    Point {
+        x: 1,
+        y: -2,
+    },
+)
+Flag Flag(alt)
+[
+    Flag(alt),
+]
+Plain[Point { x: 1, y: -2 }]
+Empty[]E2 { .. }
+Empty[]E2 { .. }
+Some(
+    Secret {
+        id: 1,
+        tags: [],
+        ..
+    },
+)

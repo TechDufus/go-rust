@@ -1250,6 +1250,234 @@ pub mod io {
         Other,
     }
 }
+// std::io::Cursor for the native backend (the interpreter has a native
+// Cursor; MIR lowering maps io::Cursor onto this definition). Per-inner-type
+// inherent impls stand in for Cursor's `T: AsRef<[u8]>` / Write impls, so
+// the shim adds no trait impls to std's own types.
+pub mod __gorust_mir {
+    use crate::io::{Error, ErrorKind, SeekFrom};
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Cursor<T> {
+        inner: T,
+        pos: u64,
+    }
+
+    impl<T> Cursor<T> {
+        pub const fn new(inner: T) -> Cursor<T> {
+            Cursor { inner, pos: 0 }
+        }
+        pub fn into_inner(self) -> T {
+            self.inner
+        }
+        pub const fn get_ref(&self) -> &T {
+            &self.inner
+        }
+        pub fn get_mut(&mut self) -> &mut T {
+            &mut self.inner
+        }
+        pub const fn position(&self) -> u64 {
+            self.pos
+        }
+        pub fn set_position(&mut self, pos: u64) {
+            self.pos = pos;
+        }
+        pub fn stream_position(&mut self) -> crate::io::Result<u64> {
+            Ok(self.pos)
+        }
+        pub fn rewind(&mut self) -> crate::io::Result<()> {
+            self.pos = 0;
+            Ok(())
+        }
+        pub fn flush(&mut self) -> crate::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub struct CursorLines<T> {
+        cur: Cursor<T>,
+    }
+
+    macro_rules! cursor_read_impl {
+        ($([$($g:tt)*] $t:ty, $i:ident => $e:expr;)*) => { $(
+            impl<$($g)*> Cursor<$t> {
+                fn cursor_bytes(&self) -> &[u8] {
+                    let $i = &self.inner;
+                    $e
+                }
+                fn start(&self) -> usize {
+                    let len = self.cursor_bytes().len() as u64;
+                    if self.pos < len { self.pos as usize } else { len as usize }
+                }
+                pub fn fill_buf(&mut self) -> crate::io::Result<&[u8]> {
+                    let s = self.start();
+                    Ok(&self.cursor_bytes()[s..])
+                }
+                pub fn consume(&mut self, amt: usize) {
+                    self.pos += amt as u64;
+                }
+                pub fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+                    let s = self.start();
+                    let data = self.cursor_bytes();
+                    let n = crate::cmp::min(data.len() - s, buf.len());
+                    buf[..n].copy_from_slice(&data[s..s + n]);
+                    self.pos += n as u64;
+                    Ok(n)
+                }
+                pub fn read_exact(&mut self, buf: &mut [u8]) -> crate::io::Result<()> {
+                    let s = self.start();
+                    let data = self.cursor_bytes();
+                    if data.len() - s < buf.len() {
+                        self.pos = data.len() as u64;
+                        return Err(Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+                    }
+                    buf.copy_from_slice(&data[s..s + buf.len()]);
+                    self.pos += buf.len() as u64;
+                    Ok(())
+                }
+                pub fn read_to_end(&mut self, buf: &mut crate::vec::Vec<u8>) -> crate::io::Result<usize> {
+                    let s = self.start();
+                    let data = self.cursor_bytes();
+                    buf.extend_from_slice(&data[s..]);
+                    self.pos += (data.len() - s) as u64;
+                    Ok(data.len() - s)
+                }
+                pub fn read_to_string(&mut self, buf: &mut crate::string::String) -> crate::io::Result<usize> {
+                    let s = self.start();
+                    let data = self.cursor_bytes();
+                    match crate::str::from_utf8(&data[s..]) {
+                        Ok(text) => {
+                            buf.push_str(text);
+                            self.pos += (data.len() - s) as u64;
+                            Ok(data.len() - s)
+                        }
+                        Err(_) => Err(Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+                    }
+                }
+                pub fn read_until(&mut self, byte: u8, buf: &mut crate::vec::Vec<u8>) -> crate::io::Result<usize> {
+                    let s = self.start();
+                    let data = self.cursor_bytes();
+                    let mut end = s;
+                    while end < data.len() {
+                        end += 1;
+                        if data[end - 1] == byte {
+                            break;
+                        }
+                    }
+                    buf.extend_from_slice(&data[s..end]);
+                    self.pos += (end - s) as u64;
+                    Ok(end - s)
+                }
+                pub fn read_line(&mut self, buf: &mut crate::string::String) -> crate::io::Result<usize> {
+                    let mut bytes = crate::vec::Vec::new();
+                    let n = self.read_until(b'\n', &mut bytes)?;
+                    match crate::string::String::from_utf8(bytes) {
+                        Ok(text) => {
+                            buf.push_str(&text);
+                            Ok(n)
+                        }
+                        Err(_) => Err(Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+                    }
+                }
+                pub fn lines(self) -> CursorLines<$t> {
+                    CursorLines { cur: self }
+                }
+                pub fn seek(&mut self, style: SeekFrom) -> crate::io::Result<u64> {
+                    let (base, off) = match style {
+                        SeekFrom::Start(n) => {
+                            self.pos = n;
+                            return Ok(n);
+                        }
+                        SeekFrom::End(n) => (self.cursor_bytes().len() as u64, n),
+                        SeekFrom::Current(n) => (self.pos, n),
+                    };
+                    let target = if off >= 0 { base.checked_add(off as u64) } else { base.checked_sub(0u64.wrapping_sub(off as u64)) };
+                    match target {
+                        Some(n) => {
+                            self.pos = n;
+                            Ok(n)
+                        }
+                        None => Err(Error::new(ErrorKind::InvalidInput, "invalid seek to a negative or overflowing position")),
+                    }
+                }
+            }
+
+            impl<$($g)*> Iterator for CursorLines<$t> {
+                type Item = crate::result::Result<crate::string::String, Error>;
+                fn next(&mut self) -> Option<crate::result::Result<crate::string::String, Error>> {
+                    let mut line = crate::string::String::new();
+                    match self.cur.read_line(&mut line) {
+                        Ok(0) => None,
+                        Ok(_) => {
+                            if line.ends_with('\n') {
+                                line.pop();
+                                if line.ends_with('\r') {
+                                    line.pop();
+                                }
+                            }
+                            Some(Ok(line))
+                        }
+                        Err(e) => Some(Err(e)),
+                    }
+                }
+            }
+        )* };
+    }
+    cursor_read_impl! {
+        [] crate::vec::Vec<u8>, v => v.as_slice();
+        ['a] &'a crate::vec::Vec<u8>, v => v.as_slice();
+        ['a] &'a mut crate::vec::Vec<u8>, v => v.as_slice();
+        ['a] &'a [u8], v => *v;
+        ['a] &'a mut [u8], v => &v[..];
+        [const N: usize] [u8; N], v => &v[..];
+        ['a, const N: usize] &'a [u8; N], v => &v[..];
+        [] crate::string::String, v => v.as_bytes();
+        ['a] &'a str, v => v.as_bytes();
+    }
+
+    macro_rules! cursor_write_impl {
+        ($([$($g:tt)*] $t:ty, $i:ident, $pos:ident, $buf:ident => $e:expr;)*) => { $(
+            impl<$($g)*> Cursor<$t> {
+                pub fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+                    let $pos = self.pos as usize;
+                    let $buf = buf;
+                    let $i = &mut self.inner;
+                    let n: usize = $e;
+                    self.pos += n as u64;
+                    Ok(n)
+                }
+                pub fn write_all(&mut self, buf: &[u8]) -> crate::io::Result<()> {
+                    let n = self.write(buf)?;
+                    if n < buf.len() {
+                        return Err(Error::new(ErrorKind::WriteZero, "failed to write whole buffer"));
+                    }
+                    Ok(())
+                }
+            }
+        )* };
+    }
+    fn vec_write(v: &mut crate::vec::Vec<u8>, pos: usize, buf: &[u8]) -> usize {
+        if pos > v.len() {
+            v.resize(pos, 0);
+        }
+        let over = crate::cmp::min(v.len() - pos, buf.len());
+        v[pos..pos + over].copy_from_slice(&buf[..over]);
+        v.extend_from_slice(&buf[over..]);
+        buf.len()
+    }
+    fn slice_write(s: &mut [u8], pos: usize, buf: &[u8]) -> usize {
+        let pos = crate::cmp::min(pos, s.len());
+        let n = crate::cmp::min(s.len() - pos, buf.len());
+        s[pos..pos + n].copy_from_slice(&buf[..n]);
+        n
+    }
+    cursor_write_impl! {
+        [] crate::vec::Vec<u8>, v, p, b => vec_write(v, p, b);
+        ['a] &'a mut crate::vec::Vec<u8>, v, p, b => vec_write(v, p, b);
+        ['a] &'a mut [u8], v, p, b => slice_write(v, p, b);
+        [const N: usize] [u8; N], v, p, b => slice_write(&mut v[..], p, b);
+    }
+}
 pub mod alloc {
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub struct Layout {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/TechDufus/go-rust/interp"
 	"github.com/TechDufus/go-rust/mir"
 )
 
@@ -110,10 +111,113 @@ func stdErrorDisplay(ty *mir.Type, v string) string {
 	}
 	field, msgs, ok := mir.StdErrorMessages(ty.Name)
 	if !ok {
-		return ""
+		return utf8ErrorDisplay(ty, v)
 	}
 	if field == "" {
 		return msgChoice("1", msgs)
 	}
 	return msgChoice(fmt.Sprintf("((%s).%s.tag + 1)", v, field), msgs)
+}
+
+// utf8ErrorDisplay is the C gr_str of Display for value v of the synthesized
+// Utf8Error / FromUtf8Error type ty, or "".
+func utf8ErrorDisplay(ty *mir.Type, v string) string {
+	if ty == nil || ty.Kind != mir.TyStruct {
+		return ""
+	}
+	switch mir.StdUtf8Error(ty.Name) {
+	case 1:
+	case 2:
+		v = fmt.Sprintf("(%s).f_error", v)
+	default:
+		return ""
+	}
+	return fmt.Sprintf("gr_utf8_error_msg((%s).f_valid_up_to, (%s).f_error_len.is_some, (%s).f_error_len.val)", v, v, v)
+}
+
+// utf8Err is the C statement storing a UTF-8 validation failure (_vu =
+// valid_up_to, error-length variable el: 0 for None) into the Err of result
+// dst of type rt. bytes is the C expression of the input Vec for
+// FromUtf8Error ("" for Utf8Error); a String error gets rustc's message.
+func utf8Err(dst string, rt *mir.Type, el, bytes string) string {
+	set := func(e string) string {
+		return fmt.Sprintf("%s.f_valid_up_to = _vu; %s.f_error_len.is_some = %s > 0; %s.f_error_len.val = (uint8_t)%s;", e, e, el, e, el)
+	}
+	if rt.Err != nil && rt.Err.Kind == mir.TyStruct {
+		switch mir.StdUtf8Error(rt.Err.Name) {
+		case 1:
+			return fmt.Sprintf("(%s).is_ok = false; %s", dst, set(fmt.Sprintf("(%s).u.err", dst)))
+		case 2:
+			return fmt.Sprintf("(%s).is_ok = false; (%s).u.err.f_bytes = %s; %s", dst, dst, bytes, set(fmt.Sprintf("(%s).u.err.f_error", dst)))
+		}
+	}
+	return fmt.Sprintf("(%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_utf8_error_msg(_vu, %s > 0, (uint8_t)%s));", dst, dst, el, el)
+}
+
+// ensureDebugEscape emits (once) gr_fmt_debug_str / gr_fmt_debug_char:
+// Debug of str and char with char::escape_debug, from the interpreter's
+// table of escaped code points.
+func (e *emitter) ensureDebugEscape() {
+	if e.emittedHelp["gr_fmt_debug_str"] {
+		return
+	}
+	e.emittedHelp["gr_fmt_debug_str"] = true
+	var b strings.Builder
+	rs := interp.DebugEscapedRanges()
+	b.WriteString("static const uint32_t gr_dbgesc_tab[][2] = {")
+	for i, r := range rs {
+		if i%8 == 0 {
+			b.WriteString("\n   ")
+		}
+		fmt.Fprintf(&b, " {0x%X, 0x%X},", r[0], r[1])
+	}
+	fmt.Fprintf(&b, "\n};\n")
+	fmt.Fprintf(&b, `static bool gr_dbgesc(uint32_t c) {
+    size_t lo = 0, hi = %d;
+    while (lo < hi) {
+        size_t m = (lo + hi) / 2;
+        if (c < gr_dbgesc_tab[m][0]) hi = m;
+        else if (c > gr_dbgesc_tab[m][1]) lo = m + 1;
+        else return true;
+    }
+    return false;
+}
+static void gr_dbgesc_push(gr_string *b, uint32_t c, bool in_str) {
+    switch (c) {
+    case '\n': gr_string_push_cstr(b, "\\n"); return;
+    case '\r': gr_string_push_cstr(b, "\\r"); return;
+    case '\t': gr_string_push_cstr(b, "\\t"); return;
+    case '\\': gr_string_push_cstr(b, "\\\\"); return;
+    case 0: gr_string_push_cstr(b, "\\0"); return;
+    case '"': gr_string_push_cstr(b, in_str ? "\\\"" : "\""); return;
+    case '\'': gr_string_push_cstr(b, in_str ? "'" : "\\'"); return;
+    }
+    if (gr_dbgesc(c)) {
+        char h[16];
+        snprintf(h, sizeof(h), "\\u{%%x}", (unsigned)c);
+        gr_string_push_cstr(b, h);
+        return;
+    }
+    gr_string_push_char(b, c);
+}
+static void gr_fmt_debug_str(gr_string *b, gr_str s) {
+    gr_string_push_cstr(b, "\"");
+    size_t i = 0;
+    while (i < s.len) {
+        uint8_t c = s.ptr[i];
+        size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+        uint32_t cp = n == 1 ? c : n == 2 ? (c & 0x1F) : n == 3 ? (c & 0x0F) : (c & 0x07);
+        for (size_t k = 1; k < n && i + k < s.len; k++) cp = (cp << 6) | (s.ptr[i + k] & 0x3F);
+        gr_dbgesc_push(b, cp, true);
+        i += n;
+    }
+    gr_string_push_cstr(b, "\"");
+}
+static void gr_fmt_debug_char(gr_string *b, uint32_t c) {
+    gr_string_push_cstr(b, "'");
+    gr_dbgesc_push(b, c, false);
+    gr_string_push_cstr(b, "'");
+}
+`, len(rs))
+	e.helperDecls.WriteString(b.String())
 }

@@ -67,6 +67,18 @@ func StdErrorMessages(cname string) (kindField string, msgs []string, ok bool) {
 	return "", nil, false
 }
 
+// StdUtf8Error reports whether cname is the synthesized Utf8Error (1) or
+// FromUtf8Error (2); 0 otherwise.
+func StdUtf8Error(cname string) int {
+	switch cname {
+	case stdErrorCName("Utf8Error"):
+		return 1
+	case stdErrorCName("FromUtf8Error"):
+		return 2
+	}
+	return 0
+}
+
 // stdErrorType returns the native type of std error (or error kind) name,
 // registering its definition on first use; nil if name is not modelled.
 // IntErrorKind is public std API, declared in the prelude: that enum is used
@@ -90,6 +102,19 @@ func (l *lowerer) stdErrorType(name string) *Type {
 			l.prog.Enums = append(l.prog.Enums, ed)
 		}
 		return &Type{Kind: TyEnum, Name: cname}
+	}
+	if name == "Utf8Error" || name == "FromUtf8Error" {
+		if l.structMap[cname] == nil {
+			sd := &StructDef{Name: cname, Rust: name}
+			if name == "Utf8Error" {
+				sd.Fields = []Field{{Name: "valid_up_to", Type: UsizeTy}, {Name: "error_len", Type: &Type{Kind: TyOption, Elem: U8Ty}}}
+			} else {
+				sd.Fields = []Field{{Name: "bytes", Type: &Type{Kind: TyVec, Elem: U8Ty}}, {Name: "error", Type: l.stdErrorType("Utf8Error")}}
+			}
+			l.structMap[cname] = sd
+			l.prog.Structs = append(l.prog.Structs, sd)
+		}
+		return &Type{Kind: TyStruct, Name: cname}
 	}
 	s, ok := stdErrorStructs[name]
 	if !ok {
@@ -210,7 +235,7 @@ func (l *lowerer) stdErrorFmtFn(ty *Type) string {
 	if ty == nil || ty.Kind != TyStruct {
 		return ""
 	}
-	if _, _, ok := StdErrorMessages(ty.Name); !ok {
+	if _, _, ok := StdErrorMessages(ty.Name); !ok && StdUtf8Error(ty.Name) == 0 {
 		return ""
 	}
 	name := ty.Name + "__Display__fmt"
@@ -241,4 +266,36 @@ func (l *lowerer) stdErrorFmtFn(ty *Type) string {
 	fb.emitAssign(Place{Local: 0, Type: rt}, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 	fb.terminate(Terminator{Kind: TermReturn})
 	return name
+}
+
+// utf8ErrorMethod lowers the accessors of Utf8Error (`valid_up_to`,
+// `error_len`) and FromUtf8Error (`utf8_error`, `into_bytes`).
+func (fb *fnBuilder) utf8ErrorMethod(base Place, bty *Type, method string) (Operand, bool) {
+	if bty == nil || bty.Kind != TyStruct {
+		return Operand{}, false
+	}
+	kind := StdUtf8Error(bty.Name)
+	field := ""
+	switch {
+	case kind == 1 && (method == "valid_up_to" || method == "error_len"):
+		field = method
+	case kind == 2 && method == "utf8_error":
+		field = "error"
+	case kind == 2 && method == "into_bytes":
+		field = "bytes"
+	default:
+		return Operand{}, false
+	}
+	st := fb.l.structMap[bty.Name]
+	for i, f := range st.Fields {
+		if f.Name == field {
+			p := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type}), Type: f.Type}
+			op := Operand{Kind: OpCopy, Place: p}
+			if method == "into_bytes" {
+				fb.markMoved(Operand{Kind: OpCopy, Place: base})
+			}
+			return op, true
+		}
+	}
+	return Operand{}, false
 }

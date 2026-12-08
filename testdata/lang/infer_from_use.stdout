@@ -1,0 +1,2 @@
+B B Some(B) W { f: B, n: 0, s: "" }
+Ok((A, 7)) Err("missing")

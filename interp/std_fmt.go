@@ -337,14 +337,13 @@ func (d *DebugStruct) field(in *Interp, name string, v Value, pos syntax.Pos) {
 func (d *DebugStruct) finish(nonExhaustive bool) {
 	sb := d.f.buf
 	if nonExhaustive {
-		if d.alt() {
-			if d.fields == 0 {
-				sb.WriteString(" {\n")
-			}
-			sb.WriteString("    ..\n}")
-		} else if d.fields == 0 {
+		// Pretty only applies once a field exists: `S { .. }` otherwise.
+		switch {
+		case d.fields == 0:
 			sb.WriteString(" { .. }")
-		} else {
+		case d.alt():
+			sb.WriteString("    ..\n}")
+		default:
 			sb.WriteString(", .. }")
 		}
 		return

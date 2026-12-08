@@ -59,15 +59,12 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 	}
 	if mc, isMC := src.(*syntax.MethodCallExpr); isMC {
 		switch mc.Method {
-		case "lines", "chars", "split_whitespace":
-			if len(mc.Args) == 0 {
-				v := fb.lowerMethodCall(mc, nil)
-				return fb.toPlace(v), false, false, true
-			}
-		case "split":
-			if len(mc.Args) == 1 {
-				v := fb.lowerMethodCall(mc, nil)
-				return fb.toPlace(v), false, false, true
+		case "lines", "chars", "split_whitespace", "split":
+			if (mc.Method == "split") == (len(mc.Args) == 1) && len(mc.Args) <= 1 {
+				// std's versions materialize to a Vec; a user method of the
+				// same name (e.g. Cursor::lines) returns its own iterator.
+				p := fb.toPlace(fb.lowerMethodCall(mc, nil))
+				return p, false, false, isIndexableColl(p.Type)
 			}
 		case "iter":
 			if len(mc.Args) == 0 {
@@ -85,9 +82,14 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 			}
 		case "into_iter":
 			if len(mc.Args) == 0 {
-				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				// `(&v).into_iter()` / `slice.into_iter()` yield references.
+				rp := fb.lowerPlace(mc.Recv)
+				p := fb.derefPlaceIfRef(rp)
 				if isIndexableColl(p.Type) {
-					return p, false, false, true
+					if rp.Type != nil && rp.Type.Kind == TyRef {
+						return p, true, rp.Type.Mut, true
+					}
+					return p, p.Type.Kind == TySlice, p.Type.Kind == TySlice && p.Type.Mut, true
 				}
 			}
 		}

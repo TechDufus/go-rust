@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -415,6 +416,10 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		return op
 	}
 	got := op.Type()
+	// Vec<T> <-> VecDeque<T> (same layout): `collect()` / conversions.
+	if got.Kind == TyVec && want.Kind == TyVec && got.Deque != want.Deque && TypeEq(got.Elem, want.Elem) {
+		return fb.retypeVec(op, want.Deque)
+	}
 	// Coerce numeric constants directly.
 	if op.Kind == OpConst {
 		if want.IsInt() && (op.Const.Kind == ConstInt || op.Const.Kind == ConstUint) {
@@ -648,6 +653,21 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
 	return op
+}
+
+// retypeVec moves Vec-layout value op into a temporary typed as VecDeque
+// (deque) or Vec; other values pass through.
+func (fb *fnBuilder) retypeVec(op Operand, deque bool) Operand {
+	t := op.Type()
+	if t == nil || t.Kind != TyVec || t.Deque == deque {
+		return op
+	}
+	nt := *t
+	nt.Deque = deque
+	tmp := fb.newTemp(&nt)
+	fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: op, Type: &nt})
+	fb.markMoved(op)
+	return Operand{Kind: OpCopy, Place: tmp}
 }
 
 func itemAttrs(it syntax.Item) []syntax.Attr {
@@ -937,6 +957,9 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				fb.arrayLitInit = false
 				if initHint == nil {
 					initHint = fb.inferGenericBuilderHint(pat.Name, x.Init, rest)
+				}
+				if initHint == nil && isUntypedEmptyVec(x.Init) && fb.usedAsByteVec(pat.Name, rest) {
+					initHint = &Type{Kind: TyVec, Elem: U8Ty}
 				}
 			case *syntax.TuplePat:
 				// Partial hints (unknown elements nil) still drive tuple literals,
@@ -2346,6 +2369,34 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			}
 		}
 		switch ex := expr.(type) {
+		case *syntax.MatchExpr:
+			// `match var { Some(y) => <uses y with type expected>, .. }`
+			// pins var as Option<..>; otherwise arms flow `expected` on.
+			if matchVarUse(ex.X) == 1 {
+				for _, arm := range ex.Arms {
+					if tp, ok := arm.Pat.(*syntax.TupleStructPat); ok && tp.Path != nil && len(tp.Path.Segments) > 0 && tp.Path.Segments[len(tp.Path.Segments)-1].Name == "Some" && len(tp.Elems) == 1 {
+						if ip, ok := tp.Elems[0].(*syntax.IdentPat); ok {
+							if h := fb.inferLetHintFromStmts(ip.Name, []syntax.Stmt{&syntax.ExprStmt{Expr: arm.Body}}, expected); h != nil && h.Kind != TyUnit {
+								return &Type{Kind: TyOption, Elem: h}
+							}
+						}
+					}
+				}
+			} else if matchVarUse(ex.X) == 0 {
+				for _, arm := range ex.Arms {
+					if !patBindsName(arm.Pat, varName) {
+						if h := matchHintInExpr(arm.Body, expected); h != nil {
+							return h
+						}
+					}
+				}
+			}
+		case *syntax.BlockExpr:
+			if n := len(ex.Stmts); n > 0 {
+				if es, ok := ex.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+					return matchHintInExpr(es.Expr, expected)
+				}
+			}
 		case *syntax.RefExpr:
 			if expected.Kind == TyRef && expected.Elem != nil {
 				return matchHintInExpr(ex.X, expected.Elem)
@@ -2472,6 +2523,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			}
 		case *syntax.CallExpr:
 			if pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr); ok && len(pe.Path.Segments) >= 1 {
+				// `Cursor::new(v)` / `Cursor::new(&mut v)`: Cursor<Vec<T>> only
+				// implements Read/Write/Seek for u8, so v is a Vec<u8>.
+				if segs := pe.Path.Segments; len(x.Args) == 1 && len(segs) >= 2 && segs[len(segs)-1].Name == "new" && segs[len(segs)-2].Name == "Cursor" {
+					if kind := matchVarUse(x.Args[0]); kind == 1 || kind == 2 {
+						return &Type{Kind: TyVec, Elem: U8Ty}
+					}
+				}
 				var fn *interp.FnDef
 				var fnSelf *Type
 				if len(pe.Path.Segments) == 1 {
@@ -2504,6 +2562,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 									}
 								}
 							}
+						}
+					} else if len(pe.Path.Segments) == 2 && fb.tyArgs != nil && fb.tyArgs[pe.Path.Segments[0].Name] != nil {
+						// `T::f(args)` with T a generic param bound to a concrete type.
+						st := fb.tyArgs[pe.Path.Segments[0].Name]
+						if fd, _, _ := fb.l.lookupMethod(st, last); fd != nil {
+							fn = fd
+							fnSelf = st
 						}
 					}
 				}
@@ -3137,3 +3202,101 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 	}
 	return nil
 }
+
+// usedAsByteVec reports whether a later statement calls, on the local name,
+// a method that exists for Vec<u8> but not Vec<i32> (io::Write and its
+// extension traits such as byteorder's WriteBytesExt): an untyped empty Vec
+// receiving such calls can only be a Vec<u8>.
+func (fb *fnBuilder) usedAsByteVec(name string, rest []syntax.Stmt) bool {
+	byteVec := &Type{Kind: TyVec, Elem: U8Ty}
+	ioWrite := map[string]bool{"write": true, "write_all": true, "write_fmt": true, "flush": true}
+	found := false
+	var walk func(v reflect.Value)
+	seen := map[uintptr]bool{}
+	walk = func(v reflect.Value) {
+		if found || !v.IsValid() {
+			return
+		}
+		switch v.Kind() {
+		case reflect.Interface, reflect.Pointer:
+			if v.IsNil() {
+				return
+			}
+			if v.Kind() == reflect.Pointer {
+				// The AST shares nodes (resolved macro and use data), so
+				// walk each pointer once.
+				if seen[v.Pointer()] {
+					return
+				}
+				seen[v.Pointer()] = true
+			}
+			if mc, ok := v.Interface().(*syntax.MethodCallExpr); ok {
+				if pe, ok := unwrapParens(mc.Recv).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name {
+					if ioWrite[mc.Method] {
+						found = true
+						return
+					}
+					// A blanket extension trait over io::Read/Write (byteorder's
+					// WriteBytesExt): a Vec implements Write only as Vec<u8>.
+					if fn, _, _ := fb.l.lookupMethod(byteVec, mc.Method); fn != nil && implBoundedByIo(fn.Impl) {
+						found = true
+						return
+					}
+				}
+			}
+			walk(v.Elem())
+		case reflect.Struct:
+			// Only the AST itself: checker annotations (`Inferred`) and
+			// other packages' values hold no statements of this block.
+			if v.Type().PkgPath() != syntaxPkgPath {
+				return
+			}
+			for i := 0; i < v.NumField(); i++ {
+				if v.Type().Field(i).IsExported() {
+					walk(v.Field(i))
+				}
+			}
+		case reflect.Slice:
+			for i := 0; i < v.Len(); i++ {
+				walk(v.Index(i))
+			}
+		}
+	}
+	for _, s := range rest {
+		walk(reflect.ValueOf(s))
+	}
+	return found
+}
+
+// implBoundedByIo reports whether im is a blanket impl whose type parameter
+// is bounded by io::Read / io::Write / io::BufRead (an extension trait like
+// byteorder's ReadBytesExt / WriteBytesExt).
+func implBoundedByIo(im *interp.Impl) bool {
+	if im == nil || im.Item == nil {
+		return false
+	}
+	isIo := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 {
+				switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+				case "Write", "Read", "BufRead":
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if isIo(gp.Bounds) {
+			return true
+		}
+	}
+	for _, wp := range im.Item.Generics.Where {
+		if isIo(wp.Bounds) {
+			return true
+		}
+	}
+	return false
+}
+
+var syntaxPkgPath = reflect.TypeOf(syntax.Pos{}).PkgPath()

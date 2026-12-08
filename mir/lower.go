@@ -1065,12 +1065,12 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return StringTy
 	case "CStr":
 		return StrTy
-	case "Vec":
+	case "Vec", "VecDeque":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
 		}
-		return &Type{Kind: TyVec, Elem: elem}
+		return &Type{Kind: TyVec, Elem: elem, Deque: name == "VecDeque"}
 	case "Box":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1173,9 +1173,11 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return U64Ty
 	case "Formatter":
 		return FormatterTy
-	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError":
+	case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
+		return debugBuilderTy(name)
+	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error":
 		return l.stdErrorType(name)
-	case "Error", "Utf8Error", "FromUtf8Error":
+	case "Error":
 		return StringTy
 	case "Bytes":
 		return &Type{Kind: TyVec, Elem: U8Ty}
@@ -1417,12 +1419,22 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return StringTy
 		case "CStr":
 			return StrTy
-		case "Vec":
+		case "Cursor":
+			// The interpreter's io::Cursor is native; native code uses the
+			// Rust definition in the prelude's __gorust_mir module.
+			if d.Kind == interp.TDNative {
+				if m, ok := l.cp.Std.Root.Types["__gorust_mir"].(*interp.Module); ok {
+					if cd, ok := m.Types["Cursor"].(*interp.TypeDef); ok {
+						return l.instantiateTypeDefWithConsts(cd, gargs, cargs)
+					}
+				}
+			}
+		case "Vec", "VecDeque":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
 			}
-			return &Type{Kind: TyVec, Elem: elem}
+			return &Type{Kind: TyVec, Elem: elem, Deque: d.Name == "VecDeque"}
 		case "Box":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1524,9 +1536,11 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return U64Ty
 		case "Formatter":
 			return FormatterTy
-		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError":
+		case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
+			return debugBuilderTy(d.Name)
+		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error":
 			return l.stdErrorType(d.Name)
-		case "Error", "Utf8Error", "FromUtf8Error", "TryFromSliceError":
+		case "Error", "TryFromSliceError":
 			return StringTy
 		case "Bytes":
 			return &Type{Kind: TyVec, Elem: U8Ty}
@@ -2108,8 +2122,8 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			}
 		}
 		switch last.Name {
-		case "Vec":
-			return concrete.Kind == TyVec && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Vec", "VecDeque":
+			return concrete.Kind == TyVec && concrete.Deque == (last.Name == "VecDeque") && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Box":
 			return concrete.Kind == TyBox && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Option":
@@ -2529,7 +2543,14 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 			}
 		}
 		switch base.Kind {
-		case TyVec, TySlice, TyArray, TyHashSet, TyRange:
+		case TySlice:
+			// `&[T]` / `slice::Iter` yield `&T` (`&mut T` for `&mut [T]`).
+			return &Type{Kind: TyRef, Elem: base.Elem, Mut: base.Mut}
+		case TyRef:
+			if el := base.Elem; el != nil && (el.Kind == TyVec || el.Kind == TyArray || el.Kind == TySlice) {
+				return &Type{Kind: TyRef, Elem: el.Elem, Mut: base.Mut}
+			}
+		case TyVec, TyArray, TyHashSet, TyRange:
 			return base.Elem
 		case TyStr, TyString:
 			return CharTy
@@ -2542,6 +2563,18 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 			return StrTy
 		case TyVec:
 			return &Type{Kind: TySlice, Elem: base.Elem}
+		}
+	case "IntoIter":
+		// MIR iterates collections as materialized Vecs / slices.
+		switch base.Kind {
+		case TyVec, TySlice:
+			return base
+		case TyArray, TyHashSet:
+			return &Type{Kind: TyVec, Elem: base.Elem}
+		case TyRef:
+			if el := base.Elem; el != nil && (el.Kind == TyVec || el.Kind == TyArray || el.Kind == TySlice) {
+				return &Type{Kind: TySlice, Elem: el.Elem, Mut: base.Mut}
+			}
 		}
 	case "Output":
 		if base.Kind == TyFnPtr && base.Ret != nil {

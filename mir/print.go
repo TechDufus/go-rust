@@ -86,6 +86,9 @@ func (t *Type) String() string {
 	case TyStruct, TyEnum, TyDynTrait:
 		return t.Name
 	case TyVec:
+		if t.Deque {
+			return "VecDeque<" + t.Elem.String() + ">"
+		}
 		return "Vec<" + t.Elem.String() + ">"
 	case TyBox:
 		return "Box<" + t.Elem.String() + ">"
@@ -144,6 +147,8 @@ func (t *Type) String() string {
 		return "Output"
 	case TyExitStatus:
 		return "ExitStatus"
+	case TyDebugBuilder:
+		return "DebugBuilder"
 	default:
 		return "<unknown>"
 	}
@@ -230,6 +235,9 @@ func (t *Type) Mangle() string {
 	case TyStruct, TyEnum, TyDynTrait:
 		return sanitizeIdent(t.Name)
 	case TyVec:
+		if t.Deque {
+			return "vecdeque_" + t.Elem.Mangle()
+		}
 		return "vec_" + t.Elem.Mangle()
 	case TyBox:
 		return "box_" + t.Elem.Mangle()
@@ -291,6 +299,8 @@ func (t *Type) Mangle() string {
 		return "cmdoutput"
 	case TyExitStatus:
 		return "exitstatus"
+	case TyDebugBuilder:
+		return "dbgb"
 	default:
 		return "unk"
 	}
@@ -311,7 +321,9 @@ func TypeEq(a, b *Type) bool {
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)
 	case TyArray:
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
-	case TyVec, TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
+	case TyVec:
+		return a.Deque == b.Deque && TypeEq(a.Elem, b.Elem)
+	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
 		return TypeEq(a.Elem, b.Elem)
 	case TyRwGuard:
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)

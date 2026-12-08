@@ -1,0 +1,16 @@
+[Rev(3), Rev(2), Rev(1)] Rev(1) Rev(5)
+[A(1), A(9), B { s: "a" }, B { s: "b" }]
+Less Some(B { s: "b" })
+3 k
+false true true false
+true
+Some(1)
+false true true
+false true
+false true true
+true
+[(1, "z"), (2, "a"), (2, "b")] Some((2, "b"))
+true
+true true
+Less
+None

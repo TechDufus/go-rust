@@ -17,6 +17,9 @@ type callCtx struct {
 	turbo   *syntax.GenericArgs
 	fr      *Frame
 	name    string
+	// recvRef is how the receiver expression was borrowed: 0 by value,
+	// 1 `&`, 2 `&mut` (e.g. `(&mut arr).into_iter()` yields `&mut T`).
+	recvRef int
 }
 
 // methodRef is a resolved method: a user function or a native.
@@ -1989,7 +1992,11 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 				}
 			}
 		}
-		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, exprPos: leftmost(e).ExprPos(), turbo: e.Turbo, fr: fr, name: e.Method})
+		recvRef := 0
+		if recvPlace.T == VRef {
+			recvRef = 1 + int(recvPlace.K)
+		}
+		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, exprPos: leftmost(e).ExprPos(), turbo: e.Turbo, fr: fr, name: e.Method, recvRef: recvRef})
 		if in.g.anyDrop && recvPlace.T != VRef && consumesSelf[e.Method] {
 			in.markMoved(selfPlace) // the by-value receiver now belongs to the result
 		}

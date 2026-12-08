@@ -1991,6 +1991,12 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 				}
 				gargs := make([]*Type, len(td.Generics))
 				for i, gp := range td.Generics {
+					// A param no field pins (`OptionVisitor { marker: PhantomData }`
+					// in `impl<T> Deserialize for Option<T>`): the enclosing
+					// item's same-named type parameter.
+					if inferred[gp] == nil && fb.tyArgs[gp] != nil {
+						inferred[gp] = fb.tyArgs[gp]
+					}
 					gargs[i] = inferred[gp]
 				}
 				sty = fb.l.instantiateTypeDef(td, gargs)
@@ -2288,6 +2294,7 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		// and `match e { Ok(v) => Some(v), Err(_) => { ... None } }`!
 		isOkUnwrap, isErrRet := false, false
 		isOkSome := false
+		isSomeUnwrap, isNoneDiverge := false, false
 		for _, arm := range x.Arms {
 			if tp, ok := arm.Pat.(*syntax.TupleStructPat); ok && tp.Path != nil && len(tp.Path.Segments) > 0 {
 				nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
@@ -2304,11 +2311,21 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 							}
 						}
 					}
+				} else if nm == "Some" && len(tp.Elems) == 1 {
+					if ip, isIP := tp.Elems[0].(*syntax.IdentPat); isIP {
+						if pe, isPE := unwrapParens(arm.Body).(*syntax.PathExpr); isPE && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == ip.Name {
+							isSomeUnwrap = true
+						}
+					}
 				} else if nm == "Err" {
 					if _, isRet := unwrapParens(arm.Body).(*syntax.ReturnExpr); isRet {
 						isErrRet = true
 					}
 				}
+			} else if pp, ok := arm.Pat.(*syntax.PathPat); ok && pp.Path != nil && len(pp.Path.Segments) > 0 && pp.Path.Segments[len(pp.Path.Segments)-1].Name == "None" && armDiverges(arm.Body) {
+				isNoneDiverge = true
+			} else if ip, ok := arm.Pat.(*syntax.IdentPat); ok && ip.Name == "None" && armDiverges(arm.Body) {
+				isNoneDiverge = true
 			}
 		}
 		if isOkUnwrap && isErrRet {
@@ -2323,6 +2340,8 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 				errTy = fb.fn.RetType.Err
 			}
 			scrutWant = &Type{Kind: TyResult, Ok: want.Elem, Err: errTy}
+		} else if isSomeUnwrap && isNoneDiverge {
+			scrutWant = &Type{Kind: TyOption, Elem: want}
 		}
 	}
 	if scrutWant == nil {
@@ -2481,6 +2500,30 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: resPlace}
 	}
 	return fb.unitOp()
+}
+
+// armDiverges reports whether a match arm body never yields a value:
+// `return`, `break`, `continue`, `panic!`-like macros, or a block ending in
+// one of those.
+func armDiverges(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.ReturnExpr, *syntax.BreakExpr, *syntax.ContinueExpr:
+		return true
+	case *syntax.MacroExpr:
+		if x.Mac != nil && x.Mac.Path != nil && len(x.Mac.Path.Segments) > 0 {
+			switch x.Mac.Path.Segments[len(x.Mac.Path.Segments)-1].Name {
+			case "panic", "unreachable", "todo", "unimplemented":
+				return true
+			}
+		}
+	case *syntax.BlockExpr:
+		if n := len(x.Stmts); n > 0 {
+			if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok {
+				return armDiverges(es.Expr)
+			}
+		}
+	}
+	return false
 }
 
 func isDefaultGenericTy(t *Type) bool {
@@ -3071,15 +3114,28 @@ func (fb *fnBuilder) resolveIterableCollection(e syntax.Expr) (base Place, yield
 			return vp, vp.Type != nil && vp.Type.Kind == TySlice, vp.Type != nil && vp.Type.Mut
 		}
 		if mc.Method == "into_iter" {
-			p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+			rp := fb.lowerPlace(mc.Recv)
+			p := fb.derefPlaceIfRef(rp)
+			refRecv := rp.Type != nil && rp.Type.Kind == TyRef
+			refMut := refRecv && rp.Type.Mut
 			if p.Type != nil && p.Type.Kind == TyHashMap {
+				if refRecv {
+					if refMut {
+						return wrapMap(p, "iter_mut", true)
+					}
+					return wrapMap(p, "iter", false)
+				}
 				return wrapMap(p, "into_iter", true)
 			}
 			if p.Type != nil && p.Type.Kind == TyHashSet {
-				return wrapSet(p, false)
+				return wrapSet(p, refRecv)
 			}
 			if isIndexableColl(p.Type) {
-				return p, false, false
+				// `(&v).into_iter()` / `slice.into_iter()` yield references.
+				if refRecv {
+					return p, true, refMut
+				}
+				return p, p.Type.Kind == TySlice, p.Type.Kind == TySlice && p.Type.Mut
 			}
 			v := fb.lowerMethodCall(mc, nil)
 			vp := fb.toPlace(v)

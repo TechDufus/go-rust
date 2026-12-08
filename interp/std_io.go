@@ -227,7 +227,9 @@ func (in *Interp) ioWriteAll(dst Value, data []byte, pos syntax.Pos) Value {
 			}
 			return okV(unitV)
 		case *CursorObj:
-			n.write(in, data)
+			if n.write(in, data) < len(data) {
+				return errV2(in.ioErr("WriteZero", "failed to write whole buffer"))
+			}
 			return okV(unitV)
 		case *EmptyObj:
 			return okV(unitV)
@@ -386,9 +388,26 @@ func (c *CursorObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syn
 	debugStructLike(in, sb, st, pos, "Cursor", []string{"inner", "pos"}, []Value{c.inner, uintV(U64, c.pos)})
 }
 
-// write stores data at the cursor position, growing a Vec<u8> as needed.
-func (c *CursorObj) write(in *Interp, data []byte) {
-	l := vecPlace(c.inner)
+// write stores data at the cursor position, growing a Vec<u8> as needed;
+// a slice or array inner is fixed-size, so writing stops at its end. It
+// returns the number of bytes written.
+func (c *CursorObj) write(in *Interp, data []byte) int {
+	inner := c.inner
+	for inner.T == VRef || inner.T == VBox {
+		inner = deref(inner)
+	}
+	l := inner.List()
+	if inner.T != VVec {
+		if c.pos >= uint64(len(l.E)) {
+			return 0
+		}
+		n := min(uint64(len(data)), uint64(len(l.E))-c.pos)
+		for i := uint64(0); i < n; i++ {
+			l.E[c.pos+i] = uintV(U8, uint64(data[i]))
+		}
+		c.pos += n
+		return int(n)
+	}
 	for uint64(len(l.E)) < c.pos {
 		l.E = append(l.E, uintV(U8, 0))
 	}
@@ -401,6 +420,7 @@ func (c *CursorObj) write(in *Interp, data []byte) {
 		}
 		c.pos++
 	}
+	return len(data)
 }
 
 // EmptyObj is io::empty() (a reader) and io::sink() (a writer).
@@ -699,6 +719,19 @@ func init() {
 		"rewind": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			recv.R.(*CursorObj).pos = 0
 			return okV(unitV)
+		},
+		"write": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return okV(usizeV(recv.R.(*CursorObj).write(in, in.ioBytes(args[0], c.pos))))
+		},
+		"fill_buf": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			cur := recv.R.(*CursorObj)
+			data := in.ioBytes(cur.inner, c.pos)
+			start := min(cur.pos, uint64(len(data)))
+			return okV(sliceV(strBytesList(string(data[start:])), false))
+		},
+		"consume": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			recv.R.(*CursorObj).pos += deref(args[0]).N
+			return unitV
 		},
 	})
 	methods("Cursor", bufExtra)
