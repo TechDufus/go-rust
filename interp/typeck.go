@@ -1536,6 +1536,14 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			ck.requireSizedValue(s.Type, s.Pos)
 			ck.staticRefs(s.Type, true)
 			want := ck.resolve(s.Type)
+			if !want.known() {
+				// `let p: *const T::Target = ..;` with an unresolved pointee is
+				// still a raw pointer (rather than the init's reference type).
+				if pt, ok := unparenType(s.Type).(*syntax.PtrType); ok {
+					want = defTy(ptrDef, inferTy)
+					want.Mut = pt.Mut
+				}
+			}
 			var got *Ty
 			if s.Init != nil {
 				ck.checkUnconstrainedDefaultInit(s)

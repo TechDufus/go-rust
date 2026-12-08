@@ -1732,6 +1732,14 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    { gr_string %s = %s; %s = (%s){ (uint8_t *)%s.ptr, %s.len, %s.cap }; }\n", ts, e.emitOp(fn, rv.Elems[0]), dst, e.cType(rv.Type), ts, ts, ts)
 	case "str_trim":
 		fmt.Fprintf(out, "    %s = gr_str_trim(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "str_trim_start", "str_trim_end":
+		// Whitespace trim of one side, the same test gr_str_trim uses.
+		ts := e.nextTmp()
+		if rv.Intrinsic == "str_trim_start" {
+			fmt.Fprintf(out, "    { gr_str %s = %s; size_t _a = 0; while (_a < %s.len && isspace((unsigned char)%s.ptr[_a])) _a++; %s = gr_str_lit(%s.ptr + _a, %s.len - _a); }\n", ts, e.emitOp(fn, rv.Elems[0]), ts, ts, dst, ts, ts)
+		} else {
+			fmt.Fprintf(out, "    { gr_str %s = %s; size_t _b = %s.len; while (_b > 0 && isspace((unsigned char)%s.ptr[_b - 1])) _b--; %s = gr_str_lit(%s.ptr, _b); }\n", ts, e.emitOp(fn, rv.Elems[0]), ts, ts, dst, ts)
+		}
 	case "str_parse_radix", "str_parse":
 		radix := "10"
 		if rv.Intrinsic == "str_parse_radix" {
@@ -2009,6 +2017,17 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			vname, dst, ti, ti, ts, ti, vname, dst, ts, ti, vname, dst,
 			tstart, ti, ti, tp, ts, ts, ti, tp, tp, vname, dst, ts, tstart, ti, tstart, ti, tp, tstart, ti, ti,
 			vname, dst, ts, tstart, ts, tstart)
+	case "str_splitn_fold":
+		// parts past n merge into part n-1: a view up to the end of s.
+		s, v, n := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2])
+		fmt.Fprintf(out, "    { size_t _n = (size_t)(%s); if (_n == 0) (%s)->len = 0; else if ((%s)->len > _n) { size_t _off = (size_t)((%s)->ptr[_n - 1].ptr - (%s).ptr); (%s)->ptr[_n - 1] = gr_str_lit((%s).ptr + _off, (%s).len - _off); (%s)->len = _n; } }\n",
+			n, v, v, v, s, v, s, s, v)
+	case "str_rsplitn_fold":
+		// From the right: the first len-n+1 parts merge into one view from
+		// the start of s; the result lists parts right to left.
+		s, v, n := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2])
+		fmt.Fprintf(out, "    { size_t _n = (size_t)(%s); if (_n == 0) (%s)->len = 0; else { if ((%s)->len > _n) { size_t _k = (%s)->len - _n; size_t _end = (size_t)((%s)->ptr[_k].ptr + (%s)->ptr[_k].len - (%s).ptr); (%s)->ptr[_k] = gr_str_lit((%s).ptr, _end); memmove((%s)->ptr, (%s)->ptr + _k, _n * sizeof((%s)->ptr[0])); (%s)->len = _n; } for (size_t _i = 0, _j = (%s)->len; _j > 0 && _i < _j - 1; _i++, _j--) { gr_str _t = (%s)->ptr[_i]; (%s)->ptr[_i] = (%s)->ptr[_j - 1]; (%s)->ptr[_j - 1] = _t; } } }\n",
+			n, v, v, v, v, v, s, v, s, v, v, v, v, v, v, v, v, v)
 	case "str_split_whitespace":
 		ts, ti := e.nextTmp(), e.nextTmp()
 		vname := e.cType(rv.Type)

@@ -2,6 +2,7 @@ package interp
 
 import (
 	"sort"
+	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -1329,30 +1330,33 @@ func init() {
 		"try_fold": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			it := itOf(recv)
 			acc := args[0]
+			var last Value
 			for {
 				v, ok := it.Next(in, nil)
 				if !ok {
-					return wrapTry(c.want, acc)
+					return wrapTryLike(c.want, last, args[1], acc)
 				}
 				r := in.callValue(args[1], []Value{acc, v}, c.want, c.pos)
 				inner, cont := tryBranch(r)
 				if !cont {
 					return r
 				}
-				acc = inner
+				acc, last = inner, r
 			}
 		},
 		"try_for_each": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			it := itOf(recv)
+			var last Value
 			for {
 				v, ok := it.Next(in, nil)
 				if !ok {
-					return wrapTry(c.want, unitV)
+					return wrapTryLike(c.want, last, args[0], unitV)
 				}
 				r := in.callValue(args[0], []Value{v}, c.want, c.pos)
 				if _, cont := tryBranch(r); !cont {
 					return r
 				}
+				last = r
 			}
 		},
 		"reduce": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
@@ -1696,6 +1700,56 @@ func wrapTry(want *Ty, v Value) Value {
 		}
 	}
 	return okV(v)
+}
+
+// wrapTryLike wraps the final value of try_fold / try_for_each in the
+// closure's Try type: the expected type when known, else that of the
+// closure's last result, else (no element seen) the type the closure body's
+// tail syntactically produces (`Some(..)`, `None`, `x.checked_add(..)`).
+func wrapTryLike(want *Ty, last Value, f Value, v Value) Value {
+	if want.known() {
+		return wrapTry(want, v)
+	}
+	if l := unwrapRefs(last); l.T == VEnum {
+		switch l.Enum().Def {
+		case optionDef:
+			return someV(v)
+		case controlFlowDef:
+			return wrapTry(&Ty{K: TyDef, Def: controlFlowDef}, v)
+		case resultDef:
+			return okV(v)
+		}
+	}
+	if fv := unwrapRefs(f); fv.T == VFn {
+		if cl, ok := fv.R.(*Callable); ok && cl.Closure != nil && cl.Closure.expr != nil && closureYieldsOption(cl.Closure.expr.Body) {
+			return someV(v)
+		}
+	}
+	return okV(v)
+}
+
+// closureYieldsOption reports whether a closure body's tail expression is
+// syntactically an Option: `Some(..)`, `None`, or a `checked_*` method call.
+func closureYieldsOption(body syntax.Expr) bool {
+	switch x := body.(type) {
+	case *syntax.ParenExpr:
+		return closureYieldsOption(x.X)
+	case *syntax.BlockExpr:
+		if n := len(x.Stmts); n > 0 {
+			if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				return closureYieldsOption(es.Expr)
+			}
+		}
+	case *syntax.MethodCallExpr:
+		return strings.HasPrefix(x.Method, "checked_")
+	case *syntax.CallExpr:
+		if pe, ok := x.Fn.(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 {
+			return pe.Path.Segments[0].Name == "Some"
+		}
+	case *syntax.PathExpr:
+		return x.Path != nil && len(x.Path.Segments) == 1 && x.Path.Segments[0].Name == "None"
+	}
+	return false
 }
 
 func (in *Interp) iterCmp(a, b Iter, pos syntax.Pos) int {

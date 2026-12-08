@@ -1320,9 +1320,10 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 		if s.Def == d && len(t.Args) > 0 {
 			in.coerceUntypedFields(s.F, d.Fields, d, t)
-			// A slice-newtype view made by a pointer cast inside a generic fn
-			// called without its type arguments learns them here.
-			if s.Ty != nil && !fullyTyped(s.Ty) && fullyTyped(t) {
+			// A struct built inside a generic fn called without its type
+			// arguments (a slice-newtype view from a pointer cast, or
+			// `ZV::parse(b).unwrap()` into `let a: ZV<u16>`) learns them here.
+			if (s.Ty == nil || !fullyTyped(s.Ty)) && fullyTyped(t) {
 				s.Ty = t
 			}
 		}

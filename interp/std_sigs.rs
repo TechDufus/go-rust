@@ -41,6 +41,10 @@ impl<T> [T] {
     fn split_first_mut(&mut self) -> Option<(&mut T, &mut [T])>;
     fn split_last_mut(&mut self) -> Option<(&mut T, &mut [T])>;
     fn split_at(&self, mid: usize) -> (&[T], &[T]);
+    fn split_at_checked(&self, mid: usize) -> Option<(&[T], &[T])>;
+    fn split_at_mut_checked(&mut self, mid: usize) -> Option<(&mut [T], &mut [T])>;
+    unsafe fn split_at_unchecked(&self, mid: usize) -> (&[T], &[T]);
+    unsafe fn split_at_mut_unchecked(&mut self, mid: usize) -> (&mut [T], &mut [T]);
     fn contains(&self, x: &T) -> bool;
     fn starts_with(&self, needle: &[T]) -> bool;
     fn ends_with(&self, needle: &[T]) -> bool;

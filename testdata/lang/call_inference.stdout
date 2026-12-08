@@ -1,0 +1,7 @@
+2 0 | 1 '\0'
+Bag { items: [1, 2, 3], from: "slice" } Bag { items: [9], from: "owned" }
+5 3
+None Some(120)
+[8, 9]
+None Some(256) Err("bad 2") Ok(60) Some(7) Some(6)
+Some(12) None

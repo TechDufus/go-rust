@@ -1345,6 +1345,26 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		if traitArgs == nil && fn.Item.Sig.SelfParam == nil && len(args) == 1 && im != nil && im.Trait != nil {
+			// Several impls of one trait declare the fn (`From<&[A]>` and
+			// `From<Owned<T>>`): the argument's type picks the impl.
+			// A borrowed slice evaluates to the slice itself: `&[A]` also matches.
+			vt := in.valueTy(args[0])
+			matches := func(i *Impl) bool {
+				return in.implMatchesTraitArgs(i, []*Ty{vt}) || (vt.known() && vt.Def != refDef && in.implMatchesTraitArgs(i, []*Ty{defTy(refDef, vt)}))
+			}
+			if !matches(im) {
+				for _, i := range t.Def.Impls {
+					if i == im || i.Trait != im.Trait || !matches(i) {
+						continue
+					}
+					if f, ok := i.Fns[a.Name]; ok {
+						fn, im = f, i
+						break
+					}
+				}
+			}
+		}
 		tyArgs = in.implTyArgs(im, t, tyArgs)
 		tyArgs = in.traitArgBindings(im, traitArgs, fr, tyArgs)
 		if fn.Trait != nil && im != nil && len(fn.Trait.Params) > 0 {

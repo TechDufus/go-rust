@@ -32,3 +32,13 @@ fn main() {
     let _ = true as i32;
     let _ = s.a as i64;
 }
+
+// Fine: an annotated raw pointer with an associated-type pointee is a raw
+// pointer even where the pointee stays unresolved, so it casts to usize.
+fn addr<T: std::ops::Deref>(t: &T) -> usize
+where
+    T::Target: Sized,
+{
+    let p: *const T::Target = &**t;
+    p as usize
+}

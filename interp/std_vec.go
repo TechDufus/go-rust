@@ -661,6 +661,50 @@ func init() {
 			}
 			return tupleV(sliceV(e[:m:m], true), sliceV(e[m:], true))
 		},
+		// `impl BufRead for &[u8]`: fill_buf is the remaining slice and
+		// consume advances the reference itself.
+		"fill_buf": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return okV(sliceV(listOf(recv).E, false))
+		},
+		"consume": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			n := args[0].Int()
+			if n > len(e) {
+				n = len(e)
+			}
+			p := recv
+			for p.T == VRef {
+				p = p.Ref()
+			}
+			*p = sliceV(e[n:], false)
+			return unitV
+		},
+		"split_at_unchecked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			return tupleV(sliceV(e[:m:m], false), sliceV(e[m:], false))
+		},
+		"split_at_mut_unchecked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			return tupleV(sliceV(e[:m:m], true), sliceV(e[m:], true))
+		},
+		"split_at_checked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			if m < 0 || m > len(e) {
+				return noneV()
+			}
+			return someV(tupleV(sliceV(e[:m:m], false), sliceV(e[m:], false)))
+		},
+		"split_at_mut_checked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			e := listOf(recv).E
+			m := args[0].Int()
+			if m < 0 || m > len(e) {
+				return noneV()
+			}
+			return someV(tupleV(sliceV(e[:m:m], true), sliceV(e[m:], true)))
+		},
 		"contains": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			for _, v := range listOf(recv).E {
 				if in.valEq(v, args[0], c.pos) {
