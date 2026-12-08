@@ -12,6 +12,7 @@ import (
 type CheckedProgram struct {
 	Crate   *Crate
 	Std     *Crate
+	Externs map[string]*Crate
 	File    *syntax.File
 	Edition syntax.Edition
 	in      *Interp
@@ -31,6 +32,7 @@ func LoadAndCheck(file, src string, ed syntax.Edition, opts CheckOptions, stderr
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
 	in.g.crateType = opts.CrateType
 	in.g.cfgFlags = cfgFlags
+	in.g.externSpecs = opts.Externs
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()
@@ -54,6 +56,7 @@ func LoadAndCheck(file, src string, ed syntax.Edition, opts CheckOptions, stderr
 		prog = &CheckedProgram{
 			Crate:   crate,
 			Std:     in.g.std,
+			Externs: in.g.externs,
 			File:    f,
 			Edition: ed,
 			in:      in,
@@ -71,6 +74,16 @@ func (p *CheckedProgram) quiet(fn func()) {
 		fn()
 		return 0
 	})
+}
+
+// BlockModule returns the lexical block module for block b (handling local
+// `use`, `const`, `fn`, `struct`, `enum`, `type` items), or nil if b has none.
+func (p *CheckedProgram) BlockModule(b *syntax.BlockExpr, parent *Module) *Module {
+	var m *Module
+	p.quiet(func() {
+		m = p.in.blockModule(b, &Frame{mod: parent})
+	})
+	return m
 }
 
 // ResolveValue resolves a path in the value namespace from module mod.

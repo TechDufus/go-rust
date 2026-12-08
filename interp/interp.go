@@ -129,6 +129,8 @@ type Global struct {
 	inMacroExpand int
 	std           *Crate
 	main          *Crate
+	externSpecs   []ExternCrateSpec
+	externs       map[string]*Crate
 	file          string
 	// modBase holds the directory of the file an `include!` read, for the
 	// out-of-line modules it declares (resolved next to that file).
@@ -424,7 +426,12 @@ func Run(file string, src string, ed syntax.Edition, args []string, stdin io.Rea
 // RunWithCfg is like Run with optional user-supplied `--cfg` predicates
 // (e.g. `foo`, `feature="std"`).
 func RunWithCfg(file string, src string, ed syntax.Edition, cfgs []string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	cfgFlags, err := syntax.ParseCfgSpecs(cfgs)
+	return RunWithOptions(file, src, ed, CheckOptions{Cfg: cfgs}, args, stdin, stdout, stderr)
+}
+
+// RunWithOptions runs a Rust program with configurable `--cfg` flags and `--extern` crates.
+func RunWithOptions(file string, src string, ed syntax.Edition, opts CheckOptions, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	cfgFlags, err := syntax.ParseCfgSpecs(opts.Cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: invalid --cfg: %v\n", err)
 		return 1
@@ -440,9 +447,10 @@ func RunWithCfg(file string, src string, ed syntax.Edition, cfgs []string, args 
 	in := &Interp{g: newGlobal(file, ed, args, stdin, stdout, stderr)}
 	g := in.g
 	g.cfgFlags = cfgFlags
+	g.externSpecs = opts.Externs
 	defer g.Stdout.Flush()
 	g.gil.Lock()
-	g.anyDrop = needsDropTracking(src)
+	g.anyDrop = needsDropTracking(src) || len(opts.Externs) > 0
 	code := in.protect(func() int {
 		crate, f, code := in.loadProgram(file, src)
 		if crate == nil {
@@ -511,6 +519,57 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 	if err := in.loadStd(); err != nil {
 		fmt.Fprintf(stderr, "internal error loading runtime: %v\n", err)
 		return nil, nil, 3
+	}
+	if len(in.g.externSpecs) > 0 {
+		if in.g.externs == nil {
+			in.g.externs = map[string]*Crate{}
+		}
+		savedCfg := in.g.cfgFlags
+		for _, spec := range in.g.externSpecs {
+			if spec.Name == "" || spec.Path == "" {
+				continue
+			}
+			extSrc, err := os.ReadFile(spec.Path)
+			if err != nil {
+				fmt.Fprintf(stderr, "error: cannot read extern crate `%s` (%s): %v\n", spec.Name, spec.Path, err)
+				return nil, nil, 1
+			}
+			extEd := spec.Edition
+			if extEd == 0 {
+				extEd = in.g.edition
+			}
+			if len(spec.Cfg) > 0 {
+				extCfg, err := syntax.ParseCfgSpecs(spec.Cfg)
+				if err != nil {
+					fmt.Fprintf(stderr, "error: invalid --cfg for extern crate `%s`: %v\n", spec.Name, err)
+					return nil, nil, 1
+				}
+				in.g.cfgFlags = extCfg
+			} else {
+				in.g.cfgFlags = savedCfg
+			}
+			restoreCfg := syntax.SetCfgFlags(in.g.cfgFlags)
+			ef, err := syntax.ParseFile(spec.Path, string(extSrc), extEd)
+			if err != nil {
+				restoreCfg()
+				in.g.cfgFlags = savedCfg
+				printSyntaxError(stderr, err)
+				return nil, nil, 1
+			}
+			extCrate, err := in.loadCrate(spec.Name, ef, spec.Path)
+			restoreCfg()
+			in.g.cfgFlags = savedCfg
+			if err != nil {
+				if _, ok := err.(*CompileError); ok {
+					fmt.Fprintln(stderr, err)
+				} else {
+					fmt.Fprintf(stderr, "error: %v\n", err)
+				}
+				return nil, nil, 1
+			}
+			in.g.externs[spec.Name] = extCrate
+		}
+		in.g.cfgFlags = savedCfg
 	}
 	crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
 	var f *syntax.File

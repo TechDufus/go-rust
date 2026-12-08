@@ -234,18 +234,41 @@ static inline void gr_fmt_push_padded(gr_string *dst, gr_str s, char fill, char 
     for (size_t i = 0; i < right; i++) gr_string_push_bytes(dst, &fill, 1);
 }
 
+static inline void gr_fmt_bin(char *buf, size_t sz, uint64_t v, bool alt) {
+    char tmp[70];
+    int n = 0;
+    if (v == 0) { tmp[n++] = '0'; }
+    else { while (v > 0) { tmp[n++] = (char)('0' + (v & 1)); v >>= 1; } }
+    size_t pos = 0;
+    if (alt && pos + 2 < sz) { buf[pos++] = '0'; buf[pos++] = 'b'; }
+    for (int i = n - 1; i >= 0 && pos + 1 < sz; i--) buf[pos++] = tmp[i];
+    buf[pos] = '\0';
+}
+
 static inline void gr_fmt_i64(gr_string *dst, int64_t v, char fill, char align, int width, const char *trait) {
-    char buf[64];
+    char buf[80];
     if (trait && strcmp(trait, "x") == 0) snprintf(buf, sizeof(buf), "%" PRIx64, (uint64_t)v);
+    else if (trait && strcmp(trait, "#x") == 0) snprintf(buf, sizeof(buf), "0x%" PRIx64, (uint64_t)v);
     else if (trait && strcmp(trait, "X") == 0) snprintf(buf, sizeof(buf), "%" PRIX64, (uint64_t)v);
+    else if (trait && strcmp(trait, "#X") == 0) snprintf(buf, sizeof(buf), "0x%" PRIX64, (uint64_t)v);
+    else if (trait && strcmp(trait, "o") == 0) snprintf(buf, sizeof(buf), "%" PRIo64, (uint64_t)v);
+    else if (trait && strcmp(trait, "#o") == 0) snprintf(buf, sizeof(buf), "0o%" PRIo64, (uint64_t)v);
+    else if (trait && strcmp(trait, "b") == 0) gr_fmt_bin(buf, sizeof(buf), (uint64_t)v, false);
+    else if (trait && strcmp(trait, "#b") == 0) gr_fmt_bin(buf, sizeof(buf), (uint64_t)v, true);
     else snprintf(buf, sizeof(buf), "%" PRId64, v);
     gr_fmt_push_padded(dst, gr_str_lit(buf, strlen(buf)), fill, align, width, '>');
 }
 
 static inline void gr_fmt_u64(gr_string *dst, uint64_t v, char fill, char align, int width, const char *trait) {
-    char buf[64];
+    char buf[80];
     if (trait && strcmp(trait, "x") == 0) snprintf(buf, sizeof(buf), "%" PRIx64, v);
+    else if (trait && strcmp(trait, "#x") == 0) snprintf(buf, sizeof(buf), "0x%" PRIx64, v);
     else if (trait && strcmp(trait, "X") == 0) snprintf(buf, sizeof(buf), "%" PRIX64, v);
+    else if (trait && strcmp(trait, "#X") == 0) snprintf(buf, sizeof(buf), "0x%" PRIX64, v);
+    else if (trait && strcmp(trait, "o") == 0) snprintf(buf, sizeof(buf), "%" PRIo64, v);
+    else if (trait && strcmp(trait, "#o") == 0) snprintf(buf, sizeof(buf), "0o%" PRIo64, v);
+    else if (trait && strcmp(trait, "b") == 0) gr_fmt_bin(buf, sizeof(buf), v, false);
+    else if (trait && strcmp(trait, "#b") == 0) gr_fmt_bin(buf, sizeof(buf), v, true);
     else snprintf(buf, sizeof(buf), "%" PRIu64, v);
     gr_fmt_push_padded(dst, gr_str_lit(buf, strlen(buf)), fill, align, width, '>');
 }

@@ -244,7 +244,16 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		case "self":
 			m.Types[name] = m.Crate.Root
 		default:
-			fail(it.Pos, "can't find crate for `%s`", it.Name)
+			if ext, ok := in.g.externs[it.Name]; ok {
+				m.Types[name] = ext.Root
+				if hasAttr(it.Attrs, "macro_use") {
+					for mname, md := range ext.Root.Macros {
+						m.Macros[mname] = md
+					}
+				}
+			} else {
+				fail(it.Pos, "can't find crate for `%s`", it.Name)
+			}
 		}
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {

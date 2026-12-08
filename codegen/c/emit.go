@@ -229,7 +229,11 @@ func (e *emitter) emitProgram() (string, error) {
 		}
 		if entryFn != nil && entryFn.RetType != nil && entryFn.RetType.Kind == mir.TyResult {
 			fmt.Fprintf(&out, "    %s _r = %s();\n", e.cType(entryFn.RetType), e.prog.Entry)
-			out.WriteString("    if (!_r.is_ok) { fprintf(stderr, \"Error: %.*s\\n\", (int)_r.u.err.len, _r.u.err.ptr ? _r.u.err.ptr : \"\"); return 1; }\n")
+			if entryFn.RetType.Err != nil && entryFn.RetType.Err.Kind == mir.TyString {
+				out.WriteString("    if (!_r.is_ok) { fprintf(stderr, \"Error: %.*s\\n\", (int)_r.u.err.len, _r.u.err.ptr ? _r.u.err.ptr : \"\"); return 1; }\n")
+			} else {
+				out.WriteString("    if (!_r.is_ok) { fprintf(stderr, \"Error\\n\"); return 1; }\n")
+			}
 		} else {
 			fmt.Fprintf(&out, "    %s();\n", e.prog.Entry)
 		}
@@ -1412,6 +1416,18 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = %s_with_cap((size_t)gr_argc);\n", dst, cname)
 		fmt.Fprintf(out, "    for (int %s = 0; %s < gr_argc; %s++) %s_push(&%s, gr_string_from_str(gr_str_lit(gr_argv[%s], strlen(gr_argv[%s]))));\n",
 			ti, ti, ti, cname, dst, ti, ti)
+	case "env_var":
+		tk, tv := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { char *%s = gr_cstr_dup(%s); const char *%s = getenv(%s); free(%s); if (%s) { (%s).is_ok = true; (%s).u.ok = gr_string_from_str(gr_str_lit(%s, strlen(%s))); } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"not present\", 11)); } }\n",
+			tk, e.emitOp(fn, rv.Elems[0]), tv, tk, tk, tv, dst, dst, tv, tv, dst, dst)
+	case "env_var_os":
+		tk, tv := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { char *%s = gr_cstr_dup(%s); const char *%s = getenv(%s); free(%s); if (%s) { (%s).is_some = true; (%s).val = gr_string_from_str(gr_str_lit(%s, strlen(%s))); } else { (%s).is_some = false; } }\n",
+			tk, e.emitOp(fn, rv.Elems[0]), tv, tk, tk, tv, dst, dst, tv, tv, dst)
+	case "path_join":
+		ta, tb := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { gr_str %s = %s; gr_str %s = %s; %s = gr_string_new(); if (%s.len > 0 && %s.ptr[0] == '/') { gr_string_push_str(&%s, %s); } else { gr_string_push_str(&%s, %s); if (%s.len > 0 && %s.ptr[%s.len-1] != '/') gr_string_push_cstr(&%s, \"/\"); gr_string_push_str(&%s, %s); } }\n",
+			ta, e.emitOp(fn, rv.Elems[0]), tb, e.emitOp(fn, rv.Elems[1]), dst, tb, tb, dst, tb, dst, ta, ta, ta, ta, dst, dst, tb)
 	case "file_open", "file_create":
 		mode := `"rb"`
 		if rv.Intrinsic == "file_create" {
@@ -1572,7 +1588,11 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	alignC := spec.Align
 	width := spec.Width
 	prec := spec.Prec
-	traitS := cQuote(spec.Trait)
+	traitKey := spec.Trait
+	if spec.Alternate && traitKey != "" {
+		traitKey = "#" + traitKey
+	}
+	traitS := cQuote(traitKey)
 
 	if ty == nil || ty.Kind == mir.TyUnit {
 		fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_str_lit(\"()\", 2), '%c', %d, %d, '<');\n", bufExpr, fillC, alignC, width)

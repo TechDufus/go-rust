@@ -449,6 +449,8 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 				crateName := "main"
 				if md.mod != nil && md.mod.Crate == in.g.std {
 					crateName = "std"
+				} else if md.mod != nil && md.mod.Crate != nil && md.mod.Crate.Name != "" {
+					crateName = md.mod.Crate.Name
 				}
 				site := mac.Site
 				if site.Line == 0 {
@@ -739,7 +741,14 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 	switch {
 	case first == "std" || first == "core" || first == "alloc" || first == "$crate:std":
 		return in.g.std.Root.Macros[name]
-	case strings.HasPrefix(first, "$crate") || first == "crate":
+	case strings.HasPrefix(first, "$crate:"):
+		if cm := in.crateForMarker(first); cm != nil {
+			if md, ok := cm.Macros[name]; ok {
+				return in.resolveMacroDef(md)
+			}
+		}
+		return in.g.std.Root.Macros[name]
+	case first == "$crate" || first == "crate":
 		if md, ok := m.Crate.Root.Macros[name]; ok {
 			return in.resolveMacroDef(md)
 		}
@@ -780,6 +789,13 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 	case "crate":
 		if len(path) == 2 {
 			target = md.importFrom.Crate.Root
+		}
+	default:
+		if ext, ok := in.g.externs[path[0]]; ok {
+			if len(path) == 2 {
+				return ext.Root.Macros[name]
+			}
+			target = ext.Root
 		}
 	}
 	if target == nil {

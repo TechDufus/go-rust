@@ -3,6 +3,7 @@ package mir
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
@@ -27,8 +28,19 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		structSubs:   map[string]map[string]*Type{},
 		enumSubs:     map[string]map[string]*Type{},
 	}
-	// Collect extern "C" functions, traits, and statics across user crate modules.
+	// Collect extern "C" functions, traits, and statics across user + extern + std crates.
 	l.collectTraits(cp.Crate.Root)
+	var extNames []string
+	for k := range cp.Externs {
+		extNames = append(extNames, k)
+	}
+	sort.Strings(extNames)
+	for _, k := range extNames {
+		if c := cp.Externs[k]; c != nil {
+			l.collectTraits(c.Root)
+			l.collectModuleItems(c.Root)
+		}
+	}
 	if cp.Std != nil {
 		l.collectTraits(cp.Std.Root)
 	}
@@ -162,7 +174,11 @@ func (l *lowerer) ensureExtern(fn *interp.FnDef) *ExternFn {
 }
 
 func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
-	name := "gr_static_" + sanitizeIdent(cd.Mod.Path+"_"+cd.Name)
+	cratePfx := ""
+	if cd.Mod != nil && cd.Mod.Crate != nil && cd.Mod.Crate.Name != "" && cd.Mod.Crate.Name != "main" {
+		cratePfx = cd.Mod.Crate.Name + "_"
+	}
+	name := "gr_static_" + sanitizeIdent(cratePfx+cd.Mod.Path+"_"+cd.Name)
 	if sd, ok := l.staticMap[name]; ok {
 		return sd
 	}
@@ -774,7 +790,11 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 			suffix.WriteString(gargs[i].Mangle())
 		}
 	}
-	mangled := "gr_ty_" + sanitizeIdent(d.Path) + suffix.String()
+	cratePfx := ""
+	if d.Mod != nil && d.Mod.Crate != nil && d.Mod.Crate.Name != "" && d.Mod.Crate.Name != "main" {
+		cratePfx = d.Mod.Crate.Name + "__"
+	}
+	mangled := "gr_ty_" + sanitizeIdent(cratePfx+d.Path) + suffix.String()
 
 	switch d.Kind {
 	case interp.TDStruct:
@@ -868,9 +888,15 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 			b.WriteString(sanitizeIdent(fn.Impl.Trait.Name))
 			b.WriteString("__")
 		}
-	} else if fn.Mod != nil && fn.Mod.Path != "" && fn.Mod.Path != "crate" {
-		b.WriteString(sanitizeIdent(fn.Mod.Path))
-		b.WriteString("__")
+	} else if fn.Mod != nil {
+		if fn.Mod.Crate != nil && fn.Mod.Crate.Name != "" && fn.Mod.Crate.Name != "main" {
+			b.WriteString(sanitizeIdent(fn.Mod.Crate.Name))
+			b.WriteString("__")
+		}
+		if fn.Mod.Path != "" && fn.Mod.Path != "crate" {
+			b.WriteString(sanitizeIdent(fn.Mod.Path))
+			b.WriteString("__")
+		}
 	}
 	b.WriteString(sanitizeIdent(fn.Name))
 	if fn.Impl != nil && len(fn.Impl.Params) > 0 && tyArgs != nil {

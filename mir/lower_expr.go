@@ -1856,8 +1856,12 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr) Operand {
 			Projs: append(append([]Projection{}, v.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "err", Type: v.Type.Err}),
 			Type:  v.Type.Err,
 		}
+		errOp := Operand{Kind: OpCopy, Place: errField}
+		if fb.fn.RetType != nil && fb.fn.RetType.Kind == TyResult && fb.fn.RetType.Err != nil {
+			errOp = fb.coerce(errOp, fb.fn.RetType.Err)
+		}
 		retErr := fb.newTemp(fb.fn.RetType)
-		fb.emitAssign(retErr, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{{Kind: OpCopy, Place: errField}}, Type: fb.fn.RetType})
+		fb.emitAssign(retErr, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{errOp}, Type: fb.fn.RetType})
 		fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: retErr}, Type: fb.fn.RetType})
 	} else if v.Type.Kind == TyOption {
 		retNone := fb.newTemp(fb.fn.RetType)

@@ -30,9 +30,19 @@ func (e CheckError) String() string {
 }
 
 // CheckOptions configures static checking via CheckWithOptions.
+// ExternCrateSpec describes an external library crate supplied via `--extern name=path/to/lib.rs`
+// or resolved from a Cargo.toml dependency graph.
+type ExternCrateSpec struct {
+	Name    string
+	Path    string
+	Edition syntax.Edition // 0 = inherit parent edition
+	Cfg     []string
+}
+
 type CheckOptions struct {
 	CrateType string
 	Cfg       []string
+	Externs   []ExternCrateSpec
 }
 
 // Check loads a program and checks it statically without running it. It
@@ -64,6 +74,7 @@ func CheckWithOptions(file, src string, ed syntax.Edition, opts CheckOptions, st
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
 	in.g.crateType = opts.CrateType
 	in.g.cfgFlags = cfgFlags
+	in.g.externSpecs = opts.Externs
 	in.g.recoverParse = true
 	in.g.gil.Lock()
 	defer in.g.gil.Unlock()
@@ -2314,6 +2325,10 @@ func (ck *checker) pathPrefix(path *syntax.Path) {
 		if m, ok := ck.in.lookupName(ck.mod, first, nsType).(*Module); !ok || m.Crate != ck.in.g.main {
 			ck.stdRootModule(path)
 			return // below the root, gorust's std is incomplete
+		}
+	default:
+		if ck.in.g.externs != nil && ck.in.g.externs[first] != nil {
+			return
 		}
 	case "self", "super", "crate":
 		ck.pathSegments(path)

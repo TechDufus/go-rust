@@ -65,6 +65,9 @@ func (in *Interp) lookupName(m *Module, name string, ns int) any {
 		case "std", "core", "alloc":
 			return in.g.std.Root
 		}
+		if ext, ok := in.g.externs[name]; ok {
+			return ext.Root
+		}
 	}
 	if prelude := in.g.prelude; prelude != nil && m.Crate != nil {
 		if e := in.lookupInModule(prelude, name, ns, map[*Module]bool{}); e != nil {
@@ -141,6 +144,11 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 			case "std", "core", "alloc":
 				cur = in.g.std.Root
 				start = 2
+			default:
+				if ext, ok := in.g.externs[path[1]]; ok {
+					cur = ext.Root
+					start = 2
+				}
 			}
 		}
 		if cur == nil {
@@ -212,6 +220,12 @@ func (in *Interp) lookupNameNoImport(m *Module, name string, ns int, self *impor
 	case "std", "core", "alloc":
 		if _, local := m.Types[name]; !local {
 			return in.g.std.Root
+		}
+	default:
+		if ext, ok := in.g.externs[name]; ok {
+			if _, local := m.Types[name]; !local {
+				return ext.Root
+			}
 		}
 	}
 	return in.lookupName(m, name, ns)
@@ -309,7 +323,11 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 		case "std", "core", "alloc":
 			cur, i = in.g.std.Root, 1
 		default:
-			cur = m.Crate.Root
+			if ext, ok := in.g.externs[first]; ok {
+				cur, i = ext.Root, 1
+			} else {
+				cur = m.Crate.Root
+			}
 		}
 	case first == "crate":
 		cur, i = m.Crate.Root, 1
@@ -454,6 +472,11 @@ func (in *Interp) typeRelative(t *Ty, rest []syntax.PathSegment) any {
 func (in *Interp) crateForMarker(seg string) *Module {
 	if seg == "$crate:std" {
 		return in.g.std.Root
+	}
+	if cname, ok := strings.CutPrefix(seg, "$crate:"); ok && cname != "" && cname != "main" {
+		if ext, ok2 := in.g.externs[cname]; ok2 {
+			return ext.Root
+		}
 	}
 	if in.g.main != nil {
 		return in.g.main.Root

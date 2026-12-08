@@ -30,6 +30,7 @@ type fnBuilder struct {
 	terminated     map[BlockID]bool
 	closures       map[LocalID]*syntax.ClosureExpr
 	capturedPlaces map[string]Place
+	chunkRem       map[LocalID]Place
 	localFns       map[string]*interp.FnDef
 	localConsts    map[string]*syntax.ConstItem
 	localTypes     map[string]*interp.TypeDef
@@ -417,8 +418,28 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
-	// Result<(), E> with different E -> coerce ok/err
+	// Result<Ok1, E1> -> Result<Ok2, E2> (e.g. coercing E1 -> Box<dyn Error>!)
 	if want.Kind == TyResult && got.Kind == TyResult {
+		if !TypeEq(got.Ok, want.Ok) || !TypeEq(got.Err, want.Err) {
+			p := fb.toPlace(op)
+			res := fb.newTemp(want)
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: p, Type: I32Ty})
+			okBB, errBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: errBB})
+			fb.cur = okBB
+			okP := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: got.Ok}), Type: got.Ok}
+			okV := fb.coerce(Operand{Kind: OpCopy, Place: okP}, want.Ok)
+			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{okV}, Type: want})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = errBB
+			errP := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "err", Type: got.Err}), Type: got.Err}
+			errV := fb.coerce(Operand{Kind: OpCopy, Place: errP}, want.Err)
+			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{errV}, Type: want})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = joinBB
+			return Operand{Kind: OpCopy, Place: res}
+		}
 		tmp := fb.newTemp(want)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_coerce", Elems: []Operand{op}, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
@@ -429,6 +450,11 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 	if b == nil {
 		return fb.unitOp()
+	}
+	savedMod := fb.mod
+	if bm := fb.l.cp.BlockModule(b, fb.mod); bm != nil {
+		fb.mod = bm
+		defer func() { fb.mod = savedMod }()
 	}
 	fb.pushScope()
 	defer fb.popScope()
@@ -541,6 +567,11 @@ func (fb *fnBuilder) lowerStmt(s syntax.Stmt) {
 			}
 			id := fb.newLocal(ip.Name, ty, ip.Mut)
 			fb.emitAssign(Place{Local: id, Type: ty}, Rvalue{Kind: RvUse, Left: val, Type: ty})
+			if val.Kind != OpConst && len(val.Place.Projs) == 0 && fb.chunkRem != nil {
+				if remP, ok2 := fb.chunkRem[val.Place.Local]; ok2 {
+					fb.chunkRem[id] = remP
+				}
+			}
 			fb.bindName(ip.Name, id)
 			return
 		}

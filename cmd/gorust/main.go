@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/TechDufus/go-rust/cargo"
 	"github.com/TechDufus/go-rust/codegen/c"
 	"github.com/TechDufus/go-rust/interp"
 	"github.com/TechDufus/go-rust/syntax"
@@ -29,7 +30,7 @@ func buildVersion() string {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] [--cfg <spec>]... <file.rs> [args...]\n       gorust build [-O|--release] [-o <out>] [--emit=bin|c|mir] [-l <lib>]... [--edition ...] [--cfg <spec>]... <file.rs>\n       gorust check [--edition ...] [--crate-type bin|lib] [--cfg <spec>]... <file.rs>   # compile errors only, no run\n       gorust parse [--edition ...] [--cfg <spec>]... <file.rs>\n       gorust version")
+	fmt.Fprintln(os.Stderr, "usage: gorust run [--edition 2015|2018|2021|2024] [--cfg <spec>]... [--extern name=path]... <file.rs> [args...]\n       gorust build [-O|--release] [-o <out>] [--emit=bin|c|mir] [-L <dir>]... [-l <lib>]... [--extern name=path]... [--edition ...] [--cfg <spec>]... <file.rs>\n       gorust cargo <build|run|check> [--release] [--manifest-path <Cargo.toml>] [-p <pkg>] [--bin <name>] [--features <list>] [-- <args...>]\n       gorust check [--edition ...] [--crate-type bin|lib] [--cfg <spec>]... [--extern name=path]... <file.rs>\n       gorust parse [--edition ...] [--cfg <spec>]... <file.rs>\n       gorust version")
 	os.Exit(2)
 }
 
@@ -50,9 +51,16 @@ func main() {
 		usage()
 	}
 	cmd, rest := os.Args[1], os.Args[2:]
+	if cmd == "cargo" {
+		if len(rest) == 0 {
+			usage()
+		}
+		os.Exit(cargo.RunCommand(rest[0], rest[1:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	ed := syntax.Edition2021
 	crateType := ""
 	var cfgs []string
+	var externs []interp.ExternCrateSpec
 	var optimize bool
 	var outPath string
 	var emitKind string
@@ -95,6 +103,36 @@ func main() {
 				linkFlags = append(linkFlags, arg)
 				rest = rest[1:]
 			}
+		case arg == "-L" || strings.HasPrefix(arg, "-L"):
+			if arg == "-L" {
+				if len(rest) < 3 {
+					usage()
+				}
+				linkFlags = append(linkFlags, "-L"+rest[1])
+				rest = rest[2:]
+			} else {
+				linkFlags = append(linkFlags, arg)
+				rest = rest[1:]
+			}
+		case arg == "--extern" || strings.HasPrefix(arg, "--extern="):
+			var val string
+			if strings.HasPrefix(arg, "--extern=") {
+				val, rest = strings.TrimPrefix(arg, "--extern="), rest[1:]
+			} else {
+				if len(rest) < 3 {
+					usage()
+				}
+				val, rest = rest[1], rest[2:]
+			}
+			eq := strings.IndexByte(val, '=')
+			if eq <= 0 || eq == len(val)-1 {
+				fmt.Fprintf(os.Stderr, "error: --extern expects name=path, got %q\n", val)
+				os.Exit(2)
+			}
+			externs = append(externs, interp.ExternCrateSpec{
+				Name: strings.ReplaceAll(val[:eq], "-", "_"),
+				Path: val[eq+1:],
+			})
 		case arg == "--edition" || strings.HasPrefix(arg, "--edition="):
 			var val string
 			if strings.HasPrefix(arg, "--edition=") {
@@ -167,6 +205,7 @@ func main() {
 		os.Exit(cgen.Build(file, string(src), cgen.BuildOptions{
 			Edition:   ed,
 			Cfg:       cfgs,
+			Externs:   externs,
 			Optimize:  optimize,
 			Output:    outPath,
 			Emit:      emitKind,
@@ -176,8 +215,10 @@ func main() {
 		os.Exit(interp.CheckWithOptions(file, string(src), ed, interp.CheckOptions{
 			CrateType: crateType,
 			Cfg:       cfgs,
+			Externs:   externs,
 		}, os.Stderr))
 	case "run":
+		runOpts := interp.CheckOptions{Cfg: cfgs, Externs: externs}
 		if path := os.Getenv("GORUST_CPUPROFILE"); path != "" {
 			f, err := os.Create(path)
 			if err != nil {
@@ -185,12 +226,12 @@ func main() {
 				os.Exit(1)
 			}
 			pprof.StartCPUProfile(f)
-			code := interp.RunWithCfg(file, string(src), ed, cfgs, rest[1:], os.Stdin, os.Stdout, os.Stderr)
+			code := interp.RunWithOptions(file, string(src), ed, runOpts, rest[1:], os.Stdin, os.Stdout, os.Stderr)
 			pprof.StopCPUProfile()
 			f.Close()
 			os.Exit(code)
 		}
-		os.Exit(interp.RunWithCfg(file, string(src), ed, cfgs, rest[1:], os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(interp.RunWithOptions(file, string(src), ed, runOpts, rest[1:], os.Stdin, os.Stdout, os.Stderr))
 	default:
 		usage()
 	}
