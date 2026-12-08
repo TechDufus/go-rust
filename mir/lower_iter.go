@@ -372,6 +372,15 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 		case "flat_map":
 			subColl := fb.applyMapper(st.arg, item, nil, pos)
 			subP := fb.toPlace(subColl)
+			if subP.Type != nil && subP.Type.Kind == TyArray {
+				// `flat_map(|r| r.0)` with an array result: its elements, moved
+				// out bitwise through a slice view of the temporary.
+				slTy := &Type{Kind: TyVec, Elem: subP.Type.Elem}
+				sl := fb.placeAsSlice(subP, false)
+				v := fb.newTemp(slTy)
+				fb.emitAssign(v, Rvalue{Kind: RvIntrinsic, Intrinsic: "slice_to_vec", Elems: []Operand{sl}, Type: slTy})
+				subP = v
+			}
 			if subP.Type != nil && subP.Type.Kind == TyVec {
 				if !hasConcreteElem && !TypeEq(acc.Type.Elem, subP.Type.Elem) {
 					acc.Type = &Type{Kind: TyVec, Elem: subP.Type.Elem}

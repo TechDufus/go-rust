@@ -180,7 +180,7 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		return fb.lowerAssign(x)
 
 	case *syntax.CastExpr:
-		v := fb.lowerExpr(x.X, nil)
+		v := fb.lowerExpr(x.X, fb.castOperandHint(x))
 		var toTy *Type
 		if containsInfer(x.Type) {
 			// Handle `x as &[_]` / `x as &mut [_]` / `x as *const _` / `x as *mut _`
@@ -244,6 +244,14 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 				return fb.retypeSlice(v, toTy.FatPtr)
 			}
 			return fb.coerce(v, toTy)
+		}
+		if toTy != nil && toTy.Kind == TyStr {
+			// `self as *const Self` with `self: &str` (`impl .. for str`): MIR
+			// holds that reference as a pointer to the fat str, which is the
+			// raw pointer's value.
+			if vt := v.Type(); vt != nil && vt.Kind == TyRef && vt.Elem != nil && vt.Elem.Kind == TyStr {
+				return Operand{Kind: OpCopy, Place: fb.derefPlace(fb.toPlace(v))}
+			}
 		}
 		if toTy != nil && toTy.Kind == TyDynTrait {
 			return fb.coerceToDynTrait(v, toTy)
@@ -1140,27 +1148,82 @@ func (fb *fnBuilder) primAssocConst(t *Type, name string) (Operand, bool) {
 	return Operand{}, false
 }
 
-// isSliceNewtype reports whether t is a single-field struct whose field is an
-// unsized slice or str (`struct ZeroSlice<T>([T::ULE])`, `struct Path(str)`).
+// castOperandHint types a borrowed array literal cast to a slice pointer
+// (`&[] as *const [u8]`, `&[1, 2] as &[u16]`): its elements take the
+// slice's element type instead of defaulting to i32. nil otherwise.
+func (fb *fnBuilder) castOperandHint(x *syntax.CastExpr) *Type {
+	re, ok := unwrapParens(x.X).(*syntax.RefExpr)
+	if !ok {
+		return nil
+	}
+	switch unwrapParens(re.X).(type) {
+	case *syntax.ArrayExpr, *syntax.ArrayRepeatExpr:
+	default:
+		return nil
+	}
+	var elemAST syntax.Type
+	switch tx := x.Type.(type) {
+	case *syntax.PtrType:
+		elemAST = tx.Elem
+	case *syntax.RefType:
+		elemAST = tx.Elem
+	}
+	sl, ok := elemAST.(*syntax.SliceType)
+	if !ok || containsInfer(sl.Elem) {
+		return nil
+	}
+	return &Type{Kind: TyRef, Elem: &Type{Kind: TySlice, Elem: fb.l.resolveType(sl.Elem, fb.mod, fb.selfTy, fb.tyArgs)}}
+}
+
+// isSliceNewtype reports whether t is a struct whose last field is an
+// unsized slice or str and whose other fields are zero-sized
+// (`struct ZeroSlice<T>([T::ULE])`, `struct Path(str)`,
+// `struct VarZeroSlice<T> { marker: PhantomData<T>, entire_slice: [u8] }`).
 func (l *lowerer) isSliceNewtype(t *Type) bool {
 	if t == nil || t.Kind != TyStruct {
 		return false
 	}
 	sd, td := l.structMap[t.Name], l.structDefs[t.Name]
-	if sd == nil || len(sd.Fields) != 1 || td == nil {
+	if sd == nil || len(sd.Fields) == 0 || td == nil {
 		return false
 	}
 	si, ok := td.Item.(*syntax.StructItem)
-	if !ok || len(si.Fields) != 1 {
+	if !ok || len(si.Fields) != len(sd.Fields) {
 		return false
 	}
-	switch ft := si.Fields[0].Type.(type) {
+	for _, f := range sd.Fields[:len(sd.Fields)-1] {
+		if !l.zeroSized(f.Type, 0) {
+			return false
+		}
+	}
+	switch ft := si.Fields[len(si.Fields)-1].Type.(type) {
 	case *syntax.SliceType:
 		return true
 	case *syntax.PathType:
 		return ft.Path != nil && len(ft.Path.Segments) == 1 && ft.Path.Segments[0].Name == "str" && ft.Path.QSelf == nil
 	}
 	return false
+}
+
+// zeroSized reports whether values of t carry no data: IsZeroSized types and
+// structs (PhantomData, unit structs) whose fields are all zero-sized.
+func (l *lowerer) zeroSized(t *Type, depth int) bool {
+	if t.IsZeroSized() {
+		return true
+	}
+	if t.Kind != TyStruct || depth > 8 {
+		return false
+	}
+	sd := l.structMap[t.Name]
+	if sd == nil || sd.IsUnion {
+		return false
+	}
+	for _, f := range sd.Fields {
+		if !l.zeroSized(f.Type, depth+1) {
+			return false
+		}
+	}
+	return true
 }
 
 // retypeSlice copies slice operand v into a temp whose type differs only in
@@ -1192,12 +1255,21 @@ func (fb *fnBuilder) wrapSliceNewtype(v Operand, ptrTy *Type) (Operand, bool) {
 		return Operand{}, false
 	}
 	st := ptrTy.Elem
-	fieldTy := fb.l.structMap[st.Name].Fields[0].Type
+	fields := fb.l.structMap[st.Name].Fields
+	fieldTy := fields[len(fields)-1].Type
 	if fieldTy.Kind != vt.Kind {
 		return Operand{}, false
 	}
+	elems := make([]Operand, len(fields))
+	for i, f := range fields[:len(fields)-1] {
+		// Zero-sized markers (PhantomData): their value carries nothing.
+		z := fb.newTemp(f.Type)
+		fb.emitAssign(z, Rvalue{Kind: RvIntrinsic, Intrinsic: "maybe_uninit", Type: f.Type})
+		elems[i] = Operand{Kind: OpCopy, Place: z}
+	}
+	elems[len(fields)-1] = fb.coerce(v, fieldTy)
 	agg := fb.newTemp(st)
-	fb.emitAssign(agg, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: st.Name, Elems: []Operand{fb.coerce(v, fieldTy)}, Type: st})
+	fb.emitAssign(agg, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: st.Name, Elems: elems, Type: st})
 	tmp := fb.newTemp(ptrTy)
 	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{{Kind: OpCopy, Place: agg}}, Type: ptrTy})
 	return Operand{Kind: OpCopy, Place: tmp}, true

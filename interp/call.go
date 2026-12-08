@@ -1931,7 +1931,8 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 }
 
 // selfArgTy returns the Self type of a trait function call from the first
-// argument whose declared type is Self, &Self or &mut Self.
+// argument whose declared type is Self, &Self, &mut Self, or a slice of Self
+// (`fn slice_as_bytes(s: &[Self])`, typed by its first element).
 func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 	if tf == nil || tf.HasSelf() {
 		return nil
@@ -1944,8 +1945,22 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 		if rt, ok := pt.(*syntax.RefType); ok {
 			pt = rt.Elem
 		}
+		v := unwrapRefs(args[i])
+		if st, ok := pt.(*syntax.SliceType); ok {
+			pt = st.Elem
+			switch v.T {
+			case VArray, VVec, VSlice:
+				if l := v.List(); len(l.E) > 0 {
+					v = unwrapRefs(l.E[0])
+				} else {
+					continue
+				}
+			default:
+				continue
+			}
+		}
 		if path, ok := pt.(*syntax.PathType); ok && path.Path.QSelf == nil && len(path.Path.Segments) == 1 && path.Path.Segments[0].Name == "Self" {
-			if t := in.valueTy(unwrapRefs(args[i])); t.known() {
+			if t := in.valueTy(v); t.known() {
 				return t
 			}
 		}
@@ -2635,14 +2650,20 @@ func nativeIsInherent(def *TypeDef, name string) bool {
 }
 
 // implHasBounds reports whether an impl's generic parameters carry trait
-// bounds (so whether it applies depends on the instantiation).
+// bounds (so whether it applies depends on the instantiation). Relaxed
+// `?Sized` and lifetime bounds constrain nothing here.
 func implHasBounds(im *Impl) bool {
 	if im == nil || im.Item == nil {
 		return false
 	}
 	for _, gp := range im.Item.Generics.Params {
-		if gp.Kind == syntax.TypeParam && len(gp.Bounds) > 0 {
-			return true
+		if gp.Kind != syntax.TypeParam {
+			continue
+		}
+		for _, b := range gp.Bounds {
+			if !b.Maybe && b.Lifetime == "" {
+				return true
+			}
 		}
 	}
 	return len(im.Item.Generics.Where) > 0

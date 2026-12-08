@@ -110,10 +110,20 @@ func (fb *fnBuilder) callRetWrapper(p *syntax.Path) string {
 }
 
 // selfFromWrappedWant returns the wanted type of Self when ret is
-// `Result<Self, _>` / `Option<Self>` and want the matching Result/Option.
+// `Result<Self, _>` / `Option<Self>` / `&Self` and want the matching
+// Result/Option/reference.
 func selfFromWrappedWant(ret syntax.Type, want *Type) *Type {
+	if want == nil {
+		return nil
+	}
+	if r, ok := ret.(*syntax.RefType); ok {
+		if pt, ok := r.Elem.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && want.Kind == TyRef {
+			return want.Elem
+		}
+		return nil
+	}
 	rt, ok := ret.(*syntax.PathType)
-	if !ok || rt.Path == nil || len(rt.Path.Segments) == 0 || want == nil {
+	if !ok || rt.Path == nil || len(rt.Path.Segments) == 0 {
 		return nil
 	}
 	seg := rt.Path.Segments[len(rt.Path.Segments)-1]
@@ -129,6 +139,102 @@ func selfFromWrappedWant(ret syntax.Type, want *Type) *Type {
 		return want.Ok
 	case seg.Name == "Option" && want.Kind == TyOption:
 		return want.Elem
+	}
+	return nil
+}
+
+// selfFromParamPattern returns the type Self stands for when a parameter
+// written as pat (`Self`, `&Self`, `&[Self]`) receives an argument of type
+// at, or nil.
+func selfFromParamPattern(pat syntax.Type, at *Type) *Type {
+	if at == nil {
+		return nil
+	}
+	switch p := pat.(type) {
+	case *syntax.PathType:
+		if p.Path != nil && p.Path.QSelf == nil && len(p.Path.Segments) == 1 && p.Path.Segments[0].Name == "Self" && p.Path.Segments[0].Args == nil {
+			return at
+		}
+	case *syntax.RefType:
+		if at.Kind == TyRef {
+			return selfFromParamPattern(p.Elem, at.Elem)
+		}
+	case *syntax.SliceType:
+		if at.Kind == TySlice || at.Kind == TyArray || at.Kind == TyVec {
+			return selfFromParamPattern(p.Elem, at.Elem)
+		}
+	}
+	return nil
+}
+
+// intoRecvHintFor is intoRecvHint for a `recv.into()` call e, else nil.
+func (fb *fnBuilder) intoRecvHintFor(e *syntax.MethodCallExpr, want *Type) *Type {
+	if e.Method != "into" || len(e.Args) != 0 {
+		return nil
+	}
+	return fb.intoRecvHint(want, e.Recv)
+}
+
+// intoRecvHint is the expected type of recv in `Type::f(..).into()` when
+// Type is generic and written without arguments: want's impl
+// `From<&Type<..>>` (or `From<Type<..>>`), instantiated with want's
+// arguments, fixes them (`VarZeroSlice::new_empty().into()` into a
+// `VarZeroVec<str>` is a `&VarZeroSlice<str>`). nil when undetermined.
+func (fb *fnBuilder) intoRecvHint(want *Type, recv syntax.Expr) *Type {
+	if want == nil || (want.Kind != TyStruct && want.Kind != TyEnum) {
+		return nil
+	}
+	ce, ok := unwrapParens(recv).(*syntax.CallExpr)
+	if !ok {
+		return nil
+	}
+	pe, ok := unwrapParens(ce.Fn).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || pe.Path.QSelf != nil || len(pe.Path.Segments) < 2 || pe.Path.Segments[len(pe.Path.Segments)-2].Args != nil {
+		return nil
+	}
+	rtd, ok := fb.l.cp.ResolveType(&syntax.Path{Global: pe.Path.Global, Segments: pe.Path.Segments[:len(pe.Path.Segments)-1]}, fb.mod).(*interp.TypeDef)
+	if !ok || len(rtd.Generics) == 0 {
+		return nil
+	}
+	wtd := fb.l.structDefs[want.Name]
+	if want.Kind == TyEnum {
+		wtd = fb.l.enumDefs[want.Name]
+	}
+	if wtd == nil {
+		return nil
+	}
+	for _, im := range wtd.Impls {
+		if im.Item == nil || im.Item.Trait == nil || len(im.Item.Trait.Segments) == 0 || im.SelfAST == nil {
+			continue
+		}
+		seg := im.Item.Trait.Segments[len(im.Item.Trait.Segments)-1]
+		if seg.Name != "From" || seg.Args == nil || len(seg.Args.Args) != 1 || seg.Args.Args[0].Type == nil {
+			continue
+		}
+		pat := seg.Args.Args[0].Type
+		inner := pat
+		if r, ok := pat.(*syntax.RefType); ok {
+			inner = r.Elem
+		}
+		ipt, ok := inner.(*syntax.PathType)
+		if !ok || ipt.Path == nil {
+			continue
+		}
+		if itd, ok := fb.l.cp.ResolveType(ipt.Path, im.Mod).(*interp.TypeDef); !ok || itd != rtd {
+			continue
+		}
+		gset := map[string]bool{}
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam {
+				gset[gp.Name] = true
+			}
+		}
+		sub := map[string]*Type{}
+		fb.inferTypeParamFromAST(im.SelfAST, want, gset, sub)
+		if mentionsUnboundParam(pat, gset, sub) {
+			continue
+		}
+		return fb.l.resolveType(pat, im.Mod, nil, sub)
 	}
 	return nil
 }
@@ -712,20 +818,47 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 					if fb.fn != nil {
 						addCand(fb.fn.RetType)
 					}
-					if len(candTys) > 0 {
-						var preOps []Operand
-						var argTys []*Type
+					var preOps []Operand
+					var argTys []*Type
+					lowered := false
+					lowerArgs := func() {
+						if lowered {
+							return
+						}
+						lowered = true
 						for _, ae := range e.Args {
 							op := fb.lowerExpr(ae, nil)
 							preOps = append(preOps, op)
 							argTys = append(argTys, op.Type())
 						}
+					}
+					// `Ule::slice_as_bytes(&[x])` (`fn slice_as_bytes(s: &[Self])`):
+					// Self shows in the arguments.
+					selfFromArgs := false
+					if hasTf && tf.Item != nil {
+						for i, p := range tf.Item.Sig.Params {
+							if i < len(e.Args) && astMentionsSelf(p.Type) {
+								lowerArgs()
+								if st := selfFromParamPattern(p.Type, argTys[i]); st != nil {
+									candTys = append([]*Type{st}, candTys...)
+									selfFromArgs = true
+								}
+							}
+						}
+					}
+					if len(candTys) > 0 {
+						lowerArgs()
 						for _, ct := range candTys {
 							if fn, st, sub := fb.l.lookupTraitMethodMatching(ct, tr.Name, last.Name, argTys, want); fn != nil {
 								sub = fb.collectTurboArgs(fn, last.Args, sub)
 								return fb.emitUserCallOps(fn, st, sub, nil, preOps, want, e.Pos)
 							}
 						}
+					}
+					if selfFromArgs || (lowered && len(candTys) == 0) {
+						// The arguments are evaluated: no other path may lower them again.
+						fb.fail(e.Pos, "no impl of `%s::%s` for the argument types in MIR (in %s)", tr.Name, last.Name, fb.fn.Name)
+						return fb.unitOp()
 					}
 					// `Default::default()` for a type whose Default is derived
 					// (or builtin): the expected type's default value.
@@ -5046,6 +5179,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		} else {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
+	} else if h := fb.intoRecvHintFor(e, want); h != nil {
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, h))
 	} else if e.Method == "ok" && len(e.Args) == 0 && want != nil && want.Kind == TyOption && want.Elem != nil {
 		if pmc, ok := unwrapParens(e.Recv).(*syntax.MethodCallExpr); ok && (pmc.Method == "parse" || pmc.Method == "parse_args" || pmc.Method == "parse_body" || pmc.Method == "try_into" || pmc.Method == "base10_parse") {
 			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: want.Elem, Err: StringTy}))
@@ -12024,11 +12159,21 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				if fn, st, sub := fb.l.lookupTraitMethodMatching(want, "From", "from", []*Type{bty}, want); fn != nil {
 					return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: base}}, want, e.Pos)
 				}
+				// `r.into()` with `r: &X` converts through `From<&X>`.
+				if rt := recvPlace.Type; rt != nil && rt.Kind == TyRef && !TypeEq(rt, want) {
+					if fn, st, sub := fb.l.lookupTraitMethodMatching(want, "From", "from", []*Type{rt}, want); fn != nil {
+						return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: recvPlace}}, want, e.Pos)
+					}
+				}
 			}
 			if want.Kind == TyString && bty.Kind == TyStr {
 				tmp := fb.newTemp(StringTy)
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_from_str", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: StringTy})
 				return Operand{Kind: OpCopy, Place: tmp}
+			}
+			if want.Kind == TyVec && !want.Deque && (bty.Kind == TySlice || (bty.Kind == TyArray && recvPlace.Type != nil && recvPlace.Type.Kind == TyRef)) && TypeEq(bty.Elem, want.Elem) {
+				// `From<&[T]> for Vec<T>` (and `&[T; N]`): a copy of the elements.
+				return fb.lowerStdMethod(recvPlace, &syntax.MethodCallExpr{ExprBase: e.ExprBase, Recv: e.Recv, Method: "to_vec"}, want)
 			}
 			if want.Kind == TyBox && want.Elem != nil && (TypeEq(bty, want.Elem) || (bty.IsNumeric() && want.Elem.IsNumeric())) {
 				op := fb.coerce(Operand{Kind: OpCopy, Place: base}, want.Elem)

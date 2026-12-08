@@ -306,6 +306,15 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		if ep, ok := v.R.(*ElemPtr); ok && ep.Immut {
 			immut = true
 		}
+		if p := v.Ref0(); p != nil && (p.T == VStr || p.T == VString) && elem.known() && elem.Def == intDefs[U8] {
+			// `s as *const str as *const u8`: the string's bytes, as `as_ptr`.
+			s := p.Str()
+			e := make([]Value, len(s))
+			for i := range e {
+				e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
+			}
+			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[U8])}, 0)
+		}
 		if p := v.Ref0(); p != nil && elem.known() && elem.Def == sliceDef && (p.T == VArray || p.T == VSlice || p.T == VVec) {
 			// `*const [T] as *const [U]` keeps the length and reinterprets
 			// the bytes as U elements.
@@ -316,10 +325,16 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			}
 		}
 		if p := v.Ref0(); p != nil && (p.T == VArray || p.T == VSlice || p.T == VVec) && in.isSliceNewtype(elem) {
-			// `slice as *const [U] as *const S` where `struct S([U])`: S
-			// wrapping a view of the same elements.
+			// `slice as *const [U] as *const S` where `struct S([U])` (or with
+			// leading PhantomData markers): S wrapping a view of the same elements.
+			n := len(elem.Def.Fields)
+			f := make([]Value, n)
+			for i, fd := range elem.Def.Fields[:n-1] {
+				f[i] = in.zeroValue(in.resolveTyIn(fd.Type, elem.Def.Mod, nil, nil))
+			}
+			f[n-1] = Value{T: VSlice, R: p.List()}
 			cell := new(Value)
-			*cell = Value{T: VStruct, R: &Struct{Def: elem.Def, F: []Value{{T: VSlice, R: p.List()}}, Ty: elem}}
+			*cell = Value{T: VStruct, R: &Struct{Def: elem.Def, F: f, Ty: elem}}
 			return Value{T: VPtr, R: cell}
 		}
 		if p := v.Ref0(); p != nil && elemKnown {
@@ -416,13 +431,29 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 	return v
 }
 
-// isSliceNewtype reports whether t is a struct whose only field is an
-// unsized slice (`#[repr(transparent)] struct S([U]);`).
+// isSliceNewtype reports whether t is a struct whose last field is an
+// unsized slice and whose other fields are zero-sized markers
+// (`#[repr(transparent)] struct S([U]);`, `struct S<T> { m: PhantomData<T>, b: [u8] }`).
 func (in *Interp) isSliceNewtype(t *Ty) bool {
-	if !t.known() || t.Def.Kind != TDStruct || len(t.Def.Fields) != 1 {
+	if !t.known() || t.Def.Kind != TDStruct || len(t.Def.Fields) == 0 {
 		return false
 	}
-	_, isSlice := t.Def.Fields[0].Type.(*syntax.SliceType)
+	n := len(t.Def.Fields)
+	for _, f := range t.Def.Fields[:n-1] {
+		switch ft := f.Type.(type) {
+		case *syntax.TupleType:
+			if len(ft.Elems) != 0 {
+				return false
+			}
+		case *syntax.PathType:
+			if ft.Path == nil || len(ft.Path.Segments) == 0 || ft.Path.Segments[len(ft.Path.Segments)-1].Name != "PhantomData" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	_, isSlice := t.Def.Fields[n-1].Type.(*syntax.SliceType)
 	return isSlice
 }
 
