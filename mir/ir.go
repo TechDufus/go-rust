@@ -110,6 +110,10 @@ type Type struct {
 	NoDrop    bool    // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
 	FnOnce    bool    // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
 	Deque     bool    // for TyVec: std::collections::VecDeque<T> (Vec's layout, a distinct type)
+	// FatPtr marks a TySlice that is a raw pointer to an unsized slice
+	// (`*const [T]`, `NonNull<[T]>`): same layout as `&[T]`, but its methods
+	// are the pointer's (`as_ptr` keeps the fat pointer). Not part of identity.
+	FatPtr bool
 }
 
 // Common singleton primitive types.

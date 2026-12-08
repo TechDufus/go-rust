@@ -1,0 +1,9 @@
+3 Some(513) None
+2 Some(513)
+Some(9)
+R([7, 0, 0, 0]) R([1, 2, 3])
+false
+true
+['a', 'b', '�', 'd']
+Err("big 3")
+3 2

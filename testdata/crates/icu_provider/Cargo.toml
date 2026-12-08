@@ -1,0 +1,8 @@
+[package]
+name = "probe_icu_provider"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+icu_provider = "=2.4.0"
+icu_locale_core = "=2.4.0"

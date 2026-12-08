@@ -1,0 +1,1 @@
+fn add_one (x : u8) -> u8 { x + 1u8 } struct S { a : u32 , b : u32 }

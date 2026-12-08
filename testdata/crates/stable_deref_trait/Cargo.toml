@@ -1,0 +1,7 @@
+[package]
+name = "probe_stable_deref_trait"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+stable_deref_trait = "=1.2.1"

@@ -1,0 +1,7 @@
+[package]
+name = "probe_potential_utf"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+potential_utf = "=0.1.6"

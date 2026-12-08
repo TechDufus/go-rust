@@ -749,7 +749,7 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 			return StrTy
 		}
 		if st, ok := x.Elem.(*syntax.SliceType); ok {
-			return &Type{Kind: TySlice, Elem: l.resolveType(st.Elem, mod, selfTy, tyArgs), Mut: x.Mut}
+			return &Type{Kind: TySlice, Elem: l.resolveType(st.Elem, mod, selfTy, tyArgs), Mut: x.Mut, FatPtr: true}
 		}
 		elem := l.resolveType(x.Elem, mod, selfTy, tyArgs)
 		if elem != nil && elem.Kind == TyStr {
@@ -1217,7 +1217,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
 		}
-		return &Type{Kind: TyPtr, Elem: elem, Mut: true}
+		return nonNullTy(elem)
 	case "Layout":
 		return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
 	case "Wrapping":
@@ -1594,7 +1594,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
 			}
-			return &Type{Kind: TyPtr, Elem: elem, Mut: true}
+			return nonNullTy(elem)
 		case "Layout":
 			return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
 		case "Wrapping":
@@ -2156,6 +2156,19 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			return concrete.Kind == TyHashMap && len(argASTs) == 2 &&
 				l.matchTypePattern(argASTs[0], mod, concrete.Key, paramSet, sub) &&
 				l.matchTypePattern(argASTs[1], mod, concrete.Val, paramSet, sub)
+		case "AtomicPtr":
+			return concrete.Kind == TyAtomic && concrete.Elem != nil && concrete.Elem.Kind == TyPtr && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem.Elem, paramSet, sub)
+		case "NonNull":
+			if len(argASTs) != 1 {
+				return false
+			}
+			if concrete.Kind == TyPtr {
+				return l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+			}
+			if concrete.Kind == TySlice && concrete.FatPtr {
+				return l.matchTypePattern(argASTs[0], mod, concrete, paramSet, sub)
+			}
+			return false
 		}
 		// User struct/enum with generics
 		if ent := l.cp.ResolveType(x.Path, mod); ent != nil {
@@ -2180,6 +2193,16 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 						}
 					}
 					return true
+				}
+				isADT := td.Kind == interp.TDStruct || td.Kind == interp.TDEnum || td.Kind == interp.TDUnion
+				if ctd != nil && isADT {
+					// A different user type never matches; resolving the
+					// pattern would only instantiate types as a side effect
+					// (possibly mid associated-type resolution).
+					return false
+				}
+				if isADT && len(td.Generics) > 0 && mentionsUnboundParam(pat, paramSet, sub) {
+					return false
 				}
 			}
 		}
@@ -3280,4 +3303,19 @@ func stdConstFloat(p *syntax.Path) (float64, *Type, bool) {
 		return 2.220446049250313e-16, ty, true
 	}
 	return 0, nil, false
+}
+
+// nonNullTy is the MIR type of NonNull<elem>: a raw mutable pointer, which
+// for the unsized [T] and str is the fat pointer itself, like *mut [T].
+func nonNullTy(elem *Type) *Type {
+	switch elem.Kind {
+	case TySlice:
+		c := *elem
+		c.Mut = true
+		c.FatPtr = true
+		return &c
+	case TyStr:
+		return StrTy
+	}
+	return &Type{Kind: TyPtr, Elem: elem, Mut: true}
 }

@@ -169,7 +169,9 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		if want != nil {
 			op = fb.coerce(op, want)
 		}
-		return op
+		// A reference is never a raw pointer: `&*(p as *const [T])` is a
+		// plain slice again.
+		return fb.plainSlice(op)
 
 	case *syntax.BinaryExpr:
 		return fb.lowerBinary(x, want)
@@ -217,7 +219,7 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 					n, _ := fb.l.evalConstInt(at.Len, fb.mod, fb.selfTy, fb.tyArgs)
 					toTy = &Type{Kind: TyPtr, Elem: &Type{Kind: TyArray, Elem: elem, Len: n}, Mut: tx.Mut}
 				} else if vt != nil && vt.Kind == TySlice {
-					toTy = &Type{Kind: TySlice, Elem: vt.Elem, Mut: tx.Mut}
+					toTy = &Type{Kind: TySlice, Elem: vt.Elem, Mut: tx.Mut, FatPtr: true}
 				} else if vt != nil && vt.Kind == TyStr {
 					toTy = StrTy
 				} else if vt != nil && vt.Kind == TyDynTrait {
@@ -237,6 +239,9 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 				tmp := fb.newTemp(toTy)
 				fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: v, CastTy: toTy, Type: toTy})
 				return Operand{Kind: OpCopy, Place: tmp}
+			}
+			if v.Type() != nil && v.Type().Kind == TySlice && v.Type().FatPtr != toTy.FatPtr {
+				return fb.retypeSlice(v, toTy.FatPtr)
 			}
 			return fb.coerce(v, toTy)
 		}
@@ -1156,6 +1161,25 @@ func (l *lowerer) isSliceNewtype(t *Type) bool {
 		return ft.Path != nil && len(ft.Path.Segments) == 1 && ft.Path.Segments[0].Name == "str" && ft.Path.QSelf == nil
 	}
 	return false
+}
+
+// retypeSlice copies slice operand v into a temp whose type differs only in
+// the FatPtr flag (raw `*const [T]` vs `&[T]`; one C type).
+func (fb *fnBuilder) retypeSlice(v Operand, fat bool) Operand {
+	t := *v.Type()
+	t.FatPtr = fat
+	tmp := fb.newTemp(&t)
+	fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: v, Type: &t})
+	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// plainSlice returns v as a reference-typed slice when it is a raw slice
+// pointer.
+func (fb *fnBuilder) plainSlice(v Operand) Operand {
+	if t := v.Type(); t != nil && t.Kind == TySlice && t.FatPtr {
+		return fb.retypeSlice(v, false)
+	}
+	return v
 }
 
 // wrapSliceNewtype converts a `&[T]`/`&str` fat pointer into a pointer or
@@ -2313,6 +2337,9 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 	}
 	if x.Else == nil {
 		resTy = UnitTy
+	} else if resTy == nil {
+		// `if c { Ok(()) } else { Err(()) }`: each arm pins half of the Result.
+		resTy = fb.branchResultType(x.Then, x.Else)
 	}
 	var resPlace Place
 	hasRes := false
@@ -2324,6 +2351,9 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		fb.bindPat(letPat, letScrut)
 	}
 	thenWant := want
+	if thenWant == nil && resTy != nil {
+		thenWant = resTy
+	}
 	if x.Else == nil {
 		thenWant = UnitTy
 	}
@@ -2400,6 +2430,59 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: resPlace}
 	}
 	return fb.unitOp()
+}
+
+// branchResultType returns the Result type that the Ok(..)/Err(..) tails of
+// an if's branches spell out together, or nil when they do not pin both.
+func (fb *fnBuilder) branchResultType(branches ...syntax.Expr) *Type {
+	var ok, err *Type
+	var visit func(e syntax.Expr)
+	visit = func(e syntax.Expr) {
+		switch x := unwrapParens(e).(type) {
+		case *syntax.BlockExpr:
+			if n := len(x.Stmts); n > 0 {
+				if es, isES := x.Stmts[n-1].(*syntax.ExprStmt); isES && !es.Semi {
+					visit(es.Expr)
+				}
+			}
+		case *syntax.IfExpr:
+			visit(x.Then)
+			if x.Else != nil {
+				visit(x.Else)
+			}
+		case *syntax.CallExpr:
+			pe, isPE := unwrapParens(x.Fn).(*syntax.PathExpr)
+			if !isPE || pe.Path == nil || len(pe.Path.Segments) != 1 || len(x.Args) != 1 {
+				return
+			}
+			var t *Type
+			if te, isTE := unwrapParens(x.Args[0]).(*syntax.TupleExpr); isTE && len(te.Elems) == 0 {
+				t = UnitTy
+			} else {
+				t = fb.syntacticExprType(x.Args[0])
+			}
+			if t == nil {
+				return
+			}
+			switch pe.Path.Segments[0].Name {
+			case "Ok":
+				if ok == nil {
+					ok = t
+				}
+			case "Err":
+				if err == nil {
+					err = t
+				}
+			}
+		}
+	}
+	for _, b := range branches {
+		visit(b)
+	}
+	if ok == nil || err == nil {
+		return nil
+	}
+	return &Type{Kind: TyResult, Ok: ok, Err: err}
 }
 
 func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {

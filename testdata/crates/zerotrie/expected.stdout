@@ -1,0 +1,8 @@
+"abc" Some(1)
+"abd" Some(2)
+"ab" None
+"b" Some(300)
+"" Some(9)
+"zz" None
+14
+[("", 9), ("abc", 1), ("abd", 2), ("b", 300)]

@@ -1,0 +1,9 @@
+'a' LowercaseLetter
+'Z' UppercaseLetter
+'1' DecimalNumber
+' ' SpaceSeparator
+'あ' OtherLetter
+'!' OtherPunctuation
+Script(25) Script(20)
+BidiClass(0) BidiClass(1)
+true false true false

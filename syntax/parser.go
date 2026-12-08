@@ -2559,6 +2559,13 @@ func (p *Parser) parseGenericArgs() *GenericArgs {
 				p.expect(":")
 				a.AssocBound = p.parseBounds()
 			}
+		case t.Kind == Interp && t.FragKind == "expr":
+			// An `$e:expr` fragment in argument position is a const argument
+			// (`RawBytesULE<$n>`).
+			if sawConstraint {
+				p.astErr(t.Pos, "generic arguments must come before the first constraint")
+			}
+			a.Const = p.parsePrimary()
 		case t.Is("{") || t.IsLiteral() || t.Is("-") || t.Is("true") || t.Is("false"):
 			if sawConstraint {
 				p.astErr(t.Pos, "generic arguments must come before the first constraint")

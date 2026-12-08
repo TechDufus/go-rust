@@ -1320,6 +1320,11 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 		}
 		if s.Def == d && len(t.Args) > 0 {
 			in.coerceUntypedFields(s.F, d.Fields, d, t)
+			// A slice-newtype view made by a pointer cast inside a generic fn
+			// called without its type arguments learns them here.
+			if s.Ty != nil && !fullyTyped(s.Ty) && fullyTyped(t) {
+				s.Ty = t
+			}
 		}
 	case VTuple:
 		if d == tupleDef {
@@ -1474,6 +1479,13 @@ func isConcrete(t *Ty) bool {
 		}
 	}
 	return true
+}
+
+// fullyTyped reports whether t is concrete and carries an argument for each
+// of its definition's generic parameters (`ZeroSlice<u16>`, not a bare
+// `ZeroSlice` naming a generic type whose arguments are not known yet).
+func fullyTyped(t *Ty) bool {
+	return isConcrete(t) && (t.Def == nil || len(t.Args) >= len(t.Def.Generics))
 }
 
 // ---------------------------------------------------------------------------

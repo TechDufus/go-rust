@@ -1605,3 +1605,80 @@ fn main() {
 		}
 	}
 }
+
+// NonNull<A::Item> from `NonNull::new(alloc(..))?.cast()` is typed by its
+// later use as an argument of a generic assoc fn in the same generic impl
+// (smallvec's `SmallVecData::from_heap`); output recorded from rustc.
+func TestBuildNonNullCastFromLaterUse(t *testing.T) {
+	src := `use std::alloc::{alloc, dealloc, Layout};
+use std::ptr::NonNull;
+
+trait Array {
+    type Item;
+    fn size() -> usize;
+}
+impl<T, const N: usize> Array for [T; N] {
+    type Item = T;
+    fn size() -> usize {
+        N
+    }
+}
+
+struct Data<A: Array> {
+    ptr: NonNull<A::Item>,
+    len: usize,
+}
+
+impl<A: Array> Data<A> {
+    fn from_heap(ptr: NonNull<A::Item>, len: usize) -> Data<A> {
+        Data { ptr, len }
+    }
+}
+
+struct Small<A: Array> {
+    data: Option<Data<A>>,
+}
+
+impl<A: Array> Small<A>
+where
+    A::Item: Copy + std::fmt::Debug,
+{
+    fn grow(&mut self, v: A::Item, n: usize) -> Option<()> {
+        let layout = Layout::array::<A::Item>(n).ok()?;
+        let new_alloc = if n > 0 {
+            NonNull::new(unsafe { alloc(layout) })?.cast()
+        } else {
+            return None;
+        };
+        self.data = Some(Data::from_heap(new_alloc, n));
+        let d = self.data.as_ref().unwrap();
+        for i in 0..n {
+            unsafe { d.ptr.as_ptr().add(i).write(v) };
+        }
+        Some(())
+    }
+    fn show(&self) {
+        let d = self.data.as_ref().unwrap();
+        let s = unsafe { std::slice::from_raw_parts(d.ptr.as_ptr(), d.len) };
+        println!("{:?} cap {}", s, A::size());
+        unsafe { dealloc(d.ptr.as_ptr() as *mut u8, Layout::array::<A::Item>(d.len).unwrap()) };
+    }
+}
+
+fn main() {
+    let mut s: Small<[char; 4]> = Small { data: None };
+    s.grow('x', 3).unwrap();
+    s.show();
+    let mut t: Small<[u64; 2]> = Small { data: None };
+    t.grow(7, 2).unwrap();
+    t.show();
+}
+`
+	want := "['x', 'x', 'x'] cap 4\n[7, 7] cap 2\n"
+	for _, opt := range []bool{false, true} {
+		got, code := buildAndRun(t, "nonnull_cast", src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("opt=%v mismatch (code=%d):\ngot:  %q\nwant: %q", opt, code, got, want)
+		}
+	}
+}

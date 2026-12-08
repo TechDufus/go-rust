@@ -1,0 +1,7 @@
+[package]
+name = "probe_zerovec"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zerovec = { version = "=0.11.9", features = ["derive", "alloc"] }

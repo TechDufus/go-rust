@@ -1,0 +1,7 @@
+'a' true true
+'_' false true
+'1' false true
+'é' true true
+'あ' true true
+'-' false false
+'\u{200c}' false true

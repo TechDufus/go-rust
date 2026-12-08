@@ -2320,7 +2320,11 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			}
 			switch x := ty.(type) {
 			case *syntax.PathType:
-				if len(x.Path.Segments) == 1 && gps[x.Path.Segments[0].Name] {
+				// `T`, and `T::Assoc` (an associated type of an unbound param).
+				if len(x.Path.Segments) >= 1 && gps[x.Path.Segments[0].Name] {
+					return true
+				}
+				if x.Path.QSelf != nil && check(x.Path.QSelf) {
 					return true
 				}
 				for _, seg := range x.Path.Segments {
@@ -2527,6 +2531,7 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				}
 				var fn *interp.FnDef
 				var fnSelf *Type
+				var fnSub map[string]*Type
 				if len(pe.Path.Segments) == 1 {
 					nm := pe.Path.Segments[0].Name
 					if lf, ok2 := fb.localFns[nm]; ok2 {
@@ -2552,6 +2557,19 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 									if im.Trait == nil {
 										if fd, okF := im.Fns[last]; okF {
 											fn = fd
+											// Inside a generic impl, `Other::f(..)` without type
+											// arguments usually shares the enclosing params
+											// (`SmallVecData::from_heap` in `SmallVec<A>`).
+											if sub := sameNamedSubs(im.Params, fb.tyArgs); sub != nil {
+												fnSub = sub
+												var gargs []*Type
+												for _, g := range td.Generics {
+													gargs = append(gargs, sub[g])
+												}
+												if len(gargs) == len(td.Generics) && sameNamedSubs(td.Generics, fb.tyArgs) != nil {
+													fnSelf = fb.l.instantiateTypeDef(td, gargs)
+												}
+											}
 											break
 										}
 									}
@@ -2571,13 +2589,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					for i, ae := range x.Args {
 						if i < len(fn.Item.Sig.Params) {
 							ptAst := fn.Item.Sig.Params[i].Type
-							if !containsInfer(ptAst) && !hasUnboundGeneric(ptAst, fn, nil) {
+							if !containsInfer(ptAst) && !hasUnboundGeneric(ptAst, fn, fnSub) {
 								if kind := matchVarUse(ae); kind != 0 {
-									pt := fb.l.resolveType(ptAst, fn.Mod, fnSelf, nil)
+									pt := fb.l.resolveType(ptAst, fn.Mod, fnSelf, fnSub)
 									if h := unwrapHint(pt, kind); h != nil {
 										return h
 									}
-								} else if pt := fb.l.resolveType(ptAst, fn.Mod, fnSelf, nil); pt != nil {
+								} else if pt := fb.l.resolveType(ptAst, fn.Mod, fnSelf, fnSub); pt != nil {
 									if h := matchHintInExpr(ae, pt); h != nil {
 										return h
 									}
@@ -3383,3 +3401,20 @@ func implBoundedByIo(im *interp.Impl) bool {
 }
 
 var syntaxPkgPath = reflect.TypeOf(syntax.Pos{}).PkgPath()
+
+// sameNamedSubs binds each of names to the enclosing fn's type argument of
+// the same name, or returns nil unless every name is bound that way.
+func sameNamedSubs(names []string, tyArgs map[string]*Type) map[string]*Type {
+	if len(names) == 0 || tyArgs == nil {
+		return nil
+	}
+	sub := make(map[string]*Type, len(names))
+	for _, n := range names {
+		t := tyArgs[n]
+		if t == nil {
+			return nil
+		}
+		sub[n] = t
+	}
+	return sub
+}

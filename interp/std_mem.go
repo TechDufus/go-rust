@@ -315,6 +315,13 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 				return Value{T: VPtr, R: cell}
 			}
 		}
+		if p := v.Ref0(); p != nil && (p.T == VArray || p.T == VSlice || p.T == VVec) && in.isSliceNewtype(elem) {
+			// `slice as *const [U] as *const S` where `struct S([U])`: S
+			// wrapping a view of the same elements.
+			cell := new(Value)
+			*cell = Value{T: VStruct, R: &Struct{Def: elem.Def, F: []Value{{T: VSlice, R: p.List()}}, Ty: elem}}
+			return Value{T: VPtr, R: cell}
+		}
 		if p := v.Ref0(); p != nil && elemKnown {
 			if p.T == VNative {
 				if m, ok := p.R.(*MaybeUninitObj); ok && !isNativeDef(elem, "MaybeUninit") {
@@ -407,6 +414,16 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		}
 	}
 	return v
+}
+
+// isSliceNewtype reports whether t is a struct whose only field is an
+// unsized slice (`#[repr(transparent)] struct S([U]);`).
+func (in *Interp) isSliceNewtype(t *Ty) bool {
+	if !t.known() || t.Def.Kind != TDStruct || len(t.Def.Fields) != 1 {
+		return false
+	}
+	_, isSlice := t.Def.Fields[0].Type.(*syntax.SliceType)
+	return isSlice
 }
 
 // reinterpretSlice views l's elements as len(l) elements of type u, through

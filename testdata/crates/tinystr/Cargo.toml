@@ -1,0 +1,7 @@
+[package]
+name = "probe_tinystr"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tinystr = "=0.8.5"
