@@ -1,0 +1,6 @@
+len=17
+head=hello world
+u32=0x12345678
+u16_le=0xabcd
+remaining=0
+sub=world

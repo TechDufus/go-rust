@@ -4,7 +4,7 @@
 # otherwise), runs it, and writes <name>.stdout and
 # <name>.exit next to it. Programs that read stdin get <name>.stdin piped in.
 #
-# usage: scripts/gen-expected.sh [file.rs ...]   (default: all of testdata/ but check_fail)
+# usage: scripts/gen-expected.sh [file.rs ...]   (default: all of testdata/ but check_fail and crates)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
@@ -12,7 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 files=("$@")
 if [ ${#files[@]} -eq 0 ]; then
-	mapfile -t files < <(find testdata -name '*.rs' -not -path 'testdata/check_fail/*' | sort)
+	mapfile -t files < <(find testdata -name '*.rs' -not -path 'testdata/check_fail/*' -not -path 'testdata/crates/*' | sort)
 fi
 
 for f in "${files[@]}"; do

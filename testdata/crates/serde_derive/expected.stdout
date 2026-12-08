@@ -1,0 +1,4 @@
+point={"x":10,"y":-25,"label":"origin","tags":["a","b"]}
+eq=true
+events=["Ping",{"Click":{"x":3,"y":4}},{"Msg":"hello"}]
+events_eq=true

@@ -1,0 +1,8 @@
+[package]
+name = "test_pm2"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+proc-macro2 = { version = "1", default-features = false }
+quote = { version = "1", default-features = false }

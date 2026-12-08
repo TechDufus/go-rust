@@ -1,0 +1,13 @@
+Config { app_name: "svc", port: 8080, tags: [], mode: Prod { replicas: 3 }, limit: None }
+{
+  "appName": "svc",
+  "port": 8080,
+  "tags": [],
+  "mode": {
+    "kind": "Prod",
+    "replicas": 3
+  },
+  "limit": null
+}
+3 true
+missing field `appName` at line 1 column 10

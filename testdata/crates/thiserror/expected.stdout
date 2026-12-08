@@ -1,0 +1,3 @@
+e1=io failed on /tmp/x: 42
+e2=missing key `token`
+e3=unknown error

@@ -1,0 +1,3 @@
+e1=invalid header (expected a, found b)
+e2=missing attribute `foo`
+e3=unknown error

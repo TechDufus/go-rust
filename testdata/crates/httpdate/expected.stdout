@@ -1,0 +1,6 @@
+Sun, 06 Nov 1994 08:49:37 GMT => Sun, 06 Nov 1994 08:49:37 GMT
+Sunday, 06-Nov-94 08:49:37 GMT => Sun, 06 Nov 1994 08:49:37 GMT
+Sun Nov  6 08:49:37 1994 => Sun, 06 Nov 1994 08:49:37 GMT
+Thu, 01 Jan 1970 00:00:00 GMT => Thu, 01 Jan 1970 00:00:00 GMT
+Wed, 21 Oct 2015 07:28:00 GMT => Wed, 21 Oct 2015 07:28:00 GMT
+bad=true

@@ -1,0 +1,8 @@
+memchr=Some(4)
+memrchr=Some(49)
+memchr2=Some(20)
+memchr3=Some(37)
+find=Some(10)
+rfind=Some(55)
+all=[0, 31, 45]
+o_pos=[12, 17, 26, 41, 57, 62]

@@ -1,0 +1,1 @@
+use smallvec::{smallvec, SmallVec}; fn main() { let mut v: SmallVec<[u8; 4]> = smallvec![1, 2, 3]; println!("{} {:?}", v.spilled(), v); v.extend([4, 5, 6]); println!("{} {:?} {}", v.spilled(), v, v.len()); v.retain(|x| *x % 2 == 0); println!("{:?}", v); }

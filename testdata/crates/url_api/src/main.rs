@@ -1,0 +1,1 @@
+use url::Url; fn main() { let u = Url::parse("https://user:pw@例え.jp:8443/a/../b?q=1&r=two#f").unwrap(); println!("{}", u); println!("{:?} {:?} {}", u.host_str(), u.port(), u.path()); for (k, v) in u.query_pairs() { println!("{}={}", k, v); } println!("{}", u.join("../c?x").unwrap()); println!("{:?}", Url::parse("not a url")); }

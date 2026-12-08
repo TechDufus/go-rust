@@ -4,6 +4,7 @@
 //
 //	go build -o bin/gorust ./cmd/gorust
 //	go run ./cmd/paritycheck -dir ~/.cache/gorust/uicorpus
+//	go run ./cmd/paritycheck -native -r -dir testdata   # native `gorust build` + run
 package main
 
 import (
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -39,6 +41,9 @@ func main() {
 	verbose := flag.Bool("v", false, "print every failure")
 	checkMode := flag.String("check", "", "static-check mode instead of running: accept (gorust check must succeed) or reject (it must report an error)")
 	exclude := flag.String("exclude", "scripts/runpass-exclude.txt", "run mode: file listing test names (one per line, # comments) whose recorded rustc output cannot be a target")
+	native := flag.Bool("native", false, "run mode: compile with `gorust build` and run the binary instead of `gorust run`")
+	buildTimeout := flag.Duration("build-timeout", 60*time.Second, "native mode: per-program build timeout")
+	recursive := flag.Bool("r", false, "find programs in subdirectories too (skipping check_fail/ and crates/)")
 	flag.Parse()
 	if *dir == "" {
 		flag.Usage()
@@ -47,18 +52,11 @@ func main() {
 	if abs, err := filepath.Abs(*bin); err == nil {
 		*bin = abs
 	}
-	// A test that needs other files (out-of-line modules, include!) is a
-	// directory NAME.rs/ holding the test as main.rs and the files at their
-	// original relative paths.
-	files, _ := filepath.Glob(filepath.Join(*dir, "*.rs"))
-	var tests []string
-	for _, f := range files {
-		if st, err := os.Stat(f); err == nil && st.IsDir() {
-			f = filepath.Join(f, "main.rs")
-		}
-		tests = append(tests, f)
+	if abs, err := filepath.Abs(*dir); err == nil {
+		*dir = abs
 	}
-	files = tests
+	files := findPrograms(*dir, *recursive)
+	tests := files
 	if *checkMode == "" {
 		skip := excluded(*exclude)
 		files = slices.DeleteFunc(files, func(f string) bool { return skip[testName(f)] })
@@ -67,6 +65,15 @@ func main() {
 		}
 	}
 	sort.Strings(files)
+	var tmp string
+	if *native {
+		var err error
+		if tmp, err = os.MkdirTemp("", "paritycheck-"); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		defer os.RemoveAll(tmp)
+	}
 	work := make(chan string)
 	results := make(chan result)
 	var wg sync.WaitGroup
@@ -78,7 +85,7 @@ func main() {
 				if *checkMode != "" {
 					results <- checkStatic(*bin, f, *checkMode, *timeout)
 				} else {
-					results <- check(*bin, f, *timeout)
+					results <- check(*bin, f, *timeout, tmp, *buildTimeout)
 				}
 			}
 		}()
@@ -132,6 +139,44 @@ func main() {
 	total := len(files)
 	fmt.Printf("pass %d / %d (%.1f%%), fail %d, timeout %d\n", counts["pass"], total,
 		100*float64(counts["pass"])/float64(max(total, 1)), counts["fail"], counts["timeout"])
+}
+
+// findPrograms lists the test programs of dir. A test that needs other files
+// (out-of-line modules, include!) is a directory NAME.rs/ holding the test as
+// main.rs; a cargo project is a directory NAME/ holding Cargo.toml. recursive
+// also descends into plain subdirectories, except check_fail/ (compile-fail
+// tests) and crates/ (cargo projects, run with -dir testdata/crates).
+func findPrograms(dir string, recursive bool) []string {
+	var out []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		switch {
+		case strings.HasSuffix(e.Name(), ".rs") && e.IsDir():
+			out = append(out, filepath.Join(p, "main.rs"))
+		case strings.HasSuffix(e.Name(), ".rs"):
+			out = append(out, p)
+		case e.IsDir() && fileExists(filepath.Join(p, "Cargo.toml")):
+			out = append(out, filepath.Join(p, "Cargo.toml"))
+		case e.IsDir() && recursive && e.Name() != "check_fail" && e.Name() != "crates":
+			out = append(out, findPrograms(p, true)...)
+		}
+	}
+	return out
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// runGroup runs cmd in its own process group; when its context expires the
+// whole group is killed, so compilers it spawned (cc, cc1) die with it.
+func runGroup(cmd *exec.Cmd) error {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	return cmd.Run()
 }
 
 // excluded reads the test names listed in path (a missing file lists none).
@@ -203,19 +248,46 @@ func checkStatic(bin, file, mode string, timeout time.Duration) result {
 }
 
 // testName is the corpus name of a test file: its base name, or for a
-// directory test (NAME.rs/main.rs) the directory's.
+// directory test (NAME.rs/main.rs) or cargo project (NAME/Cargo.toml) the
+// directory's.
 func testName(file string) string {
-	if filepath.Base(file) == "main.rs" {
+	if b := filepath.Base(file); b == "main.rs" || b == "Cargo.toml" {
 		return filepath.Base(filepath.Dir(file))
 	}
 	return filepath.Base(file)
 }
 
-func check(bin, file string, timeout time.Duration) result {
+// edition returns the `--edition N` flag a test's header asks for, if any.
+func edition(file string) []string {
+	if src, err := os.ReadFile(file); err == nil {
+		if ed, ok := syntax.HeaderEdition(string(src)); ok {
+			return []string{"--edition", strconv.Itoa(int(ed))}
+		}
+	}
+	return nil
+}
+
+// check runs one program and compares it with rustc's recorded behaviour.
+// With tmp set it builds a native binary there first and runs that. A cargo
+// project (NAME/Cargo.toml, recorded as NAME/expected.stdout from
+// `cargo run --release`) is always built natively, in release mode.
+func check(bin, file string, timeout time.Duration, tmp string, buildTimeout time.Duration) result {
 	name := testName(file)
 	base := strings.TrimSuffix(file, ".rs")
-	if filepath.Base(file) == "main.rs" {
+	buildArgs := func(exe string) []string {
+		return append(append(append([]string{"build"}, edition(file)...), "-o", exe), file)
+	}
+	switch filepath.Base(file) {
+	case "main.rs":
 		base = strings.TrimSuffix(filepath.Dir(file), ".rs") // NAME.rs/main.rs records NAME.stdout
+	case "Cargo.toml":
+		base = filepath.Join(filepath.Dir(file), "expected")
+		buildArgs = func(exe string) []string {
+			return []string{"cargo", "build", "--release", "--manifest-path", file, "-o", exe}
+		}
+		if tmp == "" {
+			return result{name: name, status: "fail", reason: "cargo projects need -native"}
+		}
 	}
 	want, err := os.ReadFile(base + ".stdout")
 	if err != nil {
@@ -225,15 +297,27 @@ func check(bin, file string, timeout time.Duration) result {
 	if b, err := os.ReadFile(base + ".exit"); err == nil {
 		wantCode, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}
+	argv := append(append([]string{bin, "run"}, edition(file)...), file)
+	if tmp != "" {
+		exe := filepath.Join(tmp, strings.ReplaceAll(strings.TrimPrefix(base, "/"), "/", "_"))
+		bctx, bcancel := context.WithTimeout(context.Background(), buildTimeout)
+		defer bcancel()
+		b := exec.CommandContext(bctx, bin, buildArgs(exe)...)
+		b.Dir = filepath.Dir(file)
+		var berr bytes.Buffer
+		b.Stderr = &berr
+		if err := runGroup(b); err != nil {
+			if bctx.Err() == context.DeadlineExceeded {
+				return result{name: name, status: "timeout", reason: "build timeout"}
+			}
+			return result{name: name, status: "fail", reason: "build: " + buildErrorLine(berr.String())}
+		}
+		defer os.Remove(exe)
+		argv = []string{exe}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	args := []string{"run"}
-	if src, err := os.ReadFile(file); err == nil {
-		if ed, ok := syntax.HeaderEdition(string(src)); ok {
-			args = append(args, "--edition", strconv.Itoa(int(ed)))
-		}
-	}
-	cmd := exec.CommandContext(ctx, bin, append(args, file)...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = filepath.Dir(file)
 	if b, err := os.ReadFile(base + ".stdin"); err == nil {
 		cmd.Stdin = bytes.NewReader(b)
@@ -241,7 +325,7 @@ func check(bin, file string, timeout time.Duration) result {
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
-	runErr := cmd.Run()
+	runErr := runGroup(cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		return result{name: name, status: "timeout", reason: "timeout"}
 	}
@@ -266,6 +350,18 @@ func check(bin, file string, timeout time.Duration) result {
 		}
 	}
 	return result{name: name, status: "fail", reason: reason}
+}
+
+// buildErrorLine is firstErrorLine for `gorust build` output, where a C
+// compiler diagnostic is reported by its "error:" line (path and line dropped)
+// rather than the "In function" header before it.
+func buildErrorLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if i := strings.Index(line, ": error: "); i >= 0 && strings.Contains(line[:i], ".c:") {
+			return "cc: " + strings.TrimSpace(line[i+2:])
+		}
+	}
+	return firstErrorLine(s)
 }
 
 // firstErrorLine extracts a normalized failure reason from stderr.

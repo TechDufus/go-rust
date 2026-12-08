@@ -1,0 +1,2 @@
+use byteorder::{BigEndian, LittleEndian, ReadBytesExt, WriteBytesExt, ByteOrder}; use std::io::Cursor;
+fn main() { let mut w = vec![]; w.write_u16::<BigEndian>(517).unwrap(); w.write_i32::<LittleEndian>(-2).unwrap(); println!("{:?}", w); let mut c = Cursor::new(w); println!("{} {}", c.read_u16::<BigEndian>().unwrap(), c.read_i32::<LittleEndian>().unwrap()); println!("{}", BigEndian::read_u32(&[0,0,1,0])); }

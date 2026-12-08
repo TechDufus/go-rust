@@ -1,0 +1,4 @@
+enc1=foo%20bar%3F%20%3Cbaz%3E%20%22qux%22%21
+dec1=foo bar? <baz> "qux"!
+enc2=hello%20%3Cworld%3E%20%60go-rust%60
+dec2=a b/c=d

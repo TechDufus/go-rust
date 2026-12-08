@@ -1,0 +1,6 @@
+https://user:pw@xn--r8jz45g.jp:8443/b?q=1&r=two#f
+Some("xn--r8jz45g.jp") Some(8443) /b
+q=1
+r=two
+https://user:pw@xn--r8jz45g.jp:8443/c?x
+Err(RelativeUrlWithoutBase)

@@ -1,0 +1,8 @@
+[package]
+name = "probe_xorshift"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rand_xorshift = "=0.3.0"
+rand_core = "=0.6.4"

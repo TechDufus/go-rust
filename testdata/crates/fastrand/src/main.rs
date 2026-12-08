@@ -1,0 +1,1 @@
+fn main() { let mut r = fastrand::Rng::with_seed(42); let v: Vec<u32> = (0..5).map(|_| r.u32(0..100)).collect(); println!("{:?}", v); let mut x = vec![1,2,3,4,5,6]; r.shuffle(&mut x); println!("{:?} {}", x, r.alphanumeric()); }

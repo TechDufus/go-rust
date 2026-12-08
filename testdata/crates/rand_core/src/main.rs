@@ -1,0 +1,1 @@
+use rand_core::{RngCore, SeedableRng}; fn main() { let mut r = rand_xorshift::XorShiftRng::seed_from_u64(7); for _ in 0..3 { println!("{}", r.next_u32()); } let mut b = [0u8; 6]; r.fill_bytes(&mut b); println!("{:?}", b); }

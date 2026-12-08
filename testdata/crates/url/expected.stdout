@@ -1,0 +1,9 @@
+scheme=https
+username=user
+password=Some("pass")
+host=Some("example.com")
+port=Some(8443)
+path=/a/b/c
+query=Some("foo=bar&x=1")
+fragment=Some("frag")
+joined=https://user:pass@example.com:8443/a/d?k=v

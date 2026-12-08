@@ -1,0 +1,6 @@
+encoded=foo=bar+%26+baz&sausage=bacon&sausage=cheese&empty
+pair: foo => bar & baz
+pair: sausage => bacon
+pair: sausage => cheese
+pair: empty => 
+encoded2=https://example.com?&a=1%2B2%3D3&unicode=h%C3%A9llo+%E4%B8%96%E7%95%8C

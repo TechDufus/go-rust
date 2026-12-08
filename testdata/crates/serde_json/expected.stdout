@@ -1,0 +1,32 @@
+case 0 compact: {"big":1e+20,"empty":null,"esc":"a\nb\tc\"d\\e","items":[1,2,3],"name":"go-rust","neg":-42.5,"ok":true,"pi":3.14159,"sci":1.5e-10,"version":6}
+case 1 compact: [0.0,-0.0,2.5,-2.5,0.1,0.2,0.3,1.2345678901234567,5e-324,1.7976931348623157e+308]
+case 2 compact: {"i64_max":9223372036854775807,"i64_min":-9223372036854775808,"u64_max":18446744073709551615}
+pretty:
+{
+  "big": 1e+20,
+  "empty": null,
+  "esc": "a\nb\tc\"d\\e",
+  "items": [
+    1,
+    2,
+    3
+  ],
+  "name": "go-rust",
+  "neg": -42.5,
+  "ok": true,
+  "pi": 3.14159,
+  "sci": 1.5e-10,
+  "version": 6
+}
+name="go-rust" items[1]=2 pi=3.14159
+json!: {"alpha":[1,true,null,"hi\nworld"],"beta":{"x":3.14159,"y":-0.000125,"z":1234567890123456789}}
+to_vec len: 94
+f64: 0.0
+f64: 1.0
+f64: 2.5
+f64: -3.14159
+f64: 0.1
+f64: 1e-12
+f64: 1e+25
+f64: 5e-324
+err=true

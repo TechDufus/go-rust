@@ -1,0 +1,3 @@
+deadbeef
+[222, 173, 190, 239]
+Err(InvalidHexCharacter { c: 'z', index: 0 })
