@@ -37,6 +37,7 @@ type ExternCrateSpec struct {
 	Path    string
 	Edition syntax.Edition // 0 = inherit parent edition
 	Cfg     []string
+	Envs    map[string]string
 }
 
 type CheckOptions struct {

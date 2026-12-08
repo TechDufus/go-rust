@@ -53,6 +53,7 @@ type manifest struct {
 	ProcMacro bool
 	Bins      []binTarget
 	Deps      []depSpec
+	BuildDeps []depSpec
 	Features  map[string][]string
 	IsWS      bool
 	WSMembers []string
@@ -250,6 +251,12 @@ func loadManifest(path string) (*manifest, error) {
 	if deps, ok := doc["dependencies"].(map[string]any); ok {
 		m.Deps = parseDepTable(deps)
 	}
+	if bdeps, ok := doc["build-dependencies"].(map[string]any); ok {
+		m.BuildDeps = parseDepTable(bdeps)
+	}
+	if bdeps, ok := doc["build_dependencies"].(map[string]any); ok {
+		m.BuildDeps = append(m.BuildDeps, parseDepTable(bdeps)...)
+	}
 	if feats, ok := doc["features"].(map[string]any); ok {
 		for k, v := range feats {
 			m.Features[k] = strSlice(v)
@@ -394,15 +401,32 @@ type resolvedCrate struct {
 	OutDir    string
 }
 
-func expandFeatures(m *manifest, enabled map[string]bool) {
+func expandFeatures(m *manifest, enabled map[string]bool) (depFeats map[string][]string, optDeps map[string]bool) {
+	depFeats = map[string][]string{}
+	optDeps = map[string]bool{}
 	changed := true
 	for changed {
 		changed = false
 		for f := range enabled {
 			for _, sub := range m.Features[f] {
-				if strings.HasPrefix(sub, "dep:") || strings.Contains(sub, "/") {
+				if strings.HasPrefix(sub, "dep:") {
+					dep := strings.TrimPrefix(sub, "dep:")
+					optDeps[dep] = true
 					continue
 				}
+				if slash := strings.IndexByte(sub, '/'); slash >= 0 {
+					dep := sub[:slash]
+					feat := sub[slash+1:]
+					weak := strings.HasSuffix(dep, "?")
+					if weak {
+						dep = strings.TrimSuffix(dep, "?")
+					} else {
+						optDeps[dep] = true
+					}
+					depFeats[dep] = append(depFeats[dep], feat)
+					continue
+				}
+				optDeps[sub] = true
 				if !enabled[sub] {
 					enabled[sub] = true
 					changed = true
@@ -410,9 +434,184 @@ func expandFeatures(m *manifest, enabled map[string]bool) {
 			}
 		}
 	}
+	return depFeats, optDeps
 }
 
-func runBuildScript(rc *resolvedCrate, release bool, stderr io.Writer) error {
+func splitSemver(ver string) (major, minor, patch, pre string) {
+	v := ver
+	if plus := strings.IndexByte(v, '+'); plus >= 0 {
+		v = v[:plus]
+	}
+	if dash := strings.IndexByte(v, '-'); dash >= 0 {
+		pre = v[dash+1:]
+		v = v[:dash]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) > 0 {
+		major = parts[0]
+	}
+	if len(parts) > 1 {
+		minor = parts[1]
+	}
+	if len(parts) > 2 {
+		patch = parts[2]
+	}
+	return
+}
+
+func resolveCrateGraph(root *manifest, rootDeps []depSpec, rootFeats map[string]bool, wsM *manifest, lockVers map[string]string) ([]*resolvedCrate, error) {
+	var ordered []*resolvedCrate
+	visited := map[string]*resolvedCrate{}
+	visiting := map[string]bool{}
+
+	var resolveDeps func(cur *manifest, deps []depSpec, feats map[string]bool) error
+	resolveDeps = func(cur *manifest, deps []depSpec, feats map[string]bool) error {
+		depFeats, optDeps := expandFeatures(cur, feats)
+		for _, d := range deps {
+			depKey := d.Package
+			aliasDash := strings.ReplaceAll(d.Alias, "_", "-")
+			if d.Optional {
+				if !optDeps[d.Package] && !optDeps[d.Alias] && !optDeps[aliasDash] &&
+					!feats[d.Package] && !feats[d.Alias] && !feats[aliasDash] {
+					continue
+				}
+			}
+			resolved := d
+			resolved.Features = append([]string{}, d.Features...)
+			for _, k := range []string{depKey, d.Alias, aliasDash} {
+				if k != "" {
+					resolved.Features = append(resolved.Features, depFeats[k]...)
+				}
+			}
+			if d.Workspace && wsM != nil {
+				if wsd, ok := wsM.WSDeps[d.Package]; ok {
+					resolved.Path = wsd.Path
+					resolved.Version = wsd.Version
+					if resolved.Package == "" {
+						resolved.Package = wsd.Package
+					}
+					if !wsd.DefaultFeatures {
+						resolved.DefaultFeatures = false
+					}
+					resolved.Features = append(append([]string{}, wsd.Features...), d.Features...)
+				}
+			}
+			var depManifestPath string
+			if resolved.Path != "" {
+				if filepath.IsAbs(resolved.Path) {
+					depManifestPath = filepath.Join(resolved.Path, "Cargo.toml")
+				} else {
+					baseDir := cur.Dir
+					if d.Workspace && wsM != nil {
+						baseDir = wsM.Dir
+					}
+					depManifestPath = filepath.Join(baseDir, resolved.Path, "Cargo.toml")
+				}
+			} else {
+				wantVer := lockVers[resolved.Package]
+				if wantVer == "" {
+					wantVer = resolved.Version
+				}
+				var err error
+				depManifestPath, err = findRegistryCrate(resolved.Package, wantVer)
+				if err != nil {
+					return err
+				}
+			}
+			dm, err := loadManifest(depManifestPath)
+			if err != nil {
+				return err
+			}
+			if dm.Edition == 0 && wsM != nil && wsM.WSEdition != 0 {
+				dm.Edition = wsM.WSEdition
+			}
+			if dm.Edition == 0 {
+				dm.Edition = syntax.Edition2021
+			}
+			key := dm.Path
+			if rc, ok := visited[key]; ok {
+				added := false
+				for _, f := range resolved.Features {
+					if !rc.Features[f] {
+						rc.Features[f] = true
+						added = true
+					}
+				}
+				if added {
+					if err := resolveDeps(dm, dm.Deps, rc.Features); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if visiting[key] {
+				continue
+			}
+			visiting[key] = true
+			df := map[string]bool{}
+			if resolved.DefaultFeatures {
+				if _, hasDef := dm.Features["default"]; hasDef {
+					df["default"] = true
+				}
+			}
+			for _, f := range resolved.Features {
+				df[f] = true
+			}
+			if err := resolveDeps(dm, dm.Deps, df); err != nil {
+				return err
+			}
+			delete(visiting, key)
+			rc := &resolvedCrate{
+				Manifest: dm,
+				Alias:    resolved.Alias,
+				Features: df,
+				Envs:     map[string]string{},
+			}
+			if rc.Alias == "" {
+				rc.Alias = dm.LibName
+			}
+			visited[key] = rc
+			ordered = append(ordered, rc)
+		}
+		return nil
+	}
+	if err := resolveDeps(root, rootDeps, rootFeats); err != nil {
+		return nil, err
+	}
+	return ordered, nil
+}
+
+func crateToExternSpec(rc *resolvedCrate) interp.ExternCrateSpec {
+	cfgs := append([]string{}, rc.Cfgs...)
+	for f := range rc.Features {
+		cfgs = append(cfgs, fmt.Sprintf(`feature="%s"`, f))
+	}
+	vMaj, vMin, vPat, vPre := splitSemver(rc.Manifest.Version)
+	envs := map[string]string{
+		"CARGO_MANIFEST_DIR":      rc.Manifest.Dir,
+		"CARGO_PKG_NAME":          rc.Manifest.Name,
+		"CARGO_PKG_VERSION":       rc.Manifest.Version,
+		"CARGO_PKG_VERSION_MAJOR": vMaj,
+		"CARGO_PKG_VERSION_MINOR": vMin,
+		"CARGO_PKG_VERSION_PATCH": vPat,
+		"CARGO_PKG_VERSION_PRE":   vPre,
+	}
+	if rc.OutDir != "" {
+		envs["OUT_DIR"] = rc.OutDir
+	}
+	for k, v := range rc.Envs {
+		envs[k] = v
+	}
+	return interp.ExternCrateSpec{
+		Name:    rc.Alias,
+		Path:    rc.Manifest.LibPath,
+		Edition: rc.Manifest.Edition,
+		Cfg:     cfgs,
+		Envs:    envs,
+	}
+}
+
+func runBuildScript(rc *resolvedCrate, wsM *manifest, lockVers map[string]string, release bool, stderr io.Writer) error {
 	m := rc.Manifest
 	if m.Build == "false" {
 		return nil
@@ -428,6 +627,31 @@ func runBuildScript(rc *resolvedCrate, release bool, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	var buildExterns []interp.ExternCrateSpec
+	var buildCleanup []string
+	defer func() {
+		for _, d := range buildCleanup {
+			os.RemoveAll(d)
+		}
+	}()
+	if len(m.BuildDeps) > 0 {
+		bOrdered, err := resolveCrateGraph(m, m.BuildDeps, rc.Features, wsM, lockVers)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: build-dependencies for `%s` failed to resolve: %v\n", m.Name, err)
+		} else {
+			for _, brc := range bOrdered {
+				if err := runBuildScript(brc, wsM, lockVers, release, stderr); err != nil {
+					fmt.Fprintf(stderr, "warning: build-dep build.rs for `%s` failed: %v\n", brc.Manifest.Name, err)
+				}
+				if brc.OutDir != "" {
+					buildCleanup = append(buildCleanup, brc.OutDir)
+				}
+				if brc.Manifest.LibPath != "" {
+					buildExterns = append(buildExterns, crateToExternSpec(brc))
+				}
+			}
+		}
+	}
 	outDir, err := os.MkdirTemp("", "gorust-out-"+m.LibName+"-*")
 	if err != nil {
 		return err
@@ -441,6 +665,7 @@ func runBuildScript(rc *resolvedCrate, release bool, stderr io.Writer) error {
 	}
 	code := cgen.Build(buildPath, string(src), cgen.BuildOptions{
 		Edition: ed,
+		Externs: buildExterns,
 		Output:  binPath,
 	}, &bOut, &bErr)
 	if code != 0 {
@@ -456,15 +681,54 @@ func runBuildScript(rc *resolvedCrate, release bool, stderr io.Writer) error {
 		optLevel = "3"
 	}
 	target := hostTriple()
+	rustcBin := os.Getenv("RUSTC")
+	if rustcBin == "" {
+		if p, err := exec.LookPath("rustc"); err == nil {
+			rustcBin = p
+		} else {
+			rustcBin = "rustc"
+		}
+	}
+	targetArch := runtime.GOARCH
+	if targetArch == "amd64" {
+		targetArch = "x86_64"
+	} else if targetArch == "arm64" {
+		targetArch = "aarch64"
+	}
+	targetOS := runtime.GOOS
+	if targetOS == "darwin" {
+		targetOS = "macos"
+	}
+	targetFamily := "unix"
+	if targetOS == "windows" {
+		targetFamily = "windows"
+	}
+	verMaj, verMin, verPat, verPre := splitSemver(m.Version)
+	debugStr := "true"
+	if release {
+		debugStr = "false"
+	}
 	env := append(os.Environ(),
 		"OUT_DIR="+outDir,
 		"CARGO_MANIFEST_DIR="+m.Dir,
 		"CARGO_PKG_NAME="+m.Name,
 		"CARGO_PKG_VERSION="+m.Version,
+		"CARGO_PKG_VERSION_MAJOR="+verMaj,
+		"CARGO_PKG_VERSION_MINOR="+verMin,
+		"CARGO_PKG_VERSION_PATCH="+verPat,
+		"CARGO_PKG_VERSION_PRE="+verPre,
 		"PROFILE="+profile,
 		"OPT_LEVEL="+optLevel,
+		"DEBUG="+debugStr,
+		"NUM_JOBS="+fmt.Sprintf("%d", runtime.NumCPU()),
 		"TARGET="+target,
 		"HOST="+target,
+		"RUSTC="+rustcBin,
+		"CARGO_CFG_TARGET_ARCH="+targetArch,
+		"CARGO_CFG_TARGET_OS="+targetOS,
+		"CARGO_CFG_TARGET_FAMILY="+targetFamily,
+		"CARGO_CFG_TARGET_POINTER_WIDTH=64",
+		"CARGO_CFG_TARGET_ENDIAN=little",
 	)
 	for f := range rc.Features {
 		env = append(env, "CARGO_FEATURE_"+strings.ToUpper(strings.ReplaceAll(f, "-", "_"))+"=1")
@@ -654,106 +918,6 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		lockVers = loadLockVersions(targetM.Dir)
 	}
 
-	// Build topological dependency graph.
-	var ordered []*resolvedCrate
-	visited := map[string]*resolvedCrate{}
-	visiting := map[string]bool{}
-
-	var resolveDeps func(cur *manifest, feats map[string]bool) error
-	resolveDeps = func(cur *manifest, feats map[string]bool) error {
-		expandFeatures(cur, feats)
-		for _, d := range cur.Deps {
-			if d.Optional {
-				// Include only if activated by a feature
-				if !feats[d.Package] && !feats[d.Alias] {
-					continue
-				}
-			}
-			resolved := d
-			if d.Workspace && wsM != nil {
-				if wsd, ok := wsM.WSDeps[d.Package]; ok {
-					resolved.Path = wsd.Path
-					resolved.Version = wsd.Version
-					if resolved.Package == "" {
-						resolved.Package = wsd.Package
-					}
-					if !wsd.DefaultFeatures {
-						resolved.DefaultFeatures = false
-					}
-					resolved.Features = append(append([]string{}, wsd.Features...), d.Features...)
-				}
-			}
-			var depManifestPath string
-			if resolved.Path != "" {
-				if filepath.IsAbs(resolved.Path) {
-					depManifestPath = filepath.Join(resolved.Path, "Cargo.toml")
-				} else {
-					baseDir := cur.Dir
-					if d.Workspace && wsM != nil {
-						baseDir = wsM.Dir
-					}
-					depManifestPath = filepath.Join(baseDir, resolved.Path, "Cargo.toml")
-				}
-			} else {
-				wantVer := lockVers[resolved.Package]
-				if wantVer == "" {
-					wantVer = resolved.Version
-				}
-				var err error
-				depManifestPath, err = findRegistryCrate(resolved.Package, wantVer)
-				if err != nil {
-					return err
-				}
-			}
-			dm, err := loadManifest(depManifestPath)
-			if err != nil {
-				return err
-			}
-			if dm.Edition == 0 && wsM != nil && wsM.WSEdition != 0 {
-				dm.Edition = wsM.WSEdition
-			}
-			if dm.Edition == 0 {
-				dm.Edition = syntax.Edition2021
-			}
-			key := dm.Path
-			if rc, ok := visited[key]; ok {
-				for _, f := range resolved.Features {
-					rc.Features[f] = true
-				}
-				expandFeatures(dm, rc.Features)
-				continue
-			}
-			if visiting[key] {
-				continue
-			}
-			visiting[key] = true
-			df := map[string]bool{}
-			if resolved.DefaultFeatures {
-				if _, hasDef := dm.Features["default"]; hasDef {
-					df["default"] = true
-				}
-			}
-			for _, f := range resolved.Features {
-				df[f] = true
-			}
-			if err := resolveDeps(dm, df); err != nil {
-				return err
-			}
-			rc := &resolvedCrate{
-				Manifest: dm,
-				Alias:    resolved.Alias,
-				Features: df,
-				Envs:     map[string]string{},
-			}
-			if rc.Alias == "" {
-				rc.Alias = dm.LibName
-			}
-			visited[key] = rc
-			ordered = append(ordered, rc)
-		}
-		return nil
-	}
-
 	rootFeats := map[string]bool{}
 	if !opts.NoDefaultFeatures {
 		if _, hasDef := targetM.Features["default"]; hasDef {
@@ -763,7 +927,8 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 	for _, f := range opts.Features {
 		rootFeats[f] = true
 	}
-	if err := resolveDeps(targetM, rootFeats); err != nil {
+	ordered, err := resolveCrateGraph(targetM, targetM.Deps, rootFeats, wsM, lockVers)
+	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -780,7 +945,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 	}()
 
 	for _, rc := range ordered {
-		if err := runBuildScript(rc, opts.Release, stderr); err != nil {
+		if err := runBuildScript(rc, wsM, lockVers, opts.Release, stderr); err != nil {
 			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
@@ -800,23 +965,14 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			procMacros = append(procMacros, specs...)
 			continue
 		}
-		cfgs := append([]string{}, rc.Cfgs...)
-		for f := range rc.Features {
-			cfgs = append(cfgs, fmt.Sprintf(`feature="%s"`, f))
-		}
 		if rc.Manifest.LibPath != "" {
-			externs = append(externs, interp.ExternCrateSpec{
-				Name:    rc.Alias,
-				Path:    rc.Manifest.LibPath,
-				Edition: rc.Manifest.Edition,
-				Cfg:     cfgs,
-			})
+			externs = append(externs, crateToExternSpec(rc))
 		}
 	}
 
 	// If the target package itself has a lib.rs AND we are building a bin, expose the package's own lib as an extern crate!
 	rootRC := &resolvedCrate{Manifest: targetM, Alias: targetM.LibName, Features: rootFeats, Envs: map[string]string{}}
-	if err := runBuildScript(rootRC, opts.Release, stderr); err != nil {
+	if err := runBuildScript(rootRC, wsM, lockVers, opts.Release, stderr); err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -846,9 +1002,14 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			}
 		}
 	}()
+	rMaj, rMin, rPat, rPre := splitSemver(targetM.Version)
 	setEnv("CARGO_MANIFEST_DIR", targetM.Dir)
 	setEnv("CARGO_PKG_NAME", targetM.Name)
 	setEnv("CARGO_PKG_VERSION", targetM.Version)
+	setEnv("CARGO_PKG_VERSION_MAJOR", rMaj)
+	setEnv("CARGO_PKG_VERSION_MINOR", rMin)
+	setEnv("CARGO_PKG_VERSION_PATCH", rPat)
+	setEnv("CARGO_PKG_VERSION_PRE", rPre)
 	if rootRC.OutDir != "" {
 		setEnv("OUT_DIR", rootRC.OutDir)
 	}

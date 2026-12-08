@@ -55,7 +55,11 @@ func hasAttr(attrs []syntax.Attr, name string) bool {
 }
 
 // loadCrate builds the module tree of a parsed crate.
-func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate, err error) {
+func (in *Interp) loadCrate(name string, f *syntax.File, path string) (*Crate, error) {
+	return in.loadCrateWithEnvs(name, f, path, nil)
+}
+
+func (in *Interp) loadCrateWithEnvs(name string, f *syntax.File, path string, envs map[string]string) (c *Crate, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			switch e := r.(type) {
@@ -68,7 +72,7 @@ func (in *Interp) loadCrate(name string, f *syntax.File, path string) (c *Crate,
 			}
 		}
 	}()
-	c = &Crate{Name: name, Edition: syntax.Edition2021}
+	c = &Crate{Name: name, Edition: syntax.Edition2021, Envs: envs, Cfg: in.g.cfgFlags}
 	if name != "std" {
 		c.Edition = in.g.edition
 	}
@@ -243,14 +247,15 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		if it.Rename != "" {
 			name = it.Rename
 		}
+		var targetMod *Module
 		switch it.Name {
 		case "std", "core", "alloc":
-			m.Types[name] = in.g.std.Root
+			targetMod = in.g.std.Root
 		case "self":
-			m.Types[name] = m.Crate.Root
+			targetMod = m.Crate.Root
 		default:
 			if ext, ok := in.g.externs[it.Name]; ok {
-				m.Types[name] = ext.Root
+				targetMod = ext.Root
 				if hasAttr(it.Attrs, "macro_use") {
 					for mname, md := range ext.Root.Macros {
 						m.Macros[mname] = md
@@ -259,6 +264,13 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 			} else {
 				fail(it.Pos, "can't find crate for `%s`", it.Name)
 			}
+		}
+		m.Types[name] = targetMod
+		if m == m.Crate.Root {
+			if m.Crate.Externs == nil {
+				m.Crate.Externs = map[string]*Module{}
+			}
+			m.Crate.Externs[name] = targetMod
 		}
 	case *syntax.ExternBlockItem:
 		for _, sub := range it.Items {

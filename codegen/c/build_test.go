@@ -775,3 +775,169 @@ fn main() {
 		}
 	}
 }
+
+func TestBuildWave6Features(t *testing.T) {
+	src := `
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::collections::hash_map::Entry;
+use std::marker::PhantomData;
+use std::num::FpCategory;
+use std::process::Command;
+
+// 1. Native C11 union
+#[repr(C)]
+union RawVal {
+    i: i64,
+    b: [u8; 8],
+}
+
+// 2. Struct-level const generic + inner-block const shadowing isolation
+struct ConstTag<const V: u64>;
+impl<const V: u64> ConstTag<V> {
+    fn new() -> Self { ConstTag }
+    fn get(&self) -> u64 { V }
+}
+
+fn const_shadow_check(flag: bool) -> usize {
+    const SHIFT: usize = 6;
+    if flag {
+        const SHIFT: usize = 34;
+        return SHIFT;
+    }
+    SHIFT
+}
+
+// 3. Multi-impl From<T> dispatch (i32 vs f64)
+enum Val {
+    Int(i32),
+    Float(f64),
+}
+impl From<i32> for Val {
+    fn from(v: i32) -> Self { Val::Int(v) }
+}
+impl From<f64> for Val {
+    fn from(v: f64) -> Self { Val::Float(v) }
+}
+
+// 4. PhantomData<T> retains generic T for trait dispatch
+trait TagName {
+    fn tag() -> &'static str;
+}
+impl TagName for i32 {
+    fn tag() -> &'static str { "i32" }
+}
+impl TagName for bool {
+    fn tag() -> &'static str { "bool" }
+}
+trait Seed {
+    fn run(self) -> &'static str;
+}
+impl<T: TagName> Seed for PhantomData<T> {
+    fn run(self) -> &'static str { T::tag() }
+}
+
+// 5. Distinct function-local statics with identical names
+fn local_static_a() -> i32 {
+    static VAL: i32 = 111;
+    VAL
+}
+fn local_static_b() -> i32 {
+    static VAL: i32 = 222;
+    VAL
+}
+
+// 6. Self-capturing closure + impl Fn APIT
+struct Adder { base: i32 }
+impl Adder {
+    fn apply(&self, f: impl Fn(i32) -> i32) -> i32 {
+        let g = move |x: i32| f(x) + self.base;
+        g(5)
+    }
+}
+
+fn main() {
+    // Process Command
+    let out = Command::new("sh").arg("-c").arg("printf hello_cmd").output().unwrap();
+    let cmd_s = String::from_utf8(out.stdout).unwrap();
+
+    // HashMap Entry API + &str lookup on HashMap<String, i32> + BTreeMap sorted iter
+    let mut hm: HashMap<String, i32> = HashMap::new();
+    match hm.entry(String::from("k")) {
+        Entry::Vacant(v) => { v.insert(10); }
+        Entry::Occupied(_) => {}
+    }
+    match hm.entry(String::from("k")) {
+        Entry::Occupied(mut o) => { *o.get_mut() += 5; }
+        Entry::Vacant(_) => {}
+    }
+    let hm_v = *hm.get("k").unwrap();
+
+    let mut bm: BTreeMap<String, i32> = BTreeMap::new();
+    bm.insert(String::from("c"), 3);
+    bm.insert(String::from("a"), 1);
+    bm.insert(String::from("b"), 2);
+    let mut order = String::new();
+    for (k, v) in bm.iter() {
+        order.push_str(k);
+        order.push_str(&v.to_string());
+    }
+
+    // Union
+    let u = RawVal { i: 0x0102_0304_0506_0708i64 };
+    let lo_byte = unsafe { u.b[0] };
+
+    // Const generic + const shadow
+    let ct: ConstTag<0x1234> = ConstTag::new();
+    let sh = (const_shadow_check(false), const_shadow_check(true));
+
+    // Multi-impl From<T>
+    let vf = Val::from(3.25f64);
+    let vi = Val::from(7i32);
+    let (f_val, i_val) = match (vf, vi) {
+        (Val::Float(f), Val::Int(i)) => (f, i),
+        _ => (0.0, 0),
+    };
+
+    // PhantomData<T>
+    let pt = (PhantomData::<i32>.run(), PhantomData::<bool>.run());
+
+    // Local statics
+    let ls = (local_static_a(), local_static_b());
+
+    // Cow + Display + char::to_digit/from_u32 + slice::Iter::any in-place
+    let cow: Cow<str> = Cow::from(String::from("cow_ok"));
+    let d16 = char::from_u32(0x66).unwrap().to_digit(16).unwrap();
+    let bytes = b"ab%20cd";
+    let mut it = bytes.iter();
+    let found_pct = it.any(|&b| b == b'%');
+    let rem_len = it.len();
+
+    // Stdlib helpers: classify, u128/i128 fmt, split/find/rfind, Result::ok, bool::then, APIT
+    let is_norm = match 2.5f64.classify() { FpCategory::Normal => true, _ => false };
+    let big_u: u128 = 340282366920938463463374607431768211455u128;
+    let neg_i: i128 = -12345678901234567890123456789i128;
+    let words: Vec<&str> = "  one   two\tthree ".split_whitespace().collect();
+    let ok_v = Ok::<i32, &str>(42).ok().unwrap();
+    let th = true.then(|| 99i32).unwrap();
+    let add = Adder { base: 10 };
+    let ap = add.apply(|x| x * 2);
+
+    println!("cmd={} ok={} hm={} bm={} u={} ct={:#x} sh={:?} from=({},{}) pt={:?} ls={:?} cow={} d16={} pct=({},{}) norm={} big={} neg={} w={} misc=({},{},{})",
+        cmd_s, out.status.success(), hm_v, order, lo_byte, ct.get(), sh, f_val, i_val,
+        pt, ls, cow, d16, found_pct, rem_len, is_norm, big_u, neg_i, words.join("-"),
+        ok_v, th, ap);
+}
+`
+	want := "cmd=hello_cmd ok=true hm=15 bm=a1b2c3 u=8 ct=0x1234 sh=(6, 34) from=(3.25,7) pt=(\"i32\", \"bool\") ls=(111, 222) cow=cow_ok d16=15 pct=(true,4) norm=true big=340282366920938463463374607431768211455 neg=-12345678901234567890123456789 w=one-two-three misc=(42,99,20)\n"
+	for _, opt := range []bool{false, true} {
+		name := "wave6_dbg"
+		if opt {
+			name = "wave6_opt"
+		}
+		got, code := buildAndRun(t, name, src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("%s mismatch (code=%d):\ngot:  %q\nwant: %q", name, code, got, want)
+		}
+	}
+}

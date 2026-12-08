@@ -77,12 +77,38 @@ func (p *CheckedProgram) quiet(fn func()) {
 	})
 }
 
+func (p *CheckedProgram) withCrateCfg(mod *Module, fn func()) {
+	if mod != nil && mod.Crate != nil {
+		saved := p.in.g.cfgFlags
+		p.in.g.cfgFlags = mod.Crate.Cfg
+		restore := syntax.SetCfgFlags(mod.Crate.Cfg)
+		defer func() {
+			restore()
+			p.in.g.cfgFlags = saved
+		}()
+	}
+	fn()
+}
+
+// CfgAttrs reports whether attrs pass #[cfg(...)] in module mod's crate.
+func (p *CheckedProgram) CfgAttrs(attrs []syntax.Attr, mod *Module) bool {
+	ok := true
+	p.quiet(func() {
+		p.withCrateCfg(mod, func() {
+			ok = p.in.cfgAttrs(attrs)
+		})
+	})
+	return ok
+}
+
 // BlockModule returns the lexical block module for block b (handling local
 // `use`, `const`, `fn`, `struct`, `enum`, `type` items), or nil if b has none.
 func (p *CheckedProgram) BlockModule(b *syntax.BlockExpr, parent *Module) *Module {
 	var m *Module
 	p.quiet(func() {
-		m = p.in.blockModule(b, &Frame{mod: parent})
+		p.withCrateCfg(parent, func() {
+			m = p.in.blockModule(b, &Frame{mod: parent})
+		})
 	})
 	return m
 }
@@ -119,17 +145,19 @@ func (p *CheckedProgram) BuiltinMacroName(mac *syntax.MacroCall, mod *Module) st
 func (p *CheckedProgram) ExpandExprMacro(mac *syntax.MacroCall, mod *Module) syntax.Expr {
 	var e syntax.Expr
 	p.quiet(func() {
-		if cached, ok := p.in.g.macroCache[mac]; ok {
-			if ex, ok2 := cached.(syntax.Expr); ok2 {
-				e = ex
-				return
+		p.withCrateCfg(mod, func() {
+			if cached, ok := p.in.g.macroCache[mac]; ok {
+				if ex, ok2 := cached.(syntax.Expr); ok2 {
+					e = ex
+					return
+				}
+				if se, ok2 := cached.(stmtExpansion); ok2 {
+					e = se.expr
+					return
+				}
 			}
-			if se, ok2 := cached.(stmtExpansion); ok2 {
-				e = se.expr
-				return
-			}
-		}
-		e = p.in.expandExprMacro(mac, &Frame{mod: mod})
+			e = p.in.expandExprMacro(mac, &Frame{mod: mod})
+		})
 	})
 	return e
 }
@@ -139,9 +167,11 @@ func (p *CheckedProgram) ExpandStmtMacro(mac *syntax.MacroCall, mod *Module) (sy
 	var e syntax.Expr
 	var stmts []syntax.Stmt
 	p.quiet(func() {
-		ex := p.in.expandStmtMacro(mac, &Frame{mod: mod})
-		e = ex.expr
-		stmts = ex.stmts
+		p.withCrateCfg(mod, func() {
+			ex := p.in.expandStmtMacro(mac, &Frame{mod: mod})
+			e = ex.expr
+			stmts = ex.stmts
+		})
 	})
 	return e, stmts
 }

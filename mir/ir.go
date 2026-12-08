@@ -86,6 +86,9 @@ const (
 	TyReceiver    // std::sync::mpsc::Receiver<T>
 	TyTcpListener // std::net::TcpListener
 	TyTcpStream   // std::net::TcpStream
+	TyCommand     // std::process::Command
+	TyOutput      // std::process::Output
+	TyExitStatus  // std::process::ExitStatus
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -131,6 +134,9 @@ var (
 	FormatterTy   = &Type{Kind: TyFormatter}
 	TcpListenerTy = &Type{Kind: TyTcpListener}
 	TcpStreamTy   = &Type{Kind: TyTcpStream}
+	CommandTy     = &Type{Kind: TyCommand}
+	OutputTy      = &Type{Kind: TyOutput}
+	ExitStatusTy  = &Type{Kind: TyExitStatus}
 )
 
 func (t *Type) IsInt() bool {
@@ -180,13 +186,14 @@ func (t *Type) IsZeroSized() bool {
 	return false
 }
 
-// StructDef is a concrete monomorphized struct type.
+// StructDef is a concrete monomorphized struct or union type.
 type StructDef struct {
-	Name   string // mangled C-safe identifier
-	Rust   string // display name (for Debug)
-	ReprC  bool
-	Tuple  bool
-	Fields []Field
+	Name    string // mangled C-safe identifier
+	Rust    string // display name (for Debug)
+	ReprC   bool
+	Tuple   bool
+	IsUnion bool
+	Fields  []Field
 }
 
 // Field is a struct or enum variant field.
@@ -402,7 +409,7 @@ type Rvalue struct {
 	CastTy     *Type   // for RvCast
 	AggKind    AggKind // for RvAggregate
 	AggName    string  // struct/enum name
-	VariantIdx int     // enum variant index
+	VariantIdx int     // enum variant index (or active field index for unions)
 	Elems      []Operand
 	RepeatLen  int64 // for RvRepeat
 	// Slice bounds (optional; nil-like via HasLo/HasHi)

@@ -177,6 +177,7 @@ var nativeTypeSpecs = []struct {
 	{"ffi", "OsString", nil},
 	{"ffi", "OsStr", nil},
 	{"num", "Wrapping", []string{"T"}},
+	{"num", "Saturating", []string{"T"}},
 	{"any", "TypeId", nil},
 	{"pin", "Pin", []string{"T"}},
 	{"future", "Future", nil},

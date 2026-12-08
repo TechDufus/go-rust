@@ -562,16 +562,20 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 			} else {
 				in.g.cfgFlags = savedCfg
 			}
+			savedEd := in.g.edition
+			in.g.edition = extEd
 			restoreCfg := syntax.SetCfgFlags(in.g.cfgFlags)
 			ef, err := syntax.ParseFile(spec.Path, string(extSrc), extEd)
 			if err != nil {
 				restoreCfg()
+				in.g.edition = savedEd
 				in.g.cfgFlags = savedCfg
 				printSyntaxError(stderr, err)
 				return nil, nil, 1
 			}
-			extCrate, err := in.loadCrate(spec.Name, ef, spec.Path)
+			extCrate, err := in.loadCrateWithEnvs(spec.Name, ef, spec.Path, spec.Envs)
 			restoreCfg()
+			in.g.edition = savedEd
 			in.g.cfgFlags = savedCfg
 			if err != nil {
 				if _, ok := err.(*CompileError); ok {

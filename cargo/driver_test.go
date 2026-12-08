@@ -431,3 +431,93 @@ fn main() {
 		t.Fatalf("C FFI output:\ngot:  %q\nwant: %q", outBuf.String(), want)
 	}
 }
+
+func TestCargoWave6FeaturesAndBuildDeps(t *testing.T) {
+	dir := t.TempDir()
+
+	// Build-dependency crate used by lib's build.rs
+	bdepDir := filepath.Join(dir, "bhelper")
+	writeFile(t, filepath.Join(bdepDir, "Cargo.toml"), `
+[package]
+name = "bhelper"
+version = "0.1.0"
+edition = "2021"
+`)
+	writeFile(t, filepath.Join(bdepDir, "src", "lib.rs"), `
+pub fn emit_magic(ver_minor: &str) {
+    println!("cargo:rustc-cfg=magic_enabled");
+    println!("cargo:rustc-env=MAGIC_VAL=v{}", ver_minor);
+}
+`)
+
+	// Library crate with [build-dependencies], dep:feature propagation, local_inner_macros
+	libDir := filepath.Join(dir, "mylib")
+	writeFile(t, filepath.Join(libDir, "Cargo.toml"), `
+[package]
+name = "mylib"
+version = "2.7.3"
+edition = "2021"
+
+[features]
+default = []
+extra = []
+
+[build-dependencies]
+bhelper = { path = "../bhelper" }
+`)
+	writeFile(t, filepath.Join(libDir, "build.rs"), `
+fn main() {
+    let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap();
+    bhelper::emit_magic(&minor);
+}
+`)
+	writeFile(t, filepath.Join(libDir, "src", "lib.rs"), `
+#[macro_export]
+macro_rules! inner_val {
+    () => { 77i32 };
+}
+
+#[macro_export(local_inner_macros)]
+macro_rules! outer_val {
+    () => { inner_val!() + 1 };
+}
+
+pub fn info() -> (&'static str, bool, i32) {
+    let has_extra = cfg!(feature = "extra");
+    let has_magic = cfg!(magic_enabled);
+    let n = if has_magic { 1 } else { 0 };
+    (env!("MAGIC_VAL"), has_extra, n)
+}
+`)
+
+	// App crate enabling `mylib/extra` via Cargo feature propagation
+	appDir := filepath.Join(dir, "app")
+	writeFile(t, filepath.Join(appDir, "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["mylib/extra"]
+
+[dependencies]
+mylib = { path = "../mylib" }
+`)
+	writeFile(t, filepath.Join(appDir, "src", "main.rs"), `
+fn main() {
+    let (mv, ex, mg) = mylib::info();
+    let v = mylib::outer_val!();
+    println!("mv={} extra={} magic={} mac={}", mv, ex, mg, v);
+}
+`)
+
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(appDir, "Cargo.toml")}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("wave6 cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	want := "mv=v7 extra=true magic=1 mac=78\n"
+	if outBuf.String() != want {
+		t.Fatalf("wave6 cargo output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}

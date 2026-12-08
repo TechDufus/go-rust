@@ -1566,6 +1566,65 @@ pub mod panic {
     pub struct AssertUnwindSafe<T>(pub T);
 }
 pub mod fs {}
+pub mod net {
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub struct Ipv4Addr([u8; 4]);
+    impl Ipv4Addr {
+        pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr { Ipv4Addr([a, b, c, d]) }
+        pub const fn octets(&self) -> [u8; 4] { self.0 }
+    }
+    impl crate::convert::From<[u8; 4]> for Ipv4Addr {
+        fn from(octets: [u8; 4]) -> Ipv4Addr { Ipv4Addr(octets) }
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub struct Ipv6Addr([u8; 16]);
+    impl Ipv6Addr {
+        pub const fn octets(&self) -> [u8; 16] { self.0 }
+    }
+    impl crate::convert::From<[u8; 16]> for Ipv6Addr {
+        fn from(octets: [u8; 16]) -> Ipv6Addr { Ipv6Addr(octets) }
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub enum IpAddr {
+        V4(Ipv4Addr),
+        V6(Ipv6Addr),
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub struct SocketAddrV4 {
+        ip: Ipv4Addr,
+        port: u16,
+    }
+    impl SocketAddrV4 {
+        pub const fn new(ip: Ipv4Addr, port: u16) -> SocketAddrV4 { SocketAddrV4 { ip, port } }
+        pub const fn ip(&self) -> &Ipv4Addr { &self.ip }
+        pub const fn port(&self) -> u16 { self.port }
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub struct SocketAddrV6 {
+        ip: Ipv6Addr,
+        port: u16,
+    }
+    impl SocketAddrV6 {
+        pub const fn new(ip: Ipv6Addr, port: u16, _flowinfo: u32, _scope_id: u32) -> SocketAddrV6 { SocketAddrV6 { ip, port } }
+        pub const fn ip(&self) -> &Ipv6Addr { &self.ip }
+        pub const fn port(&self) -> u16 { self.port }
+    }
+    #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+    pub enum SocketAddr {
+        V4(SocketAddrV4),
+        V6(SocketAddrV6),
+    }
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct AddrParseError(pub ());
+    impl crate::fmt::Display for AddrParseError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("invalid IP address syntax")
+        }
+    }
+    impl crate::error::Error for AddrParseError {}
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    pub enum Shutdown { Read, Write, Both }
+}
 pub mod char {}
 pub mod f32 {
     pub mod consts {}

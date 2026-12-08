@@ -51,25 +51,38 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 	if mc, isMC := src.(*syntax.MethodCallExpr); isMC && mc.Method == "zip" {
 		return Place{}, false, false, false
 	}
-	if mc, isMC := src.(*syntax.MethodCallExpr); isMC && len(mc.Args) == 0 {
+	if mc, isMC := src.(*syntax.MethodCallExpr); isMC {
 		switch mc.Method {
-		case "lines", "chars":
-			v := fb.lowerMethodCall(mc, nil)
-			return fb.toPlace(v), false, false, true
+		case "lines", "chars", "split_whitespace":
+			if len(mc.Args) == 0 {
+				v := fb.lowerMethodCall(mc, nil)
+				return fb.toPlace(v), false, false, true
+			}
+		case "split":
+			if len(mc.Args) == 1 {
+				v := fb.lowerMethodCall(mc, nil)
+				return fb.toPlace(v), false, false, true
+			}
 		case "iter":
-			p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
-			if isIndexableColl(p.Type) {
-				return p, true, false, true
+			if len(mc.Args) == 0 {
+				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				if isIndexableColl(p.Type) {
+					return p, true, false, true
+				}
 			}
 		case "iter_mut":
-			p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
-			if isIndexableColl(p.Type) {
-				return p, true, true, true
+			if len(mc.Args) == 0 {
+				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				if isIndexableColl(p.Type) {
+					return p, true, true, true
+				}
 			}
 		case "into_iter":
-			p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
-			if isIndexableColl(p.Type) {
-				return p, false, false, true
+			if len(mc.Args) == 0 {
+				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				if isIndexableColl(p.Type) {
+					return p, false, false, true
+				}
 			}
 		}
 	}

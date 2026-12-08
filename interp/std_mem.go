@@ -1206,7 +1206,7 @@ func (in *Interp) tyNeedsDrop(t *Ty, depth int) bool {
 	switch d.Kind {
 	case TDNative:
 		switch d.Name {
-		case "ManuallyDrop", "MaybeUninit", "NonNull", "PhantomData", "Wrapping", "Duration", "Instant",
+		case "ManuallyDrop", "MaybeUninit", "NonNull", "PhantomData", "Wrapping", "Saturating", "Duration", "Instant",
 			"SystemTime", "TypeId", "Mutex", "RwLock", "Pin":
 			return false
 		case "Cell", "UnsafeCell", "RefCell", "OnceCell":

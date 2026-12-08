@@ -306,7 +306,7 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 	mutated := map[string]bool{}
 	var order []string
 	addRef := func(name string, mut bool) {
-		if bound[name] || name == "_" || name == "self" {
+		if bound[name] || name == "_" {
 			return
 		}
 		if !seen[name] {
@@ -703,7 +703,7 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
 	}
 	v := sub.lowerExpr(cl.Body, retTy)
-	if mfn.RetType == UnitTy && v.Type() != nil && v.Type().Kind != TyUnit && v.Type().Kind != TyNever {
+	if (mfn.RetType == UnitTy || (mfn.RetType.Kind == TyResult && mfn.RetType.Ok == nil)) && v.Type() != nil && v.Type().Kind != TyUnit && v.Type().Kind != TyNever {
 		mfn.RetType = v.Type()
 		mfn.Locals[0].Type = v.Type()
 	}

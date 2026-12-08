@@ -5723,7 +5723,7 @@ func (ck *checker) implsFmt(t *Ty, trait string, depth int) bool {
 		return true
 	case d.Kind == TDNative:
 		switch d.Name {
-		case "Rc", "Arc", "Ref", "RefMut", "MutexGuard", "Pin", "Wrapping":
+		case "Rc", "Arc", "Ref", "RefMut", "MutexGuard", "Pin", "Wrapping", "Saturating":
 			return ck.implsFmt(t.arg(0), trait, depth+1)
 		}
 		return debug || !nativeNoDisplay[d.Name]

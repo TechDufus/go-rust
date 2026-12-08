@@ -300,6 +300,9 @@ type Crate struct {
 	Name    string
 	Root    *Module
 	Edition syntax.Edition
+	Envs    map[string]string
+	Externs map[string]*Module // root-level `extern crate foo as bar;` aliases visible across submodules
+	Cfg     syntax.CfgFlags
 }
 
 // importRef is an unresolved `use` path.

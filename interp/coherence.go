@@ -116,6 +116,9 @@ func (ck *checker) coherence(crateAttrs []syntax.Attr) {
 		if !res[j].ok {
 			continue
 		}
+		if b.Mod != nil && b.Mod.Crate != ck.in.g.main {
+			continue
+		}
 		if tr := b.Trait; tr.Mod != nil && tr.Mod.Crate == ck.in.g.std {
 			if ck.conflictsWithStdBlanket(b, res[j], impls, res) {
 				continue

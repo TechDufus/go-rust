@@ -36,6 +36,7 @@ type fnBuilder struct {
 	localFns       map[string]*interp.FnDef
 	localConsts    map[string]*syntax.ConstItem
 	localTypes     map[string]*interp.TypeDef
+	loweringConsts map[*syntax.ConstItem]bool
 	inStaticInit   bool
 	err            error
 }
@@ -367,6 +368,12 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "array_cast", Elems: []Operand{op}, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
+	// Option numeric coercion: `Option<i32>` -> `Option<u8>`
+	if want.Kind == TyOption && got.Kind == TyOption && got.Elem != nil && want.Elem != nil && got.Elem.IsNumeric() && want.Elem.IsNumeric() {
+		tmp := fb.newTemp(want)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_cast", Elems: []Operand{op}, Type: want})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
 	// &Vec<T> / &mut Vec<T> -> &[T] / &mut [T]
 	if want.Kind == TySlice && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TyVec {
 		tmp := fb.newTemp(want)
@@ -395,19 +402,26 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 	if want.Kind == TySlice && got.Kind == TySlice && TypeEq(want.Elem, got.Elem) {
 		return op
 	}
-	// &(&[T]) -> &[T]
-	if want.Kind == TySlice && got.Kind == TyRef && got.Elem != nil && got.Elem.Kind == TySlice && TypeEq(want.Elem, got.Elem.Elem) {
-		p := fb.toPlace(op)
-		dp := fb.derefPlace(p)
-		return Operand{Kind: OpCopy, Place: dp}
+	// Multi-level deref coercion to &[T] or &str: &&[T], &Box<[T]>, &&Vec<T>, &&[T; N], &&str, &Box<str>, &&String
+	if (want.Kind == TySlice || want.Kind == TyStr) && (got.Kind == TyRef || got.Kind == TyBox || got.Kind == TyRc) && got.Elem != nil {
+		inner := got.Elem
+		for inner != nil && (inner.Kind == TyRef || inner.Kind == TyBox || inner.Kind == TyRc) {
+			inner = inner.Elem
+		}
+		if (want.Kind == TySlice && inner != nil && ((inner.Kind == TySlice && TypeEq(want.Elem, inner.Elem)) || inner.Kind == TyVec || inner.Kind == TyArray)) ||
+			(want.Kind == TyStr && inner != nil && (inner.Kind == TyStr || inner.Kind == TyString)) {
+			p := fb.toPlace(op)
+			dp := fb.derefPlace(p)
+			return fb.coerce(Operand{Kind: OpCopy, Place: dp}, want)
+		}
 	}
 	// &Box<T> / &Rc<T> -> &T (Deref coercion!)
 	if want.Kind == TyRef && got.Kind == TyRef && got.Elem != nil && (got.Elem.Kind == TyBox || got.Elem.Kind == TyRc) && TypeEq(got.Elem.Elem, want.Elem) {
 		p := fb.derefPlace(fb.derefPlace(fb.toPlace(op)))
 		return Operand{Kind: OpCopy, Place: fb.refOfPlace(p, want.Mut)}
 	}
-	// &mut T -> &T reborrow
-	if want.Kind == TyRef && !want.Mut && got.Kind == TyRef && got.Mut && TypeEq(want.Elem, got.Elem) {
+	// &mut T -> &T reborrow (and `&()` / `*const ()` from `*const _` infer cast -> `&T`)
+	if want.Kind == TyRef && ((got.Kind == TyRef && (TypeEq(want.Elem, got.Elem) || (got.Elem != nil && got.Elem.Kind == TyUnit))) || (got.Kind == TyPtr && got.Elem != nil && got.Elem.Kind == TyUnit)) {
 		tmp := fb.newTemp(want)
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
@@ -451,6 +465,26 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 			}
 		}
 	}
+	// Coerce 0-field generic unit structs (like `PhantomData<()>` -> `PhantomData<T>`)
+	if got.Kind == TyStruct && want.Kind == TyStruct && got.Name != want.Name {
+		if sdGot := fb.l.structMap[got.Name]; sdGot != nil && len(sdGot.Fields) == 0 {
+			if sdWant := fb.l.structMap[want.Name]; sdWant != nil && len(sdWant.Fields) == 0 && fb.l.structDefs[got.Name] == fb.l.structDefs[want.Name] {
+				tmp := fb.newTemp(want)
+				fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: want.Name, Type: want})
+				return Operand{Kind: OpCopy, Place: tmp}
+			}
+		}
+	}
+	// Deref coercion: &T -> &U / &str / &[U] when T implements `Deref` (e.g. `&Reference<'_, str>` -> `&str`)
+	if got.Kind == TyRef && got.Elem != nil && (got.Elem.Kind == TyStruct || got.Elem.Kind == TyEnum) &&
+		(want.Kind == TyStr || want.Kind == TySlice || (want.Kind == TyRef && !TypeEq(got.Elem, want.Elem))) {
+		if fn, st, sub := fb.l.lookupTraitMethod(got.Elem, "Deref", "deref"); fn != nil {
+			res := fb.emitUserCallOps(fn, st, sub, &op, nil, want, syntax.Pos{})
+			if !TypeEq(res.Type(), got) {
+				return fb.coerce(res, want)
+			}
+		}
+	}
 	// Integer/float widening or untyped literal mismatch
 	if got.IsInt() && want.IsInt() && got.Kind != want.Kind {
 		tmp := fb.newTemp(want)
@@ -486,6 +520,34 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 	return op
 }
 
+func itemAttrs(it syntax.Item) []syntax.Attr {
+	switch x := it.(type) {
+	case *syntax.FnItem:
+		return x.Attrs
+	case *syntax.ConstItem:
+		return x.Attrs
+	case *syntax.StaticItem:
+		return x.Attrs
+	case *syntax.StructItem:
+		return x.Attrs
+	case *syntax.EnumItem:
+		return x.Attrs
+	case *syntax.TypeAliasItem:
+		return x.Attrs
+	case *syntax.TraitItem:
+		return x.Attrs
+	case *syntax.ImplItem:
+		return x.Attrs
+	case *syntax.ModItem:
+		return x.Attrs
+	case *syntax.UseItem:
+		return x.Attrs
+	case *syntax.MacroItem:
+		return x.Attrs
+	}
+	return nil
+}
+
 func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 	if b == nil {
 		return fb.unitOp()
@@ -498,8 +560,75 @@ func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 	fb.pushScope()
 	defer fb.popScope()
 
-	lastIdx := len(b.Stmts) - 1
-	for i, s := range b.Stmts {
+	// Filter #[cfg(...)] statements so cfg'd-out tail expressions/items don't shadow active ones,
+	// and isolate block-local items (const/fn/struct/enum) so inner shadowing never leaks out.
+	stmts := b.Stmts
+	hasCfg := false
+	hasItem := false
+	for _, s := range stmts {
+		switch x := s.(type) {
+		case *syntax.LetStmt:
+			if len(x.Attrs) > 0 {
+				hasCfg = true
+			}
+		case *syntax.ExprStmt:
+			if len(x.Attrs) > 0 {
+				hasCfg = true
+			}
+		case *syntax.MacroStmt:
+			if len(x.Attrs) > 0 {
+				hasCfg = true
+			}
+		case *syntax.ItemStmt:
+			hasItem = true
+			if len(itemAttrs(x.Item)) > 0 {
+				hasCfg = true
+			}
+		}
+	}
+	if hasItem {
+		savedFns := make(map[string]*interp.FnDef, len(fb.localFns))
+		for k, v := range fb.localFns {
+			savedFns[k] = v
+		}
+		savedConsts := make(map[string]*syntax.ConstItem, len(fb.localConsts))
+		for k, v := range fb.localConsts {
+			savedConsts[k] = v
+		}
+		savedTypes := make(map[string]*interp.TypeDef, len(fb.localTypes))
+		for k, v := range fb.localTypes {
+			savedTypes[k] = v
+		}
+		defer func() {
+			fb.localFns = savedFns
+			fb.localConsts = savedConsts
+			fb.localTypes = savedTypes
+		}()
+	}
+	if hasCfg {
+		filtered := make([]syntax.Stmt, 0, len(stmts))
+		for _, s := range stmts {
+			var attrs []syntax.Attr
+			switch x := s.(type) {
+			case *syntax.LetStmt:
+				attrs = x.Attrs
+			case *syntax.ExprStmt:
+				attrs = x.Attrs
+			case *syntax.MacroStmt:
+				attrs = x.Attrs
+			case *syntax.ItemStmt:
+				attrs = itemAttrs(x.Item)
+			}
+			if len(attrs) > 0 && !fb.l.cp.CfgAttrs(attrs, fb.mod) {
+				continue
+			}
+			filtered = append(filtered, s)
+		}
+		stmts = filtered
+	}
+
+	lastIdx := len(stmts) - 1
+	for i, s := range stmts {
 		if fb.err != nil || fb.termSet(fb.cur) {
 			break
 		}
@@ -532,7 +661,7 @@ func (fb *fnBuilder) lowerBlock(b *syntax.BlockExpr, want *Type) Operand {
 				return fb.unitOp()
 			}
 		}
-		fb.lowerStmtWithRest(s, b.Stmts[i+1:])
+		fb.lowerStmtWithRest(s, stmts[i+1:])
 	}
 	if fb.err != nil || fb.termSet(fb.cur) {
 		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
@@ -628,6 +757,24 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt) {
 		fb.bindPat(x.Pat, scrut)
 
 	case *syntax.ExprStmt:
+		if me, ok := x.Expr.(*syntax.MacroExpr); ok && me.Mac != nil {
+			if bname := fb.l.cp.BuiltinMacroName(me.Mac, fb.mod); bname != "" {
+				fb.lowerBuiltinMacro(bname, me.Mac, nil)
+				return
+			}
+			expExpr, expStmts := fb.l.cp.ExpandStmtMacro(me.Mac, fb.mod)
+			if expExpr != nil {
+				fb.lowerExpr(expExpr, nil)
+			}
+			for j, es := range expStmts {
+				if fb.err != nil || fb.termSet(fb.cur) {
+					break
+				}
+				rem := append(append([]syntax.Stmt{}, expStmts[j+1:]...), rest...)
+				fb.lowerStmtWithRest(es, rem)
+			}
+			return
+		}
 		fb.lowerExpr(x.Expr, nil)
 
 	case *syntax.MacroStmt:
@@ -639,11 +786,12 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt) {
 		if expExpr != nil {
 			fb.lowerExpr(expExpr, nil)
 		}
-		for _, es := range expStmts {
+		for j, es := range expStmts {
 			if fb.err != nil || fb.termSet(fb.cur) {
 				break
 			}
-			fb.lowerStmt(es)
+			rem := append(append([]syntax.Stmt{}, expStmts[j+1:]...), rest...)
+			fb.lowerStmtWithRest(es, rem)
 		}
 
 	case *syntax.ItemStmt:
@@ -1682,6 +1830,58 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 		return check(t)
 	}
 
+	matchRetHint := func(retExpr syntax.Expr) *Type {
+		if retExpr == nil || fb.fn == nil || fb.fn.RetType == nil {
+			return nil
+		}
+		retExpr = unwrapParens(retExpr)
+		if kind := matchVarUse(retExpr); kind != 0 {
+			if h := unwrapHint(fb.fn.RetType, kind); h != nil {
+				return h
+			}
+		}
+		if ce, ok := retExpr.(*syntax.CallExpr); ok && len(ce.Args) == 1 {
+			if pe, ok2 := unwrapParens(ce.Fn).(*syntax.PathExpr); ok2 && len(pe.Path.Segments) >= 1 {
+				last := pe.Path.Segments[len(pe.Path.Segments)-1].Name
+				if kind := matchVarUse(ce.Args[0]); kind != 0 {
+					if last == "Ok" && fb.fn.RetType.Kind == TyResult && fb.fn.RetType.Ok != nil {
+						if h := unwrapHint(fb.fn.RetType.Ok, kind); h != nil {
+							return h
+						}
+					} else if last == "Err" && fb.fn.RetType.Kind == TyResult && fb.fn.RetType.Err != nil {
+						if h := unwrapHint(fb.fn.RetType.Err, kind); h != nil {
+							return h
+						}
+					} else if last == "Some" && fb.fn.RetType.Kind == TyOption && fb.fn.RetType.Elem != nil {
+						if h := unwrapHint(fb.fn.RetType.Elem, kind); h != nil {
+							return h
+						}
+					}
+				}
+			}
+		}
+		if me, ok := retExpr.(*syntax.MatchExpr); ok && matchVarUse(me.X) == 1 && len(me.Arms) == 2 {
+			// Pattern: `match varName { Ok(v) => Ok(v), Err(err) => Err(self.fix_position(err)) }`
+			if fb.fn.RetType.Kind == TyResult {
+				hasOk, hasErr := false, false
+				for _, arm := range me.Arms {
+					if tp, isTP := arm.Pat.(*syntax.TupleStructPat); isTP && tp.Path != nil && len(tp.Path.Segments) > 0 {
+						nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
+						if nm == "Ok" {
+							hasOk = true
+						} else if nm == "Err" {
+							hasErr = true
+						}
+					}
+				}
+				if hasOk && hasErr {
+					return fb.fn.RetType
+				}
+			}
+		}
+		return nil
+	}
+
 	var scanExpr func(e syntax.Expr) *Type
 	var scanStmts func(stmts []syntax.Stmt) *Type
 
@@ -1735,6 +1935,36 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 						}
 					}
 				}
+				// Also check enum tuple-variant constructors (e.g. `Value::Array(vec)` -> `vec: Vec<Value>`)!
+				if fn == nil {
+					if ent := fb.l.cp.ResolveValue(pe.Path, fb.mod); ent != nil {
+						if vd, okV := ent.(*interp.VariantDef); okV && vd.Def != nil && len(vd.Def.Generics) == 0 {
+							for i, ae := range x.Args {
+								if kind := matchVarUse(ae); kind != 0 && i < len(vd.Fields) {
+									ftAst := vd.Fields[i].Type
+									if !containsInfer(ftAst) {
+										ft := fb.l.resolveType(ftAst, vd.Def.Mod, nil, nil)
+										if h := unwrapHint(ft, kind); h != nil {
+											return h
+										}
+									}
+								}
+							}
+						} else if td, okT := ent.(*interp.TypeDef); okT && td.Kind == interp.TDStruct && len(td.Generics) == 0 {
+							for i, ae := range x.Args {
+								if kind := matchVarUse(ae); kind != 0 && i < len(td.Fields) {
+									ftAst := td.Fields[i].Type
+									if !containsInfer(ftAst) {
+										ft := fb.l.resolveType(ftAst, td.Mod, nil, nil)
+										if h := unwrapHint(ft, kind); h != nil {
+											return h
+										}
+									}
+								}
+							}
+						}
+					}
+				}
 			}
 			for _, ae := range x.Args {
 				if h := scanExpr(ae); h != nil {
@@ -1742,6 +1972,50 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 				}
 			}
 		case *syntax.MethodCallExpr:
+			// Infer argument hints from method calls on already-typed local receivers
+			// (e.g. `vec.push(elem)` on `Vec<Value>`, `values.insert(k, v)` on `Map<String, Value>`).
+			if rpe, ok := unwrapParens(x.Recv).(*syntax.PathExpr); ok && len(rpe.Path.Segments) == 1 {
+				if rp, found := fb.lookupVarPlace(rpe.Path.Segments[0].Name); found && rp.Type != nil {
+					rty := rp.Type
+					for rty != nil && (rty.Kind == TyRef || rty.Kind == TyBox || rty.Kind == TyRc) {
+						rty = rty.Elem
+					}
+					if rty != nil {
+						if rty.Kind == TyVec && x.Method == "push" && len(x.Args) == 1 {
+							if kind := matchVarUse(x.Args[0]); kind != 0 {
+								if h := unwrapHint(rty.Elem, kind); h != nil {
+									return h
+								}
+							}
+						} else if rty.Kind == TyHashMap && x.Method == "insert" && len(x.Args) == 2 {
+							if kind := matchVarUse(x.Args[0]); kind != 0 {
+								if h := unwrapHint(rty.Key, kind); h != nil {
+									return h
+								}
+							}
+							if kind := matchVarUse(x.Args[1]); kind != 0 {
+								if h := unwrapHint(rty.Val, kind); h != nil {
+									return h
+								}
+							}
+						} else if rty.Kind == TyStruct || rty.Kind == TyEnum {
+							if mfn, mst, msub := fb.l.lookupMethod(rty, x.Method); mfn != nil && mfn.Item != nil {
+								for i, ae := range x.Args {
+									if kind := matchVarUse(ae); kind != 0 && i < len(mfn.Item.Sig.Params) {
+										ptAst := mfn.Item.Sig.Params[i].Type
+										if !containsInfer(ptAst) && !hasUnboundGeneric(ptAst, mfn) {
+											pt := fb.l.resolveType(ptAst, mfn.Mod, mst, msub)
+											if h := unwrapHint(pt, kind); h != nil {
+												return h
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			if h := scanExpr(x.Recv); h != nil {
 				return h
 			}
@@ -1831,6 +2105,9 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 			}
 			return scanExpr(x.R)
 		case *syntax.ReturnExpr:
+			if h := matchRetHint(x.X); h != nil {
+				return h
+			}
 			return scanExpr(x.X)
 		case *syntax.FormatArgsExpr:
 			for _, ae := range x.Args {
@@ -1872,6 +2149,11 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 					return nil
 				}
 			case *syntax.ExprStmt:
+				if !st.Semi {
+					if h := matchRetHint(st.Expr); h != nil {
+						return h
+					}
+				}
 				if h := scanExpr(st.Expr); h != nil {
 					return h
 				}
@@ -1889,4 +2171,54 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt) *
 	}
 
 	return scanStmts(rest)
+}
+
+func (fb *fnBuilder) inferPatHintFromStmts(pat syntax.Pat, stmts []syntax.Stmt) *Type {
+	if pat == nil || len(stmts) == 0 {
+		return nil
+	}
+	switch p := pat.(type) {
+	case *syntax.ParenPat:
+		return fb.inferPatHintFromStmts(p.Elem, stmts)
+	case *syntax.IdentPat:
+		if p.Name == "" || p.Name == "_" {
+			return nil
+		}
+		return fb.inferLetHintFromStmts(p.Name, stmts)
+	case *syntax.TuplePat:
+		elems := make([]*Type, len(p.Elems))
+		anyFound := false
+		for i, el := range p.Elems {
+			elems[i] = fb.inferPatHintFromStmts(el, stmts)
+			if elems[i] != nil {
+				anyFound = true
+			}
+		}
+		if !anyFound {
+			return nil
+		}
+		for i, et := range elems {
+			if et == nil {
+				return nil
+			}
+			elems[i] = et
+		}
+		return &Type{Kind: TyTuple, Elems: elems}
+	case *syntax.TupleStructPat:
+		if p.Path != nil && len(p.Path.Segments) > 0 && len(p.Elems) == 1 {
+			nm := p.Path.Segments[len(p.Path.Segments)-1].Name
+			inner := fb.inferPatHintFromStmts(p.Elems[0], stmts)
+			if inner != nil {
+				switch nm {
+				case "Some":
+					return &Type{Kind: TyOption, Elem: inner}
+				case "Ok":
+					return &Type{Kind: TyResult, Ok: inner, Err: nil}
+				case "Err":
+					return &Type{Kind: TyResult, Ok: nil, Err: inner}
+				}
+			}
+		}
+	}
+	return nil
 }

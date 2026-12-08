@@ -468,7 +468,8 @@ func (in *Interp) expandUser(md *MacroDef, mac *syntax.MacroCall) []syntax.Token
 				if site.Line == 0 {
 					site = mac.Pos
 				}
-				return in.sanitizeFnPtrPatInterps(in.transcribe(r.body, binds, in.g.nextMark, crateName, site))
+				localInner := hasLocalInnerMacros(md.item)
+				return in.sanitizeFnPtrPatInterps(in.transcribe(r.body, binds, in.g.nextMark, crateName, site, localInner))
 			}
 		}
 		// `m!(<Vec<i32>>)` against `(<$t:ty>)`: the type ends inside `>>`.
@@ -529,7 +530,23 @@ func splitAngleTokens(toks []syntax.Token) ([]syntax.Token, bool) {
 	return out, changed
 }
 
-func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string, site syntax.Pos) []syntax.Token {
+func hasLocalInnerMacros(it *syntax.MacroRulesItem) bool {
+	if it == nil {
+		return false
+	}
+	for _, a := range it.Attrs {
+		if a.Path == "macro_export" {
+			for _, tok := range a.Tokens {
+				if tok.Kind == syntax.Ident && tok.Text == "local_inner_macros" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark uint32, crateName string, site syntax.Pos, localInner bool) []syntax.Token {
 	var out []syntax.Token
 	for i := 0; i < len(body); i++ {
 		t := body[i]
@@ -599,10 +616,19 @@ func (in *Interp) transcribe(body []syntax.Token, binds map[string]*mmatch, mark
 							sub[name] = m
 						}
 					}
-					out = append(out, in.transcribe(inner, sub, mark, crateName, site)...)
+					out = append(out, in.transcribe(inner, sub, mark, crateName, site, localInner)...)
 				}
 				continue
 			}
+		}
+		if localInner && t.Kind == syntax.Ident && crateName != "" &&
+			i+2 < len(body) && body[i+1].Is("!") &&
+			(body[i+2].Is("(") || body[i+2].Is("[") || body[i+2].Is("{")) &&
+			(len(out) == 0 || !out[len(out)-1].Is("::")) {
+			out = append(out,
+				syntax.Token{Kind: syntax.Ident, Text: "$crate:" + crateName, Pos: t.Pos},
+				syntax.Token{Kind: syntax.Punct, Text: "::", Pos: t.Pos},
+			)
 		}
 		if t.Kind == syntax.Ident || t.Kind == syntax.Lifetime {
 			t.Mark = in.markFor(t.Mark, mark)
@@ -781,6 +807,9 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 
 // resolveMacroDef follows `use` re-exports of macros.
 func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
+	if md == nil {
+		return nil
+	}
 	if md.importPath == nil {
 		return md
 	}
@@ -803,11 +832,21 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 			target = md.importFrom.Crate.Root
 		}
 	default:
-		if ext, ok := in.g.externs[path[0]]; ok {
-			if len(path) == 2 {
-				return ext.Root.Macros[name]
+		if md.importFrom != nil && md.importFrom.Crate != nil && md.importFrom.Crate.Externs != nil {
+			if em, ok := md.importFrom.Crate.Externs[path[0]]; ok {
+				if len(path) == 2 {
+					return in.resolveMacroDef(em.Macros[name])
+				}
+				target = em
 			}
-			target = ext.Root
+		}
+		if target == nil {
+			if ext, ok := in.g.externs[path[0]]; ok {
+				if len(path) == 2 {
+					return in.resolveMacroDef(ext.Root.Macros[name])
+				}
+				target = ext.Root
+			}
 		}
 	}
 	if target == nil {
@@ -972,7 +1011,15 @@ func (in *Interp) offsetOf(toks []syntax.Token, pos syntax.Pos, m *Module) uint6
 
 func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr {
 	if e, ok := in.g.macroCache[mac]; ok {
-		return e.(syntax.Expr)
+		if expr, ok := e.(syntax.Expr); ok {
+			return expr
+		}
+		if ex, ok := e.(stmtExpansion); ok {
+			if ex.expr != nil {
+				return ex.expr
+			}
+			return &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: ex.stmts}
+		}
 	}
 	md := in.macroFor(mac, fr.mod)
 	var e syntax.Expr
@@ -1021,7 +1068,15 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 
 func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansion {
 	if e, ok := in.g.macroCache[mac]; ok {
-		return e.(stmtExpansion)
+		if ex, ok := e.(stmtExpansion); ok {
+			return ex
+		}
+		if be, ok := e.(*syntax.BlockExpr); ok {
+			return stmtExpansion{stmts: be.Stmts}
+		}
+		if expr, ok := e.(syntax.Expr); ok {
+			return stmtExpansion{expr: expr}
+		}
 	}
 	md := in.macroFor(mac, fr.mod)
 	var ex stmtExpansion

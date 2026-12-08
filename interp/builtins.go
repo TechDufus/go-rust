@@ -220,7 +220,14 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			failNoCode(pos, "`env!()` takes 1 or 2 arguments")
 		}
 		key := in.stringLiteralText(args[0], pos, m, "argument must be a string literal")
-		v, ok := os.LookupEnv(key)
+		var v string
+		var ok bool
+		if m != nil && m.Crate != nil && m.Crate.Envs != nil {
+			v, ok = m.Crate.Envs[key]
+		}
+		if !ok {
+			v, ok = os.LookupEnv(key)
+		}
 		if !ok {
 			fail(pos, "environment variable `%s` not defined at compile time", key)
 		}
@@ -231,6 +238,11 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 			failNoCode(pos, "option_env! takes 1 argument")
 		}
 		key := in.stringLiteralText(args[0], pos, m, "argument must be a string literal")
+		if m != nil && m.Crate != nil && m.Crate.Envs != nil {
+			if v, ok := m.Crate.Envs[key]; ok {
+				return builtinExpr(pos, "some", lit(pos, v))
+			}
+		}
 		if v, ok := os.LookupEnv(key); ok {
 			return builtinExpr(pos, "some", lit(pos, v))
 		}

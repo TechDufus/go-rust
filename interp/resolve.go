@@ -65,6 +65,11 @@ func (in *Interp) lookupName(m *Module, name string, ns int) any {
 		case "std", "core", "alloc":
 			return in.g.std.Root
 		}
+		if m != nil && m.Crate != nil && m.Crate.Externs != nil {
+			if em, ok := m.Crate.Externs[name]; ok {
+				return em
+			}
+		}
 		if ext, ok := in.g.externs[name]; ok {
 			return ext.Root
 		}
@@ -145,9 +150,17 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 				cur = in.g.std.Root
 				start = 2
 			default:
-				if ext, ok := in.g.externs[path[1]]; ok {
-					cur = ext.Root
-					start = 2
+				if ir.From != nil && ir.From.Crate != nil && ir.From.Crate.Externs != nil {
+					if em, ok := ir.From.Crate.Externs[path[1]]; ok {
+						cur = em
+						start = 2
+					}
+				}
+				if cur == nil {
+					if ext, ok := in.g.externs[path[1]]; ok {
+						cur = ext.Root
+						start = 2
+					}
 				}
 			}
 		}
@@ -187,17 +200,40 @@ func (in *Interp) resolveImport(ir *importRef, ns int) any {
 		}
 		start = 1
 	}
-	for i := start; i < len(path); i++ {
-		segNs := nsType
-		if i == len(path)-1 {
-			segNs = ns
+	walk := func(base any) any {
+		c := base
+		for i := start; i < len(path); i++ {
+			segNs := nsType
+			if i == len(path)-1 {
+				segNs = ns
+			}
+			c = in.memberOf(c, path[i], segNs)
+			if c == nil {
+				return nil
+			}
 		}
-		cur = in.memberOf(cur, path[i], segNs)
-		if cur == nil {
-			return nil
+		return c
+	}
+	if res := walk(cur); res != nil {
+		return res
+	}
+	// Edition 2018+: if `use foo::foo` shadowed extern crate `foo` in nsType with a
+	// private submodule `foo::foo`, retry multi-segment `use foo::bar` from the extern crate root.
+	if start == 1 && len(path) >= 2 && ir.From != nil && ir.From.Crate != nil && ir.From.Crate.Edition >= syntax.Edition2018 {
+		var extRoot *Module
+		if ir.From.Crate.Externs != nil {
+			extRoot = ir.From.Crate.Externs[path[0]]
+		}
+		if extRoot == nil {
+			if ext, ok := in.g.externs[path[0]]; ok {
+				extRoot = ext.Root
+			}
+		}
+		if extRoot != nil && extRoot != cur {
+			return walk(extRoot)
 		}
 	}
-	return cur
+	return nil
 }
 
 func realModule(m *Module) *Module {

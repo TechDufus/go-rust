@@ -218,7 +218,7 @@ func (ck *checker) copyImplFieldLacks(t *Ty, copyTd *TraitDef, depth int) bool {
 		return true
 	}
 	if d == tupleDef || d == optionDef || d == resultDef || d == arrayDef ||
-		(d.Kind == TDNative && (d.Name == "ManuallyDrop" || d.Name == "MaybeUninit" || d.Name == "Wrapping")) {
+		(d.Kind == TDNative && (d.Name == "ManuallyDrop" || d.Name == "MaybeUninit" || d.Name == "Wrapping" || d.Name == "Saturating")) {
 		for _, a := range t.Args {
 			if ck.copyImplFieldLacks(a, copyTd, depth+1) {
 				return true
