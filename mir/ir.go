@@ -190,9 +190,10 @@ type EnumVariant struct {
 
 // DynTraitDef describes a trait-object fat pointer & vtable layout.
 type DynTraitDef struct {
-	Name    string // mangled C struct name: e.g. gr_dyn_Foo
-	Trait   string // Rust trait name
-	Methods []DynMethodSig
+	Name      string  // mangled C struct name: e.g. gr_dyn_Foo
+	Trait     string  // Rust trait name
+	TraitArgs []*Type // concrete trait type arguments (e.g. [isize] for `dyn Foo<isize>`)
+	Methods   []DynMethodSig
 }
 
 // DynMethodSig is one object-safe method slot in a trait-object vtable.

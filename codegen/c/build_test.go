@@ -435,3 +435,117 @@ fn main() { println!("{}", add(200, 100)); }
 		t.Fatalf("expected debug overflow panic exit 101, got %d", dbgCode)
 	}
 }
+
+func TestBuildWave4Features(t *testing.T) {
+	src := `
+use std::cell::Cell;
+use std::ops::{Bound, RangeBounds};
+use std::rc::Rc;
+
+fn zeros<const N: usize>() -> [i32; N] {
+    [7; N]
+}
+
+struct Counter {
+    cur: i32,
+    end: i32,
+}
+
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.cur < self.end {
+            let v = self.cur;
+            self.cur += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+struct Holder<T = i32>(T);
+
+trait Produce {
+    type Out;
+    fn produce(&self) -> <Self as Produce>::Out;
+}
+
+struct Producer(i32);
+impl Produce for Producer {
+    type Out = i32;
+    fn produce(&self) -> i32 { self.0 * 3 }
+}
+
+fn call_prod(p: &dyn Produce<Out = i32>) -> i32 {
+    p.produce()
+}
+
+fn range_desc(r: impl RangeBounds<u32>) -> (i32, i32) {
+    let lo = match r.start_bound() {
+        Bound::Included(&x) => x as i32,
+        Bound::Excluded(&x) => (x + 1) as i32,
+        Bound::Unbounded => -1,
+    };
+    let hi = match r.end_bound() {
+        Bound::Included(&x) => x as i32,
+        Bound::Excluded(&x) => (x - 1) as i32,
+        Bound::Unbounded => -1,
+    };
+    (lo, hi)
+}
+
+fn take_rc_cell(c: Rc<Cell<usize>>) -> usize {
+    c.set(c.get() + 5);
+    c.get()
+}
+
+fn main() {
+    // 1. Const generics
+    let arr: [i32; 4] = zeros();
+    println!("const_gen={:?}", arr);
+
+    // 2. Custom Iterator protocol (for, collect, skip, take, filter, map, sum, count)
+    let mut for_sum = 0;
+    for x in (Counter { cur: 1, end: 6 }).skip(1).take(3) {
+        for_sum += x;
+    }
+    let evens: Vec<i32> = (Counter { cur: 0, end: 8 }).filter(|x| *x % 2 == 0).map(|x| x * 10).collect();
+    let cnt = (Counter { cur: 0, end: 5 }).count();
+    let total: i32 = (Counter { cur: 1, end: 5 }).sum();
+    println!("iter for={} evens={:?} cnt={} sum={}", for_sum, evens, cnt, total);
+
+    // 3. slice::Iter next / next_back + collect::<Result<Vec<_>, _>>
+    let data = [10u8, 20, 30, 40];
+    let mut it = data.iter();
+    let first = *it.next().unwrap();
+    let last = *it.next_back().unwrap();
+    let parsed: Result<Vec<i32>, &str> = [1, 2, 3].iter().map(|x| Ok(*x * 2)).collect();
+    println!("slice_iter=({},{}) res={:?}", first, last, parsed);
+
+    // 4. RangeBounds on Range, RangeInclusive, RangeFull
+    println!("ranges={:?} {:?} {:?}", range_desc(2..10), range_desc(2..=10), range_desc(..));
+
+    // 5. Checked / saturating / overflowing / endian integer ops
+    let ov = 250u8.checked_add(10);
+    let ok = 200u8.checked_add(10);
+    let sat = 5u8.saturating_sub(20);
+    let (w, flag) = 200u8.overflowing_add(100);
+    let be = u32::from_be_bytes([0x12, 0x34, 0x56, 0x78]);
+    println!("ints={:?} {:?} {} ({},{}) {:#x}", ov, ok, sat, w, flag, be);
+
+    // 6. Generic default type param + dyn Trait<Assoc = T> + Box<[T]> + TuplePat with ..
+    let h: Holder = Holder(99);
+    let p = Producer(14);
+    let bs: Box<[i32]> = Box::new([1, 2, 3]);
+    let (t0, .., tlast) = (10, 20, 30, 40);
+    println!("misc={} {} {} ({},{})", h.0, call_prod(&p), bs.len(), t0, tlast);
+
+    // 7. Forward let-hint inference on Rc<Cell<usize>>
+    let state = Rc::new(Cell::new(10));
+    println!("cell={}", take_rc_cell(state.clone()));
+}
+`
+	assertMatchesInterp(t, "wave4_dbg", src, false)
+	assertMatchesInterp(t, "wave4_opt", src, true)
+}

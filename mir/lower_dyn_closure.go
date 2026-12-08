@@ -85,17 +85,26 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 			tr = td
 		}
 	}
-	// Resolve trait generic arguments if any (`dyn MyTrait<i32>`).
+	// Resolve trait generic arguments & associated type bindings (`dyn MyTrait<i32>`, `dyn Foo<A = Bar>`).
 	sub := map[string]*Type{}
+	var traitArgs []*Type
 	var gsuffix strings.Builder
 	if last.Args != nil && tr != nil {
 		gi := 0
 		for _, a := range last.Args.Args {
-			if a.Type != nil {
+			if a.AssocName != "" && a.Type != nil {
+				ct := l.resolveType(a.Type, mod, selfTy, tyArgs)
+				sub["Self::"+a.AssocName] = ct
+				gsuffix.WriteString("__eq_")
+				gsuffix.WriteString(sanitizeIdent(a.AssocName))
+				gsuffix.WriteString("_")
+				gsuffix.WriteString(ct.Mangle())
+			} else if a.Type != nil {
 				ct := l.resolveType(a.Type, mod, selfTy, tyArgs)
 				if gi < len(tr.Params) {
 					sub[tr.Params[gi]] = ct
 				}
+				traitArgs = append(traitArgs, ct)
 				gsuffix.WriteString("__")
 				gsuffix.WriteString(ct.Mangle())
 				gi++
@@ -109,8 +118,9 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 	dynName := "gr_dyn_" + sanitizeIdent(keyPath) + gsuffix.String()
 	if _, exists := l.dynMap[dynName]; !exists {
 		def := &DynTraitDef{
-			Name:  dynName,
-			Trait: tname,
+			Name:      dynName,
+			Trait:     tname,
+			TraitArgs: traitArgs,
 		}
 		// Register early before resolving method signatures so recursive traits
 		// like `Error::source(&self) -> Option<&(dyn Error + 'static)>` terminate cleanly!
@@ -243,6 +253,10 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 		return op
 	}
 	if got.Kind == TyDynTrait && got.Name == dynTy.Name {
+		return op
+	}
+	if got.Kind == TyDynTrait {
+		// Already a fat pointer; avoid wrapping dyn inside a bogus vtable for dyn!
 		return op
 	}
 	var dataOp Operand

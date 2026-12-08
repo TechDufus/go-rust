@@ -1932,7 +1932,7 @@ func (ck *checker) checkExtraImports() {
 			first = u.path[1]
 		}
 		// 1. `use alloc::...` without `extern crate alloc;` or local `mod alloc`.
-		if first == "alloc" && ck.selfContainedFile() && ck.hasRootMain() && !ck.hasExternCrate("alloc") {
+		if first == "alloc" && (u.mod == nil || u.mod.Crate == in.g.main) && ck.selfContainedFile() && ck.hasRootMain() && !ck.hasExternCrate("alloc") {
 			if m, ok := in.lookupName(u.mod, "alloc", nsType).(*Module); !ok || m.Crate != in.g.main {
 				if len(u.path) >= 3 && u.path[0] != "" {
 					ck.errorf(u.segAt(0), "E0433", "cannot find module or crate `alloc` in this scope")

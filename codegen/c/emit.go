@@ -1174,6 +1174,13 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		} else {
 			fmt.Fprintf(out, "    %s = (%s)((%s)->ptr);\n", dst, e.cType(rv.Type), sop)
 		}
+	case "slice_try_into_array":
+		sop := e.emitOp(fn, rv.Elems[0])
+		arrT := rv.Type.Ok
+		elemC := e.cType(arrT.Elem)
+		ts := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; if (%s.len == %d) { (%s).is_ok = true; memcpy((%s).u.ok.data, %s.ptr, %d * sizeof(%s)); } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"slice len mismatch\", 18)); } }\n",
+			e.cType(rv.Elems[0].Type()), ts, sop, ts, arrT.Len, dst, dst, ts, arrT.Len, elemC, dst, dst)
 	case "str_as_ptr":
 		fmt.Fprintf(out, "    %s = (%s)((%s).ptr);\n", dst, e.cType(rv.Type), e.emitOp(fn, rv.Elems[0]))
 	case "string_new":
@@ -1240,6 +1247,20 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    (%s).is_some = true; (%s).val = %s;\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
 	case "option_none":
 		fmt.Fprintf(out, "    (%s).is_some = false;\n", dst)
+	case "option_is_some":
+		op := e.emitOp(fn, rv.Elems[0])
+		if rv.Elems[0].Type() != nil && rv.Elems[0].Type().Kind == mir.TyRef {
+			fmt.Fprintf(out, "    %s = (%s)->is_some;\n", dst, op)
+		} else {
+			fmt.Fprintf(out, "    %s = (%s).is_some;\n", dst, op)
+		}
+	case "option_is_none":
+		op := e.emitOp(fn, rv.Elems[0])
+		if rv.Elems[0].Type() != nil && rv.Elems[0].Type().Kind == mir.TyRef {
+			fmt.Fprintf(out, "    %s = !(%s)->is_some;\n", dst, op)
+		} else {
+			fmt.Fprintf(out, "    %s = !(%s).is_some;\n", dst, op)
+		}
 	case "option_unwrap":
 		op := e.emitOp(fn, rv.Elems[0])
 		if len(rv.Elems) >= 2 {
@@ -1472,6 +1493,12 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = gr_f32_from_le_bytes((%s).data);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "f64_from_le_bytes", "f64_from_ne_bytes":
 		fmt.Fprintf(out, "    %s = gr_f64_from_le_bytes((%s).data);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "int_to_le_bytes", "int_to_ne_bytes":
+		ct := e.cType(rv.Elems[0].Type())
+		fmt.Fprintf(out, "    { %s _v = %s; memcpy((%s).data, &_v, sizeof(_v)); }\n", ct, e.emitOp(fn, rv.Elems[0]), dst)
+	case "int_to_be_bytes":
+		ct := e.cType(rv.Elems[0].Type())
+		fmt.Fprintf(out, "    { %s _v = %s; uint8_t _b[sizeof(_v)]; memcpy(_b, &_v, sizeof(_v)); for (size_t _i = 0; _i < sizeof(_v); _i++) (%s).data[_i] = _b[sizeof(_v) - 1 - _i]; }\n", ct, e.emitOp(fn, rv.Elems[0]), dst)
 	case "math_abs":
 		a := e.emitOp(fn, rv.Elems[0])
 		switch rv.Type.Kind {
@@ -1524,6 +1551,73 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			op = "-"
 		}
 		fmt.Fprintf(out, "    %s = (%s)((%s) %s (%s));\n", dst, e.cType(rv.Type), e.emitOp(fn, rv.Elems[0]), op, e.emitOp(fn, rv.Elems[1]))
+	case "int_wrapping_neg":
+		ct := e.cType(rv.Type)
+		fmt.Fprintf(out, "    { %s _a = %s; %s _r; __builtin_sub_overflow((%s)0, _a, &_r); %s = _r; }\n", ct, e.emitOp(fn, rv.Elems[0]), ct, ct, dst)
+	case "int_wrapping_shl", "int_wrapping_shr":
+		ct := e.cType(rv.Type)
+		shiftOp := "<<"
+		if rv.Intrinsic == "int_wrapping_shr" {
+			shiftOp = ">>"
+		}
+		fmt.Fprintf(out, "    { %s _a = %s; uint32_t _s = (uint32_t)(%s) & (uint32_t)(sizeof(%s)*8 - 1); %s = (%s)(_a %s _s); }\n", ct, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), ct, dst, ct, shiftOp)
+	case "int_checked_add", "int_checked_sub", "int_checked_mul":
+		ct := e.cType(rv.Type.Elem)
+		bfn := "__builtin_add_overflow"
+		if rv.Intrinsic == "int_checked_sub" {
+			bfn = "__builtin_sub_overflow"
+		} else if rv.Intrinsic == "int_checked_mul" {
+			bfn = "__builtin_mul_overflow"
+		}
+		fmt.Fprintf(out, "    { %s _r; if (%s(%s, %s, &_r)) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = _r; } }\n", ct, bfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst, dst, dst)
+	case "int_checked_div", "int_checked_rem":
+		ct := e.cType(rv.Type.Elem)
+		op := "/"
+		if rv.Intrinsic == "int_checked_rem" {
+			op = "%"
+		}
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		if rv.Type.Elem.IsSignedInt() {
+			minExpr := e.signedMinExpr(rv.Type.Elem)
+			fmt.Fprintf(out, "    { %s _a = %s, _b = %s; if (_b == 0 || (_a == (%s) && _b == -1)) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = _a %s _b; } }\n", ct, a, b, minExpr, dst, dst, dst, op)
+		} else {
+			fmt.Fprintf(out, "    { %s _a = %s, _b = %s; if (_b == 0) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = _a %s _b; } }\n", ct, a, b, dst, dst, dst, op)
+		}
+	case "int_overflowing_add", "int_overflowing_sub", "int_overflowing_mul":
+		ct := e.cType(rv.Type.Elems[0])
+		bfn := "__builtin_add_overflow"
+		if rv.Intrinsic == "int_overflowing_sub" {
+			bfn = "__builtin_sub_overflow"
+		} else if rv.Intrinsic == "int_overflowing_mul" {
+			bfn = "__builtin_mul_overflow"
+		}
+		fmt.Fprintf(out, "    { %s _r; bool _ov = %s(%s, %s, &_r); (%s).f0 = _r; (%s).f1 = _ov; }\n", ct, bfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst, dst)
+	case "int_saturating_add", "int_saturating_sub", "int_saturating_mul":
+		ct := e.cType(rv.Type)
+		bfn := "__builtin_add_overflow"
+		if rv.Intrinsic == "int_saturating_sub" {
+			bfn = "__builtin_sub_overflow"
+		} else if rv.Intrinsic == "int_saturating_mul" {
+			bfn = "__builtin_mul_overflow"
+		}
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		if rv.Type.IsSignedInt() {
+			minE, maxE := e.signedMinExpr(rv.Type), e.signedMaxExpr(rv.Type)
+			if rv.Intrinsic == "int_saturating_add" {
+				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; if (%s(_a, _b, &_r)) { %s = (_b >= 0) ? (%s) : (%s); } else { %s = _r; } }\n", ct, a, b, bfn, dst, maxE, minE, dst)
+			} else if rv.Intrinsic == "int_saturating_sub" {
+				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; if (%s(_a, _b, &_r)) { %s = (_b < 0) ? (%s) : (%s); } else { %s = _r; } }\n", ct, a, b, bfn, dst, maxE, minE, dst)
+			} else {
+				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; if (%s(_a, _b, &_r)) { %s = ((_a > 0) == (_b > 0)) ? (%s) : (%s); } else { %s = _r; } }\n", ct, a, b, bfn, dst, maxE, minE, dst)
+			}
+		} else {
+			maxE := e.unsignedMaxExpr(rv.Type)
+			if rv.Intrinsic == "int_saturating_sub" {
+				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; %s = %s(_a, _b, &_r) ? 0 : _r; }\n", ct, a, b, dst, bfn)
+			} else {
+				fmt.Fprintf(out, "    { %s _a = %s, _b = %s, _r; %s = %s(_a, _b, &_r) ? (%s) : _r; }\n", ct, a, b, dst, bfn, maxE)
+			}
+		}
 	case "int_rotate_right":
 		cfn := "gr_rotr32"
 		if rv.Type.Kind == mir.TyU64 || rv.Type.Kind == mir.TyI64 {
@@ -1547,7 +1641,21 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    if ((%s).vt && (%s).vt->drop_fn) (%s).vt->drop_fn((%s).data);\n", dop, dop, dop, dop)
 	case "range_new":
 		fmt.Fprintf(out, "    (%s).start = %s; (%s).end = %s;\n", dst, e.emitOp(fn, rv.Elems[0]), dst, e.emitOp(fn, rv.Elems[1]))
+	case "slice_iter_next":
+		s := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = (%s)->ptr; (%s)->ptr++; (%s)->len--; }\n", s, dst, dst, dst, s, s, s)
+	case "slice_iter_next_back":
+		s := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s)->len--; (%s).is_some = true; (%s).val = (%s)->ptr + (%s)->len; }\n", s, dst, s, dst, dst, s, s)
 	default:
+		if strings.HasSuffix(rv.Intrinsic, "_from_le_bytes") || strings.HasSuffix(rv.Intrinsic, "_from_ne_bytes") {
+			fmt.Fprintf(out, "    memcpy(&(%s), (%s).data, sizeof(%s));\n", dst, e.emitOp(fn, rv.Elems[0]), dst)
+			return nil
+		}
+		if strings.HasSuffix(rv.Intrinsic, "_from_be_bytes") {
+			fmt.Fprintf(out, "    { uint8_t _b[sizeof(%s)]; for (size_t _i = 0; _i < sizeof(%s); _i++) _b[_i] = (%s).data[sizeof(%s) - 1 - _i]; memcpy(&(%s), _b, sizeof(%s)); }\n", dst, dst, e.emitOp(fn, rv.Elems[0]), dst, dst, dst)
+			return nil
+		}
 		return fmt.Errorf("cgen: unsupported intrinsic `%s`", rv.Intrinsic)
 	}
 	return nil
@@ -2102,4 +2210,58 @@ func (e *emitter) emitCheckedIntBinop(out *strings.Builder, dst, op string, ty *
 	default:
 		fmt.Fprintf(out, "    %s = (%s)((%s) %s (%s));\n", dst, ct, ls, op, rs)
 	}
+}
+
+func (e *emitter) signedMinExpr(ty *mir.Type) string {
+	switch ty.Kind {
+	case mir.TyI8:
+		return "INT8_MIN"
+	case mir.TyI16:
+		return "INT16_MIN"
+	case mir.TyI32:
+		return "INT32_MIN"
+	case mir.TyI64:
+		return "INT64_MIN"
+	case mir.TyI128:
+		return "((__int128)1 << 127)"
+	case mir.TyIsize:
+		return "PTRDIFF_MIN"
+	}
+	return "INT64_MIN"
+}
+
+func (e *emitter) signedMaxExpr(ty *mir.Type) string {
+	switch ty.Kind {
+	case mir.TyI8:
+		return "INT8_MAX"
+	case mir.TyI16:
+		return "INT16_MAX"
+	case mir.TyI32:
+		return "INT32_MAX"
+	case mir.TyI64:
+		return "INT64_MAX"
+	case mir.TyI128:
+		return "(~((__int128)1 << 127))"
+	case mir.TyIsize:
+		return "PTRDIFF_MAX"
+	}
+	return "INT64_MAX"
+}
+
+func (e *emitter) unsignedMaxExpr(ty *mir.Type) string {
+	switch ty.Kind {
+	case mir.TyU8:
+		return "UINT8_MAX"
+	case mir.TyU16:
+		return "UINT16_MAX"
+	case mir.TyU32:
+		return "UINT32_MAX"
+	case mir.TyU64:
+		return "UINT64_MAX"
+	case mir.TyU128:
+		return "(~(unsigned __int128)0)"
+	case mir.TyUsize:
+		return "SIZE_MAX"
+	}
+	return "UINT64_MAX"
 }
