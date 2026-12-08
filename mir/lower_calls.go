@@ -290,6 +290,11 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 		if (name == "size_of_val" || name == "align_of_val") && len(e.Args) == 1 {
 			v := fb.lowerExpr(e.Args[0], nil)
 			vt := v.Type()
+			// `size_of_val(self)` with `self: &str` / `&[T]` measures the unsized value.
+			for vt != nil && vt.Kind == TyRef && vt.Elem != nil && (vt.Elem.Kind == TyStr || vt.Elem.Kind == TySlice) {
+				p := fb.derefPlace(fb.toPlace(v))
+				v, vt = Operand{Kind: OpCopy, Place: p}, p.Type
+			}
 			if name == "size_of_val" {
 				if vt != nil && vt.Kind == TyStr {
 					tmp := fb.newTemp(UsizeTy)
@@ -3898,6 +3903,10 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			if len(args) == 1 {
 				v := fb.lowerExpr(args[0], nil)
 				vt := v.Type()
+				for vt != nil && vt.Kind == TyRef && vt.Elem != nil && (vt.Elem.Kind == TyStr || vt.Elem.Kind == TySlice) {
+					p := fb.derefPlace(fb.toPlace(v))
+					v, vt = Operand{Kind: OpCopy, Place: p}, p.Type
+				}
 				if last == "size_of_val" {
 					if vt != nil && vt.Kind == TyStr {
 						tmp := fb.newTemp(UsizeTy)
@@ -4707,7 +4716,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	}
 	// Inherent std methods beat trait methods: `s.as_bytes()` on `str` is
 	// `str::as_bytes`, not a user trait's default `as_bytes` implemented for `str`.
-	if foundFn != nil && (foundFn.Trait != nil || (foundFn.Impl != nil && foundFn.Impl.Trait != nil)) && stdInherentMethod(recvTy, e.Method) {
+	isStdFn := foundFn != nil && foundFn.Mod != nil && foundFn.Mod.Crate != nil && foundFn.Mod.Crate.Name == "std"
+	if foundFn != nil && !isStdFn && (foundFn.Trait != nil || (foundFn.Impl != nil && foundFn.Impl.Trait != nil)) && stdInherentMethod(recvTy, e.Method) {
 		foundFn = nil
 	}
 	// If `MaybeUninit<T>` erased to `T` and `.write(val: T)` is called (`buf[i].write(b'-')` or `(*ptr).write(b'-')`),
