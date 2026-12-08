@@ -122,20 +122,23 @@ type rangeMapInfo struct {
 }
 
 type lowerer struct {
-	cp              *interp.CheckedProgram
-	prog            *Program
-	structMap       map[string]*StructDef
-	enumMap         map[string]*EnumDef
-	fnMap           map[string]*Function
-	externMap       map[string]*ExternFn
-	staticMap       map[string]*StaticDef
-	staticDefs      []staticEntry
-	allTraits       []*interp.TraitDef
-	dynMap          map[string]*DynTraitDef
-	vtMap           map[string]*VTableDef
-	closureTypes    map[string]*ClosureInfo
-	mapEntryTypes   map[string]*mapEntryInfo
-	rangeMapFns     map[string]*rangeMapInfo
+	cp            *interp.CheckedProgram
+	prog          *Program
+	structMap     map[string]*StructDef
+	enumMap       map[string]*EnumDef
+	fnMap         map[string]*Function
+	externMap     map[string]*ExternFn
+	staticMap     map[string]*StaticDef
+	staticDefs    []staticEntry
+	allTraits     []*interp.TraitDef
+	dynMap        map[string]*DynTraitDef
+	vtMap         map[string]*VTableDef
+	closureTypes  map[string]*ClosureInfo
+	mapEntryTypes map[string]*mapEntryInfo
+	rangeMapFns   map[string]*rangeMapInfo
+	// patMacros caches the expansion of each macro written in pattern
+	// position, so matching and binding see the same pattern.
+	patMacros       map[*syntax.MacroCall]syntax.Pat
 	structDefs      map[string]*interp.TypeDef
 	enumDefs        map[string]*interp.TypeDef
 	structSubs      map[string]map[string]*Type

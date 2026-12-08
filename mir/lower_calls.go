@@ -671,8 +671,24 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 						if fn.Item.Sig.SelfParam != nil && len(e.Args) > 0 {
 							paramOffset = 1
 						}
+						params := fn.Item.Sig.Params
+						// Args whose type shows syntactically (`Enum::Variant`, literals
+						// with suffixes) pin params before any arg is lowered, so the
+						// others get a typed hint (icu's `CodePointTrie::from_parts(..,
+						// ZeroVec::from_bytes_unchecked(..), .., T::Variant, ..)`).
 						for i, ae := range e.Args {
-							op := fb.lowerExpr(ae, nil)
+							if pi := i - paramOffset; pi >= 0 && pi < len(params) {
+								if st := fb.syntacticExprType(ae); st != nil {
+									fb.inferTypeParamFromAST(params[pi].Type, st, gset, inferred)
+								}
+							}
+						}
+						for i, ae := range e.Args {
+							var hint *Type
+							if pi := i - paramOffset; pi >= 0 && pi < len(params) && !astMentionsSelf(params[pi].Type) && !mentionsUnboundParam(params[pi].Type, gset, inferred) {
+								hint = fb.l.resolveType(params[pi].Type, fn.Mod, nil, inferred)
+							}
+							op := fb.lowerExpr(ae, hint)
 							preArgs = append(preArgs, op)
 							if paramOffset == 1 && i == 0 {
 								selfOpTy := op.Type()
@@ -1513,6 +1529,15 @@ func mentionsUnboundParam(t syntax.Type, gset map[string]bool, bound map[string]
 		}
 	}
 	return false
+}
+
+// astMentionsSelf reports whether t names `Self` (or `_`), which a hint
+// resolved without the callee's Self type cannot express.
+func astMentionsSelf(t syntax.Type) bool {
+	if _, isImpl := t.(*syntax.ImplTraitType); isImpl {
+		return true
+	}
+	return mentionsUnboundParam(t, map[string]bool{"Self": true}, nil)
 }
 
 func (fb *fnBuilder) collectTurboConsts(fn *interp.FnDef, ga *syntax.GenericArgs) map[string]int64 {
@@ -2706,6 +2731,16 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			_ = fb.lowerExpr(args[1], &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}})
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "alloc_dealloc", Elems: []Operand{ptrOp}, Type: UnitTy})
 			return fb.unitOp(), true
+		}
+		// `use std::sync::mpsc::channel; channel()`: lower as the full path
+		// the import names (turbofish args stay on the last segment).
+		if ip := fb.mod.ImportPath(nm); len(ip) >= 2 && (ip[0] == "std" || ip[0] == "core" || ip[0] == "alloc") && ip[len(ip)-1] == nm {
+			q := &syntax.Path{Pos: p.Pos, Global: true}
+			for _, s := range ip[:len(ip)-1] {
+				q.Segments = append(q.Segments, syntax.PathSegment{Name: s, Pos: p.Segments[0].Pos})
+			}
+			q.Segments = append(q.Segments, p.Segments[0])
+			return fb.tryLowerStdCall(q, args, want, pos)
 		}
 		return Operand{}, false
 	}
@@ -4040,6 +4075,18 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, TyArgs: []*Type{targ}, Type: UsizeTy})
 				return Operand{Kind: OpCopy, Place: tmp}, true
 			}
+		case "zeroed", "uninitialized":
+			// All-zero bytes of T (from the turbofish, else the expected type).
+			t := want
+			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) > 0 && ga.Args[0].Type != nil && !containsInfer(ga.Args[0].Type) {
+				t = fb.l.resolveType(ga.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
+			}
+			if t == nil || len(args) != 0 {
+				break
+			}
+			tmp := fb.newTemp(t)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "maybe_uninit", Type: t})
+			return Operand{Kind: OpCopy, Place: tmp}, true
 		case "needs_drop":
 			targ := UnitTy
 			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) > 0 && ga.Args[0].Type != nil {

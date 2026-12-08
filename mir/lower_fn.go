@@ -894,30 +894,7 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			}
 		}
 		if x.Init == nil {
-			if ip, ok := x.Pat.(*syntax.IdentPat); ok {
-				inferred := false
-				if annTy == nil && len(rest) > 0 {
-					annTy = fb.inferLetHintFromStmts(ip.Name, rest, blockWant)
-					inferred = annTy != nil
-				}
-				var id LocalID
-				if inferred {
-					// Like an unhinted late-init local (typed at its first assignment), a
-					// hinted one is not scope-dropped: without drop flags it may be
-					// uninitialized or moved-from on some exit paths.
-					id = fb.newLocal(ip.Name, nil, ip.Mut)
-					fb.bindNameMarked(ip.Name, ip.Mark, id)
-					fb.fn.Locals[id].Type = annTy
-				} else {
-					id = fb.newLocal(ip.Name, annTy, ip.Mut)
-					fb.bindNameMarked(ip.Name, ip.Mark, id)
-				}
-				// Declared but uninitialized: the first assignment must not drop a prior value.
-				if fb.movedLocals == nil {
-					fb.movedLocals = map[LocalID]bool{}
-				}
-				fb.movedLocals[id] = true
-			}
+			fb.declareUninit(x.Pat, annTy, rest, blockWant)
 			return
 		}
 		// Track unannotated closure let-bindings so direct calls work seamlessly;
@@ -1157,6 +1134,8 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 		return
 	case *syntax.ParenPat:
 		fb.bindPat(x.Elem, p)
+	case *syntax.MacroPat:
+		fb.bindPat(fb.patMacro(x.Mac), p)
 	case *syntax.RefPat:
 		elem := p.Type
 		if elem != nil && elem.Kind == TyRef {
@@ -1480,6 +1459,8 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	case *syntax.ParenPat:
 		fb.matchPatBranch(x.Elem, scrut, matchBB, failBB)
+	case *syntax.MacroPat:
+		fb.matchPatBranch(fb.patMacro(x.Mac), scrut, matchBB, failBB)
 	case *syntax.RefPat:
 		s := scrut
 		if s.Type != nil && s.Type.Kind == TyRef {
@@ -1951,6 +1932,20 @@ func (fb *fnBuilder) matchPatBranch(pat syntax.Pat, scrut Place, matchBB, failBB
 	default:
 		fb.terminate(Terminator{Kind: TermGoto, Target: matchBB})
 	}
+}
+
+// patMacro returns the pattern a macro in pattern position expands to
+// (`id!(Some(a))`), expanded once per call site.
+func (fb *fnBuilder) patMacro(mac *syntax.MacroCall) syntax.Pat {
+	if p, ok := fb.l.patMacros[mac]; ok {
+		return p
+	}
+	if fb.l.patMacros == nil {
+		fb.l.patMacros = map[*syntax.MacroCall]syntax.Pat{}
+	}
+	p := fb.l.cp.ExpandPatMacro(mac, fb.mod)
+	fb.l.patMacros[mac] = p
+	return p
 }
 
 func isIrrefutable(pat syntax.Pat) bool {
@@ -2695,6 +2690,16 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					}
 				}
 			}
+			// `tx.send(v)` on an untyped `channel()` end: Sender<type of v>.
+			if x.Method == "send" && len(x.Args) == 1 && matchVarUse(x.Recv) == 1 {
+				aty := resolveRecvTy(x.Args[0])
+				if aty == nil {
+					aty = fb.syntacticExprType(x.Args[0])
+				}
+				if aty != nil && aty.Kind != TyUnit && !isDefaultGenericTy(aty) {
+					return &Type{Kind: TySender, Elem: aty}
+				}
+			}
 			if rty := resolveRecvTy(x.Recv); rty != nil {
 				for rty != nil && (rty.Kind == TyRef || rty.Kind == TyBox || rty.Kind == TyRc) {
 					rty = rty.Elem
@@ -3183,21 +3188,99 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 				return rp.Type
 			}
 		}
+		return fb.syntacticVariantType(x.Path)
 	case *syntax.CallExpr:
 		pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
-		if !ok || len(x.Args) != 1 {
+		if !ok || pe.Path == nil || pe.Path.QSelf != nil {
 			return nil
 		}
 		segs := pe.Path.Segments
-		inner := fb.syntacticExprType(x.Args[0])
-		if inner == nil {
-			return nil
-		}
-		switch {
-		case len(segs) == 1 && segs[0].Name == "Some":
-			return &Type{Kind: TyOption, Elem: inner}
-		case len(segs) == 2 && segs[0].Name == "Box" && segs[1].Name == "new":
+		if len(x.Args) == 1 && (len(segs) == 1 && segs[0].Name == "Some" || len(segs) == 2 && segs[0].Name == "Box" && segs[1].Name == "new") {
+			inner := fb.syntacticExprType(x.Args[0])
+			if inner == nil {
+				return nil
+			}
+			if segs[0].Name == "Some" {
+				return &Type{Kind: TyOption, Elem: inner}
+			}
 			return &Type{Kind: TyBox, Elem: inner}
+		}
+		if t := fb.syntacticVariantType(pe.Path); t != nil {
+			return t
+		}
+		// A non-generic free fn with a written return type.
+		if len(segs) == 1 {
+			if _, local := fb.lookupVarPlace(segs[0].Name); local {
+				return nil
+			}
+		}
+		if ent := fb.l.cp.ResolveValue(pe.Path, fb.mod); ent != nil {
+			if fd, ok := ent.(*interp.FnDef); ok && fd.Item != nil && fd.Impl == nil && fd.Item.Sig.Ret != nil &&
+				len(fd.Item.Sig.Generics.Params) == 0 && !containsInfer(fd.Item.Sig.Ret) && !astMentionsSelf(fd.Item.Sig.Ret) {
+				return fb.l.resolveType(fd.Item.Sig.Ret, fd.Mod, nil, nil)
+			}
+		}
+	}
+	return nil
+}
+
+// declareUninit binds the names of `let PAT;` (optionally `let PAT: T;`) as
+// declared but uninitialized locals: idents directly, and the idents of
+// tuple patterns (`let (mut a, mut b);`, later destructuring-assigned).
+// Unannotated names take the type hinted by later statements.
+func (fb *fnBuilder) declareUninit(pat syntax.Pat, annTy *Type, rest []syntax.Stmt, blockWant *Type) {
+	switch p := pat.(type) {
+	case *syntax.ParenPat:
+		fb.declareUninit(p.Elem, annTy, rest, blockWant)
+	case *syntax.TuplePat:
+		for i, el := range p.Elems {
+			var et *Type
+			if annTy != nil && annTy.Kind == TyTuple && i < len(annTy.Elems) {
+				et = annTy.Elems[i]
+			}
+			fb.declareUninit(el, et, rest, blockWant)
+		}
+	case *syntax.IdentPat:
+		if p.Sub != nil || p.ByRef {
+			return
+		}
+		inferred := false
+		if annTy == nil && len(rest) > 0 {
+			annTy = fb.inferLetHintFromStmts(p.Name, rest, blockWant)
+			inferred = annTy != nil
+		}
+		var id LocalID
+		if inferred {
+			// Like an unhinted late-init local (typed at its first assignment), a
+			// hinted one is not scope-dropped: without drop flags it may be
+			// uninitialized or moved-from on some exit paths.
+			id = fb.newLocal(p.Name, nil, p.Mut)
+			fb.bindNameMarked(p.Name, p.Mark, id)
+			fb.fn.Locals[id].Type = annTy
+		} else {
+			id = fb.newLocal(p.Name, annTy, p.Mut)
+			fb.bindNameMarked(p.Name, p.Mark, id)
+		}
+		// Declared but uninitialized: the first assignment must not drop a prior value.
+		if fb.movedLocals == nil {
+			fb.movedLocals = map[LocalID]bool{}
+		}
+		fb.movedLocals[id] = true
+	}
+}
+
+// syntacticVariantType returns the enum type a path to a variant of a
+// non-generic enum (`E::A`, the callee of `E::B(..)`) names, or nil.
+func (fb *fnBuilder) syntacticVariantType(p *syntax.Path) *Type {
+	if p == nil || p.QSelf != nil || len(p.Segments) < 2 {
+		return nil
+	}
+	tp := &syntax.Path{Global: p.Global, Segments: p.Segments[:len(p.Segments)-1]}
+	if ent := fb.l.cp.ResolveType(tp, fb.mod); ent != nil {
+		if td, ok := ent.(*interp.TypeDef); ok && td.Kind == interp.TDEnum && len(td.Generics) == 0 {
+			if _, isVariant := td.VariantIdx[p.Segments[len(p.Segments)-1].Name]; isVariant {
+				return fb.l.instantiateTypeDef(td, nil)
+			}
 		}
 	}
 	return nil

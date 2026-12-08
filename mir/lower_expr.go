@@ -1764,26 +1764,12 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 		fb.lowerExpr(x.R, nil)
 		return fb.unitOp()
 	}
-	// Destructuring tuple assignment: `(a, b) = (expr1, expr2);`
-	if te, ok := unwrapParens(x.L).(*syntax.TupleExpr); ok && x.Op == "=" {
-		rhsVal := fb.toPlace(fb.lowerExpr(x.R, nil))
-		if rhsVal.Type != nil && rhsVal.Type.Kind == TyTuple {
-			for i, le := range te.Elems {
-				if _, isUnd := unwrapParens(le).(*syntax.UnderscoreExpr); isUnd {
-					continue
-				}
-				if i < len(rhsVal.Type.Elems) {
-					dst := fb.lowerPlace(le)
-					ft := rhsVal.Type.Elems[i]
-					fp := Place{
-						Local: rhsVal.Local,
-						Projs: append(append([]Projection{}, rhsVal.Projs...), Projection{Kind: ProjField, FieldIdx: i, Type: ft}),
-						Type:  ft,
-					}
-					fb.emitAssign(dst, Rvalue{Kind: RvUse, Left: fb.coerce(Operand{Kind: OpCopy, Place: fp}, dst.Type), Type: dst.Type})
-				}
-			}
-		}
+	// Destructuring assignment: `(a, b) = ..`, `[x, .., y] = ..`,
+	// `S { f, .. } = ..`, `T(a, _) = ..`. The rhs is evaluated first, then
+	// assigned into each target.
+	if x.Op == "=" && isDestructuringTarget(x.L) {
+		rhs := fb.toPlace(fb.lowerExpr(x.R, nil))
+		fb.destructAssign(x.L, rhs)
 		return fb.unitOp()
 	}
 	dst := fb.lowerPlace(x.L)
@@ -1792,16 +1778,13 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 		rhsWant = nil
 	}
 	rhs := fb.lowerExpr(x.R, rhsWant)
-	wasLateInit := false
-	// Late-initialized unannotated `let mut x; x = val;` or `let mut x = None; x = Some(val);`: adopt rhs's concrete type!
-	if len(dst.Projs) == 0 && x.Op == "=" && isDefaultGenericTy(dst.Type) && rhs.Type() != nil && rhs.Type().Kind == dst.Type.Kind && !isDefaultGenericTy(rhs.Type()) {
-		fb.refineLocalType(dst.Local, rhs.Type())
-		dst.Type = rhs.Type()
+	if x.Op == "=" {
+		fb.assignInto(dst, rhs)
+		return fb.unitOp()
 	}
 	if len(dst.Projs) == 0 && (dst.Type == nil || dst.Type.Kind == TyUnit) && rhs.Type() != nil && rhs.Type().Kind != TyUnit && rhs.Type().Kind != TyNever {
 		dst.Type = rhs.Type()
 		fb.fn.Locals[dst.Local].Type = rhs.Type()
-		wasLateInit = true
 	}
 	rhs = fb.coerce(rhs, dst.Type)
 	// String += &str
@@ -1848,19 +1831,6 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 			return fb.unitOp()
 		}
 	}
-	if x.Op == "=" {
-		fb.markMoved(rhs)
-		if !wasLateInit && fb.l.needsDrop(dst.Type) {
-			if len(dst.Projs) > 0 || (fb.movedLocals == nil || !fb.movedLocals[dst.Local]) {
-				fb.emitDropPlace(dst)
-			}
-		}
-		if len(dst.Projs) == 0 && fb.movedLocals != nil {
-			delete(fb.movedLocals, dst.Local)
-		}
-		fb.emitAssign(dst, Rvalue{Kind: RvUse, Left: rhs, Type: dst.Type})
-		return fb.unitOp()
-	}
 	// Compound assignment (+=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=)
 	if dst.Type != nil && (dst.Type.Kind == TyStruct || dst.Type.Kind == TyEnum) {
 		if tName, mName := assignOpTrait(x.Op); tName != "" {
@@ -1882,6 +1852,139 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 	})
 	fb.emitAssign(dst, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: tmp}, Type: dst.Type})
 	return fb.unitOp()
+}
+
+// assignInto stores rhs into dst for `dst = rhs`: a late-initialized
+// unannotated local adopts rhs's type, the previous value is dropped unless
+// dst holds none (declared uninitialized or moved out), and rhs is moved.
+func (fb *fnBuilder) assignInto(dst Place, rhs Operand) {
+	wasLateInit := false
+	// `let mut x; x = val;` or `let mut x = None; x = Some(val);`: adopt rhs's concrete type.
+	if len(dst.Projs) == 0 && isDefaultGenericTy(dst.Type) && rhs.Type() != nil && rhs.Type().Kind == dst.Type.Kind && !isDefaultGenericTy(rhs.Type()) {
+		fb.refineLocalType(dst.Local, rhs.Type())
+		dst.Type = rhs.Type()
+	}
+	if len(dst.Projs) == 0 && (dst.Type == nil || dst.Type.Kind == TyUnit) && rhs.Type() != nil && rhs.Type().Kind != TyUnit && rhs.Type().Kind != TyNever {
+		dst.Type = rhs.Type()
+		fb.fn.Locals[dst.Local].Type = rhs.Type()
+		wasLateInit = true
+	}
+	rhs = fb.coerce(rhs, dst.Type)
+	fb.markMoved(rhs)
+	if !wasLateInit && fb.l.needsDrop(dst.Type) {
+		if len(dst.Projs) > 0 || (fb.movedLocals == nil || !fb.movedLocals[dst.Local]) {
+			fb.emitDropPlace(dst)
+		}
+	}
+	if len(dst.Projs) == 0 && fb.movedLocals != nil {
+		delete(fb.movedLocals, dst.Local)
+	}
+	fb.emitAssign(dst, Rvalue{Kind: RvUse, Left: rhs, Type: dst.Type})
+}
+
+// isDestructuringTarget reports whether the lhs of `=` is a destructuring
+// pattern written as an expression (tuple, array, struct or tuple struct,
+// or `(..)`, which matches anything).
+func isDestructuringTarget(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.TupleExpr, *syntax.ArrayExpr, *syntax.StructExpr:
+		return true
+	case *syntax.RangeExpr:
+		return x.Lo == nil && x.Hi == nil && !x.Inclusive
+	case *syntax.CallExpr:
+		_, isPath := unwrapParens(x.Fn).(*syntax.PathExpr)
+		return isPath
+	}
+	return false
+}
+
+// isRestExpr reports whether e is the `..` element of a destructuring
+// tuple/array/tuple-struct target (a parenthesized `(..)` is a target).
+func isRestExpr(e syntax.Expr) bool {
+	r, ok := e.(*syntax.RangeExpr)
+	return ok && r.Lo == nil && r.Hi == nil && !r.Inclusive
+}
+
+// destructAssign assigns the parts of src to the targets of lhs, a
+// destructuring assignment pattern (`_` skips a part, `..` the middle).
+func (fb *fnBuilder) destructAssign(lhs syntax.Expr, src Place) {
+	sub := func(pr Projection) Place {
+		return Place{Local: src.Local, Projs: append(append([]Projection{}, src.Projs...), pr), Type: pr.Type}
+	}
+	// positional maps targets (at most one `..`) onto count parts.
+	positional := func(targets []syntax.Expr, count int, part func(i int) Place) {
+		rest := -1
+		for i, t := range targets {
+			if isRestExpr(t) {
+				rest = i
+			}
+		}
+		for i, t := range targets {
+			if i == rest {
+				continue
+			}
+			idx := i
+			if rest >= 0 && i > rest {
+				idx = count - (len(targets) - i)
+			}
+			if idx >= 0 && idx < count {
+				fb.destructAssign(t, part(idx))
+			}
+		}
+	}
+	st := src.Type
+	switch x := unwrapParens(lhs).(type) {
+	case *syntax.UnderscoreExpr:
+		return
+	case *syntax.RangeExpr:
+		if x.Lo == nil && x.Hi == nil && !x.Inclusive {
+			return
+		}
+	case *syntax.TupleExpr:
+		if st != nil && st.Kind == TyTuple {
+			positional(x.Elems, len(st.Elems), func(i int) Place {
+				return sub(Projection{Kind: ProjField, FieldIdx: i, Type: st.Elems[i]})
+			})
+			return
+		}
+	case *syntax.ArrayExpr:
+		if st != nil && st.Kind == TyArray {
+			positional(x.Elems, int(st.Len), func(i int) Place {
+				idx := fb.newTemp(UsizeTy)
+				fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+				return sub(Projection{Kind: ProjIndex, IndexLocal: idx.Local, Type: st.Elem})
+			})
+			return
+		}
+	case *syntax.CallExpr:
+		if st != nil && st.Kind == TyStruct {
+			if sd := fb.l.structMap[st.Name]; sd != nil {
+				positional(x.Args, len(sd.Fields), func(i int) Place {
+					f := sd.Fields[i]
+					return sub(Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type})
+				})
+				return
+			}
+		}
+	case *syntax.StructExpr:
+		if st != nil && st.Kind == TyStruct {
+			if sd := fb.l.structMap[st.Name]; sd != nil {
+				for _, fi := range x.Fields {
+					target := fi.Value
+					if target == nil {
+						target = &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: fi.Pos}, Path: &syntax.Path{Pos: fi.Pos, Segments: []syntax.PathSegment{{Name: fi.Name, Pos: fi.Pos}}}}
+					}
+					for i, f := range sd.Fields {
+						if f.Name == fi.Name {
+							fb.destructAssign(target, sub(Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type}))
+						}
+					}
+				}
+				return
+			}
+		}
+	}
+	fb.assignInto(fb.lowerPlace(lhs), Operand{Kind: OpCopy, Place: src})
 }
 
 func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
@@ -2131,6 +2234,18 @@ func refineMergedType(a, b *Type) *Type {
 }
 
 func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
+	// `if let A(v) | B(v) = e { .. } else { .. }`: each alternative binds its
+	// own places, so lower it as the equivalent match.
+	if le, ok := x.Cond.(*syntax.LetExpr); ok && orBinds(le.Pat, false) {
+		var elseBody syntax.Expr = x.Else
+		if elseBody == nil {
+			elseBody = &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}}
+		}
+		return fb.lowerMatch(&syntax.MatchExpr{ExprBase: x.ExprBase, X: le.X, Arms: []syntax.MatchArm{
+			{Pat: le.Pat, Body: x.Then},
+			{Pat: &syntax.WildPat{Pos: x.Pos}, Body: elseBody},
+		}}, want)
+	}
 	thenBB := fb.newBlock()
 	elseBB := fb.newBlock()
 	joinBB := fb.newBlock()
@@ -2403,14 +2518,24 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		if len(arm.Attrs) > 0 && !fb.l.cp.CfgAttrs(arm.Attrs, fb.mod) {
 			continue
 		}
+		alts := []syntax.Pat{arm.Pat}
 		if op, ok := arm.Pat.(*syntax.OrPat); ok {
-			for _, alt := range op.Alts {
+			alts = op.Alts
+		}
+		for _, alt := range alts {
+			// Nested or-patterns that bind (`Some((a, _) | (_, a))`) become
+			// alternatives of their own, each tried with the guard in order.
+			subs := []syntax.Pat{alt}
+			if orBinds(alt, false) {
+				if ex := expandOrPat(alt); len(ex) <= 64 {
+					subs = ex
+				}
+			}
+			for _, sp := range subs {
 				a2 := arm
-				a2.Pat = alt
+				a2.Pat = sp
 				arms = append(arms, a2)
 			}
-		} else {
-			arms = append(arms, arm)
 		}
 	}
 
@@ -3721,4 +3846,117 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 	fb.l.prog.Functions = append(fb.l.prog.Functions, mfn)
 	ft := &Type{Kind: TyFnPtr, Elems: paramTys, Ret: mfn.RetType}
 	return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstFnPtr, Type: ft, Fn: mangled}}
+}
+
+// orBinds reports whether p contains an or-pattern (below its top, or
+// anywhere when inOr) with a binding inside.
+func orBinds(p syntax.Pat, inOr bool) bool {
+	switch x := p.(type) {
+	case *syntax.IdentPat:
+		return inOr || (x.Sub != nil && orBinds(x.Sub, inOr))
+	case *syntax.OrPat:
+		for _, a := range x.Alts {
+			if orBinds(a, true) {
+				return true
+			}
+		}
+	case *syntax.ParenPat:
+		return orBinds(x.Elem, inOr)
+	case *syntax.RefPat:
+		return orBinds(x.Elem, inOr)
+	case *syntax.BoxPat:
+		return orBinds(x.Elem, inOr)
+	case *syntax.TuplePat:
+		return anyOrBinds(x.Elems, inOr)
+	case *syntax.SlicePat:
+		return anyOrBinds(x.Elems, inOr)
+	case *syntax.TupleStructPat:
+		return anyOrBinds(x.Elems, inOr)
+	case *syntax.StructPat:
+		for _, f := range x.Fields {
+			if f.Pat != nil && orBinds(f.Pat, inOr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func anyOrBinds(ps []syntax.Pat, inOr bool) bool {
+	for _, p := range ps {
+		if orBinds(p, inOr) {
+			return true
+		}
+	}
+	return false
+}
+
+// expandOrPat returns the or-free alternatives of p, in the order rustc
+// tries them (left to right, outer positions first).
+func expandOrPat(p syntax.Pat) []syntax.Pat {
+	// product expands each element and rebuilds via mk for every combination.
+	product := func(elems []syntax.Pat, mk func([]syntax.Pat) syntax.Pat) []syntax.Pat {
+		combos := [][]syntax.Pat{nil}
+		for _, e := range elems {
+			var next [][]syntax.Pat
+			for _, c := range combos {
+				for _, a := range expandOrPat(e) {
+					next = append(next, append(append([]syntax.Pat{}, c...), a))
+				}
+			}
+			combos = next
+			if len(combos) > 64 {
+				break
+			}
+		}
+		out := make([]syntax.Pat, len(combos))
+		for i, c := range combos {
+			out[i] = mk(c)
+		}
+		return out
+	}
+	switch x := p.(type) {
+	case *syntax.OrPat:
+		var out []syntax.Pat
+		for _, a := range x.Alts {
+			out = append(out, expandOrPat(a)...)
+		}
+		return out
+	case *syntax.ParenPat:
+		return expandOrPat(x.Elem)
+	case *syntax.IdentPat:
+		if x.Sub == nil {
+			return []syntax.Pat{p}
+		}
+		return product([]syntax.Pat{x.Sub}, func(e []syntax.Pat) syntax.Pat { c := *x; c.Sub = e[0]; return &c })
+	case *syntax.RefPat:
+		return product([]syntax.Pat{x.Elem}, func(e []syntax.Pat) syntax.Pat { c := *x; c.Elem = e[0]; return &c })
+	case *syntax.BoxPat:
+		return product([]syntax.Pat{x.Elem}, func(e []syntax.Pat) syntax.Pat { c := *x; c.Elem = e[0]; return &c })
+	case *syntax.TuplePat:
+		return product(x.Elems, func(e []syntax.Pat) syntax.Pat { c := *x; c.Elems = e; return &c })
+	case *syntax.SlicePat:
+		return product(x.Elems, func(e []syntax.Pat) syntax.Pat { c := *x; c.Elems = e; return &c })
+	case *syntax.TupleStructPat:
+		return product(x.Elems, func(e []syntax.Pat) syntax.Pat { c := *x; c.Elems = e; return &c })
+	case *syntax.StructPat:
+		pats := make([]syntax.Pat, len(x.Fields))
+		for i, f := range x.Fields {
+			pats[i] = f.Pat
+			if pats[i] == nil {
+				pats[i] = &syntax.IdentPat{Name: f.Name}
+			}
+		}
+		return product(pats, func(e []syntax.Pat) syntax.Pat {
+			c := *x
+			c.Fields = append([]syntax.FieldPat{}, x.Fields...)
+			for i := range c.Fields {
+				if x.Fields[i].Pat != nil {
+					c.Fields[i].Pat = e[i]
+				}
+			}
+			return &c
+		})
+	}
+	return []syntax.Pat{p}
 }
