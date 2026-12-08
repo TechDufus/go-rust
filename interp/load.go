@@ -165,8 +165,14 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		return
 	}
 	if m.Crate.Name != "std" {
-		if name, bits := privateDecl(it); bits != 0 {
-			m.markPrivate(name, bits)
+		if name, bits, pub := itemDecl(it); bits != 0 {
+			if !pub {
+				m.markPrivate(name, bits)
+			} else if m.private[name]&bits != 0 {
+				// A `pub` item owns its namespaces: an earlier private `use` of the
+				// same name (`use core::hash; pub fn hash`) only kept a placeholder there.
+				m.private[name] &^= bits
+			}
 		}
 	}
 	switch it := it.(type) {
@@ -467,48 +473,34 @@ func (in *Interp) addUse(m *Module, t *syntax.UseTree, prefix []string, pub bool
 	}
 }
 
-// privateDecl returns the name an item declares without `pub`, with a bit
-// per namespace it occupies (0 for public items and unnamed ones).
-func privateDecl(it syntax.Item) (string, uint8) {
+// itemDecl returns the name an item declares, with a bit per namespace it
+// occupies (0 for unnamed items), and whether it is `pub`.
+func itemDecl(it syntax.Item) (string, uint8, bool) {
 	const ty, val = 1 << nsType, 1 << nsValue
 	switch it := it.(type) {
 	case *syntax.FnItem:
-		if !it.Vis.Pub {
-			return it.Name, val
-		}
+		return it.Name, val, it.Vis.Pub
 	case *syntax.StructItem:
-		if !it.Vis.Pub {
-			if it.Kind == syntax.NamedFields {
-				return it.Name, ty
-			}
-			return it.Name, ty | val
+		if it.Kind == syntax.NamedFields {
+			return it.Name, ty, it.Vis.Pub
 		}
+		return it.Name, ty | val, it.Vis.Pub
 	case *syntax.EnumItem:
-		if !it.Vis.Pub {
-			return it.Name, ty
-		}
+		return it.Name, ty, it.Vis.Pub
 	case *syntax.TraitItem:
-		if !it.Vis.Pub {
-			return it.Name, ty
-		}
+		return it.Name, ty, it.Vis.Pub
 	case *syntax.TypeAliasItem:
-		if !it.Vis.Pub {
-			return it.Name, ty
-		}
+		return it.Name, ty, it.Vis.Pub
 	case *syntax.ConstItem:
-		if !it.Vis.Pub && it.Name != "_" {
-			return it.Name, val
+		if it.Name != "_" {
+			return it.Name, val, it.Vis.Pub
 		}
 	case *syntax.StaticItem:
-		if !it.Vis.Pub {
-			return it.Name, val
-		}
+		return it.Name, val, it.Vis.Pub
 	case *syntax.ModItem:
-		if !it.Vis.Pub {
-			return it.Name, ty
-		}
+		return it.Name, ty, it.Vis.Pub
 	}
-	return "", 0
+	return "", 0, false
 }
 
 // useRecord is one imported path, kept for the static checker.

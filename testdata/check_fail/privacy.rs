@@ -29,3 +29,16 @@ fn main() {
     outer::public::f();
     outer::public::g(); // E0603: function `g` is private
 }
+
+mod shadow {
+    use core::hash; // private import: occupies only the type namespace
+    pub fn hash(b: &[u8]) -> usize {
+        let _ = core::mem::size_of::<&dyn hash::Hasher>();
+        b.len()
+    }
+}
+
+fn uses_shadow() -> usize {
+    let _: Option<&dyn shadow::hash::Hasher> = None; // E0603: module import `hash` is private
+    shadow::hash(b"ok") // fine: the pub fn owns the value namespace
+}
