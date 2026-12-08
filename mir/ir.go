@@ -1,0 +1,412 @@
+// Package mir defines a monomorphized, explicitly typed, basic-block Mid-level
+// Intermediate Representation (MIR) shared by all native codegen backends
+// (codegen/c and future direct machine-code backends).
+package mir
+
+import "github.com/TechDufus/go-rust/syntax"
+
+// Program is a fully monomorphized compilation unit ready for codegen.
+type Program struct {
+	Structs   []*StructDef
+	Enums     []*EnumDef
+	Statics   []*StaticDef
+	Externs   []*ExternFn
+	Functions []*Function
+	Entry     string // mangled name of `main` (empty for library crates)
+}
+
+// TypeKind classifies concrete monomorphized MIR types.
+type TypeKind uint8
+
+const (
+	TyUnit TypeKind = iota
+	TyNever
+	TyBool
+	TyChar
+	TyI8
+	TyI16
+	TyI32
+	TyI64
+	TyI128
+	TyIsize
+	TyU8
+	TyU16
+	TyU32
+	TyU64
+	TyU128
+	TyUsize
+	TyF32
+	TyF64
+	TyRef       // &T / &mut T
+	TyPtr       // *const T / *mut T
+	TyStr       // &str (fat pointer: ptr + len)
+	TySlice     // &[T] / &mut [T] (fat pointer: ptr + len)
+	TyArray     // [T; N]
+	TyTuple     // (T0, T1, ...)
+	TyStruct    // monomorphized user struct or closure env
+	TyEnum      // monomorphized user enum (tagged union)
+	TyString    // std::string::String
+	TyVec       // std::vec::Vec<T>
+	TyBox       // std::boxed::Box<T>
+	TyOption    // std::option::Option<T>
+	TyResult    // std::result::Result<T, E>
+	TyHashMap   // std::collections::HashMap<K, V>
+	TyFile      // std::fs::File
+	TyBufReader // std::io::BufReader<T>
+	TyInstant   // std::time::Instant
+	TyRange     // Range<T> / RangeInclusive<T>
+	TyFnPtr     // fn(Args...) -> Ret
+	TyFormatter // &mut std::fmt::Formatter
+)
+
+// Type is a concrete, monomorphized MIR type.
+type Type struct {
+	Kind      TypeKind
+	Name      string  // for TyStruct / TyEnum
+	Elem      *Type   // for TyRef, TyPtr, TySlice, TyArray, TyVec, TyBox, TyOption, TyBufReader, TyRange
+	Key       *Type   // for TyHashMap
+	Val       *Type   // for TyHashMap
+	Ok        *Type   // for TyResult
+	Err       *Type   // for TyResult
+	Elems     []*Type // for TyTuple, TyFnPtr params
+	Ret       *Type   // for TyFnPtr return
+	Len       int64   // for TyArray
+	Mut       bool    // for TyRef, TyPtr, TySlice
+	Inclusive bool    // for TyRange
+}
+
+// Common singleton primitive types.
+var (
+	UnitTy      = &Type{Kind: TyUnit}
+	NeverTy     = &Type{Kind: TyNever}
+	BoolTy      = &Type{Kind: TyBool}
+	CharTy      = &Type{Kind: TyChar}
+	I8Ty        = &Type{Kind: TyI8}
+	I16Ty       = &Type{Kind: TyI16}
+	I32Ty       = &Type{Kind: TyI32}
+	I64Ty       = &Type{Kind: TyI64}
+	I128Ty      = &Type{Kind: TyI128}
+	IsizeTy     = &Type{Kind: TyIsize}
+	U8Ty        = &Type{Kind: TyU8}
+	U16Ty       = &Type{Kind: TyU16}
+	U32Ty       = &Type{Kind: TyU32}
+	U64Ty       = &Type{Kind: TyU64}
+	U128Ty      = &Type{Kind: TyU128}
+	UsizeTy     = &Type{Kind: TyUsize}
+	F32Ty       = &Type{Kind: TyF32}
+	F64Ty       = &Type{Kind: TyF64}
+	StrTy       = &Type{Kind: TyStr}
+	StringTy    = &Type{Kind: TyString}
+	FileTy      = &Type{Kind: TyFile}
+	InstantTy   = &Type{Kind: TyInstant}
+	FormatterTy = &Type{Kind: TyFormatter}
+)
+
+func (t *Type) IsInt() bool {
+	if t == nil {
+		return false
+	}
+	return t.Kind >= TyI8 && t.Kind <= TyUsize
+}
+
+func (t *Type) IsSignedInt() bool {
+	if t == nil {
+		return false
+	}
+	return t.Kind >= TyI8 && t.Kind <= TyIsize
+}
+
+func (t *Type) IsUnsignedInt() bool {
+	if t == nil {
+		return false
+	}
+	return t.Kind >= TyU8 && t.Kind <= TyUsize
+}
+
+func (t *Type) IsFloat() bool {
+	if t == nil {
+		return false
+	}
+	return t.Kind == TyF32 || t.Kind == TyF64
+}
+
+func (t *Type) IsNumeric() bool {
+	return t.IsInt() || t.IsFloat()
+}
+
+func (t *Type) IsZeroSized() bool {
+	if t == nil {
+		return true
+	}
+	switch t.Kind {
+	case TyUnit, TyNever:
+		return true
+	case TyTuple:
+		return len(t.Elems) == 0
+	case TyArray:
+		return t.Len == 0 || t.Elem.IsZeroSized()
+	}
+	return false
+}
+
+// StructDef is a concrete monomorphized struct type.
+type StructDef struct {
+	Name   string // mangled C-safe identifier
+	Rust   string // display name (for Debug)
+	ReprC  bool
+	Tuple  bool
+	Fields []Field
+}
+
+// Field is a struct or enum variant field.
+type Field struct {
+	Name string
+	Type *Type
+}
+
+// EnumDef is a concrete monomorphized tagged union enum type.
+type EnumDef struct {
+	Name     string // mangled C-safe identifier
+	Rust     string // display name (for Debug)
+	ReprC    bool
+	Variants []EnumVariant
+}
+
+// EnumVariant describes one variant of a monomorphized enum.
+type EnumVariant struct {
+	Name   string
+	Disc   int64
+	Tuple  bool
+	Fields []Field
+}
+
+// StaticDef is a module-level static variable.
+type StaticDef struct {
+	Name    string
+	Type    *Type
+	Mut     bool
+	InitVal ConstVal
+}
+
+// ExternFn is an `extern "C"` foreign function declaration.
+type ExternFn struct {
+	Name     string // link symbol name
+	Params   []*Type
+	Ret      *Type
+	Variadic bool
+}
+
+// LocalID indexes into Function.Locals (0 is always the return place `_0`).
+type LocalID int
+
+// BlockID indexes into Function.Blocks (0 is always the entry block `bb0`).
+type BlockID int
+
+// Local is a stack slot / SSA-like variable inside a MIR function.
+type Local struct {
+	ID   LocalID
+	Name string // user variable name (empty for compiler temps)
+	Type *Type
+	Mut  bool
+}
+
+// Function is one concrete monomorphized function in MIR.
+type Function struct {
+	Name    string // mangled symbol
+	Rust    string // original Rust path/name
+	Params  []LocalID
+	RetType *Type
+	Locals  []Local
+	Blocks  []*BasicBlock
+	ExportC bool
+}
+
+// BasicBlock is a straight-line sequence of statements ending in a Terminator.
+type BasicBlock struct {
+	ID    BlockID
+	Stmts []Stmt
+	Term  Terminator
+}
+
+// ProjKind classifies Place projections.
+type ProjKind uint8
+
+const (
+	ProjDeref    ProjKind = iota // *place
+	ProjField                    // place.field_idx
+	ProjIndex                    // place[local]
+	ProjDowncast                 // (place as VariantIdx)
+)
+
+// Projection steps into a Place.
+type Projection struct {
+	Kind       ProjKind
+	FieldIdx   int
+	FieldName  string
+	IndexLocal LocalID
+	VariantIdx int
+	Type       *Type // resulting type after this projection
+}
+
+// Place identifies a memory location (lvalue).
+type Place struct {
+	Local LocalID
+	Projs []Projection
+	Type  *Type
+}
+
+// OpKind classifies an Operand.
+type OpKind uint8
+
+const (
+	OpCopy OpKind = iota
+	OpMove
+	OpConst
+)
+
+// ConstKind classifies a compile-time constant value.
+type ConstKind uint8
+
+const (
+	ConstUnit ConstKind = iota
+	ConstBool
+	ConstChar
+	ConstInt
+	ConstUint
+	ConstFloat
+	ConstStr
+	ConstFnPtr
+)
+
+// ConstVal is a typed compile-time constant.
+type ConstVal struct {
+	Kind  ConstKind
+	Type  *Type
+	Bool  bool
+	Char  rune
+	Int   int64
+	Uint  uint64
+	Float float64
+	Str   string
+	Fn    string // mangled function name for ConstFnPtr
+}
+
+// Operand is a value passed to an rvalue or call.
+type Operand struct {
+	Kind  OpKind
+	Place Place
+	Const ConstVal
+}
+
+func (o Operand) Type() *Type {
+	if o.Kind == OpConst {
+		return o.Const.Type
+	}
+	return o.Place.Type
+}
+
+// RvalueKind classifies the RHS of an Assign statement.
+type RvalueKind uint8
+
+const (
+	RvUse RvalueKind = iota
+	RvUnary
+	RvBinary
+	RvCast
+	RvRef
+	RvAddrOf
+	RvAggregate
+	RvRepeat
+	RvLen
+	RvDiscriminant
+	RvSlice
+	RvIntrinsic
+)
+
+// AggKind classifies aggregate construction.
+type AggKind uint8
+
+const (
+	AggTuple AggKind = iota
+	AggArray
+	AggStruct
+	AggEnum
+)
+
+// Rvalue computes a value to store in a Place.
+type Rvalue struct {
+	Kind       RvalueKind
+	Op         string // unary/binary operator ("+", "-", "==", "!", etc.)
+	Left       Operand
+	Right      Operand
+	Place      Place   // for RvRef, RvAddrOf, RvLen, RvDiscriminant, RvSlice
+	Mut        bool    // for RvRef, RvAddrOf, RvSlice
+	CastTy     *Type   // for RvCast
+	AggKind    AggKind // for RvAggregate
+	AggName    string  // struct/enum name
+	VariantIdx int     // enum variant index
+	Elems      []Operand
+	RepeatLen  int64 // for RvRepeat
+	// Slice bounds (optional; nil-like via HasLo/HasHi)
+	HasLo, HasHi bool
+	Inclusive    bool
+	// Intrinsic call (runtime/std primitive)
+	Intrinsic string
+	TyArgs    []*Type
+	FmtPieces []syntax.FmtPiece // for format/print intrinsics
+	// Resulting type
+	Type *Type
+}
+
+// StmtKind classifies a MIR statement inside a BasicBlock.
+type StmtKind uint8
+
+const (
+	StmtAssign StmtKind = iota
+	StmtEval            // evaluate an intrinsic with side effects (no dest)
+	StmtDrop
+	StmtNop
+)
+
+// Stmt is one non-branching statement in a BasicBlock.
+type Stmt struct {
+	Kind   StmtKind
+	Place  Place
+	Rvalue Rvalue
+}
+
+// TermKind classifies a BasicBlock terminator.
+type TermKind uint8
+
+const (
+	TermGoto TermKind = iota
+	TermSwitchInt
+	TermCall
+	TermReturn
+	TermUnreachable
+	TermPanic
+)
+
+// SwitchTarget maps an integer/bool value to a target block.
+type SwitchTarget struct {
+	Value  int64
+	Target BlockID
+}
+
+// Terminator ends a BasicBlock and transfers control.
+type Terminator struct {
+	Kind      TermKind
+	Target    BlockID
+	Discr     Operand
+	Targets   []SwitchTarget
+	Otherwise BlockID
+	// TermCall fields
+	Callee   string   // mangled function name (or extern C name)
+	IsExtern bool     // calls an ExternFn directly
+	Indirect *Operand // non-nil for indirect call via fn pointer
+	Args     []Operand
+	Dest     *Place
+	Next     BlockID
+	// TermPanic fields
+	PanicMsg Operand
+}
