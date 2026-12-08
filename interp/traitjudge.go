@@ -709,6 +709,71 @@ func (ck *checker) paramLacksMethod(name, m string) bool {
 	return declared
 }
 
+// paramMethodRetTy returns the concrete return type of method m when uniquely
+// provided by a non-generic trait bound on type parameter name.
+func (ck *checker) paramMethodRetTy(name, m string) *Ty {
+	if name == "Self" {
+		return nil
+	}
+	var found *FnDef
+	for _, g := range ck.genericDecls {
+		for _, b := range paramBounds(g, name) {
+			if b.Maybe || b.Trait == nil {
+				continue
+			}
+			var td *TraitDef
+			ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if td == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+				continue
+			}
+			for _, t := range ck.allSupertraits(td) {
+				if t.Mod == nil || t.Mod.Crate != ck.in.g.main {
+					continue
+				}
+				if fd, ok := t.Fns[m]; ok {
+					if found != nil && found != fd {
+						return nil // ambiguous
+					}
+					found = fd
+				}
+			}
+		}
+	}
+	if found == nil || found.Item == nil || found.Item.Sig.Ret == nil || len(found.Item.Sig.Generics.Params) > 0 {
+		return nil
+	}
+	if found.Trait != nil && found.Trait.Item != nil && len(found.Trait.Item.Generics.Params) > 0 {
+		return nil
+	}
+	savedMod := ck.mod
+	ck.mod = found.Mod
+	ret := ck.resolve(found.Item.Sig.Ret)
+	if !ret.known() {
+		// Even when a generic argument is an associated type projection (e.g.
+		// `Result<u32, Self::Error>`), the outer nominal TypeDef is known.
+		if pt, ok := found.Item.Sig.Ret.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil {
+			var td *TypeDef
+			ck.quiet(func() { td, _ = ck.in.resolvePathIn(pt.Path, nsType, ck.mod, nil).(*TypeDef) })
+			if td != nil {
+				var args []*Ty
+				if last := pt.Path.Segments[len(pt.Path.Segments)-1]; last.Args != nil {
+					for _, ga := range last.Args.Args {
+						if ga.Type != nil {
+							args = append(args, ck.resolve(ga.Type))
+						}
+					}
+				}
+				ret = defTy(td, args...)
+			}
+		}
+	}
+	ck.mod = savedMod
+	if !ret.known() {
+		return nil
+	}
+	return ret
+}
+
 // allSupertraits returns td and its supertraits, transitively.
 func (ck *checker) allSupertraits(td *TraitDef) []*TraitDef {
 	out := []*TraitDef{td}

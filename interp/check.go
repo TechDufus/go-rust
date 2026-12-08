@@ -2205,10 +2205,24 @@ func (ck *checker) checkConstOuterVars(e syntax.Expr) {
 func (ck *checker) lookupVar(name string, mark uint32) *checkVar {
 	for i := len(ck.vars) - 1; i >= 0; i-- {
 		if v := &ck.vars[i]; v.name == name {
-			if v.mark != mark {
+			if v.mark == mark {
+				return v
+			}
+			if mark == 0 {
 				return nil
 			}
-			return v
+		}
+	}
+	if mark != 0 && !ck.moduleMacroMark(mark) {
+		for m := ck.in.g.markParent[mark]; ; m = ck.in.g.markParent[m] {
+			for i := len(ck.vars) - 1; i >= 0; i-- {
+				if v := &ck.vars[i]; v.name == name && v.mark == m {
+					return v
+				}
+			}
+			if m == 0 {
+				break
+			}
 		}
 	}
 	return nil

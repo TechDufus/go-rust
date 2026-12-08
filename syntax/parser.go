@@ -873,6 +873,17 @@ func (p *Parser) parseItem() Item {
 		}
 	}
 	attrs := p.parseOuterAttrs()
+	if t := p.tok(); t.Kind == Interp {
+		if it, ok := t.Node.(Item); ok {
+			p.next()
+			if len(attrs) > 0 {
+				if pa, ok2 := it.(interface{ PrependAttrs([]Attr) }); ok2 {
+					pa.PrependAttrs(attrs)
+				}
+			}
+			return it
+		}
+	}
 	savedCfg, savedMac := p.cfgDisabled, p.inAttrMacro
 	if !CfgTrue(attrs) {
 		p.cfgDisabled = true
@@ -3681,8 +3692,8 @@ func (p *Parser) parseStmtBody(kind Kind, closer string, attrs []Attr) Stmt {
 		path := p.parsePath(pathMod)
 		mac := p.parseMacroCallFromPath(path)
 		if mac.Delim == '{' && !p.is(".") && !p.is("?") {
-			p.eat(";")
-			return &MacroStmt{Attrs: attrs, Mac: mac, Semi: true}
+			hasSemi := p.eat(";")
+			return &MacroStmt{Attrs: attrs, Mac: mac, Semi: hasSemi || !p.atBlockEnd(kind, closer)}
 		}
 		if p.is(";") {
 			p.next()

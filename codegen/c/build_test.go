@@ -1134,3 +1134,204 @@ fn main() {
 		}
 	}
 }
+
+func TestBuildWave8Features(t *testing.T) {
+	src := `
+use std::collections::HashSet;
+use std::ffi::CString;
+use std::fmt;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+const BIG_U128: u128 = 0x1234_5678_9abc_def0_fedc_ba98_7654_3210u128;
+
+static W8_DROPS: AtomicI32 = AtomicI32::new(0);
+
+struct Track(i32);
+impl Drop for Track {
+    fn drop(&mut self) {
+        W8_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+struct CowVec {
+    inner: Rc<Vec<i32>>,
+    tags: Vec<String>,
+    boxed: Box<i32>,
+}
+
+trait Compute {
+    fn val(&self) -> i32;
+}
+
+struct Adder(i32);
+impl Compute for Adder {
+    fn val(&self) -> i32 { self.0 + 10 }
+}
+
+struct DynHolder {
+    inner: Box<dyn Compute>,
+}
+impl Deref for DynHolder {
+    type Target = dyn Compute;
+    fn deref(&self) -> &dyn Compute { &*self.inner }
+}
+
+struct NoDropBox<T: ?Sized>(ManuallyDrop<Box<T>>);
+impl<T: ?Sized> NoDropBox<T> {
+    fn new(v: Box<T>) -> Self { NoDropBox(ManuallyDrop::new(v)) }
+}
+
+fn make_boxed_dyn(x: i32) -> Box<dyn Compute> {
+    Box::new(Adder(x))
+}
+
+fn consume_track(t: Track) -> i32 {
+    t.0
+}
+
+fn advance_str(s: &mut &str, n: usize) {
+    *s = &s[n..];
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Ver(i32, i32);
+impl PartialOrd for Ver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match self.0.cmp(&other.0) {
+            std::cmp::Ordering::Equal => Some(self.1.cmp(&other.1)),
+            ord => Some(ord),
+        }
+    }
+}
+
+struct ConstImplTarget(i32);
+const _: () = {
+    impl fmt::Display for ConstImplTarget {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "CIT({})", self.0)
+        }
+    }
+};
+
+macro_rules! hyg_pair {
+    ($a:expr, $b:expr) => {{
+        match $a {
+            arg => match $b {
+                arg_b => format!("{}:{}", arg, arg_b),
+            }
+        }
+    }};
+}
+
+macro_rules! hyg_shadow {
+    ($x:expr, $body:expr) => {{
+        match $x {
+            arg => {
+                let _ = arg;
+                $body
+            }
+        }
+    }};
+}
+
+fn main() {
+    // 1. u128 constant (no 64-bit truncation)
+    let hi = (BIG_U128 >> 64) as u64;
+    let lo = BIG_U128 as u64;
+
+    // 2. Deep #[derive(Clone)] with Rc COW + Vec<String> + Box
+    let mut a = CowVec {
+        inner: Rc::new(vec![1, 2, 3]),
+        tags: vec![String::from("x")],
+        boxed: Box::new(42),
+    };
+    let mut b = a.clone();
+    Rc::make_mut(&mut b.inner).push(4);
+    b.tags.push(String::from("y"));
+    *b.boxed = 99;
+    let cow_ok = a.inner.len() == 3 && b.inner.len() == 4 && a.tags.len() == 1 && b.tags.len() == 2 && *a.boxed == 42 && *b.boxed == 99;
+
+    // 3. Owned Box<dyn Trait> + Deref -> &dyn Trait (borrowed not dropped) + NoDropBox
+    let dh = DynHolder { inner: make_boxed_dyn(5) };
+    let dv1 = dh.val();
+    let dv2 = dh.val();
+    let ndb = NoDropBox::new(Box::new(Adder(7)));
+    let _ = ndb;
+
+    // 4. ManuallyDrop + move tracking across if/match/call/closure
+    let mut md = ManuallyDrop::new(Track(1));
+    let _ = &mut md;
+    let d0 = W8_DROPS.load(Ordering::SeqCst);
+    let inner_t = ManuallyDrop::into_inner(md);
+    let tv = consume_track(inner_t);
+    let d1 = W8_DROPS.load(Ordering::SeqCst);
+    let picked = if true {
+        Track(2)
+    } else {
+        Track(3)
+    };
+    let matched = match Some(picked) {
+        Some(t) => t,
+        None => Track(4),
+    };
+    let from_cl = Some(matched).map(|t| t).unwrap();
+    let mv = consume_track(from_cl);
+    let d2 = W8_DROPS.load(Ordering::SeqCst);
+
+    // 5. &mut &str mutation + slice.iter().any() preserves slice.len()
+    let mut cur = "abcdef";
+    advance_str(&mut cur, 2);
+    let items: &[i32] = &[10, 20, 30];
+    let has20 = items.iter().any(|&x| x == 20);
+    let len_after = items.len();
+
+    // 6. Hygienic macro_rules! bindings
+    let arg = "outer";
+    let h1 = hyg_shadow!("inner", arg);
+    let h2 = hyg_pair!(1, 2);
+
+    // 7. const _: () = { impl Display ... };
+    let cit = format!("{}", ConstImplTarget(77));
+
+    // 8. find_map, flatten, Option::filter, first_chunk/last_chunk, PartialOrd, char::encode_utf8/16, CString, clone_from, HashSet<&str>, Vec::extend(Option)
+    let fm: Option<i32> = [1, 2, 3, 4].iter().find_map(|&x| if x > 2 { Some(x * 10) } else { None });
+    let flat: Vec<i32> = vec![vec![1, 2], vec![3]].into_iter().flatten().collect();
+    let opt_f = Some(8i32).filter(|&x| x > 5);
+    let fc = items.first_chunk::<2>().copied();
+    let lc = items.last_chunk::<2>().copied();
+    let ord_ok = Ver(1, 2) < Ver(1, 3) && Ver(2, 0) > Ver(1, 9) && Ver(1, 2) <= Ver(1, 2) && Ver(1, 2) >= Ver(1, 2);
+    let mut u8buf = [0u8; 4];
+    let u8s = 'é'.encode_utf8(&mut u8buf);
+    let mut u16buf = [0u16; 2];
+    let u16s = 'A'.encode_utf16(&mut u16buf);
+    let cstr_ok = CString::new("hello").is_ok() && CString::new("a\0b").is_err();
+    let mut cf = vec![1, 2];
+    cf.clone_from(&vec![7, 8, 9]);
+    let mut hs: HashSet<&str> = HashSet::new();
+    hs.insert("alpha");
+    let hs_ok = hs.contains("alpha") && !hs.contains("beta");
+    let mut ev = vec![1];
+    ev.extend(Some(2));
+    ev.extend(None::<i32>);
+
+    println!("u128={:x}:{:x} cow={} dyn=({},{}) drops=({},{},{},{},{}) str={} slice=({},{}) hyg=({},{}) cit={} fm={:?} flat={:?} of={:?} ch=({:?},{:?}) ord={} enc=({},{}) cstr={} cf={:?} hs={} ev={:?}",
+        hi, lo, cow_ok, dv1, dv2, d0, tv, d1, mv, d2, cur, has20, len_after, h1, h2, cit,
+        fm, flat, opt_f, fc, lc, ord_ok, u8s.len(), u16s[0], cstr_ok, cf, hs_ok, ev);
+}
+`
+	want := "u128=123456789abcdef0:fedcba9876543210 cow=true dyn=(15,15) drops=(0,1,1,2,2) str=cdef slice=(true,3) hyg=(outer,1:2) cit=CIT(77) fm=Some(30) flat=[1, 2, 3] of=Some(8) ch=(Some([10, 20]),Some([20, 30])) ord=true enc=(2,65) cstr=true cf=[7, 8, 9] hs=true ev=[1, 2]\n"
+	for _, opt := range []bool{false, true} {
+		name := "wave8_dbg"
+		if opt {
+			name = "wave8_opt"
+		}
+		got, code := buildAndRun(t, name, src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("%s mismatch (code=%d):\ngot:  %q\nwant: %q", name, code, got, want)
+		}
+	}
+}

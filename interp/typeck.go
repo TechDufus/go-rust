@@ -359,10 +359,24 @@ func (ck *checker) varIdx(e syntax.Expr) int {
 	s := pe.Path.Segments[0]
 	for i := len(ck.vars) - 1; i >= 0; i-- {
 		if ck.vars[i].name == s.Name {
-			if ck.vars[i].mark != s.Mark {
+			if ck.vars[i].mark == s.Mark {
+				return i
+			}
+			if s.Mark == 0 {
 				return -1
 			}
-			return i
+		}
+	}
+	if s.Mark != 0 && !ck.moduleMacroMark(s.Mark) {
+		for m := ck.in.g.markParent[s.Mark]; ; m = ck.in.g.markParent[m] {
+			for i := len(ck.vars) - 1; i >= 0; i-- {
+				if ck.vars[i].name == s.Name && ck.vars[i].mark == m {
+					return i
+				}
+			}
+			if m == 0 {
+				break
+			}
 		}
 	}
 	return -1
@@ -3968,7 +3982,13 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.ambiguousMethod(e, recv)
 	ck.checkMethodArityExtra(e, recv, b)
 	if !b.known() {
-		return ck.collectTurboTy(e)
+		if t := ck.collectTurboTy(e); t != nil {
+			return t
+		}
+		if b != nil && b.K == TyParam {
+			return ck.paramMethodRetTy(b.Name, e.Method)
+		}
+		return nil
 	}
 	if b.Def == tupleDef && len(b.Args) == 0 && !unitMethods[e.Method] && !traitProvidedUniversal[e.Method] && universalTable[e.Method] == nil && universalExtra[e.Method] == nil && !ck.userMayProvide([]*TypeDef{tupleDef}, e.Method) {
 		ck.errorf(e.Pos, "E0599", "no method named `%s` found for unit type `()` in the current scope", e.Method)

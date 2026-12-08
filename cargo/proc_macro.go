@@ -568,13 +568,18 @@ func compileProcMacroCrate(rc *resolvedCrate, depExterns []interp.ExternCrateSpe
 		return nil, "", err
 	}
 
-	// Copy any sibling .rs module files from the proc-macro crate's src/ dir.
+	// Symlink all sibling files and module subdirectories from the proc-macro crate's src/ dir.
 	srcDir := filepath.Dir(m.LibPath)
 	if entries, err := os.ReadDir(srcDir); err == nil {
 		for _, ent := range entries {
-			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".rs") && ent.Name() != filepath.Base(m.LibPath) {
-				if subBytes, err := os.ReadFile(filepath.Join(srcDir, ent.Name())); err == nil {
-					_ = os.WriteFile(filepath.Join(tmpDir, ent.Name()), subBytes, 0o644)
+			if ent.Name() == filepath.Base(m.LibPath) {
+				continue
+			}
+			srcPath := filepath.Join(srcDir, ent.Name())
+			dstPath := filepath.Join(tmpDir, ent.Name())
+			if err := os.Symlink(srcPath, dstPath); err != nil && !ent.IsDir() {
+				if subBytes, rerr := os.ReadFile(srcPath); rerr == nil {
+					_ = os.WriteFile(dstPath, subBytes, 0o644)
 				}
 			}
 		}
@@ -623,11 +628,22 @@ func compileProcMacroCrate(rc *resolvedCrate, depExterns []interp.ExternCrateSpe
 		{Name: "proc_macro", Path: pmRuntimePath, Edition: syntax.Edition2021},
 	}
 	pmExterns = append(pmExterns, depExterns...)
+	vMaj, vMin, vPat, vPre := splitSemver(m.Version)
+	pmEnvs := map[string]string{
+		"CARGO_PKG_NAME":          m.Name,
+		"CARGO_PKG_VERSION":       m.Version,
+		"CARGO_PKG_VERSION_MAJOR": vMaj,
+		"CARGO_PKG_VERSION_MINOR": vMin,
+		"CARGO_PKG_VERSION_PATCH": vPat,
+		"CARGO_PKG_VERSION_PRE":   vPre,
+		"CARGO_MANIFEST_DIR":      m.Dir,
+	}
 	pmExterns = append(pmExterns, interp.ExternCrateSpec{
 		Name:    rc.Alias,
 		Path:    cleanLibPath,
 		Edition: ed,
 		Cfg:     cfgs,
+		Envs:    pmEnvs,
 	})
 
 	var errBuf strings.Builder

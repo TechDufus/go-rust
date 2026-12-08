@@ -124,6 +124,9 @@ func (in *Interp) invokeProcMacro(spec *ProcMacroSpec, attrText, itemText string
 		failNoCode(syntax.Pos{}, "proc-macro `%s` read output failed: %v", spec.ExportName, err)
 	}
 	res := string(resBytes)
+	if os.Getenv("GORUST_DUMP_PROCMACRO") != "" {
+		fmt.Fprintf(os.Stderr, "[proc-macro %s] input:\n%s\n[proc-macro %s] output:\n%s\n", spec.ExportName, itemText, spec.ExportName, res)
+	}
 	in.g.procMacroCache[key] = res
 	return res
 }

@@ -130,6 +130,16 @@ type ItemBase struct {
 
 func (b *ItemBase) ItemPos() Pos { return b.Pos }
 
+func (b *ItemBase) PrependAttrs(a []Attr) {
+	if len(a) == 0 {
+		return
+	}
+	merged := make([]Attr, 0, len(a)+len(b.Attrs))
+	merged = append(merged, a...)
+	merged = append(merged, b.Attrs...)
+	b.Attrs = merged
+}
+
 type FnSig struct {
 	Const     bool
 	Async     bool

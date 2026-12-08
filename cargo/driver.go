@@ -966,14 +966,46 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 
+	// Determine which non-proc-macro crates are reachable from the target crate (excluding proc-macro-only build deps like proc-macro2/quote/syn).
+	byPkg := map[string]*resolvedCrate{}
+	for _, rc := range ordered {
+		byPkg[rc.Manifest.Name] = rc
+		if rc.Alias != "" {
+			byPkg[rc.Alias] = rc
+		}
+	}
+	targetReachable := map[*resolvedCrate]bool{}
+	var markReachable func(m *manifest, feats map[string]bool)
+	markReachable = func(m *manifest, feats map[string]bool) {
+		_, optDeps := expandFeatures(m, feats)
+		for _, dep := range m.Deps {
+			if dep.Optional && !optDeps[dep.Alias] && !optDeps[dep.Package] {
+				continue
+			}
+			rc := byPkg[dep.Package]
+			if rc == nil {
+				rc = byPkg[dep.Alias]
+			}
+			if rc == nil || rc.Manifest.ProcMacro || targetReachable[rc] {
+				continue
+			}
+			targetReachable[rc] = true
+			markReachable(rc.Manifest, rc.Features)
+		}
+	}
+	markReachable(targetM, rootFeats)
+
 	// Execute build.rs scripts & collect extern specs + proc-macros + link flags.
+	var allExterns []interp.ExternCrateSpec
 	var externs []interp.ExternCrateSpec
 	var procMacros []interp.ProcMacroSpec
 	var linkFlags []string
 	var cleanupDirs []string
 	defer func() {
-		for _, d := range cleanupDirs {
-			os.RemoveAll(d)
+		if os.Getenv("GORUST_KEEP_PROCMACRO") == "" {
+			for _, d := range cleanupDirs {
+				os.RemoveAll(d)
+			}
 		}
 	}()
 
@@ -987,7 +1019,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		}
 		linkFlags = append(linkFlags, rc.LinkFlags...)
 		if rc.Manifest.ProcMacro {
-			specs, pmDir, err := compileProcMacroCrate(rc, externs, opts.Release, stderr)
+			specs, pmDir, err := compileProcMacroCrate(rc, allExterns, opts.Release, stderr)
 			if err != nil {
 				fmt.Fprintf(stderr, "error: %v\n", err)
 				return 1
@@ -999,7 +1031,11 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			continue
 		}
 		if rc.Manifest.LibPath != "" {
-			externs = append(externs, crateToExternSpec(rc))
+			spec := crateToExternSpec(rc)
+			allExterns = append(allExterns, spec)
+			if targetReachable[rc] {
+				externs = append(externs, spec)
+			}
 		}
 	}
 

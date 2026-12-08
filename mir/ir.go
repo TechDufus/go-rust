@@ -105,6 +105,8 @@ type Type struct {
 	Len       int64   // for TyArray
 	Mut       bool    // for TyRef, TyPtr, TySlice
 	Inclusive bool    // for TyRange
+	DynOwned  bool    // for TyDynTrait: true only for owned Box<dyn Trait>
+	NoDrop    bool    // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
 }
 
 // Common singleton primitive types.

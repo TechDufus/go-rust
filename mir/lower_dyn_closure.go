@@ -169,6 +169,21 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 					}
 					def.Methods = append(def.Methods, DynMethodSig{Name: mn, Params: ps, Ret: ret})
 				}
+				if cur.Item != nil {
+					for _, b := range cur.Item.Supertraits {
+						if b.Trait == nil || len(b.Trait.Segments) == 0 {
+							continue
+						}
+						bLast := b.Trait.Segments[len(b.Trait.Segments)-1]
+						if bLast.Args != nil {
+							for _, a := range bLast.Args.Args {
+								if a.AssocName != "" && a.Type != nil && sub["Self::"+a.AssocName] == nil {
+									sub["Self::"+a.AssocName] = l.resolveType(a.Type, cur.Mod, nil, sub)
+								}
+							}
+						}
+					}
+				}
 				for _, sup := range cur.Supers {
 					collectTraitMethods(sup)
 				}
@@ -229,7 +244,15 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 	}
 
 	for i, m := range def.Methods {
-		fn, st, sub := l.lookupTraitMethod(implTy, def.Trait, m.Name)
+		var fn *interp.FnDef
+		var st *Type
+		var sub map[string]*Type
+		if len(def.TraitArgs) > 0 {
+			fn, st, sub = l.lookupTraitMethodWithTraitArgs(implTy, def.Trait, m.Name, def.TraitArgs)
+		}
+		if fn == nil {
+			fn, st, sub = l.lookupTraitMethod(implTy, def.Trait, m.Name)
+		}
 		if fn == nil {
 			fn, st, sub = l.lookupMethod(implTy, m.Name)
 		}
@@ -265,15 +288,22 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 	case TyRef, TyBox, TyPtr:
 		implTy = got.Elem
 		dataOp = op
+		if got.Kind == TyBox && dynTy.DynOwned {
+			fb.markMoved(op)
+		}
 	case TyRc:
 		implTy = got.Elem
 		p := fb.derefPlace(fb.toPlace(op))
 		dataOp = Operand{Kind: OpCopy, Place: fb.refOfPlace(p, false)}
 	default:
-		// Value coerced directly (e.g. unsized coercion from local) -> take address
+		// Owned value coerced directly to `dyn Trait` (e.g. `NoDrop::new(val)` inside `Box<NoDrop<dyn Trait>>`):
+		// heap-allocate via `box_new` so `dyn.data` outlives the current stack frame!
 		implTy = got
-		p := fb.toPlace(op)
-		dataOp = Operand{Kind: OpCopy, Place: fb.refOfPlace(p, false)}
+		fb.markMoved(op)
+		bt := &Type{Kind: TyBox, Elem: implTy}
+		btmp := fb.newTemp(bt)
+		fb.emitAssign(btmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{op}, Type: bt})
+		dataOp = Operand{Kind: OpCopy, Place: btmp}
 	}
 	if implTy == nil {
 		implTy = UnitTy
@@ -281,6 +311,7 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 	// If implTy itself is already TyDynTrait (e.g. `&Box<dyn T>` -> `&dyn T`), just deref!
 	if implTy.Kind == TyDynTrait && implTy.Name == dynTy.Name {
 		dp := fb.derefPlace(fb.toPlace(op))
+		dp.Type = dynTy
 		return Operand{Kind: OpCopy, Place: dp}
 	}
 	vt := fb.l.ensureVTable(dynTy, implTy)
@@ -669,9 +700,11 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	sub := &fnBuilder{
 		l:              fb.l,
 		fn:             mfn,
+		def:            fb.def,
 		mod:            fb.mod,
 		selfTy:         fb.selfTy,
 		tyArgs:         fb.tyArgs,
+		movedLocals:    map[LocalID]bool{},
 		terminated:     map[BlockID]bool{},
 		closures:       map[LocalID]*syntax.ClosureExpr{},
 		capturedPlaces: map[string]Place{},
@@ -702,17 +735,33 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 		pid := mfn.Params[i+1]
 		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
 	}
-	v := sub.lowerExpr(cl.Body, retTy)
-	if (mfn.RetType == UnitTy || (mfn.RetType.Kind == TyResult && mfn.RetType.Ok == nil)) && v.Type() != nil && v.Type().Kind != TyUnit && v.Type().Kind != TyNever {
-		mfn.RetType = v.Type()
-		mfn.Locals[0].Type = v.Type()
+	bodyWant := retTy
+	if cl.Ret == nil && wantRet == nil {
+		bodyWant = nil
 	}
+	retBB := sub.newBlock()
+	ct := &closureReturnTarget{
+		retPlace:   Place{Local: 0, Type: retTy},
+		retBB:      retBB,
+		retTy:      bodyWant,
+		scopeDepth: 0,
+	}
+	sub.closureRets = append(sub.closureRets, ct)
+	v := sub.lowerExpr(cl.Body, bodyWant)
+	sub.closureRets = sub.closureRets[:len(sub.closureRets)-1]
 	if !sub.termSet(sub.cur) {
-		if mfn.RetType.Kind != TyUnit && mfn.RetType.Kind != TyNever {
-			sub.emitAssign(Place{Local: 0, Type: mfn.RetType}, Rvalue{Kind: RvUse, Left: sub.coerce(v, mfn.RetType), Type: mfn.RetType})
+		if v.Type() != nil && v.Type().Kind != TyNever {
+			sub.emitClosureReturnVal(ct, v)
 		}
-		sub.terminate(Terminator{Kind: TermReturn})
+		sub.emitScopeDropsFrom(0)
+		sub.terminate(Terminator{Kind: TermGoto, Target: retBB})
 	}
+	if ct.retTy != nil && ct.retTy.Kind != TyNever {
+		mfn.RetType = ct.retTy
+		sub.patchClosureRetType(ct, ct.retTy)
+	}
+	sub.cur = retBB
+	sub.terminate(Terminator{Kind: TermReturn})
 	sub.popScope()
 	if sub.err != nil && fb.err == nil {
 		fb.err = sub.err
@@ -742,7 +791,7 @@ func (l *lowerer) needsDrop(ty *Type) bool {
 }
 
 func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
-	if ty == nil {
+	if ty == nil || ty.NoDrop {
 		return false
 	}
 	switch ty.Kind {
@@ -791,7 +840,9 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 		return l.needsDropSeen(ty.Elem, seen)
 	case TyResult:
 		return l.needsDropSeen(ty.Ok, seen) || l.needsDropSeen(ty.Err, seen)
-	case TyDynTrait, TyMutexGuard, TyRwGuard, TySender:
+	case TyDynTrait:
+		return ty.DynOwned
+	case TyMutexGuard, TyRwGuard, TySender:
 		return true
 	}
 	return false
@@ -1017,6 +1068,296 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "rwguard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	case TySender:
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
+	}
+	fb.terminate(Terminator{Kind: TermReturn})
+	return name
+}
+
+// ---------------------------------------------------------------------------
+// Deep Clone Synthesis (#[derive(Clone)] + deep Vec/Box/Option/Result/Tuple/Array clone)
+// ---------------------------------------------------------------------------
+
+// needsDeepClone reports whether cloning a value of type `ty` requires more than a bitwise copy.
+func (l *lowerer) needsDeepClone(ty *Type) bool {
+	return l.needsDeepCloneSeen(ty, map[string]bool{})
+}
+
+func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
+	if ty == nil {
+		return false
+	}
+	switch ty.Kind {
+	case TyVec, TyString, TyBox, TyRc, TySender:
+		return true
+	case TyStruct:
+		if seen[ty.Name] {
+			return false
+		}
+		seen[ty.Name] = true
+		if fn, _, _ := l.lookupTraitMethod(ty, "Clone", "clone"); fn != nil {
+			return true
+		}
+		if st := l.structMap[ty.Name]; st != nil {
+			for _, f := range st.Fields {
+				if l.needsDeepCloneSeen(f.Type, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	case TyEnum:
+		if seen[ty.Name] {
+			return false
+		}
+		seen[ty.Name] = true
+		if fn, _, _ := l.lookupTraitMethod(ty, "Clone", "clone"); fn != nil {
+			return true
+		}
+		if en := l.enumMap[ty.Name]; en != nil {
+			for _, v := range en.Variants {
+				for _, f := range v.Fields {
+					if l.needsDeepCloneSeen(f.Type, seen) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case TyTuple:
+		for _, el := range ty.Elems {
+			if l.needsDeepCloneSeen(el, seen) {
+				return true
+			}
+		}
+		return false
+	case TyArray, TyOption, TyRefCell, TyCell:
+		return l.needsDeepCloneSeen(ty.Elem, seen)
+	case TyResult:
+		return l.needsDeepCloneSeen(ty.Ok, seen) || l.needsDeepCloneSeen(ty.Err, seen)
+	}
+	return false
+}
+
+// ensureCloneFn synthesizes `gr_clone_<T.Mangle()>(const T *self) -> T` implementing deep Clone.
+func (l *lowerer) ensureCloneFn(ty *Type) string {
+	// If `ty` has an explicit user `impl Clone for T`, use it directly!
+	if ty.Kind == TyStruct || ty.Kind == TyEnum {
+		if fn, st, sub := l.lookupTraitMethod(ty, "Clone", "clone"); fn != nil {
+			if mangled, err := l.enqueueFn(fn, st, sub); err == nil {
+				return mangled
+			}
+		}
+	}
+	name := "gr_clone_" + ty.Mangle()
+	if _, exists := l.fnMap[name]; exists {
+		return name
+	}
+	ptrTy := &Type{Kind: TyRef, Elem: ty, Mut: false}
+	mfn := &Function{
+		Name:    name,
+		Rust:    "clone<" + ty.String() + ">",
+		RetType: ty,
+		Locals: []Local{
+			{ID: 0, Name: "_ret", Type: ty, Mut: true},
+			{ID: 1, Name: "_p", Type: ptrTy, Mut: false},
+		},
+		Params: []LocalID{1},
+	}
+	// Register before lowering body so recursive types (e.g. syn::Type, TokenTree::Group) terminate cleanly.
+	l.fnMap[name] = mfn
+	l.prog.Functions = append(l.prog.Functions, mfn)
+
+	fb := &fnBuilder{
+		l:           l,
+		fn:          mfn,
+		mod:         l.cp.Crate.Root,
+		terminated:  map[BlockID]bool{},
+		movedLocals: map[LocalID]bool{},
+	}
+	fb.cur = fb.newBlock()
+	selfVal := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}}, Type: ty}
+	retPlace := Place{Local: 0, Type: ty}
+
+	clonePlace := func(fp Place) Operand {
+		if !l.needsDeepClone(fp.Type) {
+			return Operand{Kind: OpCopy, Place: fp}
+		}
+		cfn := l.ensureCloneFn(fp.Type)
+		rp := fb.refOfPlace(fp, false)
+		dst := fb.newTemp(fp.Type)
+		nextBB := fb.newBlock()
+		fb.terminate(Terminator{
+			Kind:   TermCall,
+			Callee: cfn,
+			Args:   []Operand{{Kind: OpCopy, Place: rp}},
+			Dest:   &dst,
+			Next:   nextBB,
+		})
+		fb.cur = nextBB
+		return Operand{Kind: OpCopy, Place: dst}
+	}
+
+	switch ty.Kind {
+	case TyString:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_clone", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty})
+	case TyRc:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
+	case TySender:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
+	case TyBox:
+		inner := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjDeref, Type: ty.Elem}}, Type: ty.Elem}
+		cv := clonePlace(inner)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{cv}, Type: ty})
+	case TyVec:
+		if !l.needsDeepClone(ty.Elem) {
+			fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_clone", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty})
+		} else {
+			lenP := fb.newTemp(UsizeTy)
+			fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: selfVal, Type: UsizeTy})
+			outV := fb.newTemp(ty)
+			fb.emitAssign(outV, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_with_capacity", Elems: []Operand{{Kind: OpCopy, Place: lenP}}, Type: ty})
+			idx := fb.newTemp(UsizeTy)
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+			condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = condBB
+			cmp := fb.newTemp(BoolTy)
+			fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+			fb.cur = bodyBB
+			fp := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjIndex, IndexLocal: idx.Local, Type: ty.Elem}}, Type: ty.Elem}
+			cv := clonePlace(fp)
+			refOut := fb.refOfPlace(outV, true)
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refOut}, cv}, Type: UnitTy})
+			nxt := fb.newTemp(UsizeTy)
+			fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+			fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+			fb.cur = exitBB
+			fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: outV}, Type: ty})
+		}
+	case TyOption:
+		disc := fb.newTemp(I32Ty)
+		fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
+		someBB, noneBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: noneBB})
+		fb.cur = someBB
+		fp := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: ty.Elem}}, Type: ty.Elem}
+		cv := clonePlace(fp)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{cv}, Type: ty})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = noneBB
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: ty})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = joinBB
+	case TyResult:
+		disc := fb.newTemp(I32Ty)
+		fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
+		okBB, errBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 0, Target: okBB}}, Otherwise: errBB})
+		fb.cur = okBB
+		okP := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: ty.Ok}}, Type: ty.Ok}
+		cvOk := clonePlace(okP)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{cvOk}, Type: ty})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = errBB
+		errP := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 1, FieldName: "err", Type: ty.Err}}, Type: ty.Err}
+		cvErr := clonePlace(errP)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{cvErr}, Type: ty})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = joinBB
+	case TyTuple:
+		elems := make([]Operand, len(ty.Elems))
+		for i, et := range ty.Elems {
+			fp := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: i, Type: et}}, Type: et}
+			elems[i] = clonePlace(fp)
+		}
+		fb.emitAssign(retPlace, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: elems, Type: ty})
+	case TyArray:
+		idx := fb.newTemp(UsizeTy)
+		fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+		condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+		fb.cur = condBB
+		cmp := fb.newTemp(BoolTy)
+		fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(ty.Len, UsizeTy), Type: BoolTy})
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+		fb.cur = bodyBB
+		srcP := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjIndex, IndexLocal: idx.Local, Type: ty.Elem}}, Type: ty.Elem}
+		cv := clonePlace(srcP)
+		dstP := Place{Local: 0, Projs: []Projection{{Kind: ProjIndex, IndexLocal: idx.Local, Type: ty.Elem}}, Type: ty.Elem}
+		fb.emitAssign(dstP, Rvalue{Kind: RvUse, Left: cv, Type: ty.Elem})
+		nxt := fb.newTemp(UsizeTy)
+		fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+		fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+		fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+		fb.cur = exitBB
+	case TyRefCell:
+		refT := &Type{Kind: TyRef, Elem: ty.Elem}
+		bor := fb.newTemp(refT)
+		fb.emitAssign(bor, Rvalue{Kind: RvIntrinsic, Intrinsic: "refcell_borrow", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: refT})
+		valP := fb.derefPlace(bor)
+		cv := clonePlace(valP)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "refcell_new", Elems: []Operand{cv}, Type: ty})
+	case TyCell:
+		got := fb.newTemp(ty.Elem)
+		fb.emitAssign(got, Rvalue{Kind: RvIntrinsic, Intrinsic: "cell_get", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty.Elem})
+		cv := clonePlace(got)
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "cell_new", Elems: []Operand{cv}, Type: ty})
+	case TyStruct:
+		if st := l.structMap[ty.Name]; st != nil {
+			elems := make([]Operand, len(st.Fields))
+			for fi, f := range st.Fields {
+				fp := Place{
+					Local: 1,
+					Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: fi, FieldName: f.Name, Type: f.Type}},
+					Type:  f.Type,
+				}
+				elems[fi] = clonePlace(fp)
+			}
+			fb.emitAssign(retPlace, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: ty.Name, Elems: elems, Type: ty})
+		} else {
+			fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: selfVal}, Type: ty})
+		}
+	case TyEnum:
+		if en := l.enumMap[ty.Name]; en != nil && len(en.Variants) > 0 {
+			disc := fb.newTemp(I64Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I64Ty})
+			exitBB := fb.newBlock()
+			var targets []SwitchTarget
+			var varBBs []BlockID
+			for vi, v := range en.Variants {
+				vbb := fb.newBlock()
+				varBBs = append(varBBs, vbb)
+				if vi < len(en.Variants)-1 {
+					targets = append(targets, SwitchTarget{Value: v.Disc, Target: vbb})
+				}
+			}
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: targets, Otherwise: varBBs[len(varBBs)-1]})
+			for vi, v := range en.Variants {
+				fb.cur = varBBs[vi]
+				elems := make([]Operand, len(v.Fields))
+				for fi, f := range v.Fields {
+					fp := Place{
+						Local: 1,
+						Projs: []Projection{
+							{Kind: ProjDeref, Type: ty},
+							{Kind: ProjDowncast, VariantIdx: vi, Type: ty},
+							{Kind: ProjField, FieldIdx: fi, FieldName: f.Name, Type: f.Type},
+						},
+						Type: f.Type,
+					}
+					elems[fi] = clonePlace(fp)
+				}
+				fb.emitAssign(retPlace, Rvalue{Kind: RvAggregate, AggKind: AggEnum, AggName: ty.Name, VariantIdx: vi, Elems: elems, Type: ty})
+				fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+			}
+			fb.cur = exitBB
+		} else {
+			fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: selfVal}, Type: ty})
+		}
+	default:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: selfVal}, Type: ty})
 	}
 	fb.terminate(Terminator{Kind: TermReturn})
 	return name

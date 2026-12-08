@@ -262,8 +262,9 @@ type Module struct {
 	pendingImpls []*Impl
 	// pendingEnums have discriminants that wait until every item exists.
 	pendingEnums []*TypeDef
-	isBlock      bool // scope of items declared inside a block
-	fromMacro    bool // module declared by macro expansion
+	ConstBlocks  []*Module // anonymous `{const}` scopes from `const _: () = { ... };`
+	isBlock      bool      // scope of items declared inside a block
+	fromMacro    bool      // module declared by macro expansion
 	// private holds, per name, a bit (1<<ns) for each namespace in which
 	// the user crate declares or imports the name without `pub`.
 	private map[string]uint8
@@ -291,6 +292,18 @@ func (m *Module) isPrivate(name string, ns int) bool {
 	}
 	if _, ok := m.Values[name]; ok && bits&(1<<nsValue) == 0 {
 		return false
+	}
+	if md, ok := m.Macros[name]; ok && md != nil {
+		if md.procMacro != nil || md.builtin != "" {
+			return false
+		}
+		if md.item != nil {
+			for _, a := range md.item.Attrs {
+				if a.Path == "macro_export" {
+					return false
+				}
+			}
+		}
 	}
 	return true
 }

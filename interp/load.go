@@ -162,6 +162,7 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 	}
 	switch it := it.(type) {
 	case *syntax.FnItem:
+		in.filterFnParams(it)
 		fd := &FnDef{Name: it.Name, Item: it, Mod: m}
 		in.noteImplBody(it, m)
 		m.Values[it.Name] = fd
@@ -206,9 +207,15 @@ func (in *Interp) collectItem(m *Module, it syntax.Item) {
 		m.Types[it.Name] = ta
 	case *syntax.ConstItem:
 		if it.Name == "_" {
+			if blk, ok := it.Value.(*syntax.BlockExpr); ok {
+				in.loadConstBlockItems(m, blk)
+			}
 			return
 		}
 		m.Values[it.Name] = &ConstDef{Name: it.Name, Pos: it.Pos, Type: it.Type, Expr: it.Value, Mod: m}
+		if blk, ok := it.Value.(*syntax.BlockExpr); ok {
+			in.loadConstBlockItems(m, blk)
+		}
 	case *syntax.StaticItem:
 		m.Values[it.Name] = &ConstDef{Name: it.Name, Pos: it.Pos, Type: it.Type, Expr: it.Value, Mod: m, Static: true, Mut: it.Mut}
 	case *syntax.ModItem:
@@ -817,6 +824,7 @@ func (in *Interp) newTraitDef(m *Module, it *syntax.TraitItem) *TraitDef {
 		}
 		switch s := sub.(type) {
 		case *syntax.FnItem:
+			in.filterFnParams(s)
 			td.Fns[s.Name] = &FnDef{Name: s.Name, Item: s, Mod: m, Trait: td}
 		case *syntax.ConstItem:
 			td.Consts[s.Name] = s
@@ -825,12 +833,37 @@ func (in *Interp) newTraitDef(m *Module, it *syntax.TraitItem) *TraitDef {
 		case *syntax.MacroItem:
 			for _, x := range in.expandItemMacroRecover(s.Mac, m) {
 				if f, ok := x.(*syntax.FnItem); ok {
+					in.filterFnParams(f)
 					td.Fns[f.Name] = &FnDef{Name: f.Name, Item: f, Mod: m, Trait: td}
 				}
 			}
 		}
 	}
 	return td
+}
+
+func (in *Interp) filterFnParams(fn *syntax.FnItem) {
+	if fn == nil || len(fn.Sig.Params) == 0 {
+		return
+	}
+	hasCfg := false
+	for _, p := range fn.Sig.Params {
+		if len(p.Attrs) > 0 {
+			hasCfg = true
+			break
+		}
+	}
+	if !hasCfg {
+		return
+	}
+	kept := make([]syntax.Param, 0, len(fn.Sig.Params))
+	for _, p := range fn.Sig.Params {
+		if len(p.Attrs) > 0 && !in.cfgAttrs(p.Attrs) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	fn.Sig.Params = kept
 }
 
 func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {
@@ -848,6 +881,7 @@ func (in *Interp) newImpl(m *Module, it *syntax.ImplItem) *Impl {
 			}
 			switch s := sub.(type) {
 			case *syntax.FnItem:
+				in.filterFnParams(s)
 				im.Fns[s.Name] = &FnDef{Name: s.Name, Item: s, Mod: m, Impl: im}
 				in.noteImplBody(s, m)
 			case *syntax.ConstItem:
@@ -876,7 +910,8 @@ func (in *Interp) noteImplBody(f *syntax.FnItem, m *Module) {
 	}
 	for _, s := range f.Body.Stmts {
 		if is, ok := s.(*syntax.ItemStmt); ok {
-			if _, ok := is.Item.(*syntax.ImplItem); ok {
+			switch is.Item.(type) {
+			case *syntax.ImplItem, *syntax.ModItem, *syntax.ConstItem:
 				in.g.implBodies = append(in.g.implBodies, fnBody{f.Body, m})
 				return
 			}
@@ -1035,6 +1070,67 @@ func describeEntity(e any) string {
 	return "item"
 }
 
+// loadConstBlockItems collects items (especially trait `impl`s and `extern crate`
+// hygiene wrappers) declared inside a module-level `const _: () = { ... };` block.
+func (in *Interp) loadConstBlockItems(parent *Module, b *syntax.BlockExpr) {
+	if b == nil {
+		return
+	}
+	hasItem := false
+	for _, s := range b.Stmts {
+		switch s.(type) {
+		case *syntax.ItemStmt, *syntax.MacroStmt:
+			hasItem = true
+		}
+	}
+	if !hasItem {
+		return
+	}
+	bm := newModule("{const}", parent, parent.Crate)
+	bm.Path = parent.Path
+	bm.isBlock = true
+	parent.ConstBlocks = append(parent.ConstBlocks, bm)
+	if in.g.blockMods != nil {
+		in.g.blockMods[b] = bm
+	}
+	for _, s := range b.Stmts {
+		switch st := s.(type) {
+		case *syntax.ItemStmt:
+			in.collectItem(bm, st.Item)
+		case *syntax.MacroStmt:
+			// Only expand macro statements that resolve to a non-std macro_rules! item (e.g. `_serde::__require_serde_not_serde_core!()`),
+			// parsing as statements so expression-only macros like `foo!()` inside const blocks succeed cleanly.
+			if md := in.findMacro(st.Mac.Path, bm); md != nil && md.builtin == "" && (md.mod == nil || md.mod.Crate != in.g.std) {
+				var stmts []syntax.Stmt
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							if _, ok := r.(*CompileError); !ok {
+								panic(r)
+							}
+						}
+					}()
+					toks := in.expandUser(md, st.Mac)
+					p := syntax.NewParser(in.g.file, toks)
+					if parsed, err := p.ParseStmtsAll(); err == nil {
+						stmts = parsed
+					}
+				}()
+				for _, sub := range stmts {
+					if is, ok := sub.(*syntax.ItemStmt); ok {
+						in.collectItem(bm, is.Item)
+					}
+				}
+			}
+		}
+	}
+	// Hoist pending impls/enums to parent so settleModule registers them once sibling types exist.
+	parent.pendingImpls = append(parent.pendingImpls, bm.pendingImpls...)
+	bm.pendingImpls = nil
+	parent.pendingEnums = append(parent.pendingEnums, bm.pendingEnums...)
+	bm.pendingEnums = nil
+}
+
 // blockModule returns the scope holding items declared inside a block.
 func (in *Interp) blockModule(b *syntax.BlockExpr, fr *Frame) *Module {
 	if m, ok := in.g.blockMods[b]; ok {
@@ -1055,7 +1151,16 @@ func (in *Interp) blockModule(b *syntax.BlockExpr, fr *Frame) *Module {
 	m.isBlock = true
 	in.g.blockMods[b] = m
 	in.collectItems(m, items)
-	in.settleModule(m)
+	var settleRec func(*Module)
+	settleRec = func(cur *Module) {
+		in.settleModule(cur)
+		for _, t := range cur.Types {
+			if c, ok := t.(*Module); ok && c.Parent == cur {
+				settleRec(c)
+			}
+		}
+	}
+	settleRec(m)
 	return m
 }
 

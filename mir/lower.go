@@ -24,6 +24,7 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		vtMap:           map[string]*VTableDef{},
 		closureTypes:    map[string]*ClosureInfo{},
 		mapEntryTypes:   map[string]*mapEntryInfo{},
+		rangeMapFns:     map[string]*rangeMapInfo{},
 		structDefs:      map[string]*interp.TypeDef{},
 		enumDefs:        map[string]*interp.TypeDef{},
 		structSubs:      map[string]map[string]*Type{},
@@ -36,6 +37,7 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		staticNames:     map[*interp.ConstDef]string{},
 		usedStaticNames: map[string]int{},
 		resolvingAssoc:  map[string]bool{},
+		checkingTrait:   map[string]bool{},
 	}
 	// Collect extern "C" functions, traits, and statics across user + extern + std crates.
 	l.collectTraits(cp.Crate.Root)
@@ -112,6 +114,12 @@ type mapEntryInfo struct {
 	mapTy    *Type // TyHashMap
 }
 
+type rangeMapInfo struct {
+	startTy *Type
+	retTy   *Type
+	nextFn  string
+}
+
 type lowerer struct {
 	cp              *interp.CheckedProgram
 	prog            *Program
@@ -126,6 +134,7 @@ type lowerer struct {
 	vtMap           map[string]*VTableDef
 	closureTypes    map[string]*ClosureInfo
 	mapEntryTypes   map[string]*mapEntryInfo
+	rangeMapFns     map[string]*rangeMapInfo
 	structDefs      map[string]*interp.TypeDef
 	enumDefs        map[string]*interp.TypeDef
 	structSubs      map[string]map[string]*Type
@@ -138,6 +147,7 @@ type lowerer struct {
 	staticNames     map[*interp.ConstDef]string
 	usedStaticNames map[string]int
 	resolvingAssoc  map[string]bool
+	checkingTrait   map[string]bool
 	curConstArgs    map[string]int64
 	queue           []monoWork
 	closureSeq      int
@@ -185,6 +195,9 @@ func (l *lowerer) collectTraits(mod *interp.Module) {
 			l.collectTraits(sub)
 		}
 	}
+	for _, cb := range mod.ConstBlocks {
+		l.collectTraits(cb)
+	}
 }
 
 func (l *lowerer) collectModuleItems(mod *interp.Module) {
@@ -207,6 +220,9 @@ func (l *lowerer) collectModuleItems(mod *interp.Module) {
 		if sub, ok := t.(*interp.Module); ok && sub.Parent == mod {
 			l.collectModuleItems(sub)
 		}
+	}
+	for _, cb := range mod.ConstBlocks {
+		l.collectModuleItems(cb)
 	}
 }
 
@@ -258,7 +274,7 @@ func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
 }
 
 func (l *lowerer) tryEvalConstScalar(e syntax.Expr, mod *interp.Module, want *Type) (ConstVal, bool) {
-	if want == nil || e == nil {
+	if want == nil || e == nil || want.Kind == TyU128 || want.Kind == TyI128 {
 		return ConstVal{}, false
 	}
 	switch {
@@ -307,6 +323,10 @@ func (l *lowerer) lowerStaticInits() error {
 		fn:           mfn,
 		mod:          l.cp.Crate.Root,
 		terminated:   map[BlockID]bool{},
+		localFns:     map[string]*interp.FnDef{},
+		localConsts:  map[string]*syntax.ConstItem{},
+		localTypes:   map[string]*interp.TypeDef{},
+		movedLocals:  map[LocalID]bool{},
 		inStaticInit: true,
 	}
 	fb.cur = fb.newBlock()
@@ -652,6 +672,8 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 			d := l.ensureDynTrait(dt, mod, selfTy, tyArgs)
 			cp := *d
 			cp.Mut = x.Mut
+			cp.DynOwned = false
+			cp.NoDrop = false
 			return &cp
 		}
 		elem := l.resolveType(x.Elem, mod, selfTy, tyArgs)
@@ -659,6 +681,11 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 			return FormatterTy
 		}
 		if elem != nil && elem.Kind == TyStr {
+			if x.Mut {
+				if _, isRef := x.Elem.(*syntax.RefType); isRef {
+					return &Type{Kind: TyRef, Elem: StrTy, Mut: true}
+				}
+			}
 			return StrTy
 		}
 		if elem != nil && elem.Kind == TySlice {
@@ -682,6 +709,8 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		if elem != nil && elem.Kind == TyDynTrait {
 			cp := *elem
 			cp.Mut = x.Mut
+			cp.DynOwned = false
+			cp.NoDrop = false
 			return &cp
 		}
 		return &Type{Kind: TyRef, Elem: elem, Mut: x.Mut}
@@ -694,6 +723,11 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		}
 		elem := l.resolveType(x.Elem, mod, selfTy, tyArgs)
 		if elem != nil && elem.Kind == TyStr {
+			if x.Mut {
+				if _, isRef := x.Elem.(*syntax.RefType); isRef {
+					return &Type{Kind: TyPtr, Elem: StrTy, Mut: true}
+				}
+			}
 			return StrTy
 		}
 		if elem != nil && elem.Kind == TySlice {
@@ -717,6 +751,8 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		if elem != nil && elem.Kind == TyDynTrait {
 			cp := *elem
 			cp.Mut = x.Mut
+			cp.DynOwned = false
+			cp.NoDrop = false
 			return &cp
 		}
 		return &Type{Kind: TyPtr, Elem: elem, Mut: x.Mut}
@@ -859,7 +895,13 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 
 	// `Box<dyn Trait>`, `Rc<dyn Trait>`, `Arc<dyn Trait>` -> TyDynTrait fat pointer!
 	if (name == "Box" || name == "Rc" || name == "Arc") && dynArg != nil {
-		return l.ensureDynTrait(dynArg, mod, selfTy, tyArgs)
+		d := l.ensureDynTrait(dynArg, mod, selfTy, tyArgs)
+		if name == "Box" {
+			cp := *d
+			cp.DynOwned = true
+			return &cp
+		}
+		return d
 	}
 	// `Box<[T]>`, `Rc<[T]>`, `Arc<[T]>` -> TySlice fat pointer `{ T *ptr; size_t len; }`!
 	if (name == "Box" || name == "Rc" || name == "Arc") && len(gargs) == 1 && gargs[0] != nil && gargs[0].Kind == TySlice {
@@ -889,6 +931,13 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 		return l.resolveType(d.Item.Type, d.Mod, selfTy, sub)
 	case *interp.TypeDef:
+		if d.Mod != nil && d.Mod.Crate != nil && d.Mod.Crate.Name == "std" && d.Name == "IntoIter" && (d.Mod.Name == "option" || d.Mod.Name == "vec") {
+			elem := U8Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyVec, Elem: elem}
+		}
 		var cargs map[string]int64
 		if last.Args != nil && d.Item != nil {
 			var gparams []syntax.GenericParam
@@ -931,7 +980,32 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return l.instantiateTypeDefWithConsts(d, gargs, cargs)
 	}
 
+	// Fallback for std::iter adapter types (`iter::Filter`, `iter::Map`, `iter::Once`, etc.).
+	if psegs := p.Segments; len(psegs) >= 2 && psegs[len(psegs)-2].Name == "iter" {
+		if itTy := l.resolveStdIterType(name, gargs); itTy != nil {
+			return itTy
+		}
+	}
 	// Fallback for std::collections::{btree_map, hash_map} iterator types.
+	if psegs := p.Segments; len(psegs) >= 2 && psegs[len(psegs)-2].Name == "vec" && name == "IntoIter" {
+		elem := U8Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyVec, Elem: elem}
+	}
+	if psegs := p.Segments; len(psegs) >= 2 && (psegs[len(psegs)-2].Name == "btree_set" || psegs[len(psegs)-2].Name == "hash_set") {
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		switch name {
+		case "Iter":
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: elem}}
+		case "IntoIter":
+			return &Type{Kind: TyVec, Elem: elem}
+		}
+	}
 	if psegs := p.Segments; len(psegs) >= 2 && (psegs[len(psegs)-2].Name == "btree_map" || psegs[len(psegs)-2].Name == "hash_map") {
 		kT, vT := StrTy, I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -960,8 +1034,10 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 
 	// Fallback for well-known std types by name.
 	switch name {
-	case "String":
+	case "String", "CString":
 		return StringTy
+	case "CStr":
+		return StrTy
 	case "Vec":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -972,6 +1048,11 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
+		}
+		if elem.Kind == TyDynTrait {
+			cp := *elem
+			cp.DynOwned = true
+			return &cp
 		}
 		return &Type{Kind: TyBox, Elem: elem}
 	case "Option":
@@ -1039,6 +1120,10 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyUnsafeCell, Elem: elem}
 	case "Path", "OsStr":
 		return StrTy
+	case "Display":
+		if len(p.Segments) >= 2 && p.Segments[len(p.Segments)-2].Name == "path" {
+			return StrTy
+		}
 	case "PathBuf", "OsString":
 		return StringTy
 	case "Command":
@@ -1057,10 +1142,18 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyBufReader, Elem: inner}
 	case "Instant", "SystemTime":
 		return InstantTy
+	case "Thread", "ThreadId":
+		return U64Ty
 	case "Formatter":
 		return FormatterTy
 	case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError":
 		return StringTy
+	case "Bytes":
+		return &Type{Kind: TyVec, Elem: U8Ty}
+	case "Chars":
+		return &Type{Kind: TyVec, Elem: CharTy}
+	case "CharIndices":
+		return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, CharTy}}}
 	case "Iter":
 		elem := U8Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1075,7 +1168,9 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TySlice, Elem: elem, Mut: true}
 	case "MaybeUninit", "ManuallyDrop":
 		if len(gargs) > 0 && gargs[0] != nil {
-			return gargs[0]
+			cp := *gargs[0]
+			cp.NoDrop = true
+			return &cp
 		}
 		return UnitTy
 	case "NonNull":
@@ -1155,6 +1250,12 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 		return &Type{Kind: TyAtomic, Elem: &Type{Kind: TyPtr, Elem: elem, Mut: true}}
 	default:
+		if name == "str" {
+			return StrTy
+		}
+		if pt := primTypeByName(name); pt != nil {
+			return pt
+		}
 		if at := atomicElemByName(name); at != nil {
 			return &Type{Kind: TyAtomic, Elem: at}
 		}
@@ -1278,8 +1379,10 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 	// Well-known std types map directly to MIR builtin types.
 	if d.Mod != nil && d.Mod.Crate != nil && d.Mod.Crate.Name == "std" {
 		switch d.Name {
-		case "String":
+		case "String", "CString":
 			return StringTy
+		case "CStr":
+			return StrTy
 		case "Vec":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1291,8 +1394,13 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
 			}
-			if elem.Kind == TySlice || elem.Kind == TyStr || elem.Kind == TyDynTrait {
+			if elem.Kind == TySlice || elem.Kind == TyStr {
 				return elem
+			}
+			if elem.Kind == TyDynTrait {
+				cp := *elem
+				cp.DynOwned = true
+				return &cp
 			}
 			return &Type{Kind: TyBox, Elem: elem}
 		case "Option":
@@ -1378,10 +1486,18 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return &Type{Kind: TyBufReader, Elem: inner}
 		case "Instant", "SystemTime":
 			return InstantTy
+		case "Thread", "ThreadId":
+			return U64Ty
 		case "Formatter":
 			return FormatterTy
 		case "Error", "Utf8Error", "FromUtf8Error", "ParseIntError", "ParseFloatError", "ParseBoolError":
 			return StringTy
+		case "Bytes":
+			return &Type{Kind: TyVec, Elem: U8Ty}
+		case "Chars":
+			return &Type{Kind: TyVec, Elem: CharTy}
+		case "CharIndices":
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, CharTy}}}
 		case "Iter":
 			elem := U8Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1394,9 +1510,25 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				elem = gargs[0]
 			}
 			return &Type{Kind: TySlice, Elem: elem, Mut: true}
+		case "IntoIter":
+			if d.Mod != nil && (d.Mod.Path == "vec" || strings.HasSuffix(d.Mod.Path, "::vec")) {
+				elem := U8Ty
+				if len(gargs) > 0 && gargs[0] != nil {
+					elem = gargs[0]
+				}
+				return &Type{Kind: TyVec, Elem: elem}
+			}
+		case "Filter", "Take", "Skip", "Rev", "Peekable", "Cloned", "Copied", "Enumerate", "Chain", "Zip", "Once", "Empty", "Map":
+			if d.Mod != nil && (d.Mod.Path == "iter" || strings.HasSuffix(d.Mod.Path, "::iter")) {
+				if itTy := l.resolveStdIterType(d.Name, gargs); itTy != nil {
+					return itTy
+				}
+			}
 		case "MaybeUninit", "ManuallyDrop":
 			if len(gargs) > 0 && gargs[0] != nil {
-				return gargs[0]
+				cp := *gargs[0]
+				cp.NoDrop = true
+				return &cp
 			}
 			return UnitTy
 		case "NonNull":
@@ -1468,7 +1600,9 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		case "Duration":
 			return F64Ty
 		case "Ordering":
-			return I32Ty
+			if d.Mod != nil && strings.Contains(d.Mod.Path, "atomic") {
+				return I32Ty
+			}
 		case "AtomicPtr":
 			elem := UnitTy
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1916,9 +2050,16 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 		case "Option":
 			return concrete.Kind == TyOption && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Result":
-			return concrete.Kind == TyResult && len(argASTs) == 2 &&
-				l.matchTypePattern(argASTs[0], mod, concrete.Ok, paramSet, sub) &&
-				l.matchTypePattern(argASTs[1], mod, concrete.Err, paramSet, sub)
+			if concrete.Kind != TyResult || len(argASTs) == 0 {
+				return false
+			}
+			if !l.matchTypePattern(argASTs[0], mod, concrete.Ok, paramSet, sub) {
+				return false
+			}
+			if len(argASTs) >= 2 && !l.matchTypePattern(argASTs[1], mod, concrete.Err, paramSet, sub) {
+				return false
+			}
+			return true
 		case "Rc", "Arc":
 			return concrete.Kind == TyRc && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "RefCell":
@@ -1967,6 +2108,59 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 	return false
 }
 
+func (l *lowerer) iterItemType(it *Type) *Type {
+	if it == nil {
+		return UnitTy
+	}
+	switch it.Kind {
+	case TySlice:
+		return &Type{Kind: TyRef, Elem: it.Elem, Mut: it.Mut}
+	case TyVec, TyArray, TyHashSet, TyRange:
+		return it.Elem
+	case TyStruct, TyEnum:
+		if assoc := l.resolveAssocType(it, "Iterator", "Item"); assoc != nil && assoc.Kind != TyUnit {
+			return assoc
+		}
+	}
+	return UnitTy
+}
+
+func (l *lowerer) resolveStdIterType(name string, gargs []*Type) *Type {
+	switch name {
+	case "Once", "Empty":
+		elem := UnitTy
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyVec, Elem: elem}
+	case "Filter", "Take", "Skip", "Rev", "Peekable", "Chain":
+		if len(gargs) > 0 && gargs[0] != nil {
+			return &Type{Kind: TyVec, Elem: l.iterItemType(gargs[0])}
+		}
+	case "Cloned", "Copied":
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem := l.iterItemType(gargs[0])
+			if elem != nil && elem.Kind == TyRef && elem.Elem != nil {
+				elem = elem.Elem
+			}
+			return &Type{Kind: TyVec, Elem: elem}
+		}
+	case "Enumerate":
+		if len(gargs) > 0 && gargs[0] != nil {
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, l.iterItemType(gargs[0])}}}
+		}
+	case "Zip":
+		if len(gargs) >= 2 && gargs[0] != nil && gargs[1] != nil {
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{l.iterItemType(gargs[0]), l.iterItemType(gargs[1])}}}
+		}
+	case "Map":
+		if len(gargs) >= 2 && gargs[1] != nil && gargs[1].Kind == TyFnPtr && gargs[1].Ret != nil {
+			return &Type{Kind: TyVec, Elem: gargs[1].Ret}
+		}
+	}
+	return nil
+}
+
 func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type, bool) {
 	if im == nil || im.SelfAST == nil || target == nil {
 		return nil, false
@@ -1979,7 +2173,167 @@ func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type
 	if !l.matchTypePattern(im.SelfAST, im.Mod, target, paramSet, sub) {
 		return nil, false
 	}
+	// Infer additional impl type params from Fn/FnMut/FnOnce bounds on already-bound params
+	// (e.g. `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F`).
+	if im.Item != nil {
+		bindFnBoundRet := func(ct *Type, bounds []syntax.Bound) {
+			if ct == nil {
+				return
+			}
+			var retTy *Type
+			if ct.Kind == TyFnPtr && ct.Ret != nil {
+				retTy = ct.Ret
+			} else if ct.Kind == TyStruct {
+				if ci := l.closureTypes[ct.Name]; ci != nil && ci.Ret != nil {
+					retTy = ci.Ret
+				}
+			}
+			if retTy == nil {
+				return
+			}
+			for _, b := range bounds {
+				if b.Trait == nil || len(b.Trait.Segments) == 0 {
+					continue
+				}
+				last := b.Trait.Segments[len(b.Trait.Segments)-1]
+				if (last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce") && last.Args != nil && last.Args.Paren && last.Args.Output != nil {
+					l.matchTypePattern(last.Args.Output, im.Mod, retTy, paramSet, sub)
+				}
+			}
+		}
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam && len(gp.Bounds) > 0 && sub[gp.Name] != nil {
+				bindFnBoundRet(sub[gp.Name], gp.Bounds)
+			}
+		}
+		for _, wp := range im.Item.Generics.Where {
+			if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && len(wp.Bounds) > 0 {
+				if ct := sub[pt.Path.Segments[0].Name]; ct != nil {
+					bindFnBoundRet(ct, wp.Bounds)
+				}
+			}
+		}
+	}
+	if len(im.Params) > 0 && !l.implBoundsMatch(im, sub) {
+		return nil, false
+	}
 	return sub, true
+}
+
+func (l *lowerer) implBoundsMatch(im *interp.Impl, sub map[string]*Type) bool {
+	if im == nil || im.Item == nil {
+		return true
+	}
+	checkBounds := func(ct *Type, bounds []syntax.Bound) bool {
+		if ct == nil {
+			return true
+		}
+		for _, b := range bounds {
+			if b.Maybe || b.Lifetime != "" || b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce" {
+				isFn := ct.Kind == TyFnPtr
+				if !isFn && ct.Kind == TyStruct {
+					isFn = l.closureTypes[ct.Name] != nil
+				}
+				if !isFn {
+					return false
+				}
+				continue
+			}
+			ent := l.cp.ResolveType(b.Trait, im.Mod)
+			btr, ok := ent.(*interp.TraitDef)
+			if !ok || btr == nil {
+				continue
+			}
+			isStd := btr.Mod != nil && btr.Mod.Crate != nil && btr.Mod.Crate.Name == "std"
+			if isStd && btr.Name != "Iterator" {
+				continue
+			}
+			if !l.typeImplementsTrait(ct, btr) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Kind != syntax.TypeParam || len(gp.Bounds) == 0 {
+			continue
+		}
+		if ct := sub[gp.Name]; ct != nil {
+			if !checkBounds(ct, gp.Bounds) {
+				return false
+			}
+		}
+	}
+	for _, wp := range im.Item.Generics.Where {
+		if wp.Type == nil || len(wp.Bounds) == 0 {
+			continue
+		}
+		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 {
+			if ct := sub[pt.Path.Segments[0].Name]; ct != nil {
+				if !checkBounds(ct, wp.Bounds) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
+	if ty == nil || tr == nil {
+		return false
+	}
+	key := ty.Mangle() + "|" + tr.Name
+	if tr.Mod != nil {
+		key += "|" + tr.Mod.Path
+	}
+	if l.checkingTrait[key] {
+		return false
+	}
+	l.checkingTrait[key] = true
+	defer delete(l.checkingTrait, key)
+
+	if tr.Name == "Iterator" {
+		if ty.Kind == TySlice || ty.Kind == TyRange {
+			return true
+		}
+		if ty.Kind == TyStruct && (strings.HasPrefix(ty.Name, "gr_ty_std__Range") || l.rangeMapFns[ty.Name] != nil) {
+			return true
+		}
+	}
+	// Check concrete impls attached to the TypeDef (if struct/enum).
+	var td *interp.TypeDef
+	if ty.Kind == TyStruct {
+		td = l.structDefs[ty.Name]
+	} else if ty.Kind == TyEnum {
+		td = l.enumDefs[ty.Name]
+	}
+	if td != nil {
+		for _, im := range td.Impls {
+			if im.Trait != tr {
+				continue
+			}
+			if sub, ok := l.matchImplSelf(im, ty); ok && l.implBoundsMatch(im, sub) {
+				return true
+			}
+		}
+	}
+	// Check impls registered on the trait (non-blanket first, then blanket).
+	for pass := 0; pass < 2; pass++ {
+		for _, im := range tr.Impls {
+			if (pass == 0) == isBlanketImpl(im) {
+				continue
+			}
+			if sub, ok := l.matchImplSelf(im, ty); ok && l.implBoundsMatch(im, sub) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isBlanketImpl(im *interp.Impl) bool {
@@ -2094,6 +2448,11 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 	// 3. Builtin std associated types.
 	switch assocName {
 	case "Item":
+		if base.Kind == TyStruct {
+			if info := l.rangeMapFns[base.Name]; info != nil {
+				return info.retTy
+			}
+		}
 		switch base.Kind {
 		case TyVec, TySlice, TyArray, TyHashSet, TyRange:
 			return base.Elem
@@ -2246,6 +2605,15 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 						continue
 					}
 					if mentionsUnboundParam(pAST, unbound, sub) {
+						// `&T` where `T` is unbound matches `&str` (TyStr), `&[U]` (TySlice), and `&U` (TyRef).
+						if rt0, isRT := pAST.(*syntax.RefType); isRT {
+							if pt1, isP1 := rt0.Elem.(*syntax.PathType); isP1 && len(pt1.Path.Segments) == 1 && unbound[pt1.Path.Segments[0].Name] {
+								if at.Kind == TyRef || at.Kind == TyStr || at.Kind == TySlice {
+									sc += 2
+									continue
+								}
+							}
+						}
 						// Structural kind check for generic wrapper params like `Vec<T>`, `Option<T>`, `&[T]`
 						pt := l.resolveType(pAST, fn.Mod, st, sub)
 						if pt != nil && pt.Kind == at.Kind {
@@ -2260,6 +2628,12 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 				if TypeEq(pt, at) {
 					sc += 10
 				} else if pt != nil && at != nil && pt.IsInt() && at.IsInt() {
+					sc += 3
+				} else if pt != nil && pt.Kind == TyDynTrait {
+					sc += 3
+				} else if pt != nil && at != nil && pt.Kind == TyStr && (at.Kind == TyString || (at.Kind == TyRef && at.Elem != nil && (at.Elem.Kind == TyString || at.Elem.Kind == TyStr))) {
+					sc += 3
+				} else if pt != nil && at != nil && pt.Kind == TySlice && (at.Kind == TyVec || at.Kind == TyArray || (at.Kind == TyRef && at.Elem != nil && (at.Elem.Kind == TyVec || at.Elem.Kind == TyArray))) {
 					sc += 3
 				} else if pt != nil && at != nil {
 					sc -= 100
@@ -2337,6 +2711,9 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 						continue
 					}
 					pBonus := cBonus + 3
+					if len(im.Params) == 0 {
+						pBonus += 2
+					}
 					if pass == 1 {
 						pBonus = cBonus
 					}
@@ -2403,6 +2780,12 @@ func (l *lowerer) lookupFromImplForArg(srcTy *Type) (*interp.FnDef, *Type, map[s
 func (l *lowerer) hasMultipleTraitImpls(target *Type, name string) bool {
 	if target == nil {
 		return false
+	}
+	for target.Kind == TyRef || target.Kind == TyBox || target.Kind == TyRc {
+		if target.Elem == nil {
+			break
+		}
+		target = target.Elem
 	}
 	var td *interp.TypeDef
 	if target.Kind == TyStruct {

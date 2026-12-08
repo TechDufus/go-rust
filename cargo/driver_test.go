@@ -568,3 +568,103 @@ fn main() {
 		t.Fatalf("target cfg deps output:\ngot:  %q\nwant: %q", outBuf.String(), want)
 	}
 }
+
+func TestCargoWave8ProcMacroConstBlockAndGlobReexport(t *testing.T) {
+	ws := t.TempDir()
+
+	writeFile(t, filepath.Join(ws, "Cargo.toml"), `
+[workspace]
+members = ["pm_impl", "wrapper", "app"]
+`)
+
+	// Proc-macro crate with sibling module, CARGO_PKG_VERSION_*, and const _: () = { impl ... } output
+	writeFile(t, filepath.Join(ws, "pm_impl", "Cargo.toml"), `
+[package]
+name = "pm_impl"
+version = "2.3.4"
+edition = "2021"
+
+[lib]
+proc-macro = true
+`)
+	writeFile(t, filepath.Join(ws, "pm_impl", "src", "helper.rs"), `
+pub fn pkg_tag() -> &'static str {
+    concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), ".", env!("CARGO_PKG_VERSION_PATCH"))
+}
+`)
+	writeFile(t, filepath.Join(ws, "pm_impl", "src", "lib.rs"), `
+extern crate proc_macro;
+mod helper;
+use proc_macro::{TokenStream, TokenTree};
+
+#[proc_macro_derive(Label)]
+pub fn derive_label(input: TokenStream) -> TokenStream {
+    let mut name = String::new();
+    let mut after_struct = false;
+    for tt in input {
+        let s = tt.to_string();
+        if after_struct {
+            name = s;
+            break;
+        }
+        if s == "struct" {
+            after_struct = true;
+        }
+    }
+    let code = format!(
+        "const _: () = {{ impl wrapper::Label for {} {{ fn label(&self) -> &'static str {{ \"{}:{}\" }} }} }};",
+        name, helper::pkg_tag(), name
+    );
+    code.parse().unwrap()
+}
+`)
+
+	// Wrapper library crate that glob-reexports pm_impl::* (like thiserror -> thiserror-impl)
+	writeFile(t, filepath.Join(ws, "wrapper", "Cargo.toml"), `
+[package]
+name = "wrapper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pm_impl = { path = "../pm_impl" }
+`)
+	writeFile(t, filepath.Join(ws, "wrapper", "src", "lib.rs"), `
+pub use pm_impl::*;
+
+pub trait Label {
+    fn label(&self) -> &'static str;
+}
+`)
+
+	// App crate using `#[derive(wrapper::Label)]`
+	writeFile(t, filepath.Join(ws, "app", "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+wrapper = { path = "../wrapper" }
+`)
+	writeFile(t, filepath.Join(ws, "app", "src", "main.rs"), `
+use wrapper::Label;
+
+#[derive(Label)]
+struct Widget;
+
+fn main() {
+    let w = Widget;
+    println!("label={}", w.label());
+}
+`)
+
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(ws, "app", "Cargo.toml")}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("wave8 proc-macro cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	want := "label=pm_impl@2.3.4:Widget\n"
+	if outBuf.String() != want {
+		t.Fatalf("wave8 proc-macro output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}

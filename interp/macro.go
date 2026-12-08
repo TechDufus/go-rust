@@ -781,12 +781,34 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 		return in.g.std.Root.Macros[name]
 	case strings.HasPrefix(first, "$crate:"):
 		if cm := in.crateForMarker(first); cm != nil {
+			if len(segs) > 2 {
+				subPath := &syntax.Path{Pos: path.Pos, Segments: segs[1 : len(segs)-1]}
+				if mod, ok := in.resolvePathIn(subPath, nsType, cm, nil).(*Module); ok {
+					if md, ok2 := mod.Macros[name]; ok2 {
+						return in.resolveMacroDef(md)
+					}
+					if md, ok2 := mod.Crate.Root.Macros[name]; ok2 {
+						return in.resolveMacroDef(md)
+					}
+				}
+			}
 			if md, ok := cm.Macros[name]; ok {
 				return in.resolveMacroDef(md)
 			}
 		}
 		return in.g.std.Root.Macros[name]
 	case first == "$crate" || first == "crate":
+		if len(segs) > 2 {
+			subPath := &syntax.Path{Pos: path.Pos, Segments: segs[1 : len(segs)-1]}
+			if mod, ok := in.resolvePathIn(subPath, nsType, m.Crate.Root, nil).(*Module); ok {
+				if md, ok2 := mod.Macros[name]; ok2 {
+					return in.resolveMacroDef(md)
+				}
+				if md, ok2 := mod.Crate.Root.Macros[name]; ok2 {
+					return in.resolveMacroDef(md)
+				}
+			}
+		}
 		if md, ok := m.Crate.Root.Macros[name]; ok {
 			return in.resolveMacroDef(md)
 		}
@@ -824,6 +846,22 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 	if len(path) == 1 {
 		return nil
 	}
+	lookupModMacro := func(m *Module, nm string) *MacroDef {
+		if m == nil {
+			return nil
+		}
+		if r := in.resolveMacroDef(m.Macros[nm]); r != nil {
+			return r
+		}
+		for _, g := range m.Globs {
+			if gm, ok := in.resolveImport(g, nsType).(*Module); ok && gm != nil && gm != m {
+				if r := in.resolveMacroDef(gm.Macros[nm]); r != nil {
+					return r
+				}
+			}
+		}
+		return nil
+	}
 	switch path[0] {
 	case "std", "core", "alloc":
 		return in.g.std.Root.Macros[name]
@@ -835,7 +873,7 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 		if md.importFrom != nil && md.importFrom.Crate != nil && md.importFrom.Crate.Externs != nil {
 			if em, ok := md.importFrom.Crate.Externs[path[0]]; ok {
 				if len(path) == 2 {
-					return in.resolveMacroDef(em.Macros[name])
+					return lookupModMacro(em, name)
 				}
 				target = em
 			}
@@ -843,7 +881,7 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 		if target == nil {
 			if ext, ok := in.g.externs[path[0]]; ok {
 				if len(path) == 2 {
-					return in.resolveMacroDef(ext.Root.Macros[name])
+					return lookupModMacro(ext.Root, name)
 				}
 				target = ext.Root
 			}
@@ -858,11 +896,11 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 	if target == nil {
 		return nil
 	}
-	if r, ok := target.Macros[name]; ok {
-		return in.resolveMacroDef(r)
+	if r := lookupModMacro(target, name); r != nil {
+		return r
 	}
-	if r, ok := target.Crate.Root.Macros[name]; ok {
-		return in.resolveMacroDef(r)
+	if target.Crate != nil {
+		return lookupModMacro(target.Crate.Root, name)
 	}
 	return nil
 }

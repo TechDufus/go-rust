@@ -84,10 +84,10 @@ func (in *Interp) lookupName(m *Module, name string, ns int) any {
 
 // lookupInModule resolves a name defined in (or imported into) module m.
 func (in *Interp) lookupInModule(m *Module, name string, ns int, seen map[*Module]bool) any {
-	return in.lookupInModuleRec(m, name, ns, seen, false)
+	return in.lookupInModuleRec(m, m, name, ns, seen, false)
 }
 
-func (in *Interp) lookupInModuleRec(m *Module, name string, ns int, seen map[*Module]bool, viaGlob bool) any {
+func (in *Interp) lookupInModuleRec(origin, m *Module, name string, ns int, seen map[*Module]bool, viaGlob bool) any {
 	if seen[m] {
 		return nil
 	}
@@ -112,7 +112,7 @@ func (in *Interp) lookupInModuleRec(m *Module, name string, ns int, seen map[*Mo
 		}
 	}
 	for _, g := range m.Globs {
-		if viaGlob && !g.pub {
+		if viaGlob && !g.pub && !realModule(origin).within(realModule(m)) {
 			continue
 		}
 		target := in.resolveImport(g, nsType)
@@ -121,7 +121,7 @@ func (in *Interp) lookupInModuleRec(m *Module, name string, ns int, seen map[*Mo
 			if t.isPrivate(name, ns) && !realModule(g.From).within(realModule(t)) {
 				continue
 			}
-			if e := in.lookupInModuleRec(t, name, ns, seen, true); e != nil {
+			if e := in.lookupInModuleRec(origin, t, name, ns, seen, true); e != nil {
 				return e
 			}
 		case *TypeDef:
