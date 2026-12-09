@@ -9249,6 +9249,12 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				} else {
 					fb.markMoved(Operand{Kind: OpCopy, Place: base})
 				}
+			} else if t := fb.derefPlaceIfRef(base).Type; t != nil && fb.hasNextBack(t) {
+				// A DoubleEndedIterator yields its reversed items from next_back.
+				if col, ok2 := fb.lowerCustomIterCollect(base, []iterStage{{kind: "rev"}}, nil, e.Pos); ok2 {
+					return col
+				}
+				break
 			} else if col, ok2 := fb.lowerCustomIterCollect(base, nil, nil, e.Pos); ok2 {
 				coll = fb.toPlace(col)
 				fb.markMoved(Operand{Kind: OpCopy, Place: coll})
@@ -14125,4 +14131,10 @@ func uninitTy(t *Type) *Type {
 	cp := *t
 	cp.NoDrop, cp.Uninit = true, true
 	return &cp
+}
+
+// hasNextBack reports whether t implements DoubleEndedIterator::next_back.
+func (fb *fnBuilder) hasNextBack(t *Type) bool {
+	fn, _, _ := fb.l.lookupTraitMethod(t, "DoubleEndedIterator", "next_back")
+	return fn != nil
 }

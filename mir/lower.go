@@ -782,9 +782,16 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 		if elem != nil && elem.Kind == TyFormatter {
 			return FormatterTy
 		}
+		// `&mut V` with V a type parameter bound to `&str` / `&[T]` (litemap's
+		// `lm_get_mut(i).unwrap().1` for V = &str) is a pointer to that
+		// reference: only `&mut str` itself is the fat pointer.
+		mutParamRef := false
+		if pt, isPT := x.Elem.(*syntax.PathType); isPT && x.Mut && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && tyArgs[pt.Path.Segments[0].Name] != nil {
+			mutParamRef = true
+		}
 		if elem != nil && elem.Kind == TyStr {
 			if x.Mut {
-				if _, isRef := x.Elem.(*syntax.RefType); isRef {
+				if _, isRef := x.Elem.(*syntax.RefType); isRef || mutParamRef {
 					return &Type{Kind: TyRef, Elem: StrTy, Mut: true}
 				}
 			}
@@ -794,7 +801,7 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 			// Preserve `&mut &[T]` and `&mut slice::Iter<T>` as mutable pointers to fat-pointer values
 			// so `*iter = new_iter` mutates the caller's slice/iterator in place!
 			if x.Mut {
-				if _, isRef := x.Elem.(*syntax.RefType); isRef {
+				if _, isRef := x.Elem.(*syntax.RefType); isRef || mutParamRef {
 					return &Type{Kind: TyRef, Elem: elem, Mut: true}
 				}
 				if pt, isPT := x.Elem.(*syntax.PathType); isPT && len(pt.Path.Segments) > 0 {
@@ -2452,8 +2459,10 @@ func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type
 	if !l.matchTypePattern(im.SelfAST, im.Mod, target, paramSet, sub) {
 		return nil, false
 	}
-	// Infer additional impl type params from Fn/FnMut/FnOnce bounds on already-bound params
-	// (e.g. `impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token> Peek for F`).
+	// Infer additional impl type params from bounds on already-bound params:
+	// Fn/FnMut/FnOnce outputs (`impl<F: Copy + FnOnce(TokenMarker) -> T, T: Token>
+	// Peek for F`) and associated type bindings (`impl<K, V, I: Iterator<Item =
+	// (K, V)>> Iterator for KeysIterWrap<I>`: K and V from I's Item).
 	if im.Item != nil {
 		bindFnBoundRet := func(ct *Type, bounds []syntax.Bound) {
 			if ct == nil {
@@ -2467,16 +2476,27 @@ func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type
 					retTy = ci.Ret
 				}
 			}
-			if retTy == nil {
-				return
-			}
 			for _, b := range bounds {
 				if b.Trait == nil || len(b.Trait.Segments) == 0 {
 					continue
 				}
 				last := b.Trait.Segments[len(b.Trait.Segments)-1]
-				if (last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce") && last.Args != nil && last.Args.Paren && last.Args.Output != nil {
-					l.matchTypePattern(last.Args.Output, im.Mod, retTy, paramSet, sub)
+				if last.Args == nil {
+					continue
+				}
+				if (last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce") && last.Args.Paren {
+					if retTy != nil && last.Args.Output != nil {
+						l.matchTypePattern(last.Args.Output, im.Mod, retTy, paramSet, sub)
+					}
+					continue
+				}
+				for _, a := range last.Args.Args {
+					if a.AssocName == "" || a.Type == nil || !mentionsUnboundParam(a.Type, paramSet, sub) {
+						continue
+					}
+					if at := l.resolveAssocType(ct, last.Name, a.AssocName); at != nil && at.Kind != TyUnit {
+						l.matchTypePattern(a.Type, im.Mod, at, paramSet, sub)
+					}
 				}
 			}
 		}

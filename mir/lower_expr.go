@@ -2272,7 +2272,7 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 		// If struct is generic and no explicit turbofish args were provided, infer generic args from `want` or field initializers!
 		lastSeg := p.Segments[len(p.Segments)-1]
 		if ent := fb.l.cp.ResolveType(p, fb.mod); ent != nil {
-			if td, ok := ent.(*interp.TypeDef); ok && (td.Kind == interp.TDStruct || td.Kind == interp.TDUnion) && len(td.Generics) > 0 && (lastSeg.Args == nil || len(lastSeg.Args.Args) == 0) {
+			if td, ok := ent.(*interp.TypeDef); ok && (td.Kind == interp.TDStruct || td.Kind == interp.TDUnion) && len(td.Generics) > 0 && !hasTypeOrConstArgs(lastSeg.Args) {
 				inferred := map[string]*Type{}
 				gset := map[string]bool{}
 				for _, gp := range td.Generics {
@@ -4332,4 +4332,18 @@ func letChainConds(cond syntax.Expr) []syntax.Expr {
 		return nil
 	}
 	return out
+}
+
+// hasTypeOrConstArgs reports whether generic args name any type or const
+// (lifetimes alone, `S::<'a> { .. }`, leave the type parameters inferred).
+func hasTypeOrConstArgs(ga *syntax.GenericArgs) bool {
+	if ga == nil {
+		return false
+	}
+	for _, a := range ga.Args {
+		if a.Type != nil || a.Const != nil {
+			return true
+		}
+	}
+	return false
 }

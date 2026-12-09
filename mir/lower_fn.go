@@ -1401,8 +1401,20 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			}
 		}
 	case *syntax.SlicePat:
+		// Default binding mode: matching through a reference (`&mut [T]`,
+		// `&[T; N]`, a borrowed slice) binds each element as `&T` / `&mut T`.
+		byRef, refMut := false, false
+		if p.Type != nil && (p.Type.Kind == TyRef || p.Type.Kind == TySlice) {
+			byRef, refMut = true, p.Type.Mut
+		}
 		p = fb.derefPlaceIfRef(p)
 		elemTy := fb.iterElemType(p)
+		bindElem := func(ep syntax.Pat, fp Place) {
+			if byRef {
+				fp = fb.refOfPlace(fp, refMut)
+			}
+			fb.bindPat(ep, fp)
+		}
 		restIdx := -1
 		for i, ep := range x.Elems {
 			if _, ok := ep.(*syntax.RestPat); ok {
@@ -1421,7 +1433,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 				idxT := fb.newTemp(UsizeTy)
 				fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
 				fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
-				fb.bindPat(ep, fp)
+				bindElem(ep, fp)
 			}
 			return
 		}
@@ -1429,7 +1441,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			idxT := fb.newTemp(UsizeTy)
 			fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
 			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
-			fb.bindPat(x.Elems[i], fp)
+			bindElem(x.Elems[i], fp)
 		}
 		after := len(x.Elems) - 1 - restIdx
 		lenP := fb.newTemp(UsizeTy)
@@ -1450,7 +1462,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			idxT := fb.newTemp(UsizeTy)
 			fb.emitAssign(idxT, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: lenP}, Right: fb.intOp(off, UsizeTy), Type: UsizeTy})
 			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
-			fb.bindPat(ep, fp)
+			bindElem(ep, fp)
 		}
 	}
 }

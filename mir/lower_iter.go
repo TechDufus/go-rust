@@ -1005,6 +1005,46 @@ func (fb *fnBuilder) resolveCustomIter(p Place, pos syntax.Pos) (Place, *interp.
 	return Place{}, nil, nil, nil, false
 }
 
+// reverseCustomIter handles `.rev()` over a user iterator: when every stage
+// before the last `rev` maps items one by one (map, filter, cloned, ..) and
+// the source implements DoubleEndedIterator, the loop calls `next_back`
+// instead of `next` and the rev stages are dropped (an even number cancel).
+func (fb *fnBuilder) reverseCustomIter(iterPlace Place, nextFn *interp.FnDef, nextSelf *Type, nextSub map[string]*Type, stages []iterStage) (*interp.FnDef, *Type, map[string]*Type, []iterStage) {
+	lastRev, revs := -1, 0
+	for i, st := range stages {
+		if st.kind == "rev" {
+			lastRev, revs = i, revs+1
+		}
+	}
+	if lastRev < 0 {
+		return nextFn, nextSelf, nextSub, stages
+	}
+	for _, st := range stages[:lastRev] {
+		switch st.kind {
+		case "rev", "map", "filter", "cloned", "copied", "filter_map", "inspect", "by_ref":
+		default:
+			return nextFn, nextSelf, nextSub, stages
+		}
+	}
+	kept := make([]iterStage, 0, len(stages)-revs)
+	for _, st := range stages {
+		if st.kind != "rev" {
+			kept = append(kept, st)
+		}
+	}
+	if revs%2 == 0 {
+		return nextFn, nextSelf, nextSub, kept
+	}
+	t := iterPlace.Type
+	for t != nil && t.Kind == TyRef {
+		t = t.Elem
+	}
+	if fn, st, sub := fb.l.lookupTraitMethod(t, "DoubleEndedIterator", "next_back"); fn != nil {
+		return fn, st, sub, kept
+	}
+	return nextFn, nextSelf, nextSub, stages
+}
+
 // runCustomIterLoop drives a `while let Some(item) = iter.next()` loop over any user struct implementing `Iterator`,
 // applying all iterator adapter stages before invoking `onItem(item, stepBB, exitBB)`.
 func (fb *fnBuilder) runCustomIterLoop(
@@ -1017,6 +1057,7 @@ func (fb *fnBuilder) runCustomIterLoop(
 	pos syntax.Pos,
 	onItem func(item Operand, stepBB, exitBB BlockID),
 ) {
+	nextFn, nextSelf, nextSub, stages = fb.reverseCustomIter(iterPlace, nextFn, nextSelf, nextSub, stages)
 	enumVar := fb.newTemp(UsizeTy)
 	fb.emitAssign(enumVar, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
 	stageCounters := fb.initStageCounters(stages)
