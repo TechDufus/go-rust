@@ -138,7 +138,12 @@ type lowerer struct {
 	rangeMapFns   map[string]*rangeMapInfo
 	// patMacros caches the expansion of each macro written in pattern
 	// position, so matching and binding see the same pattern.
-	patMacros       map[*syntax.MacroCall]syntax.Pat
+	patMacros map[*syntax.MacroCall]syntax.Pat
+	// boundGens are the generics whose bounds are in scope for projections
+	// `T::Assoc` resolved now (innermost last). Each context (fn, impl
+	// associated type, type definition) replaces the enclosing one: its types
+	// name only its own parameters.
+	boundGens       []boundScope
 	structDefs      map[string]*interp.TypeDef
 	enumDefs        map[string]*interp.TypeDef
 	structSubs      map[string]map[string]*Type
@@ -832,7 +837,22 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		if p.QTrait != nil && len(p.QTrait.Segments) > 0 {
 			traitName = p.QTrait.Segments[len(p.QTrait.Segments)-1].Name
 		}
+		var targs []*Type
+		if p.QTrait != nil && len(p.QTrait.Segments) > 0 {
+			if ga := p.QTrait.Segments[len(p.QTrait.Segments)-1].Args; ga != nil && !ga.Paren {
+				for _, a := range ga.Args {
+					if a.Type != nil && a.AssocName == "" {
+						targs = append(targs, l.resolveType(a.Type, mod, selfTy, tyArgs))
+					}
+				}
+			}
+		}
 		for i, seg := range p.Segments {
+			if i == 0 && len(targs) > 0 {
+				// `<N1 as Add<N2>>::Output`: the trait's arguments select the impl.
+				cur = l.resolveAssocTypeArgs(cur, traitName, seg.Name, targs)
+				continue
+			}
 			tn := ""
 			if i == 0 {
 				tn = traitName
@@ -868,7 +888,17 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 		if base != nil {
 			cur := base
-			for _, seg := range p.Segments[1:] {
+			rest := p.Segments[1:]
+			// `U::ArrayType` with `U: ArrayLength<T>` in scope: the projection
+			// goes through the impl of `ArrayLength<T>`, which may bind T only
+			// through the trait arguments.
+			if first.Name != "Self" {
+				if tn, targs, ok := l.projTraitArgs(first.Name, rest[0].Name, selfTy, tyArgs); ok {
+					cur = l.resolveAssocTypeArgs(cur, tn, rest[0].Name, targs)
+					rest = rest[1:]
+				}
+			}
+			for _, seg := range rest {
 				cur = l.resolveAssocType(cur, "", seg.Name)
 			}
 			return cur
@@ -1740,6 +1770,20 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		baseName = cand
 	}
 	mangled := baseName + suffix.String()
+	// Field types like `data: U::ArrayType` see the definition's bounds.
+	var defGens *syntax.Generics
+	switch it := d.Item.(type) {
+	case *syntax.StructItem:
+		defGens = &it.Generics
+	case *syntax.EnumItem:
+		defGens = &it.Generics
+	}
+	savedGens := l.boundGens
+	l.boundGens = nil
+	if defGens != nil {
+		l.boundGens = []boundScope{{gens: defGens, mod: d.Mod}}
+	}
+	defer func() { l.boundGens = savedGens }()
 
 	switch d.Kind {
 	case interp.TDStruct, interp.TDUnion:
@@ -1965,6 +2009,7 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	if _, exists := l.fnMap[mangled]; exists {
 		return mangled, nil
 	}
+	defer l.pushFnBounds(fn)()
 	// Create function skeleton so recursive calls see its signature immediately.
 	mfn := &Function{
 		Name: mangled,
@@ -2542,6 +2587,158 @@ func isBlanketImpl(im *interp.Impl) bool {
 	return false
 }
 
+// resolveAssocTypeArgs resolves `<base as traitName<targs>>::assocName`:
+// among the trait's impls for base, the one whose trait arguments match
+// targs (a type may implement a generic trait several times, typenum's
+// `Add<B0>` / `Add<U>`). Falls back to resolveAssocType when none matches.
+func (l *lowerer) resolveAssocTypeArgs(base *Type, traitName, assocName string, targs []*Type) *Type {
+	if base == nil {
+		return UnitTy
+	}
+	try := func(im *interp.Impl) (*Type, bool) {
+		if im.Trait == nil || im.Trait.Name != traitName || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+			return nil, false
+		}
+		sub, ok := l.matchImplSelf(im, base)
+		if !ok {
+			return nil, false
+		}
+		ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+		if ga == nil {
+			return nil, false
+		}
+		paramSet := map[string]bool{}
+		for _, p := range im.Params {
+			paramSet[p] = true
+		}
+		i := 0
+		for _, a := range ga.Args {
+			if a.Type == nil || a.AssocName != "" {
+				continue
+			}
+			if i >= len(targs) || !l.matchTypePattern(a.Type, im.Mod, targs[i], paramSet, sub) {
+				return nil, false
+			}
+			i++
+		}
+		if astTy, ok := im.Types[assocName]; ok {
+			return l.resolveImplAssoc(im, astTy, base, sub), true
+		}
+		return nil, false
+	}
+	var td *interp.TypeDef
+	if base.Kind == TyStruct {
+		td = l.structDefs[base.Name]
+	} else if base.Kind == TyEnum {
+		td = l.enumDefs[base.Name]
+	}
+	if td != nil {
+		for _, im := range td.Impls {
+			if t, ok := try(im); ok {
+				return t
+			}
+		}
+	}
+	for _, tr := range l.allTraits {
+		if tr.Name != traitName {
+			continue
+		}
+		for _, im := range tr.Impls {
+			if t, ok := try(im); ok {
+				return t
+			}
+		}
+	}
+	return l.resolveAssocType(base, traitName, assocName)
+}
+
+// resolveImplAssoc resolves an impl's associated type definition with the
+// impl's bounds in scope (see projTraitArgs).
+func (l *lowerer) resolveImplAssoc(im *interp.Impl, astTy syntax.Type, self *Type, sub map[string]*Type) *Type {
+	saved := l.boundGens
+	l.boundGens = nil
+	if im.Item != nil {
+		l.boundGens = []boundScope{{gens: &im.Item.Generics, mod: im.Mod}}
+	}
+	defer func() { l.boundGens = saved }()
+	return l.resolveType(astTy, im.Mod, self, sub)
+}
+
+// boundScope is a generics list whose bounds are in scope while a type is
+// resolved (a struct's fields, an impl's associated types, a fn body).
+type boundScope struct {
+	gens *syntax.Generics
+	mod  *interp.Module
+}
+
+// pushFnBounds puts fn's impl and own generics in scope for projections
+// (see projTraitArgs), replacing the caller's; the returned func restores
+// them.
+func (l *lowerer) pushFnBounds(fn *interp.FnDef) func() {
+	saved := l.boundGens
+	l.boundGens = nil
+	if fn != nil && fn.Impl != nil && fn.Impl.Item != nil {
+		l.boundGens = append(l.boundGens, boundScope{gens: &fn.Impl.Item.Generics, mod: fn.Mod})
+	}
+	if fn != nil && fn.Item != nil {
+		l.boundGens = append(l.boundGens, boundScope{gens: &fn.Item.Sig.Generics, mod: fn.Mod})
+	}
+	return func() { l.boundGens = saved }
+}
+
+// projTraitArgs finds, for the projection `param::assoc`, the bound
+// `param: Trait<A..>` in the innermost scope declaring param whose trait
+// declares assoc and takes type arguments, and returns the trait's name with
+// the arguments resolved.
+func (l *lowerer) projTraitArgs(param, assoc string, selfTy *Type, tyArgs map[string]*Type) (string, []*Type, bool) {
+	for i := len(l.boundGens) - 1; i >= 0; i-- {
+		sc := l.boundGens[i]
+		var bounds []syntax.Bound
+		declared := false
+		for _, gp := range sc.gens.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == param {
+				declared = true
+				bounds = append(bounds, gp.Bounds...)
+			}
+		}
+		if !declared {
+			continue
+		}
+		for _, wp := range sc.gens.Where {
+			if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == param {
+				bounds = append(bounds, wp.Bounds...)
+			}
+		}
+		for _, b := range bounds {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			seg := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if seg.Args == nil || seg.Args.Paren {
+				continue
+			}
+			tr, ok := l.cp.ResolveType(b.Trait, sc.mod).(*interp.TraitDef)
+			if !ok {
+				continue
+			}
+			if _, has := tr.Types[assoc]; !has {
+				continue
+			}
+			var targs []*Type
+			for _, a := range seg.Args.Args {
+				if a.Type != nil && a.AssocName == "" {
+					targs = append(targs, l.resolveType(a.Type, sc.mod, selfTy, tyArgs))
+				}
+			}
+			if len(targs) > 0 {
+				return tr.Name, targs, true
+			}
+		}
+		return "", nil, false
+	}
+	return "", nil, false
+}
+
 // resolveAssocType resolves `<base as traitName>::assocName` (or `base::assocName` when traitName == "").
 func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Type {
 	if base == nil {
@@ -2591,7 +2788,7 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 					continue
 				}
 				if astTy, ok2 := im.Types[assocName]; ok2 {
-					return l.resolveType(astTy, im.Mod, cand, sub)
+					return l.resolveImplAssoc(im, astTy, cand, sub)
 				}
 				if def, ok2 := im.Trait.Types[assocName]; ok2 && def != nil && def.Type != nil {
 					return l.resolveType(def.Type, im.Trait.Mod, cand, sub)
@@ -2613,7 +2810,7 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 						continue
 					}
 					if astTy, ok2 := im.Types[assocName]; ok2 {
-						return l.resolveType(astTy, im.Mod, cand, sub)
+						return l.resolveImplAssoc(im, astTy, cand, sub)
 					}
 					if def, ok2 := tr.Types[assocName]; ok2 && def != nil && def.Type != nil {
 						return l.resolveType(def.Type, tr.Mod, cand, sub)

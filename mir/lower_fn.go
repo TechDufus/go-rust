@@ -48,7 +48,15 @@ type fnBuilder struct {
 	noDropLocals  map[LocalID]bool
 	// arrayLitInit is set while inferring the hint of a `let` initialized by an
 	// array literal, the only initializer an element-only array hint can type.
-	arrayLitInit   bool
+	arrayLitInit bool
+	// hintRecvDef is the generic type a `let` initializer constructs without
+	// type arguments (`let mut b = ArrayBuilder::new();`) while its hint is
+	// inferred: a later `b.m()` whose result has a known type pins it.
+	hintRecvDef *interp.TypeDef
+	// iterLocals marks `let` locals holding an iterator MIR materialized as
+	// a Vec (`let mut it = v.into_iter();`): `&mut it` is the iterator by
+	// reference (consumed as it is read), not a `&mut Vec`.
+	iterLocals     map[LocalID]bool
 	loops          []loopTarget
 	closureRets    []*closureReturnTarget
 	terminated     map[BlockID]bool
@@ -74,6 +82,7 @@ func (l *lowerer) lowerFn(w monoWork) error {
 	savedConsts := l.curConstArgs
 	l.curConstArgs = w.constArgs
 	defer func() { l.curConstArgs = savedConsts }()
+	defer l.pushFnBounds(w.fn)()
 	fb := &fnBuilder{
 		l:              l,
 		fn:             mfn,
@@ -930,8 +939,10 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				case *syntax.ArrayExpr, *syntax.ArrayRepeatExpr:
 					fb.arrayLitInit = true
 				}
+				fb.hintRecvDef = fb.untypedCtorDef(x.Init)
 				initHint = fb.inferLetHintFromStmts(pat.Name, rest, blockWant)
 				fb.arrayLitInit = false
+				fb.hintRecvDef = nil
 				if initHint == nil {
 					initHint = fb.inferGenericBuilderHint(pat.Name, x.Init, rest)
 				}
@@ -1014,6 +1025,12 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				if remP, ok2 := fb.chunkRem[val.Place.Local]; ok2 {
 					fb.chunkRem[id] = remP
 				}
+			}
+			if ty != nil && ty.Kind == TyVec && isIterChainExpr(x.Init) {
+				if fb.iterLocals == nil {
+					fb.iterLocals = map[LocalID]bool{}
+				}
+				fb.iterLocals[id] = true
 			}
 			fb.bindNameMarked(ip.Name, ip.Mark, id)
 			return
@@ -2377,6 +2394,22 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			}
 		}
 		switch ex := expr.(type) {
+		case *syntax.MethodCallExpr:
+			// `x.lower()` where the expected type's `lower` returns Self (and takes
+			// &self / self): x has the expected type.
+			if matchVarUse(ex.Recv) == 1 && (expected.Kind == TyStruct || expected.Kind == TyEnum) {
+				if fd, _, _ := fb.l.lookupMethod(expected, ex.Method); fd != nil && fd.Item != nil && fd.Item.Sig.SelfParam != nil && isSelfTypeAST(fd.Item.Sig.Ret) {
+					return expected
+				}
+			}
+			// `b.into_inner()` (ret `GenericArray<T, N>`) wanted as a known type,
+			// b built by an untyped `ArrayBuilder::new()`: the impl's params
+			// follow from the return type, and b is the impl's self type.
+			if matchVarUse(ex.Recv) == 1 && fb.hintRecvDef != nil {
+				if h := fb.recvFromMethodRet(fb.hintRecvDef, ex.Method, expected); h != nil {
+					return h
+				}
+			}
 		case *syntax.MatchExpr:
 			// `match var { Some(y) => <uses y with type expected>, .. }`
 			// pins var as Option<..>; otherwise arms flow `expected` on.
@@ -2404,6 +2437,14 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				if es, ok := ex.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
 					return matchHintInExpr(es.Expr, expected)
 				}
+			}
+		case *syntax.IfExpr:
+			// Both branches yield the expected type.
+			if h := matchHintInExpr(ex.Then, expected); h != nil {
+				return h
+			}
+			if ex.Else != nil {
+				return matchHintInExpr(ex.Else, expected)
 			}
 		case *syntax.RefExpr:
 			if expected.Kind == TyRef && expected.Elem != nil {
@@ -2654,14 +2695,32 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 							}
 						} else if td, okT := ent.(*interp.TypeDef); okT && td.Kind == interp.TDStruct && len(td.Generics) == 0 {
 							for i, ae := range x.Args {
-								if kind := matchVarUse(ae); kind != 0 && i < len(td.Fields) {
-									ftAst := td.Fields[i].Type
-									if !containsInfer(ftAst) {
-										ft := fb.l.resolveType(ftAst, td.Mod, nil, nil)
-										if h := unwrapHint(ft, kind); h != nil {
-											return h
-										}
+								if i >= len(td.Fields) || containsInfer(td.Fields[i].Type) {
+									continue
+								}
+								ft := fb.l.resolveType(td.Fields[i].Type, td.Mod, nil, nil)
+								if kind := matchVarUse(ae); kind != 0 {
+									if h := unwrapHint(ft, kind); h != nil {
+										return h
 									}
+								} else if h := matchHintInExpr(ae, ft); h != nil {
+									return h
+								}
+							}
+						}
+					} else if len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == "Self" && fb.selfTy != nil && fb.selfTy.Kind == TyStruct {
+						// `Self(a, b)` in an impl of a concrete tuple struct.
+						if sd := fb.l.structMap[fb.selfTy.Name]; sd != nil {
+							for i, ae := range x.Args {
+								if i >= len(sd.Fields) {
+									break
+								}
+								if kind := matchVarUse(ae); kind != 0 {
+									if h := unwrapHint(sd.Fields[i].Type, kind); h != nil {
+										return h
+									}
+								} else if h := matchHintInExpr(ae, sd.Fields[i].Type); h != nil {
+									return h
 								}
 							}
 						}
@@ -3444,4 +3503,63 @@ func (fb *fnBuilder) dropDiscardedCall(e syntax.Expr, op Operand) {
 	if int(id) < len(fb.fn.Locals) && fb.fn.Locals[id].Name == "" && !fb.movedLocals[id] && fb.l.needsDrop(fb.fn.Locals[id].Type) {
 		fb.emitDropLocal(id)
 	}
+}
+
+// isSelfTypeAST reports whether t is the bare type `Self`.
+func isSelfTypeAST(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	return ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self"
+}
+
+// untypedCtorDef returns the generic type an expression `Type::f(..)` calls
+// an associated fn of when the type is written without arguments, else nil.
+func (fb *fnBuilder) untypedCtorDef(e syntax.Expr) *interp.TypeDef {
+	ce, ok := unwrapParens(e).(*syntax.CallExpr)
+	if !ok {
+		return nil
+	}
+	pe, ok := unwrapParens(ce.Fn).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || pe.Path.QSelf != nil || len(pe.Path.Segments) < 2 {
+		return nil
+	}
+	segs := pe.Path.Segments
+	if segs[len(segs)-2].Args != nil {
+		return nil
+	}
+	ent := fb.l.cp.ResolveType(&syntax.Path{Global: pe.Path.Global, Segments: segs[:len(segs)-1]}, fb.mod)
+	if td, ok := ent.(*interp.TypeDef); ok && len(td.Generics) > 0 {
+		return td
+	}
+	return nil
+}
+
+// recvFromMethodRet returns the instance of td on which a `self` method named
+// method returns a value of type expected: the impl's parameters are inferred
+// from the method's return type, then substituted into its self type. nil
+// when no impl of td declares the method or some self parameter stays open.
+func (fb *fnBuilder) recvFromMethodRet(td *interp.TypeDef, method string, expected *Type) *Type {
+	for _, im := range td.Impls {
+		fd, ok := im.Fns[method]
+		if !ok || fd.Item == nil || fd.Item.Sig.SelfParam == nil || fd.Item.Sig.Ret == nil || im.Item == nil || im.SelfAST == nil {
+			continue
+		}
+		gset := map[string]bool{}
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam {
+				gset[gp.Name] = true
+			}
+		}
+		if len(gset) == 0 {
+			continue
+		}
+		inferred := map[string]*Type{}
+		fb.inferTypeParamFromAST(fd.Item.Sig.Ret, expected, gset, inferred)
+		if mentionsUnboundParam(im.SelfAST, gset, inferred) {
+			continue
+		}
+		if t := fb.l.resolveType(im.SelfAST, im.Mod, nil, inferred); t != nil && (t.Kind == TyStruct || t.Kind == TyEnum) {
+			return t
+		}
+	}
+	return nil
 }

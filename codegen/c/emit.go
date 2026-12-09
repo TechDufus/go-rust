@@ -2600,6 +2600,12 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		v := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = (%s)->ptr[0]; (%s)->len--; if ((%s)->len > 0) memmove((%s)->ptr, (%s)->ptr + 1, (%s)->len * sizeof((%s)->ptr[0])); }\n",
 			v, dst, dst, dst, v, v, v, v, v, v, v)
+	case "vec_skip_front":
+		// An iterator held as a Vec gave its first n elements away (moved
+		// out, not dropped): close the gap.
+		v, n := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    { size_t _n = %s; if (_n > (%s)->len) _n = (%s)->len; (%s)->len -= _n; if ((%s)->len > 0 && _n > 0) memmove((%s)->ptr, (%s)->ptr + _n, (%s)->len * sizeof((%s)->ptr[0])); }\n",
+			n, v, v, v, v, v, v, v, v)
 	case "vec_iter_next_back":
 		v := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s)->len--; (%s).is_some = true; (%s).val = (%s)->ptr[(%s)->len]; }\n",

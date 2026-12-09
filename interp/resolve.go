@@ -804,12 +804,25 @@ func (in *Interp) resolvePathType(path *syntax.Path, m *Module, fr *Frame, env m
 	if path.QSelf != nil {
 		qty := in.resolveTyCtx(path.QSelf, m, fr, env, self)
 		var tr *TraitDef
+		var targs []*Ty
 		if path.QTrait != nil {
 			tr, _ = in.resolvePathIn(path.QTrait, nsType, m, fr).(*TraitDef)
+			if qs := path.QTrait.Segments; len(qs) > 0 && qs[len(qs)-1].Args != nil && !qs[len(qs)-1].Args.Paren {
+				for _, a := range qs[len(qs)-1].Args.Args {
+					if a.Type != nil && a.AssocName == "" {
+						targs = append(targs, in.resolveTyCtx(a.Type, m, fr, env, self))
+					}
+				}
+			}
 		}
 		t := qty
-		for _, s := range segs {
-			t = in.assocType(t, s.Name, tr)
+		for i, s := range segs {
+			if i == 0 && tr != nil && len(targs) > 0 {
+				// `<N1 as Add<N2>>::Output`: the trait's arguments select the impl.
+				t = in.assocTypeArgs(t, s.Name, tr, targs)
+			} else {
+				t = in.assocType(t, s.Name, tr)
+			}
 			tr = nil
 		}
 		return t
@@ -927,6 +940,34 @@ func (in *Interp) assocType(t *Ty, name string, tr *TraitDef) *Ty {
 		return r
 	}
 	return inferTy
+}
+
+// assocTypeArgs resolves `<T as Tr<targs>>::Name`: only impls of Tr whose
+// self type matches t and whose trait arguments match targs count, with
+// their parameters bound from both. Unknown unless exactly one impl matches
+// (typenum's `Add` has one impl per operand shape).
+func (in *Interp) assocTypeArgs(t *Ty, name string, tr *TraitDef, targs []*Ty) *Ty {
+	if t == nil || !t.known() {
+		return inferTy
+	}
+	var found *Ty
+	n := 0
+	for _, im := range t.Def.Impls {
+		if im.Trait != tr {
+			continue
+		}
+		at, ok := im.Types[name]
+		if !ok || !in.implMatchesTy(im, t) || !in.implMatchesTraitArgs(im, targs) {
+			continue
+		}
+		env := in.traitArgBindings(im, targs, nil, in.implEnvFor(im, t))
+		found = in.resolveTyIn(at, im.Mod, env, t)
+		n++
+	}
+	if n != 1 {
+		return inferTy
+	}
+	return found
 }
 
 // implEnvFor binds an impl's generic parameters by matching its self type

@@ -1641,6 +1641,26 @@ func (in *Interp) evalMatch(e *syntax.MatchExpr, fr *Frame, want *Ty) Value {
 // `Ok(x) => x` beside `Err(..) => return ..` Result<want, E> with E from the
 // enclosing function's return type. nil when the arms say nothing.
 func (in *Interp) matchScrutWant(e *syntax.MatchExpr, want *Ty, fr *Frame) *Ty {
+	// `match T::make(b) { Ok(s) => Some(W(s)), .. }`: s's use pins T's
+	// arguments (a const N), as rustc infers them from later uses.
+	for _, arm := range e.Arms {
+		tp, ok := arm.Pat.(*syntax.TupleStructPat)
+		if !ok || tp.Path == nil || len(tp.Path.Segments) == 0 || len(tp.Elems) != 1 {
+			continue
+		}
+		ip, ok := tp.Elems[0].(*syntax.IdentPat)
+		if !ok || ip.Sub != nil {
+			continue
+		}
+		if h := in.armUseHint(arm.Body, ip.Name, fr); h != nil {
+			switch tp.Path.Segments[len(tp.Path.Segments)-1].Name {
+			case "Ok":
+				return defTy(resultDef, h, inferTy)
+			case "Some":
+				return defTy(optionDef, h)
+			}
+		}
+	}
 	if !want.known() || len(e.Arms) != 2 {
 		return nil
 	}
@@ -1673,6 +1693,99 @@ func (in *Interp) matchScrutWant(e *syntax.MatchExpr, want *Ty, fr *Frame) *Ty {
 		return defTy(resultDef, want, inferTy)
 	}
 	return nil
+}
+
+// armUseHint finds, in a match arm body, a tuple-struct constructor taking
+// name directly or as `name.m()` with m returning Self (`W(s)`,
+// `Self(s.to_ascii_lowercase())`), and returns that field's type when it is
+// fully known. nil otherwise.
+func (in *Interp) armUseHint(body syntax.Expr, name string, fr *Frame) *Ty {
+	var found *Ty
+	var visit func(e syntax.Expr)
+	visit = func(e syntax.Expr) {
+		if found != nil || e == nil {
+			return
+		}
+		switch x := unwrapParen(e).(type) {
+		case *syntax.BlockExpr:
+			if n := len(x.Stmts); n > 0 {
+				if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok {
+					visit(es.Expr)
+				}
+			}
+		case *syntax.CallExpr:
+			pe, ok := unwrapParen(x.Fn).(*syntax.PathExpr)
+			if !ok || pe.Path == nil {
+				return
+			}
+			var def *TypeDef
+			var self *Ty
+			if len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == "Self" && fr != nil && fr.selfTy.known() {
+				def, self = fr.selfTy.Def, fr.selfTy
+			} else if d, ok := in.resolvePath(pe.Path, nsType, fr).(*TypeDef); ok {
+				def = d
+			}
+			if def != nil && def.Kind == TDStruct && len(def.Fields) == len(x.Args) {
+				for i, a := range x.Args {
+					if !argIsBinding(a, name, in, def, i, fr) {
+						continue
+					}
+					env := map[string]*Ty{}
+					if self != nil {
+						for j, g := range def.Generics {
+							if j < len(self.Args) {
+								env[g] = self.Args[j]
+							}
+						}
+					}
+					if ft := in.resolveTyIn(def.Fields[i].Type, def.Mod, env, self); fullyTyped(ft) {
+						found = ft
+						return
+					}
+				}
+			}
+			for _, a := range x.Args {
+				visit(a)
+			}
+		}
+	}
+	visit(body)
+	return found
+}
+
+// argIsBinding reports whether constructor argument a is the binding name,
+// or `name.m()` with m a method returning Self on field i's type.
+func argIsBinding(a syntax.Expr, name string, in *Interp, def *TypeDef, i int, fr *Frame) bool {
+	a = unwrapParen(a)
+	switch x := a.(type) {
+	case *syntax.BlockExpr:
+		if n := len(x.Stmts); n > 0 {
+			if es, ok := x.Stmts[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				return argIsBinding(es.Expr, name, in, def, i, fr)
+			}
+		}
+		return false
+	case *syntax.IfExpr:
+		// `if c { s.to_ascii_uppercase() } else { s }`: either branch pins it.
+		return argIsBinding(x.Then, name, in, def, i, fr) || x.Else != nil && argIsBinding(x.Else, name, in, def, i, fr)
+	}
+	isName := func(e syntax.Expr) bool {
+		pe, ok := unwrapParen(e).(*syntax.PathExpr)
+		return ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.QSelf == nil && pe.Path.Segments[0].Name == name
+	}
+	if isName(a) {
+		return true
+	}
+	mc, ok := a.(*syntax.MethodCallExpr)
+	if !ok || len(mc.Args) != 0 || !isName(mc.Recv) {
+		return false
+	}
+	ft := in.resolveTyIn(def.Fields[i].Type, def.Mod, map[string]*Ty{}, nil)
+	if !ft.known() {
+		return false
+	}
+	fn, _, _, _ := in.findAssoc(ft, mc.Method, nil)
+	return fn != nil && fn.Item != nil && fn.Item.Sig.SelfParam != nil && isSelfPath(fn.Item.Sig.Ret)
 }
 
 // exprDiverges reports whether e never yields a value: return, break,

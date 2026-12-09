@@ -44,6 +44,50 @@ func peelIterChain(e syntax.Expr) (syntax.Expr, []iterStage) {
 	return cur, stages
 }
 
+// iterProducingMethods return iterators (which MIR may materialize as a Vec).
+var iterProducingMethods = map[string]bool{
+	"iter": true, "iter_mut": true, "into_iter": true, "drain": true,
+	"lines": true, "split": true, "rsplit": true, "splitn": true, "rsplitn": true,
+	"split_whitespace": true, "split_ascii_whitespace": true, "split_terminator": true,
+	"split_inclusive": true, "chars": true, "bytes": true, "char_indices": true,
+	"matches": true, "keys": true, "values": true, "windows": true, "chunks": true,
+	"map": true, "filter": true, "filter_map": true, "flat_map": true, "flatten": true,
+	"take": true, "skip": true, "take_while": true, "skip_while": true, "step_by": true,
+	"rev": true, "cloned": true, "copied": true, "enumerate": true, "zip": true,
+	"chain": true, "peekable": true, "inspect": true,
+}
+
+// isIterChainExpr reports whether e is a method call producing an iterator
+// (`s.lines()`, `v.iter().map(f)`), as opposed to a collection.
+func isIterChainExpr(e syntax.Expr) bool {
+	mc, ok := unwrapParens(e).(*syntax.MethodCallExpr)
+	return ok && iterProducingMethods[mc.Method]
+}
+
+// isUnnamedTemp reports whether p is a whole compiler temporary (not a user
+// variable or a projection into one): a materialized iterator it may consume.
+func (fb *fnBuilder) isUnnamedTemp(p Place) bool {
+	return len(p.Projs) == 0 && int(p.Local) < len(fb.fn.Locals) && fb.fn.Locals[p.Local].Name == ""
+}
+
+// iterLocalByMutRef returns the place of `it` when e is `&mut it` and it is
+// an iterator local (see fnBuilder.iterLocals).
+func (fb *fnBuilder) iterLocalByMutRef(e syntax.Expr) (Place, bool) {
+	re, ok := unwrapParens(e).(*syntax.RefExpr)
+	if !ok || !re.Mut || fb.iterLocals == nil {
+		return Place{}, false
+	}
+	pe, ok := unwrapParens(re.X).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || len(pe.Path.Segments) != 1 {
+		return Place{}, false
+	}
+	p, found := fb.lookupVarPlace(pe.Path.Segments[0].Name)
+	if !found || len(p.Projs) != 0 || !fb.iterLocals[p.Local] || p.Type == nil || p.Type.Kind != TyVec {
+		return Place{}, false
+	}
+	return p, true
+}
+
 // resolveIterSource lowers a root iterator source (Vec/Slice/Array/HashSet/str.lines()/str.chars())
 // into a sliceable/indexable collection Place plus yield-by-ref flags.
 func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bool, yieldMut bool, ok bool) {

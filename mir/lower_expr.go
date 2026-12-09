@@ -2710,7 +2710,11 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 			if tp, ok := arm.Pat.(*syntax.TupleStructPat); ok && tp.Path != nil && len(tp.Path.Segments) > 0 {
 				nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
 				if nm == "Ok" && len(tp.Elems) == 1 {
-					if okTy := fb.inferEnumTypeFromPat(tp.Elems[0]); okTy != nil {
+					okTy := fb.inferEnumTypeFromPat(tp.Elems[0])
+					if okTy == nil {
+						okTy = fb.armBindingHint(arm, tp.Elems[0])
+					}
+					if okTy != nil {
 						errTy := StringTy
 						if fb.fn != nil && fb.fn.RetType != nil && fb.fn.RetType.Kind == TyResult && fb.fn.RetType.Err != nil {
 							errTy = fb.fn.RetType.Err
@@ -2719,7 +2723,11 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 						break
 					}
 				} else if nm == "Some" && len(tp.Elems) == 1 {
-					if elemTy := fb.inferEnumTypeFromPat(tp.Elems[0]); elemTy != nil {
+					elemTy := fb.inferEnumTypeFromPat(tp.Elems[0])
+					if elemTy == nil {
+						elemTy = fb.armBindingHint(arm, tp.Elems[0])
+					}
+					if elemTy != nil {
 						scrutWant = &Type{Kind: TyOption, Elem: elemTy}
 						break
 					}
@@ -2871,6 +2879,42 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: resPlace}
 	}
 	return fb.unitOp()
+}
+
+// armBindingHint infers the type of the identifier bound by pat (the inner
+// pattern of `Ok(x)` / `Some(x)`) from how the arm's guard and body use x:
+// `match T::make(b) { Ok(s) => Some(W(s)), .. }` pins T's arguments from
+// W's field, as rustc infers them from later uses. nil when nothing does.
+func (fb *fnBuilder) armBindingHint(arm syntax.MatchArm, pat syntax.Pat) *Type {
+	ip, ok := pat.(*syntax.IdentPat)
+	if !ok || ip.Sub != nil || ip.ByRef {
+		return nil
+	}
+	// The arm's value flows into the match, not out of the fn: its tail is
+	// scanned as a plain statement (no return-type hint).
+	var body []syntax.Stmt
+	if b, isBlk := unwrapParens(arm.Body).(*syntax.BlockExpr); isBlk {
+		body = append([]syntax.Stmt(nil), b.Stmts...)
+		if n := len(body); n > 0 {
+			if es, ok := body[n-1].(*syntax.ExprStmt); ok && !es.Semi {
+				body[n-1] = &syntax.ExprStmt{Expr: es.Expr, Semi: true}
+			}
+		}
+	} else {
+		body = []syntax.Stmt{&syntax.ExprStmt{Expr: arm.Body, Semi: true}}
+	}
+	// Body first, then the guard; a unit "hint" (from a method call on x
+	// whose type is unknown) says nothing about x.
+	scans := [][]syntax.Stmt{body}
+	if arm.Guard != nil {
+		scans = append(scans, []syntax.Stmt{&syntax.ExprStmt{Expr: arm.Guard}})
+	}
+	for _, stmts := range scans {
+		if h := fb.inferLetHintFromStmts(ip.Name, stmts, nil); h != nil && h.Kind != TyUnit {
+			return h
+		}
+	}
+	return nil
 }
 
 // armDiverges reports whether a match arm body never yields a value:

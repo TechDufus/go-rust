@@ -214,9 +214,11 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 		}
 	}
 	if sig.SelfParam == nil && fn.Impl != nil && fn.Impl.Item != nil && fr.want.known() && !fullyTyped(fr.selfTy) {
-		// `Tiny::make(..)` without const arguments, wanted as `Tiny<3>` (or
-		// `Result<Tiny<3>, _>`): implConstParam pins Self from the want, so the
-		// return type and `Self::other(..)` calls in the body see it.
+		// `GenericArray::clone_from_slice(..)` / `Tiny::make(..)` without
+		// arguments, wanted as `GenericArray<u32, U3>` (or `Result<Self, _>` /
+		// `Option<Self>` of it): the want pins the impl's parameters, so the
+		// return type and `Self::other(..)` calls in the body see them.
+		in.bindImplParamsFromWant(fn, fr)
 		for _, gp := range fn.Impl.Item.Generics.Params {
 			if gp.Kind == syntax.ConstParam {
 				in.implConstParam(gp.Name, fr)
@@ -388,6 +390,50 @@ func (in *Interp) implConstParam(name string, fr *Frame) (Value, bool) {
 		return in.coerce(in.evalConstExpr(d, fn.Impl.SelfDef.Mod, ty), ty), true
 	}
 	return Value{}, false
+}
+
+// bindImplParamsFromWant binds the impl's still-unbound type parameters of
+// an associated fn called without type arguments by unifying its return
+// type (`Self`, `GenericArray<T, N>`, `Result<Self, E>`, `Option<Self>`)
+// with the wanted type, and refreshes the frame's self type.
+func (in *Interp) bindImplParamsFromWant(fn *FnDef, fr *Frame) {
+	ret := fn.Item.Sig.Ret
+	want := fr.want
+	if ret == nil || fn.Impl.SelfAST == nil {
+		return
+	}
+	if pt, ok := ret.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
+		seg := pt.Path.Segments[0]
+		switch {
+		case seg.Name == "Self":
+			ret = fn.Impl.SelfAST
+		case (seg.Name == "Result" && want.Def == resultDef || seg.Name == "Option" && want.Def == optionDef) &&
+			seg.Args != nil && len(seg.Args.Args) > 0 && len(want.Args) > 0 && isSelfPath(seg.Args.Args[0].Type):
+			ret, want = fn.Impl.SelfAST, want.Args[0]
+		}
+	}
+	env := map[string]*Ty{}
+	for _, p := range fn.Impl.Params {
+		if cur := fr.tyEnv[p]; cur == nil || !cur.known() && cur.Const == nil {
+			env[p] = nil
+		}
+	}
+	if len(env) == 0 {
+		return
+	}
+	in.unifyAST(ret, want, fn.Mod, env)
+	bound := false
+	for p, t := range env {
+		if t != nil && (t.known() || t.Const != nil) {
+			fr.tyEnv[p] = t
+			bound = true
+		}
+	}
+	if bound && fn.Impl.SelfDef != nil {
+		if st := in.resolveTy(fn.Impl.SelfAST, fr); st.known() {
+			fr.selfTy = st
+		}
+	}
 }
 
 // isSelfPath reports whether t is the bare type `Self`.

@@ -1,0 +1,13 @@
+"c" ""
+Some("z") Some('o')
+Some("bbbb")
+drop 1
+drop 2
+got 3
+drop 3
+Some("b") Some("b")
+["a", "b"]
+Some("y")
+["x", "y"] Some(1)
+Some(["y"]) Some(["x", "y"])
+end
