@@ -746,6 +746,19 @@ func (e *emitter) emitVecHelpers(vt *mir.Type, cname, elemC string) {
 		return
 	}
 	e.emittedHelp[cname] = true
+	// RawVec's amortized growth: max(2 * cap, needed, MIN_NON_ZERO_CAP),
+	// the minimum being 8 for 1-byte elements, 4 up to 1 KiB, else 1.
+	fmt.Fprintf(&e.helperDecls, `static inline void %s_grow(%s *v, size_t need) {
+    if (need <= v->cap) return;
+    size_t nc = v->cap * 2;
+    if (nc < need) nc = need;
+    size_t mn = sizeof(%s) == 1 ? 8 : (sizeof(%s) <= 1024 ? 4 : 1);
+    if (nc < mn) nc = mn;
+    v->ptr = (%s *)realloc(v->ptr, nc * sizeof(%s));
+    if (!v->ptr) gr_panic("oom");
+    v->cap = nc;
+}
+`, cname, cname, elemC, elemC, elemC, elemC)
 	fmt.Fprintf(&e.helperDecls, `static inline %s %s_new(void) { %s v = { NULL, 0, 0 }; return v; }
 static inline %s %s_with_cap(size_t c) {
     %s v = { NULL, 0, c };
@@ -753,12 +766,7 @@ static inline %s %s_with_cap(size_t c) {
     return v;
 }
 static inline void %s_push(%s *v, %s val) {
-    if (v->len >= v->cap) {
-        size_t nc = v->cap ? v->cap * 2 : 8;
-        v->ptr = (%s *)realloc(v->ptr, nc * sizeof(%s));
-        if (!v->ptr) gr_panic("oom");
-        v->cap = nc;
-    }
+    %s_grow(v, v->len + 1);
     v->ptr[v->len++] = val;
 }
 static inline %s %s_from_elem(%s val, size_t n) {
@@ -782,7 +790,7 @@ static inline %s %s_remove(%s *v, size_t idx) {
 }
 `, cname, cname, cname,
 		cname, cname, cname, elemC, elemC,
-		cname, cname, elemC, elemC, elemC,
+		cname, cname, elemC, cname,
 		cname, cname, elemC, cname, cname,
 		cname, cname, cname, cname, cname, elemC,
 		elemC, cname, cname, elemC, elemC)
@@ -929,6 +937,19 @@ func (e *emitter) fnSignature(fn *mir.Function) string {
 }
 
 func (e *emitter) emitFunction(out *strings.Builder, fn *mir.Function) error {
+	if fn.Memo {
+		// The body computes the value; fn itself returns it from a cache.
+		body := *fn
+		body.Memo = false
+		body.Name = fn.Name + "__compute"
+		if err := e.emitFunction(out, &body); err != nil {
+			return err
+		}
+		retC := e.cType(fn.RetType)
+		out.WriteString(e.fnSignature(fn))
+		fmt.Fprintf(out, " {\n    static bool done = false;\n    static %s val;\n    if (!done) { val = %s(); done = true; }\n    return val;\n}\n", retC, body.Name)
+		return nil
+	}
 	out.WriteString(e.fnSignature(fn))
 	out.WriteString(" {\n")
 	paramSet := map[mir.LocalID]bool{}
@@ -1462,6 +1483,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "vec_capacity":
 		fmt.Fprintf(out, "    %s = (%s)->cap;\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "vec_reserve":
+		vt := rv.Elems[0].Type().Elem
+		fmt.Fprintf(out, "    %s_grow(%s, (%s)->len + (size_t)(%s));\n", e.cType(vt), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "vec_reserve_exact":
 		vp, addp := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
 		vt := rv.Elems[0].Type().Elem
 		elemC := e.cType(vt.Elem)

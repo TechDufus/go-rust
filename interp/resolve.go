@@ -1828,8 +1828,41 @@ func (in *Interp) constValue(c *ConstDef) Value {
 		t = in.resolveTyIn(c.Type, c.Mod, nil, nil)
 	}
 	v := in.evalConstExpr(c.Expr, c.Mod, t)
-	c.val = &v
+	// Each use of a const is a fresh value: one owning heap or interior-
+	// mutable state (`Cell::new(5)`, `Vec::new()`) is evaluated again per use,
+	// since copyVal would share that state between the uses.
+	if constCacheable(v) {
+		c.val = &v
+	}
 	return v
+}
+
+// constCacheable reports whether v is only inline data (and shared
+// references), so copyVal of one cached value gives independent copies.
+func constCacheable(v Value) bool {
+	switch v.T {
+	case VTuple, VArray:
+		for _, x := range v.R.(*List).E {
+			if !constCacheable(x) {
+				return false
+			}
+		}
+	case VStruct:
+		for _, x := range v.R.(*Struct).F {
+			if !constCacheable(x) {
+				return false
+			}
+		}
+	case VEnum:
+		for _, x := range v.R.(*Enum).F {
+			if !constCacheable(x) {
+				return false
+			}
+		}
+	case VVec, VBox, VNative, VString:
+		return false
+	}
+	return true
 }
 
 // evalConstExpr evaluates an expression in a fresh frame of module m.

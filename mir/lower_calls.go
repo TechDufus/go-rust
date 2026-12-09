@@ -7621,7 +7621,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		if bty.Kind == TyVec && len(e.Args) == 1 {
 			add := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
 			refP := fb.refOfPlace(base, true)
-			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_reserve", Elems: []Operand{{Kind: OpCopy, Place: refP}, add}, Type: UnitTy})
+			intr := "vec_reserve"
+			if e.Method == "reserve_exact" {
+				intr = "vec_reserve_exact"
+			}
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: refP}, add}, Type: UnitTy})
 			return fb.unitOp()
 		}
 		if bty.Kind == TyString && len(e.Args) == 1 {

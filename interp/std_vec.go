@@ -244,6 +244,7 @@ func init() {
 			} else if len(l.E) > 0 {
 				v = coerceLike(v, l.E[0])
 			}
+			in.vecGrow(l, len(l.E)+1, false, v)
 			l.E = append(l.E, v)
 			return unitV
 		},
@@ -263,6 +264,7 @@ func init() {
 			if i > len(l.E) {
 				in.panicf(c.pos, "insertion index (is %d) should be <= len (is %d)", i, len(l.E))
 			}
+			in.vecGrow(l, len(l.E)+1, false, args[1])
 			l.E = append(l.E, Value{})
 			copy(l.E[i+1:], l.E[i:])
 			l.E[i] = args[1]
@@ -320,12 +322,15 @@ func init() {
 				if v.T == VRef {
 					v = copyVal(*v.Ref())
 				}
+				in.vecGrow(l, len(l.E)+1, false, v)
 				l.E = append(l.E, v)
 			}
 		},
 		"extend_from_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			l := listOf(recv)
-			for _, v := range in.elemsOf(args[0], c.pos) {
+			src := in.elemsOf(args[0], c.pos)
+			in.vecGrow(l, len(l.E)+len(src), false)
+			for _, v := range src {
 				l.E = append(l.E, in.cloneValue(v, c.pos))
 			}
 			return unitV
@@ -333,6 +338,7 @@ func init() {
 		"append": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			l := listOf(recv)
 			other := deref(args[0]).List()
+			in.vecGrow(l, len(l.E)+len(other.E), false)
 			l.E = append(l.E, other.E...)
 			other.E = nil
 			return unitV
@@ -463,6 +469,7 @@ func init() {
 				l.E = l.E[:n]
 				return unitV
 			}
+			in.vecGrow(l, n, false)
 			for len(l.E) < n {
 				l.E = append(l.E, in.cloneValue(args[1], c.pos))
 			}
@@ -475,6 +482,7 @@ func init() {
 				l.E = l.E[:n]
 				return unitV
 			}
+			in.vecGrow(l, n, false)
 			for len(l.E) < n {
 				l.E = append(l.E, in.callValue(args[1], nil, nil, c.pos))
 			}
@@ -483,9 +491,23 @@ func init() {
 		"capacity": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return usizeV(cap(listOf(recv).E))
 		},
-		"reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
-		"shrink_to_fit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"reserve": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			in.vecGrow(l, len(l.E)+args[0].Int(), false)
+			return unitV
+		},
+		"reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			in.vecGrow(l, len(l.E)+args[0].Int(), true)
+			return unitV
+		},
+		"shrink_to_fit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			l := listOf(recv)
+			if cap(l.E) > len(l.E) {
+				l.E = append(make([]Value, 0, len(l.E)), l.E...)
+			}
+			return unitV
+		},
 		// Allocation never fails in the interpreter.
 		"try_reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
 		"try_reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
@@ -1268,4 +1290,37 @@ func intoIterMode(c *callCtx, recv *Value) iterMode {
 		return iterRef
 	}
 	return iterValue
+}
+
+// vecGrow gives l room for need elements the way std's RawVec grows: exactly
+// (reserve_exact), else to max(2 * cap, need, MIN_NON_ZERO_CAP) where the
+// minimum is 8 for 1-byte elements, 4 up to 1 KiB and 1 above, so capacity()
+// reports what rustc's Vec would.
+func (in *Interp) vecGrow(l *List, need int, exact bool, sample ...Value) {
+	if need <= cap(l.E) {
+		return
+	}
+	nc := need
+	if !exact {
+		nc = max(2*cap(l.E), need)
+		et := l.Elem
+		if !et.known() && len(l.E) > 0 {
+			et = in.valueTy(l.E[0])
+		} else if !et.known() && len(sample) > 0 {
+			et = in.valueTy(sample[0])
+		}
+		mn := 4
+		if et.known() {
+			switch sz := in.layoutOf(et).size; {
+			case sz == 1:
+				mn = 8
+			case sz > 1024:
+				mn = 1
+			}
+		}
+		nc = max(nc, mn)
+	}
+	ne := make([]Value, len(l.E), nc)
+	copy(ne, l.E)
+	l.E = ne
 }

@@ -666,6 +666,19 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		if cv, ok := fb.l.tryEvalConstScalar(d.Expr, d.Mod, ty); ok {
 			return Operand{Kind: OpConst, Const: cv}
 		}
+		if d.Expr != nil && ty.Kind != TyUnit && !fb.l.needsDrop(ty) {
+			// Computed once; each use copies the value (no drop glue to own).
+			name, err := fb.l.ensureConstFn(d, ty)
+			if err != nil {
+				fb.err = err
+				return fb.unitOp()
+			}
+			tmp := fb.newTemp(ty)
+			nextBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermCall, Callee: name, Dest: &tmp, Next: nextBB})
+			fb.cur = nextBB
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
 		if d.Expr != nil {
 			savedMod := fb.mod
 			fb.mod = d.Mod

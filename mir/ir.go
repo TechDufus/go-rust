@@ -307,6 +307,9 @@ type Function struct {
 	Locals  []Local
 	Blocks  []*BasicBlock
 	ExportC bool
+	// Memo marks a zero-argument function whose result is computed once
+	// and then returned from a cache (a const item's value).
+	Memo bool
 }
 
 // BasicBlock is a straight-line sequence of statements ending in a Terminator.

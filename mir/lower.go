@@ -155,11 +155,14 @@ type lowerer struct {
 	usedFnNames     map[string]int
 	staticNames     map[*interp.ConstDef]string
 	usedStaticNames map[string]int
-	resolvingAssoc  map[string]bool
-	checkingTrait   map[string]bool
-	curConstArgs    map[string]int64
-	queue           []monoWork
-	closureSeq      int
+	// constFns maps a const item lowered once into a Memo function (see
+	// ensureConstFn) to that function's name.
+	constFns       map[*interp.ConstDef]string
+	resolvingAssoc map[string]bool
+	checkingTrait  map[string]bool
+	curConstArgs   map[string]int64
+	queue          []monoWork
+	closureSeq     int
 }
 
 func (l *lowerer) ensureWrappingStruct(elem *Type) *Type {
@@ -280,6 +283,70 @@ func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
 	l.staticDefs = append(l.staticDefs, staticEntry{sd: sd, cd: cd})
 	l.prog.Statics = append(l.prog.Statics, sd)
 	return sd
+}
+
+// ensureConstFn lowers const item cd (of type ty) into a zero-argument Memo
+// function computing its value once, and returns the function's name. Uses
+// call it instead of re-lowering the initializer each time: a const built
+// from other consts (sha2's K32X4 from K32) would otherwise repeat their
+// whole initializers at every element. The value is computed once, as rustc
+// does at compile time, so the borrowed rvalues it holds are promoted once.
+func (l *lowerer) ensureConstFn(cd *interp.ConstDef, ty *Type) (string, error) {
+	if name, ok := l.constFns[cd]; ok {
+		return name, nil
+	}
+	if l.constFns == nil {
+		l.constFns = map[*interp.ConstDef]string{}
+	}
+	cratePfx := ""
+	if cd.Mod != nil && cd.Mod.Crate != nil && cd.Mod.Crate.Name != "" && cd.Mod.Crate.Name != "main" {
+		cratePfx = cd.Mod.Crate.Name + "_"
+	}
+	name := "gr_const_" + sanitizeIdent(cratePfx+cd.Mod.Path+"_"+cd.Name)
+	if n := l.usedStaticNames[name]; n > 0 {
+		l.usedStaticNames[name] = n + 1
+		name = fmt.Sprintf("%s__c%d", name, n)
+	} else {
+		l.usedStaticNames[name] = 1
+	}
+	l.constFns[cd] = name
+	mfn := &Function{
+		Name:    name,
+		Rust:    cd.Name,
+		RetType: ty,
+		Locals:  []Local{{ID: 0, Name: "_ret", Type: ty, Mut: true}},
+		Memo:    true,
+	}
+	l.fnMap[name] = mfn
+	l.prog.Functions = append(l.prog.Functions, mfn)
+	savedConsts, savedBounds := l.curConstArgs, l.boundGens
+	l.curConstArgs, l.boundGens = nil, nil
+	defer func() { l.curConstArgs, l.boundGens = savedConsts, savedBounds }()
+	fb := &fnBuilder{
+		l:            l,
+		fn:           mfn,
+		mod:          cd.Mod,
+		terminated:   map[BlockID]bool{},
+		localFns:     map[string]*interp.FnDef{},
+		localConsts:  map[string]*syntax.ConstItem{},
+		localTypes:   map[string]*interp.TypeDef{},
+		movedLocals:  map[LocalID]bool{},
+		inStaticInit: true,
+	}
+	fb.cur = fb.newBlock()
+	val := fb.coerce(fb.lowerExpr(cd.Expr, ty), ty)
+	if fb.err != nil {
+		return "", fb.err
+	}
+	if !fb.termSet(fb.cur) {
+		rv := Rvalue{Kind: RvUse, Left: val, Type: ty}
+		if vt := val.Type(); vt != nil && vt.Kind == TyPtr && ty.Kind == TyPtr && !TypeEq(vt, ty) {
+			rv = Rvalue{Kind: RvCast, Left: val, CastTy: ty, Type: ty}
+		}
+		fb.emitAssign(Place{Local: 0, Type: ty}, rv)
+		fb.terminate(Terminator{Kind: TermReturn})
+	}
+	return name, nil
 }
 
 func (l *lowerer) tryEvalConstScalar(e syntax.Expr, mod *interp.Module, want *Type) (ConstVal, bool) {
