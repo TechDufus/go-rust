@@ -1336,6 +1336,21 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		elemC := e.cType(rv.Type.Elem)
 		fmt.Fprintf(out, "    { %s %s = %s; %s.len = %s.len; %s.cap = %s.len; %s.ptr = %s.len ? (%s *)malloc(%s.len * sizeof(%s)) : NULL; if (%s.len) memcpy(%s.ptr, %s.ptr, %s.len * sizeof(%s)); }\n",
 			e.cType(rv.Elems[0].Type()), s, e.emitOp(fn, rv.Elems[0]), dst, s, dst, s, dst, s, elemC, s, elemC, s, dst, s, s, elemC)
+	case "vec_splice":
+		// Vec::drain / Vec::splice: remove [lo, hi) into dst, then move src's
+		// elements into the gap (src's buffer is consumed).
+		v, lo, hi, src, n, m, old := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
+		elemC := e.cType(rv.Type.Elem)
+		fmt.Fprintf(out, "    { %s *%s = %s; size_t %s = %s, %s = %s; %s %s = %s; size_t %s = %s->len;\n",
+			e.cType(rv.Type), v, e.emitOp(fn, rv.Elems[0]), lo, e.emitOp(fn, rv.Elems[1]), hi, e.emitOp(fn, rv.Elems[2]), e.cType(rv.Elems[3].Type()), src, e.emitOp(fn, rv.Elems[3]), old, v)
+		fmt.Fprintf(out, "      if (%s > %s) { char _b[96]; snprintf(_b, sizeof(_b), \"slice index starts at %%zu but ends at %%zu\", %s, %s); gr_panic(_b); }\n", lo, hi, lo, hi)
+		fmt.Fprintf(out, "      if (%s > %s) { char _b[96]; snprintf(_b, sizeof(_b), \"range end index %%zu out of range for slice of length %%zu\", %s, %s); gr_panic(_b); }\n", hi, old, hi, old)
+		fmt.Fprintf(out, "      size_t %s = %s - %s, %s = %s.len; %s.len = %s; %s.cap = %s; %s.ptr = %s ? (%s *)malloc(%s * sizeof(%s)) : NULL; if (%s) memcpy(%s.ptr, %s->ptr + %s, %s * sizeof(%s));\n",
+			n, hi, lo, m, src, dst, n, dst, n, dst, n, elemC, n, elemC, n, dst, v, lo, n, elemC)
+		fmt.Fprintf(out, "      if (%s - %s + %s > %s->cap) { %s->cap = %s - %s + %s; %s->ptr = (%s *)realloc(%s->ptr, %s->cap * sizeof(%s)); }\n",
+			old, n, m, v, v, old, n, m, v, elemC, v, v, elemC)
+		fmt.Fprintf(out, "      if (%s > %s) memmove(%s->ptr + %s + %s, %s->ptr + %s, (%s - %s) * sizeof(%s));\n", old, hi, v, lo, m, v, hi, old, hi, elemC)
+		fmt.Fprintf(out, "      if (%s) memcpy(%s->ptr + %s, %s.ptr, %s * sizeof(%s)); %s->len = %s - %s + %s; free(%s.ptr); }\n", m, v, lo, src, m, elemC, v, old, n, m, src)
 	case "vec_free_buffer":
 		fmt.Fprintf(out, "    free((%s).ptr);\n", e.emitOp(fn, rv.Elems[0]))
 	case "fmt_delegate":

@@ -1,0 +1,22 @@
+[1, 4, 5, 6] [2, 3]
+[4, 5, 6]
+[4, 10, 11, 12, 6] [5]
+[7, 4, 10, 11, 12, 6]
+[7, 4, 12, 6]
+[] [7, 4, 12, 6] true
+["a", "x", "y", "c"] ["b"]
+drop 2
+after drain stmt
+kept 1
+drop 1
+drop 4
+drop 5
+truncated 2
+drop 20
+replaced
+drop 9
+drop 3
+cleared 0
+[xxhi] [hixx]
+3 3
+drop 21

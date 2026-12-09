@@ -4488,6 +4488,8 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				a := fb.lowerExpr(args[0], nil)
 				et := a.Type().Elem
 				b := fb.coerce(fb.lowerExpr(args[1], et), et)
+				// The new value moves into the place: its source is not dropped again.
+				fb.markMoved(b)
 				tmp := fb.newTemp(et)
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_replace", Elems: []Operand{a, b}, Type: et})
 				return Operand{Kind: OpCopy, Place: tmp}, true
@@ -6821,6 +6823,21 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			ne.Method = alias
 			return fb.lowerStdMethod(recvPlace, &ne, want)
 		}
+		if bty.Deque && (e.Method == "as_slices" || e.Method == "as_mut_slices") && len(e.Args) == 0 {
+			// The deque is stored contiguously: everything, then an empty tail.
+			isMut := e.Method == "as_mut_slices"
+			st := &Type{Kind: TySlice, Elem: bty.Elem, Mut: isMut}
+			lenP := fb.newTemp(UsizeTy)
+			fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: base, Type: UsizeTy})
+			whole := fb.newTemp(st)
+			fb.emitAssign(whole, Rvalue{Kind: RvSlice, Place: base, Mut: isMut, Type: st})
+			empty := fb.newTemp(st)
+			fb.emitAssign(empty, Rvalue{Kind: RvSlice, Place: base, Mut: isMut, Left: Operand{Kind: OpCopy, Place: lenP}, HasLo: true, Right: Operand{Kind: OpCopy, Place: lenP}, HasHi: true, Type: st})
+			tt := &Type{Kind: TyTuple, Elems: []*Type{st, st}}
+			tup := fb.newTemp(tt)
+			fb.emitAssign(tup, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: []Operand{{Kind: OpCopy, Place: whole}, {Kind: OpCopy, Place: empty}}, Type: tt})
+			return Operand{Kind: OpCopy, Place: tup}
+		}
 		if bty.Deque && e.Method == "remove" && len(e.Args) == 1 {
 			// `VecDeque::remove(i) -> Option<T>`: None past the end.
 			idx := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
@@ -7340,6 +7357,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 
 	case "clear":
 		if bty.Kind == TyVec {
+			fb.dropVecTail(base, fb.intOp(0, UsizeTy))
 			refP := fb.refOfPlace(base, true)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_clear", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: UnitTy})
 			return fb.unitOp()
@@ -7353,6 +7371,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 	case "truncate":
 		if bty.Kind == TyVec && len(e.Args) == 1 {
 			n := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
+			fb.dropVecTail(base, n)
 			refP := fb.refOfPlace(base, true)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_truncate", Elems: []Operand{{Kind: OpCopy, Place: refP}, n}, Type: UnitTy})
 			return fb.unitOp()
@@ -12116,6 +12135,34 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: base}
 		}
 
+	case "drain", "splice":
+		// `v.drain(lo..hi)` / `v.splice(lo..hi, items)`: the removed elements
+		// (the iterator, materialized as a Vec); splice inserts items in their
+		// place.
+		nargs := 1
+		if e.Method == "splice" {
+			nargs = 2
+		}
+		if bty.Kind == TyVec && !bty.Deque && len(e.Args) == nargs {
+			if rng, ok := unwrapParens(e.Args[0]).(*syntax.RangeExpr); ok {
+				vt := &Type{Kind: TyVec, Elem: bty.Elem}
+				lo, hi := fb.rangeBounds(rng, base)
+				var src Operand
+				if e.Method == "splice" {
+					src = fb.collectionAsVec(fb.lowerExpr(e.Args[1], vt), bty.Elem)
+				} else {
+					st := fb.newTemp(vt)
+					fb.emitAssign(st, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: vt})
+					src = Operand{Kind: OpCopy, Place: st}
+				}
+				fb.markMoved(src)
+				refP := fb.refOfPlace(base, true)
+				out := fb.newTemp(vt)
+				fb.emitAssign(out, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_splice", Elems: []Operand{{Kind: OpCopy, Place: refP}, lo, hi, src}, Type: vt})
+				return Operand{Kind: OpCopy, Place: out}
+			}
+		}
+
 	case "swap_remove":
 		if bty.Kind == TyVec && len(e.Args) == 1 {
 			idx := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
@@ -12589,15 +12636,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: res}
 		}
 
-	case "trim_matches", "trim_end_matches", "trim_start_matches":
+	case "trim_matches", "trim_end_matches", "trim_start_matches", "trim_left_matches", "trim_right_matches":
 		if (bty.Kind == TyStr || bty.Kind == TyString) && len(e.Args) == 1 {
 			s := Operand{Kind: OpCopy, Place: base}
 			if bty.Kind == TyString {
 				s = fb.coerce(s, StrTy)
 			}
 			sPlace := fb.toPlace(s)
-			trimStart := e.Method == "trim_start_matches" || e.Method == "trim_matches"
-			trimEnd := e.Method == "trim_end_matches" || e.Method == "trim_matches"
+			trimStart := e.Method == "trim_start_matches" || e.Method == "trim_left_matches" || e.Method == "trim_matches"
+			trimEnd := e.Method == "trim_end_matches" || e.Method == "trim_right_matches" || e.Method == "trim_matches"
 			isClosureArg := false
 			if _, okCl := unwrapParens(e.Args[0]).(*syntax.ClosureExpr); okCl {
 				isClosureArg = true

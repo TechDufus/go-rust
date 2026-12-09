@@ -981,6 +981,12 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				return
 			}
 		}
+		if _, wild := x.Pat.(*syntax.WildPat); wild && x.Init != nil {
+			// `let _ = mem::replace(..);`: binds nothing, so a call's owned
+			// result is dropped at the end of the statement.
+			fb.dropDiscardedCall(x.Init, val)
+			return
+		}
 		fb.markMoved(val)
 		if x.Else != nil {
 			// let PAT = init else { diverge };
@@ -1038,7 +1044,10 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			}
 			return
 		}
-		fb.lowerExpr(x.Expr, nil)
+		op := fb.lowerExpr(x.Expr, nil)
+		if x.Semi {
+			fb.dropDiscardedCall(x.Expr, op)
+		}
 
 	case *syntax.MacroStmt:
 		if bname := fb.l.cp.BuiltinMacroName(x.Mac, fb.mod); bname != "" {
@@ -3417,4 +3426,22 @@ func sameNamedSubs(names []string, tyArgs map[string]*Type) map[string]*Type {
 		sub[n] = t
 	}
 	return sub
+}
+
+// dropDiscardedCall drops the owned result op of a call or method call e
+// whose value a statement discards (`v.drain(1..2);`, `let _ = f();`):
+// rustc drops such temporaries at the end of the statement.
+func (fb *fnBuilder) dropDiscardedCall(e syntax.Expr, op Operand) {
+	switch unwrapParens(e).(type) {
+	case *syntax.CallExpr, *syntax.MethodCallExpr:
+	default:
+		return
+	}
+	if op.Kind != OpCopy || len(op.Place.Projs) != 0 || fb.termSet(fb.cur) {
+		return
+	}
+	id := op.Place.Local
+	if int(id) < len(fb.fn.Locals) && fb.fn.Locals[id].Name == "" && !fb.movedLocals[id] && fb.l.needsDrop(fb.fn.Locals[id].Type) {
+		fb.emitDropLocal(id)
+	}
 }

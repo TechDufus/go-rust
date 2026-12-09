@@ -1226,6 +1226,77 @@ func (l *lowerer) zeroSized(t *Type, depth int) bool {
 	return true
 }
 
+// rangeBounds lowers a range written over collection place coll to its
+// half-open usize bounds: a missing start is 0, a missing end coll's
+// length, and an inclusive end is one past.
+func (fb *fnBuilder) rangeBounds(rng *syntax.RangeExpr, coll Place) (Operand, Operand) {
+	lo := fb.intOp(0, UsizeTy)
+	if rng.Lo != nil {
+		lo = fb.coerce(fb.lowerExpr(rng.Lo, UsizeTy), UsizeTy)
+	}
+	lop := fb.newTemp(UsizeTy)
+	fb.emitAssign(lop, Rvalue{Kind: RvUse, Left: lo, Type: UsizeTy})
+	hip := fb.newTemp(UsizeTy)
+	if rng.Hi != nil {
+		hi := fb.coerce(fb.lowerExpr(rng.Hi, UsizeTy), UsizeTy)
+		if rng.Inclusive {
+			fb.emitAssign(hip, Rvalue{Kind: RvBinary, Op: "+", Left: hi, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+		} else {
+			fb.emitAssign(hip, Rvalue{Kind: RvUse, Left: hi, Type: UsizeTy})
+		}
+	} else {
+		fb.emitAssign(hip, Rvalue{Kind: RvLen, Place: coll, Type: UsizeTy})
+	}
+	return Operand{Kind: OpCopy, Place: lop}, Operand{Kind: OpCopy, Place: hip}
+}
+
+// dropVecTail drops the elements of Vec place v from index from to its end,
+// in index order (Vec::truncate / clear drop what they remove), when the
+// element type has drop glue.
+func (fb *fnBuilder) dropVecTail(v Place, from Operand) {
+	if v.Type == nil || v.Type.Kind != TyVec || !fb.l.needsDrop(v.Type.Elem) {
+		return
+	}
+	idx := fb.newTemp(UsizeTy)
+	fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: from, Type: UsizeTy})
+	lenP := fb.newTemp(UsizeTy)
+	fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: v, Type: UsizeTy})
+	condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	fb.cur = condBB
+	cmp := fb.newTemp(BoolTy)
+	fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+	fb.cur = bodyBB
+	fb.emitDropPlace(Place{Local: v.Local, Projs: append(append([]Projection{}, v.Projs...), Projection{Kind: ProjIndex, IndexLocal: idx.Local, Type: v.Type.Elem}), Type: v.Type.Elem})
+	fb.emitAssign(idx, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	fb.cur = exitBB
+}
+
+// collectionAsVec turns an owned Vec, array or slice of elem into a Vec
+// operand (a Vec passes through; arrays and slices are copied out).
+func (fb *fnBuilder) collectionAsVec(v Operand, elem *Type) Operand {
+	t := v.Type()
+	if t == nil {
+		return v
+	}
+	for t.Kind == TyRef && t.Elem != nil {
+		v = Operand{Kind: OpCopy, Place: fb.derefPlace(fb.toPlace(v))}
+		t = t.Elem
+	}
+	switch t.Kind {
+	case TyVec:
+		return v
+	case TyArray, TySlice:
+		vt := &Type{Kind: TyVec, Elem: elem}
+		tmp := fb.newTemp(vt)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "slice_to_vec", Elems: []Operand{fb.placeAsSlice(fb.toPlace(v), false)}, Type: vt})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	return v
+}
+
 // retypeSlice copies slice operand v into a temp whose type differs only in
 // the FatPtr flag (raw `*const [T]` vs `&[T]`; one C type).
 func (fb *fnBuilder) retypeSlice(v Operand, fat bool) Operand {
