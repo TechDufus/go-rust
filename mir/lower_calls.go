@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"strconv"
 	"strings"
@@ -396,6 +397,13 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 	if me, isMac := fnExpr.(*syntax.MacroExpr); isMac {
 		if exp := fb.l.cp.ExpandExprMacro(me.Mac, fb.mod); exp != nil {
 			fnExpr = unwrapParens(exp)
+		}
+	}
+	// `(if is_err { Err } else { Ok })(v)` (icu_locale_core): evaluate the
+	// condition, then the arguments, then call the chosen path.
+	if ie, isIf := fnExpr.(*syntax.IfExpr); isIf {
+		if ds := desugarIfCallee(ie, e); ds != nil {
+			return fb.lowerExpr(ds, want)
 		}
 	}
 	pe, ok := fnExpr.(*syntax.PathExpr)
@@ -1828,7 +1836,9 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 		}
 		if concrete.Kind == TyRef {
 			fb.inferTypeParamFromAST(x.Elem, concrete.Elem, gset, out)
-		} else if concrete.Kind == TyDynTrait || concrete.Kind == TyStr || concrete.Kind == TySlice {
+		} else if concrete.Kind == TyDynTrait || concrete.Kind == TyStr || concrete.Kind == TySlice || concrete.Kind == TyFormatter {
+			// These MIR types already are the reference (`&mut Formatter` is
+			// FormatterTy), so `&mut W` binds W to the whole type.
 			fb.inferTypeParamFromAST(x.Elem, concrete, gset, out)
 		}
 	case *syntax.SliceType:
@@ -2296,6 +2306,8 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 		if want != nil && fn.Item.Sig.Ret != nil {
 			fb.inferTypeParamFromAST(fn.Item.Sig.Ret, want, unbound, sub)
 			inferConstParamsFromAST(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
+			// `-> TinyAsciiStr<Q>` wanted as `TinyAsciiStr<8>`: Q = 8.
+			fb.l.inferImplConstsFromStruct(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
 		}
 		preArgs := make([]Operand, len(argExprs))
 		for i, ae := range argExprs {
@@ -2323,6 +2335,8 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 							hint = fb.intTraitBoundHint(fn, pname)
 						}
 					}
+				} else if h := fb.refFnBoundHint(fn, pTy, unbound, sub, selfTy); h != nil {
+					hint = h
 				} else if at, isArr := pTy.(*syntax.ArrayType); isArr && len(unboundConsts) > 0 && !mentionsUnboundParam(at.Elem, unbound, sub) {
 					elemT := fb.l.resolveType(at.Elem, fn.Mod, selfTy, sub)
 					hint = &Type{Kind: TySlice, Elem: elemT}
@@ -2348,6 +2362,7 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 					}
 					if len(unboundConsts) > 0 {
 						inferConstParamsFromAST(fn.Item.Sig.Params[i].Type, v.Type(), unboundConsts, constArgs)
+						fb.l.inferImplConstsFromStruct(fn.Item.Sig.Params[i].Type, v.Type(), unboundConsts, constArgs)
 					}
 				}
 			}
@@ -2622,6 +2637,7 @@ func (fb *fnBuilder) emitUserCallOpsWithConsts(fn *interp.FnDef, selfTy *Type, s
 			if want != nil && fn.Item.Sig.Ret != nil {
 				fb.inferTypeParamFromAST(fn.Item.Sig.Ret, want, unbound, sub)
 				inferConstParamsFromAST(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
+				fb.l.inferImplConstsFromStruct(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
 			}
 			for i, op := range argOps {
 				if i < len(fn.Item.Sig.Params) {
@@ -2630,6 +2646,7 @@ func (fb *fnBuilder) emitUserCallOpsWithConsts(fn *interp.FnDef, selfTy *Type, s
 					}
 					if len(unboundConsts) > 0 {
 						inferConstParamsFromAST(fn.Item.Sig.Params[i].Type, op.Type(), unboundConsts, constArgs)
+						fb.l.inferImplConstsFromStruct(fn.Item.Sig.Params[i].Type, op.Type(), unboundConsts, constArgs)
 					}
 				}
 			}
@@ -3274,6 +3291,17 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 	}
 	last := p.Segments[len(p.Segments)-1].Name
 	prev := p.Segments[len(p.Segments)-2].Name
+	if prev == "TypeId" && last == "of" && len(args) == 0 {
+		// `TypeId::of::<T>()`: TypeId is a u64, an FNV-64 hash of the
+		// monomorphized type (equal exactly for equal types).
+		if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) == 1 && ga.Args[0].Type != nil {
+			if t := fb.l.resolveType(ga.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs); t != nil {
+				h := fnv.New64a()
+				h.Write([]byte(t.Mangle()))
+				return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUint, Type: U64Ty, Uint: h.Sum64()}}, true
+			}
+		}
+	}
 	// Resolve type aliases / generic type params / Self pointing to primitives or std containers
 	// (e.g. `type Chunk = usize; Chunk::from_le_bytes(...)`, `type MapImpl = BTreeMap<...>; MapImpl::new()`).
 	if primTypeByName(prev) == nil && prev != "Vec" && prev != "String" && prev != "Box" && prev != "Option" && prev != "Result" && prev != "HashMap" && prev != "BTreeMap" && prev != "HashSet" && prev != "BTreeSet" {
@@ -4307,13 +4335,34 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: alignTmp}, CastTy: pt, Type: pt})
 				return Operand{Kind: OpCopy, Place: tmp}, true
 			}
-		case "new_unchecked":
+		case "new_unchecked", "from":
 			if len(args) == 1 {
-				v := fb.lowerExpr(args[0], nil)
-				if v.Type() != nil && v.Type().Kind == TyPtr && v.Type().Elem != nil {
-					elem = v.Type().Elem
+				var aw *Type
+				if want != nil && (want.Kind == TyDynTrait || want.Kind == TySlice || want.Kind == TyStr) {
+					aw = want
+				}
+				v := fb.lowerExpr(args[0], aw)
+				vt := v.Type()
+				if vt != nil && (vt.Kind == TyStr || vt.Kind == TySlice || vt.Kind == TyDynTrait) {
+					// `NonNull<str / [T] / dyn Tr>` is the fat pointer.
+					return fb.coerce(v, nonNullTy(vt)), true
+				}
+				if vt != nil && vt.Kind == TyRef && vt.Elem != nil && (vt.Elem.Kind == TyStr || vt.Elem.Kind == TySlice || vt.Elem.Kind == TyDynTrait) {
+					return fb.coerce(v, nonNullTy(vt.Elem)), true
+				}
+				if vt != nil && (vt.Kind == TyPtr || vt.Kind == TyRef) && vt.Elem != nil {
+					elem = vt.Elem
 				}
 				pt := &Type{Kind: TyPtr, Elem: elem, Mut: true}
+				if vt != nil && vt.Kind == TyRef {
+					tmp := fb.newTemp(pt)
+					fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: v, CastTy: pt, Type: pt})
+					v = Operand{Kind: OpCopy, Place: tmp}
+				}
+				if want != nil && want.Kind == TyDynTrait {
+					// `NonNull<dyn Tr>` wanted from a thin pointer: unsize.
+					return fb.coerce(v, want), true
+				}
 				return fb.coerce(v, pt), true
 			}
 		case "new":
@@ -4828,14 +4877,18 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			}
 			return Operand{Kind: OpCopy, Place: fb.refOfPlace(bp, last == "as_mut")}, true
 		}
-		if last == "into_raw" && len(args) == 1 {
+		if (last == "into_raw" || last == "leak") && len(args) == 1 {
 			bOp := fb.lowerExpr(args[0], nil)
 			fb.markMoved(bOp)
 			elem := UnitTy
 			if bOp.Type() != nil && bOp.Type().Elem != nil {
 				elem = bOp.Type().Elem
 			}
+			// `Box::leak` is `into_raw` typed as `&'static mut T`.
 			pt := &Type{Kind: TyPtr, Elem: elem, Mut: true}
+			if last == "leak" {
+				pt = &Type{Kind: TyRef, Elem: elem, Mut: true}
+			}
 			tmp := fb.newTemp(pt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: bOp, CastTy: pt, Type: pt})
 			return Operand{Kind: OpCopy, Place: tmp}, true
@@ -5398,30 +5451,13 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		} else {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
+	} else if (e.Method == "ok_or" || e.Method == "ok_or_else") && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
+		// `o.ok_or(e)` wanted as Result<T, E>: o is Option<T>.
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyOption, Elem: want.Ok}))
+	} else if inner := fb.mapCtorRecvWant(e, want); inner != nil {
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, inner))
 	} else if e.Method == "map" && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
-		var innerOk *Type
-		if pe, ok := unwrapParens(e.Args[0]).(*syntax.PathExpr); ok && len(pe.Path.Segments) >= 1 {
-			last := pe.Path.Segments[len(pe.Path.Segments)-1].Name
-			if last == "Some" && want.Ok.Kind == TyOption && want.Ok.Elem != nil {
-				innerOk = want.Ok.Elem
-			} else if last == "new" && len(pe.Path.Segments) >= 2 && pe.Path.Segments[len(pe.Path.Segments)-2].Name == "Box" && want.Ok.Kind == TyBox && want.Ok.Elem != nil {
-				innerOk = want.Ok.Elem
-			} else if want.Ok.Kind == TyEnum {
-				if en := fb.l.enumMap[want.Ok.Name]; en != nil {
-					for _, v := range en.Variants {
-						if v.Name == last && len(v.Fields) == 1 {
-							innerOk = v.Fields[0].Type
-							break
-						}
-					}
-				}
-			}
-		}
-		if innerOk != nil {
-			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: innerOk, Err: want.Err}))
-		} else {
-			recvPlace = fb.lowerPlace(e.Recv)
-		}
+		recvPlace = fb.lowerPlace(e.Recv)
 	} else if e.Method == "map_err" && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
 		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, want))
 	} else if (e.Method == "assume_init" || e.Method == "assume_init_read") && len(e.Args) == 0 && want != nil {
@@ -5575,6 +5611,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 									}
 								}
 							}
+						} else if h := fb.refFnBoundHint(fn, pTy, gset, sub, st); h != nil {
+							hint = h
 						} else if it, isAPIT := pTy.(*syntax.ImplTraitType); isAPIT {
 							// `cb: impl FnOnce(&[&[u8]]) -> R`: the closure's params are
 							// known even while R is not.
@@ -11649,14 +11687,41 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "cast":
-		if bty.Kind == TyPtr && len(e.Args) == 0 {
+		isFat := bty.Kind == TyStr || bty.Kind == TySlice && bty.FatPtr
+		if (bty.Kind == TyPtr || isFat) && len(e.Args) == 0 {
 			et := U8Ty
 			if e.Turbo != nil && len(e.Turbo.Args) > 0 && e.Turbo.Args[0].Type != nil {
 				et = fb.l.resolveType(e.Turbo.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
 			} else if want != nil && want.Kind == TyPtr && want.Elem != nil {
 				et = want.Elem
 			}
+			src := Operand{Kind: OpCopy, Place: base}
+			if isFat {
+				// `NonNull<str>::cast::<U>()` / `*const [T] as *const U`:
+				// the data pointer, without the length.
+				var dp *Type
+				if bty.Kind == TyStr {
+					dp = &Type{Kind: TyPtr, Elem: U8Ty}
+					d := fb.newTemp(dp)
+					fb.emitAssign(d, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_as_ptr", Elems: []Operand{src}, Type: dp})
+					src = Operand{Kind: OpCopy, Place: d}
+				} else {
+					dp = &Type{Kind: TyPtr, Elem: bty.Elem, Mut: bty.Mut}
+					d := fb.newTemp(dp)
+					fb.emitAssign(d, Rvalue{Kind: RvIntrinsic, Intrinsic: "slice_as_ptr", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(base, bty.Mut)}}, Type: dp})
+					src = Operand{Kind: OpCopy, Place: d}
+				}
+			}
 			pt := &Type{Kind: TyPtr, Elem: et, Mut: bty.Mut}
+			tmp := fb.newTemp(pt)
+			fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: src, CastTy: pt, Type: pt})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "cast_mut", "cast_const":
+		// `*const T` <-> `*mut T`: the same address, other mutability.
+		if bty.Kind == TyPtr && len(e.Args) == 0 {
+			pt := &Type{Kind: TyPtr, Elem: bty.Elem, Mut: e.Method == "cast_mut"}
 			tmp := fb.newTemp(pt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: base}, CastTy: pt, Type: pt})
 			return Operand{Kind: OpCopy, Place: tmp}
@@ -13765,6 +13830,9 @@ func (fb *fnBuilder) lowerDefaultValue(ty *Type, pos syntax.Pos) Operand {
 		tmp := fb.newTemp(StringTy)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_new", Type: StringTy})
 		return Operand{Kind: OpCopy, Place: tmp}
+	case TySlice:
+		// `<&[T]>::default()`: the empty slice (a zeroed fat pointer, len 0).
+		return Operand{Kind: OpCopy, Place: fb.newTemp(ty)}
 	case TyVec:
 		tmp := fb.newTemp(ty)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: ty})
@@ -14316,4 +14384,129 @@ func implConstsToTypeDef(selfAST syntax.Type, td *interp.TypeDef, implConsts map
 		}
 	}
 	return out
+}
+
+// refFnBoundHint is the hint for an argument to a parameter `f: &mut F` (or
+// `&F`) whose F is an unbound type parameter with an Fn-trait bound
+// (icu_locale_core's `for_each_subtag_str(&mut |subtag| ..)`): a reference to
+// the closure type the bound describes, so the closure's params are typed.
+func (fb *fnBuilder) refFnBoundHint(fn *interp.FnDef, pTy syntax.Type, gset map[string]bool, sub map[string]*Type, selfTy *Type) *Type {
+	rt, ok := pTy.(*syntax.RefType)
+	if !ok {
+		return nil
+	}
+	pt, ok := rt.Elem.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || len(pt.Path.Segments) != 1 {
+		return nil
+	}
+	name := pt.Path.Segments[0].Name
+	if !gset[name] || sub[name] != nil {
+		return nil
+	}
+	if h := fb.fnBoundHint(fn, name, gset, sub, selfTy); h != nil {
+		return &Type{Kind: TyRef, Elem: h, Mut: rt.Mut}
+	}
+	return nil
+}
+
+// desugarIfCallee rewrites `(if c { A } else { B })(args)`, where A and B are
+// paths (constructors or functions), as
+// `{ let c' = c; let a0 = args0; ..; if c' { A(a0, ..) } else { B(a0, ..) } }`,
+// keeping rustc's order: the callee's condition, then the arguments. nil when
+// the callee has another shape.
+func desugarIfCallee(ie *syntax.IfExpr, call *syntax.CallExpr) syntax.Expr {
+	tailPath := func(e syntax.Expr) *syntax.PathExpr {
+		b, ok := unwrapParens(e).(*syntax.BlockExpr)
+		if !ok || b == nil || len(b.Stmts) != 1 {
+			return nil
+		}
+		es, ok := b.Stmts[0].(*syntax.ExprStmt)
+		if !ok || es.Semi {
+			return nil
+		}
+		pe, _ := unwrapParens(es.Expr).(*syntax.PathExpr)
+		return pe
+	}
+	if _, isLet := ie.Cond.(*syntax.LetExpr); isLet || ie.Else == nil {
+		return nil
+	}
+	thenP, elseP := tailPath(ie.Then), tailPath(ie.Else)
+	if thenP == nil || elseP == nil {
+		return nil
+	}
+	pos := call.Pos
+	name := func(s string) *syntax.PathExpr {
+		return &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: s, Pos: pos}}}}
+	}
+	stmts := []syntax.Stmt{&syntax.LetStmt{Pos: pos, Pat: &syntax.IdentPat{Name: "__gr_callee_cond", Pos: pos}, Init: ie.Cond}}
+	var args []syntax.Expr
+	for i, a := range call.Args {
+		n := fmt.Sprintf("__gr_callee_arg%d", i)
+		stmts = append(stmts, &syntax.LetStmt{Pos: pos, Pat: &syntax.IdentPat{Name: n, Pos: pos}, Init: a})
+		args = append(args, name(n))
+	}
+	branch := func(p *syntax.PathExpr) *syntax.BlockExpr {
+		c := &syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Fn: p, Args: args}
+		return &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: pos}, Stmts: []syntax.Stmt{&syntax.ExprStmt{Expr: c}}}
+	}
+	stmts = append(stmts, &syntax.ExprStmt{Expr: &syntax.IfExpr{ExprBase: syntax.ExprBase{Pos: pos}, Cond: name("__gr_callee_cond"), Then: branch(thenP), Else: branch(elseP)}})
+	return &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: pos}, Stmts: stmts}
+}
+
+// mapCtorRecvWant types the receiver of `r.map(C)` wanted as Result<T, E> /
+// Option<T> when C is a one-argument constructor of T (`Some`, `Box::new`, an
+// enum variant, a tuple struct by name or `Self`): r is Result<A, E> /
+// Option<A> with A that argument's type (`s.parse().ok().map(Self)` parses
+// into the field type). nil otherwise.
+func (fb *fnBuilder) mapCtorRecvWant(e *syntax.MethodCallExpr, want *Type) *Type {
+	if e.Method != "map" || len(e.Args) != 1 || want == nil {
+		return nil
+	}
+	var out *Type
+	switch {
+	case want.Kind == TyResult && want.Ok != nil:
+		out = want.Ok
+	case want.Kind == TyOption && want.Elem != nil:
+		out = want.Elem
+	default:
+		return nil
+	}
+	pe, ok := unwrapParens(e.Args[0]).(*syntax.PathExpr)
+	if !ok || len(pe.Path.Segments) == 0 {
+		return nil
+	}
+	segs := pe.Path.Segments
+	last := segs[len(segs)-1].Name
+	var arg *Type
+	switch {
+	case last == "Some" && out.Kind == TyOption:
+		arg = out.Elem
+	case last == "new" && len(segs) >= 2 && segs[len(segs)-2].Name == "Box" && out.Kind == TyBox:
+		arg = out.Elem
+	case out.Kind == TyEnum:
+		if en := fb.l.enumMap[out.Name]; en != nil {
+			for _, v := range en.Variants {
+				if v.Name == last && len(v.Fields) == 1 {
+					arg = v.Fields[0].Type
+					break
+				}
+			}
+		}
+	case out.Kind == TyStruct:
+		sd := fb.l.structMap[out.Name]
+		if sd == nil || !sd.Tuple || len(sd.Fields) != 1 {
+			return nil
+		}
+		isSelf := len(segs) == 1 && last == "Self" && fb.selfTy != nil && TypeEq(fb.selfTy, out)
+		if isSelf || strings.SplitN(sd.Rust, "<", 2)[0] == last {
+			arg = sd.Fields[0].Type
+		}
+	}
+	if arg == nil {
+		return nil
+	}
+	if want.Kind == TyResult {
+		return &Type{Kind: TyResult, Ok: arg, Err: want.Err}
+	}
+	return &Type{Kind: TyOption, Elem: arg}
 }

@@ -2087,7 +2087,19 @@ func init() {
 		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return refOfPlace(in.ptrPlace(recv.R.(*NonNullObj).p, c.pos), true)
 		},
-		"cast": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
+		"cast": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			// `NonNull<str>::cast::<u8>()` views the data as the target type.
+			var target *Ty
+			if c != nil && c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil {
+				target = in.resolveTy(c.turbo.Args[0].Type, c.fr)
+			} else if c != nil && c.want.known() && c.want.Def == nativeDefs["NonNull"] {
+				target = c.want.arg(0)
+			}
+			if !target.known() {
+				return *recv
+			}
+			return nn(in.castPtr(recv.R.(*NonNullObj).p, defTy(ptrDef, target)))
+		},
 		"add": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return nn(ptrAdd(in, recv.R.(*NonNullObj).p, args[0].Int64(), c.pos))
 		},

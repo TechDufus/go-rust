@@ -1,0 +1,7 @@
+Some(Sub(Id(116, 120))) Some(Sub(Id(116, 120))) Ok(Sub(Id(116, 120)))
+None None Err("bad")
+Some(Num(300))
+[Num(1), Num(7)]
+Ok(P { a: 2, b: "v2" }) Err(P { a: 5, b: "v5" })
+9 11
+Ext { n: 4, other: [], name: "" } 0 0

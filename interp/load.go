@@ -1126,42 +1126,57 @@ func (in *Interp) loadConstBlockItems(parent *Module, b *syntax.BlockExpr) {
 	if in.g.blockMods != nil {
 		in.g.blockMods[b] = bm
 	}
-	for _, s := range b.Stmts {
+	in.loadConstBlockStmts(bm, b.Stmts, 0)
+	// Hoist pending impls/enums to parent so settleModule registers them once sibling types exist.
+	parent.pendingImpls = append(parent.pendingImpls, bm.pendingImpls...)
+	bm.pendingImpls = nil
+	parent.pendingEnums = append(parent.pendingEnums, bm.pendingEnums...)
+	bm.pendingEnums = nil
+}
+
+// loadConstBlockStmts collects the items of a const block's statements into
+// bm, expanding item-producing macro statements recursively (bitflags'
+// `__impl_public_bitflags!` expands to `__impl_bitflags!`, which declares the
+// inherent impl).
+func (in *Interp) loadConstBlockStmts(bm *Module, stmts []syntax.Stmt, depth int) {
+	if depth > 32 {
+		return
+	}
+	for _, s := range stmts {
 		switch st := s.(type) {
 		case *syntax.ItemStmt:
 			in.collectItem(bm, st.Item)
 		case *syntax.MacroStmt:
 			// Only expand macro statements that resolve to a non-std macro_rules! item (e.g. `_serde::__require_serde_not_serde_core!()`),
 			// parsing as statements so expression-only macros like `foo!()` inside const blocks succeed cleanly.
-			if md := in.findMacro(st.Mac.Path, bm); md != nil && md.builtin == "" && (md.mod == nil || md.mod.Crate != in.g.std) {
-				var stmts []syntax.Stmt
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							if _, ok := r.(*CompileError); !ok {
-								panic(r)
-							}
+			md := in.findMacro(st.Mac.Path, bm)
+			if md == nil || md.builtin != "" || md.mod != nil && md.mod.Crate == in.g.std {
+				continue
+			}
+			var sub []syntax.Stmt
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						if _, ok := r.(*CompileError); !ok {
+							panic(r)
 						}
-					}()
-					toks := in.expandUser(md, st.Mac)
-					p := syntax.NewParser(in.g.file, toks)
-					if parsed, err := p.ParseStmtsAll(); err == nil {
-						stmts = parsed
 					}
 				}()
-				for _, sub := range stmts {
-					if is, ok := sub.(*syntax.ItemStmt); ok {
-						in.collectItem(bm, is.Item)
-					}
+				toks := in.expandUser(md, st.Mac)
+				p := syntax.NewParser(in.g.file, toks)
+				if parsed, err := p.ParseStmtsAll(); err == nil {
+					sub = parsed
 				}
+			}()
+			if sub == nil {
+				continue
 			}
+			// Later expansions (checker, interpreter) reuse these statements
+			// instead of collecting the items again.
+			in.g.macroCache[st.Mac] = stmtExpansion{stmts: sub}
+			in.loadConstBlockStmts(bm, sub, depth+1)
 		}
 	}
-	// Hoist pending impls/enums to parent so settleModule registers them once sibling types exist.
-	parent.pendingImpls = append(parent.pendingImpls, bm.pendingImpls...)
-	bm.pendingImpls = nil
-	parent.pendingEnums = append(parent.pendingEnums, bm.pendingEnums...)
-	bm.pendingEnums = nil
 }
 
 // blockModule returns the scope holding items declared inside a block.

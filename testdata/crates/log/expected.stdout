@@ -1,0 +1,5 @@
+Debug false
+INFO probe_log: starting 1
+WARN net: slow 30ms
+ERROR probe_log: bad
+Ok(Warn) true

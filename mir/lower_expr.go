@@ -2278,14 +2278,30 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 				for _, gp := range td.Generics {
 					gset[gp] = true
 				}
-				if want != nil && want.Kind == TyStruct {
-					if csub := fb.l.structSubs[want.Name]; csub != nil && fb.l.structDefs[want.Name] == td {
+				// Const params (`Tiny { bytes: [b'u', b's', 0] }` with
+				// `struct Tiny<const N: usize> { bytes: [u8; N] }`) come from
+				// want or the field values too.
+				cset := map[string]bool{}
+				if si, isSI := td.Item.(*syntax.StructItem); isSI {
+					for _, gp := range si.Generics.Params {
+						if gp.Kind == syntax.ConstParam {
+							cset[gp.Name] = true
+							delete(gset, gp.Name)
+						}
+					}
+				}
+				consts := map[string]int64{}
+				if want != nil && want.Kind == TyStruct && fb.l.structDefs[want.Name] == td {
+					if csub := fb.l.structSubs[want.Name]; csub != nil {
 						for k, v := range csub {
 							inferred[k] = v
 						}
 					}
+					for k, v := range fb.l.structConstSubs[want.Name] {
+						consts[k] = v
+					}
 				}
-				if len(inferred) < len(td.Generics) {
+				if len(inferred) < len(gset) || len(consts) < len(cset) {
 					preFieldOps = map[string]Operand{}
 					for _, fiInit := range x.Fields {
 						var ve syntax.Expr = fiInit.Value
@@ -2306,22 +2322,42 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 						for _, f := range td.Fields {
 							if f.Name == fiInit.Name {
 								fb.inferTypeParamFromAST(f.Type, op.Type(), gset, inferred)
+								// Inside `impl<const N: usize> A<N>` with N still
+								// open (`let a = A::new(); let [_, _] = a.arr;`),
+								// `[0; N]` says nothing about N.
+								if len(cset) > 0 && !fb.mentionsUnboundConst(ve) {
+									inferConstParamsFromAST(f.Type, op.Type(), cset, consts)
+								}
 								break
 							}
 						}
 					}
 				}
-				gargs := make([]*Type, len(td.Generics))
-				for i, gp := range td.Generics {
+				var gargs []*Type
+				for _, gp := range td.Generics {
+					if cset[gp] {
+						// Inside `impl<const N: usize> Tiny<N>`, `Tiny { .. }`
+						// unpinned by its fields is Tiny<N>.
+						if _, has := consts[gp]; !has {
+							if v, ok := fb.l.curConstArgs[gp]; ok {
+								consts[gp] = v
+							}
+						}
+						continue
+					}
 					// A param no field pins (`OptionVisitor { marker: PhantomData }`
 					// in `impl<T> Deserialize for Option<T>`): the enclosing
 					// item's same-named type parameter.
 					if inferred[gp] == nil && fb.tyArgs[gp] != nil {
 						inferred[gp] = fb.tyArgs[gp]
 					}
-					gargs[i] = inferred[gp]
+					gargs = append(gargs, inferred[gp])
 				}
-				sty = fb.l.instantiateTypeDef(td, gargs)
+				if len(consts) > 0 {
+					sty = fb.l.instantiateTypeDefWithConsts(td, gargs, consts)
+				} else {
+					sty = fb.l.instantiateTypeDef(td, gargs)
+				}
 			}
 		}
 	}
@@ -4346,4 +4382,37 @@ func hasTypeOrConstArgs(ga *syntax.GenericArgs) bool {
 		}
 	}
 	return false
+}
+
+// constParamUnbound reports whether name is a const generic parameter of the
+// function being lowered or its impl that this instance leaves unbound.
+func (fb *fnBuilder) constParamUnbound(name string) bool {
+	if _, ok := fb.l.curConstArgs[name]; ok || fb.def == nil || fb.def.Item == nil {
+		return false
+	}
+	scopes := []*syntax.Generics{&fb.def.Item.Sig.Generics}
+	if fb.def.Impl != nil && fb.def.Impl.Item != nil {
+		scopes = append(scopes, &fb.def.Impl.Item.Generics)
+	}
+	for _, g := range scopes {
+		for _, gp := range g.Params {
+			if gp.Kind == syntax.ConstParam && gp.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mentionsUnboundConst reports whether e names a const generic parameter of
+// the function being lowered, or of its impl, that this instance leaves unbound.
+func (fb *fnBuilder) mentionsUnboundConst(e syntax.Expr) bool {
+	found := false
+	interp.VisitSyntax(e, func(n any) bool {
+		if pe, ok := n.(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && fb.constParamUnbound(pe.Path.Segments[0].Name) {
+			found = true
+		}
+		return !found
+	})
+	return found
 }

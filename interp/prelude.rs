@@ -1217,6 +1217,70 @@ pub mod error {
     }
 }
 
+pub mod backtrace {
+    use crate::fmt;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum BacktraceStatus {
+        Unsupported,
+        Disabled,
+        Captured,
+    }
+
+    // Frames are never captured: with RUST_LIB_BACKTRACE / RUST_BACKTRACE
+    // enabled, a capture reports Unsupported rather than invented frames.
+    pub struct Backtrace {
+        status: BacktraceStatus,
+    }
+
+    pub struct BacktraceFrame {}
+
+    impl Backtrace {
+        pub fn capture() -> Backtrace {
+            let on = |k: &str| match crate::env::var(k) {
+                Ok(v) => Some(v != "0"),
+                Err(_) => None,
+            };
+            let enabled = match on("RUST_LIB_BACKTRACE") {
+                Some(b) => b,
+                None => on("RUST_BACKTRACE").unwrap_or(false),
+            };
+            Backtrace { status: if enabled { BacktraceStatus::Unsupported } else { BacktraceStatus::Disabled } }
+        }
+        pub fn force_capture() -> Backtrace {
+            Backtrace { status: BacktraceStatus::Unsupported }
+        }
+        pub const fn disabled() -> Backtrace {
+            Backtrace { status: BacktraceStatus::Disabled }
+        }
+        pub fn status(&self) -> BacktraceStatus {
+            self.status
+        }
+        pub fn frames(&self) -> &[BacktraceFrame] {
+            &[]
+        }
+    }
+
+    impl fmt::Display for Backtrace {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self.status {
+                BacktraceStatus::Disabled => f.write_str("disabled backtrace"),
+                _ => f.write_str("unsupported backtrace"),
+            }
+        }
+    }
+
+    impl fmt::Debug for Backtrace {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self.status {
+                BacktraceStatus::Disabled => f.write_str("<disabled>"),
+                _ => f.write_str("<unsupported>"),
+            }
+        }
+    }
+}
+
 pub mod mem {}
 pub mod ptr {}
 pub mod arch {

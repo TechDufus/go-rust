@@ -1,0 +1,8 @@
+ok 42
+err parsing "x" / parsing "x": invalid digit found in string
+err negative: -3 / negative: -3
+err too big: 500 / too big: 500
+reading config | 2
+true
+"plain 7"
+boom true

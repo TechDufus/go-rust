@@ -1,0 +1,6 @@
+Perm(READ | EXEC) 5 true
+Perm(READ) Perm(WRITE)
+Perm(READ | WRITE) true false
+Perm(READ) None Perm(READ)
+["READ", "WRITE", "EXEC"]
+Some(Perm(EXEC))

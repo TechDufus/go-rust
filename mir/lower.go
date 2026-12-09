@@ -1312,7 +1312,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyBufReader, Elem: inner}
 	case "Instant", "SystemTime":
 		return InstantTy
-	case "Thread", "ThreadId":
+	case "Thread", "ThreadId", "TypeId":
 		return U64Ty
 	case "Formatter":
 		return FormatterTy
@@ -1676,7 +1676,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return &Type{Kind: TyBufReader, Elem: inner}
 		case "Instant", "SystemTime":
 			return InstantTy
-		case "Thread", "ThreadId":
+		case "Thread", "ThreadId", "TypeId":
 			return U64Ty
 		case "Formatter":
 			return FormatterTy
@@ -2388,7 +2388,13 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 				}
 			}
 		}
-		switch last.Name {
+		// A user struct or enum can share a std container's name (syn's
+		// `token::Box`); it matches through the user-type path below.
+		stdName := last.Name
+		if concrete.Kind == TyStruct || concrete.Kind == TyEnum {
+			stdName = ""
+		}
+		switch stdName {
 		case "Vec", "VecDeque":
 			return concrete.Kind == TyVec && concrete.Deque == (last.Name == "VecDeque") && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Box":
@@ -3735,7 +3741,8 @@ func stdConstFloat(p *syntax.Path) (float64, *Type, bool) {
 }
 
 // nonNullTy is the MIR type of NonNull<elem>: a raw mutable pointer, which
-// for the unsized [T] and str is the fat pointer itself, like *mut [T].
+// for the unsized [T], str and dyn Trait is the fat pointer itself, like
+// *mut [T] / *mut dyn Trait.
 func nonNullTy(elem *Type) *Type {
 	switch elem.Kind {
 	case TySlice:
@@ -3745,6 +3752,12 @@ func nonNullTy(elem *Type) *Type {
 		return &c
 	case TyStr:
 		return StrTy
+	case TyDynTrait:
+		c := *elem
+		c.Mut = true
+		c.DynOwned = false
+		c.NoDrop = false
+		return &c
 	}
 	return &Type{Kind: TyPtr, Elem: elem, Mut: true}
 }

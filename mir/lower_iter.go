@@ -373,8 +373,10 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 		}
 	}
 
-	isRes := want != nil && want.Kind == TyResult && want.Ok != nil && (want.Ok.Kind == TyVec || want.Ok.Kind == TyString)
-	isOpt := want != nil && want.Kind == TyOption && want.Elem != nil && (want.Elem.Kind == TyVec || want.Elem.Kind == TyString)
+	// `collect::<Result<ShortBoxSlice<_>, _>>()`: a user FromIterator type
+	// collects through a Vec, converted by its from_iter once all items are in.
+	isRes := want != nil && want.Kind == TyResult && want.Ok != nil && (want.Ok.Kind == TyVec || want.Ok.Kind == TyString || fb.isUserCollection(want.Ok))
+	isOpt := want != nil && want.Kind == TyOption && want.Elem != nil && (want.Elem.Kind == TyVec || want.Elem.Kind == TyString || fb.isUserCollection(want.Elem))
 	innerWant := want
 	if isRes {
 		innerWant = want.Ok
@@ -639,7 +641,10 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 				fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Place.Type = acc.Type
 				fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Rvalue.Type = acc.Type
 			}
-			if isRes {
+			// The wanted Result/Option follows the Vec's new element type; a
+			// user collection (`Result<Small<_>, _>`) keeps its own type.
+			userOk := innerWant != nil && (innerWant.Kind == TyStruct || innerWant.Kind == TyEnum)
+			if isRes && !userOk {
 				want = &Type{Kind: TyResult, Ok: acc.Type, Err: want.Err}
 				wrapRes.Type = want
 				fb.fn.Locals[wrapRes.Local].Type = want
@@ -647,7 +652,7 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 					fb.fn.Blocks[wrapErrBB].Stmts[wrapErrIdx].Place.Type = want
 					fb.fn.Blocks[wrapErrBB].Stmts[wrapErrIdx].Rvalue.Type = want
 				}
-			} else if isOpt {
+			} else if isOpt && !userOk {
 				want = &Type{Kind: TyOption, Elem: acc.Type}
 				wrapRes.Type = want
 				fb.fn.Locals[wrapRes.Local].Type = want
@@ -675,30 +680,17 @@ finishLoop:
 		doneBB := fb.newBlock()
 		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: wrapFailed}, Targets: []SwitchTarget{{Value: 1, Target: doneBB}}, Otherwise: okWrapBB})
 		fb.cur = okWrapBB
+		payload := fb.fromIterCollection(acc, innerWant, pos)
 		if isRes {
-			fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{{Kind: OpCopy, Place: acc}}, Type: want})
+			fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{payload}, Type: want})
 		} else {
-			fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{{Kind: OpCopy, Place: acc}}, Type: want})
+			fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{payload}, Type: want})
 		}
 		fb.terminate(Terminator{Kind: TermGoto, Target: doneBB})
 		fb.cur = doneBB
 		return Operand{Kind: OpCopy, Place: wrapRes}, true
 	}
-	if !isMap && !isSet && !isStr && innerWant != nil && (innerWant.Kind == TyStruct || innerWant.Kind == TyEnum) && acc.Type != nil && acc.Type.Kind == TyVec {
-		var fn *interp.FnDef
-		var st *Type
-		var sub map[string]*Type
-		if acc.Type.Elem != nil {
-			fn, st, sub = fb.l.lookupTraitMethodWithTraitArgs(innerWant, "FromIterator", "from_iter", []*Type{acc.Type.Elem})
-		}
-		if fn == nil {
-			fn, st, sub = fb.l.lookupTraitMethod(innerWant, "FromIterator", "from_iter")
-		}
-		if fn != nil {
-			return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: acc}}, innerWant, pos), true
-		}
-	}
-	return Operand{Kind: OpCopy, Place: acc}, true
+	return fb.fromIterCollection(acc, innerWant, pos), true
 }
 
 // lowerChainedFor lowers `for pat in expr.iter().rev()` / `.cloned()` / `.chars()` / `.lines()` / etc.
@@ -1212,8 +1204,8 @@ func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want
 	if !ok {
 		return Operand{}, false
 	}
-	isRes := want != nil && want.Kind == TyResult && want.Ok != nil && (want.Ok.Kind == TyVec || want.Ok.Kind == TyString)
-	isOpt := want != nil && want.Kind == TyOption && want.Elem != nil && (want.Elem.Kind == TyVec || want.Elem.Kind == TyString)
+	isRes := want != nil && want.Kind == TyResult && want.Ok != nil && (want.Ok.Kind == TyVec || want.Ok.Kind == TyString || fb.isUserCollection(want.Ok))
+	isOpt := want != nil && want.Kind == TyOption && want.Elem != nil && (want.Elem.Kind == TyVec || want.Elem.Kind == TyString || fb.isUserCollection(want.Elem))
 	innerWant := want
 	if isRes {
 		innerWant = want.Ok
@@ -1334,14 +1326,16 @@ func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want
 					fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Place.Type = acc.Type
 					fb.fn.Blocks[accInitBlock].Stmts[accInitIdx].Rvalue.Type = acc.Type
 				}
-				if isRes {
+				// A user collection (`Result<Small<_>, _>`) keeps its own type.
+				userOk := fb.isUserCollection(innerWant)
+				if isRes && !userOk {
 					wrapRes.Type = &Type{Kind: TyResult, Ok: acc.Type, Err: wrapRes.Type.Err}
 					fb.fn.Locals[wrapRes.Local].Type = wrapRes.Type
 					if wrapErrIdx >= 0 && wrapErrIdx < len(fb.fn.Blocks[wrapErrBlock].Stmts) {
 						fb.fn.Blocks[wrapErrBlock].Stmts[wrapErrIdx].Place.Type = wrapRes.Type
 						fb.fn.Blocks[wrapErrBlock].Stmts[wrapErrIdx].Rvalue.Type = wrapRes.Type
 					}
-				} else if isOpt {
+				} else if isOpt && !userOk {
 					wrapRes.Type = &Type{Kind: TyOption, Elem: acc.Type}
 					fb.fn.Locals[wrapRes.Local].Type = wrapRes.Type
 					if wrapErrIdx >= 0 && wrapErrIdx < len(fb.fn.Blocks[wrapErrBlock].Stmts) {
@@ -1363,27 +1357,44 @@ func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want
 		if isOpt {
 			intr = "option_some"
 		}
-		fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: acc}}, Type: wrapRes.Type})
+		payload := fb.fromIterCollection(acc, innerWant, pos)
+		fb.emitAssign(wrapRes, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{payload}, Type: wrapRes.Type})
 		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 		fb.cur = joinBB
 		return Operand{Kind: OpCopy, Place: wrapRes}, true
 	}
-	if !isMap && !isSet && !isStr && innerWant != nil && (innerWant.Kind == TyStruct || innerWant.Kind == TyEnum) && acc.Type != nil && acc.Type.Kind == TyVec {
+	return fb.fromIterCollection(acc, innerWant, pos), true
+}
+
+// isUserCollection reports whether t is a user struct or enum implementing
+// FromIterator, which `collect` builds from a Vec of the items.
+func (fb *fnBuilder) isUserCollection(t *Type) bool {
+	if t == nil || (t.Kind != TyStruct && t.Kind != TyEnum) {
+		return false
+	}
+	fn, _, _ := fb.l.lookupTraitMethod(t, "FromIterator", "from_iter")
+	return fn != nil
+}
+
+// fromIterCollection converts acc, the Vec a collect gathered, into want when
+// want is a user FromIterator type (`impl FromIterator<T> for Small<T>`, by
+// its from_iter); otherwise acc itself is the result.
+func (fb *fnBuilder) fromIterCollection(acc Place, want *Type, pos syntax.Pos) Operand {
+	if want != nil && (want.Kind == TyStruct || want.Kind == TyEnum) && acc.Type != nil && acc.Type.Kind == TyVec {
 		var fn *interp.FnDef
 		var st *Type
 		var sub map[string]*Type
 		if acc.Type.Elem != nil {
-			fn, st, sub = fb.l.lookupTraitMethodWithTraitArgs(innerWant, "FromIterator", "from_iter", []*Type{acc.Type.Elem})
+			fn, st, sub = fb.l.lookupTraitMethodWithTraitArgs(want, "FromIterator", "from_iter", []*Type{acc.Type.Elem})
 		}
 		if fn == nil {
-			fn, st, sub = fb.l.lookupTraitMethod(innerWant, "FromIterator", "from_iter")
+			fn, st, sub = fb.l.lookupTraitMethod(want, "FromIterator", "from_iter")
 		}
 		if fn != nil {
-			return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: acc}}, innerWant, pos), true
+			return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: acc}}, want, pos)
 		}
 	}
-
-	return Operand{Kind: OpCopy, Place: acc}, true
+	return Operand{Kind: OpCopy, Place: acc}
 }
 
 func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stages []iterStage) (Operand, bool) {

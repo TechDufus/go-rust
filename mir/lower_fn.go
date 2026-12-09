@@ -53,6 +53,10 @@ type fnBuilder struct {
 	// type arguments (`let mut b = ArrayBuilder::new();`) while its hint is
 	// inferred: a later `b.m()` whose result has a known type pins it.
 	hintRecvDef *interp.TypeDef
+	// synBinds types names that `if let Ok(y) = <expr>` (or Some / Err) binds
+	// while a `let` hint scan walks the `then` block, when <expr>'s type shows
+	// syntactically (`if let Ok(tkey) = Key::try_from_utf8(s) { x = Some(tkey) }`).
+	synBinds map[string]*Type
 	// iterLocals marks `let` locals holding an iterator MIR materialized as
 	// a Vec (`let mut it = v.into_iter();`): `&mut it` is the iterator by
 	// reference (consumed as it is read), not a `&mut Vec`.
@@ -2421,6 +2425,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				if h := fb.recvFromMethodRet(fb.hintRecvDef, ex.Method, expected); h != nil {
 					return h
 				}
+				// `tfields.into()` wanted as `Fields` (`impl From<LiteMap<Key,
+				// Value>> for Fields`): the From impl's source type.
+				if ex.Method == "into" && len(ex.Args) == 0 {
+					if h := fb.recvFromInto(fb.hintRecvDef, expected); h != nil {
+						return h
+					}
+				}
 			}
 		case *syntax.MatchExpr:
 			// `match var { Some(y) => <uses y with type expected>, .. }`
@@ -2752,6 +2763,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				}
 			}
 		case *syntax.MethodCallExpr:
+			// `m.try_insert("a", 1i64)` on an untyped `Map::new()`: arguments
+			// whose types show syntactically pin the method's impl params.
+			if matchVarUse(x.Recv) == 1 && fb.hintRecvDef != nil {
+				if h := fb.recvFromMethodArgs(fb.hintRecvDef, x.Method, x.Args); h != nil {
+					return h
+				}
+			}
 			// Infer argument hints from method calls on already-typed local/field receivers
 			// (e.g. `vec.push(elem)`, `values.insert(k, v)`, `self.inner.finalize_variable_core(buf, &mut full_res)`).
 			var resolveRecvTy func(re syntax.Expr) *Type
@@ -2938,7 +2956,7 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			if h := scanExpr(x.Cond); h != nil {
 				return h
 			}
-			if h := scanExpr(x.Then); h != nil {
+			if h := fb.scanWithLetBinds(x.Cond, func() *Type { return scanExpr(x.Then) }); h != nil {
 				return h
 			}
 			if x.Else != nil {
@@ -3003,11 +3021,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			if h := scanExpr(x.X); h != nil {
 				return h
 			}
+			scrutTy := fb.syntacticExprType(x.X)
 			for _, arm := range x.Arms {
 				if patBindsName(arm.Pat, varName) {
 					continue
 				}
-				if h := scanExpr(arm.Body); h != nil {
+				body := arm.Body
+				if h := fb.scanWithPatBinds(arm.Pat, scrutTy, func() *Type { return scanExpr(body) }); h != nil {
 					return h
 				}
 			}
@@ -3281,14 +3301,38 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 		if !containsInfer(x.Type) {
 			return fb.l.resolveType(x.Type, fb.mod, fb.selfTy, fb.tyArgs)
 		}
+	case *syntax.TryExpr:
+		// `Key::try_from_utf8(s)?`: the Ok (or Some) payload.
+		if inner := fb.syntacticExprType(x.X); inner != nil {
+			switch inner.Kind {
+			case TyResult:
+				return inner.Ok
+			case TyOption:
+				return inner.Elem
+			}
+		}
 	case *syntax.LitExpr:
 		if x.Suffix != "" {
 			if t := primTypeByName(x.Suffix); t != nil {
 				return t
 			}
 		}
+		// Literals whose type no later use can change.
+		switch x.Kind {
+		case syntax.LitStr:
+			return StrTy
+		case syntax.LitChar:
+			return CharTy
+		case syntax.LitBool:
+			return BoolTy
+		case syntax.LitByte:
+			return U8Ty
+		}
 	case *syntax.PathExpr:
 		if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
+			if t := fb.synBinds[x.Path.Segments[0].Name]; t != nil {
+				return t
+			}
 			if rp, found := fb.lookupVarPlace(x.Path.Segments[0].Name); found && rp.Type != nil && rp.Type.Kind != TyUnit {
 				return rp.Type
 			}
@@ -3323,6 +3367,17 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 			if fd, ok := ent.(*interp.FnDef); ok && fd.Item != nil && fd.Impl == nil && fd.Item.Sig.Ret != nil &&
 				len(fd.Item.Sig.Generics.Params) == 0 && !containsInfer(fd.Item.Sig.Ret) && !astMentionsSelf(fd.Item.Sig.Ret) {
 				return fb.l.resolveType(fd.Item.Sig.Ret, fd.Mod, nil, nil)
+			}
+		}
+		// `Key::try_from_utf8(..)` on a non-generic type: Self is that type.
+		if len(segs) >= 2 && segs[len(segs)-2].Args == nil {
+			tp := &syntax.Path{Global: pe.Path.Global, Segments: segs[:len(segs)-1]}
+			if td, ok := fb.l.cp.ResolveType(tp, fb.mod).(*interp.TypeDef); ok && len(td.Generics) == 0 && (td.Kind == interp.TDStruct || td.Kind == interp.TDEnum) {
+				st := fb.l.instantiateTypeDef(td, nil)
+				if fd, fself, _ := fb.l.lookupMethodIn(st, segs[len(segs)-1].Name, fb.mod); fd != nil && fd.Item != nil && fd.Item.Sig.Ret != nil &&
+					fd.Impl != nil && fd.Impl.Trait == nil && len(fd.Item.Sig.Generics.Params) == 0 && !containsInfer(fd.Item.Sig.Ret) {
+					return fb.l.resolveType(fd.Item.Sig.Ret, fd.Mod, fself, nil)
+				}
 			}
 		}
 	}
@@ -3591,4 +3646,178 @@ func (fb *fnBuilder) recvFromMethodRet(td *interp.TypeDef, method string, expect
 		}
 	}
 	return nil
+}
+
+// recvFromMethodArgs returns the instance of td whose `self` method named
+// method accepts args: the impl's parameters are inferred from the arguments'
+// syntactic types against the method's parameter types, then substituted into
+// its self type (which also fixes defaulted params such as LiteMap's store).
+func (fb *fnBuilder) recvFromMethodArgs(td *interp.TypeDef, method string, args []syntax.Expr) *Type {
+	for _, im := range td.Impls {
+		fd, ok := im.Fns[method]
+		if !ok || fd.Item == nil || fd.Item.Sig.SelfParam == nil || im.Item == nil || im.SelfAST == nil {
+			continue
+		}
+		gset := map[string]bool{}
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam {
+				gset[gp.Name] = true
+			}
+		}
+		if len(gset) == 0 {
+			continue
+		}
+		inferred := map[string]*Type{}
+		params := fd.Item.Sig.Params
+		for i, a := range args {
+			if i >= len(params) {
+				break
+			}
+			if st := fb.syntacticExprType(a); st != nil {
+				fb.inferTypeParamFromAST(params[i].Type, st, gset, inferred)
+			}
+		}
+		if mentionsUnboundParam(im.SelfAST, gset, inferred) {
+			continue
+		}
+		if t := fb.l.resolveType(im.SelfAST, im.Mod, nil, inferred); t != nil && (t.Kind == TyStruct || t.Kind == TyEnum) {
+			return t
+		}
+	}
+	return nil
+}
+
+// recvFromInto returns the instance of td that `.into()` converts into
+// expected: expected itself when it is an instance of td, else the source type
+// of an `impl From<Src> for Expected` whose Src is an instance of td.
+func (fb *fnBuilder) recvFromInto(td *interp.TypeDef, expected *Type) *Type {
+	if expected == nil {
+		return nil
+	}
+	defOf := func(t *Type) *interp.TypeDef {
+		switch t.Kind {
+		case TyStruct:
+			return fb.l.structDefs[t.Name]
+		case TyEnum:
+			return fb.l.enumDefs[t.Name]
+		}
+		return nil
+	}
+	ed := defOf(expected)
+	if ed == nil {
+		return nil
+	}
+	if ed == td {
+		return expected
+	}
+	for _, im := range ed.Impls {
+		if im.Trait == nil || im.Trait.Name != "From" || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 || im.SelfAST == nil {
+			continue
+		}
+		ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+		if ga == nil || len(ga.Args) != 1 || ga.Args[0].Type == nil {
+			continue
+		}
+		gset := map[string]bool{}
+		if im.Item != nil {
+			for _, gp := range im.Item.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					gset[gp.Name] = true
+				}
+			}
+		}
+		inferred := map[string]*Type{}
+		fb.inferTypeParamFromAST(im.SelfAST, expected, gset, inferred)
+		if mentionsUnboundParam(ga.Args[0].Type, gset, inferred) {
+			continue
+		}
+		if t := fb.l.resolveType(ga.Args[0].Type, im.Mod, nil, inferred); t != nil && defOf(t) == td {
+			return t
+		}
+	}
+	return nil
+}
+
+// scanWithLetBinds runs scan with the names an `if let PAT = EXPR` condition
+// binds typed, when EXPR's type shows syntactically (see scanWithPatBinds).
+func (fb *fnBuilder) scanWithLetBinds(cond syntax.Expr, scan func() *Type) *Type {
+	le, ok := cond.(*syntax.LetExpr)
+	if !ok {
+		return scan()
+	}
+	return fb.scanWithPatBinds(le.Pat, fb.syntacticExprType(le.X), scan)
+}
+
+// scanWithPatBinds runs scan with the names pat binds out of a value of type
+// ty (`Ok(Some(t))` over `Result<Option<Value>, E>` binds t: Value) recorded in
+// fb.synBinds, then restores the previous bindings. ty nil binds nothing.
+func (fb *fnBuilder) scanWithPatBinds(pat syntax.Pat, ty *Type, scan func() *Type) *Type {
+	if ty == nil {
+		return scan()
+	}
+	binds := map[string]*Type{}
+	patBindTypes(pat, ty, binds)
+	if len(binds) == 0 {
+		return scan()
+	}
+	if fb.synBinds == nil {
+		fb.synBinds = map[string]*Type{}
+	}
+	saved := map[string]*Type{}
+	for n, t := range binds {
+		if prev, had := fb.synBinds[n]; had {
+			saved[n] = prev
+		}
+		fb.synBinds[n] = t
+	}
+	defer func() {
+		for n := range binds {
+			if prev, had := saved[n]; had {
+				fb.synBinds[n] = prev
+			} else {
+				delete(fb.synBinds, n)
+			}
+		}
+	}()
+	return scan()
+}
+
+// patBindTypes records in out the type of each by-value identifier pat binds
+// when matched against a value of type ty, through Ok / Err / Some and tuples.
+func patBindTypes(pat syntax.Pat, ty *Type, out map[string]*Type) {
+	if ty == nil {
+		return
+	}
+	switch p := pat.(type) {
+	case *syntax.ParenPat:
+		patBindTypes(p.Elem, ty, out)
+	case *syntax.IdentPat:
+		if !p.ByRef && p.Sub == nil {
+			out[p.Name] = ty
+		}
+	case *syntax.TuplePat:
+		if ty.Kind == TyTuple && len(ty.Elems) == len(p.Elems) {
+			for i, el := range p.Elems {
+				patBindTypes(el, ty.Elems[i], out)
+			}
+		}
+	case *syntax.TupleStructPat:
+		if p.Path == nil || len(p.Path.Segments) == 0 || len(p.Elems) != 1 {
+			return
+		}
+		switch p.Path.Segments[len(p.Path.Segments)-1].Name {
+		case "Ok":
+			if ty.Kind == TyResult {
+				patBindTypes(p.Elems[0], ty.Ok, out)
+			}
+		case "Err":
+			if ty.Kind == TyResult {
+				patBindTypes(p.Elems[0], ty.Err, out)
+			}
+		case "Some":
+			if ty.Kind == TyOption {
+				patBindTypes(p.Elems[0], ty.Elem, out)
+			}
+		}
+	}
 }

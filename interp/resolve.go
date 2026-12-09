@@ -939,7 +939,54 @@ func (in *Interp) assocType(t *Ty, name string, tr *TraitDef) *Ty {
 	if r := nativeAssocType(t, name); r != nil {
 		return r
 	}
+	if r := in.blanketAssocType(t, name, tr); r != nil {
+		return r
+	}
 	return inferTy
+}
+
+// blanketAssocType resolves T::Name through a blanket impl of tr
+// (`impl<F: FnOnce(Marker) -> T, T: Token> Peek for F { type Token = T; }`):
+// the self parameter binds to t, and parameters named in an Fn-family bound's
+// output bind from t's Output (a fn item's return type). nil when none applies.
+func (in *Interp) blanketAssocType(t *Ty, name string, tr *TraitDef) *Ty {
+	out := t.Assoc["Output"]
+	for _, im := range in.g.blanketImpls {
+		at, ok := im.Types[name]
+		if !ok || tr != nil && im.Trait != tr || !in.blanketApplies(im, t) {
+			continue
+		}
+		env := map[string]*Ty{}
+		for _, p := range im.Params {
+			env[p] = nil
+		}
+		in.unifyAST(im.SelfAST, t, im.Mod, env)
+		if im.Item != nil && out.known() {
+			for _, gp := range im.Item.Generics.Params {
+				if env[gp.Name] == nil {
+					continue // only bounds on the bound self parameter
+				}
+				for _, b := range gp.Bounds {
+					if b.Trait == nil || len(b.Trait.Segments) == 0 {
+						continue
+					}
+					seg := b.Trait.Segments[len(b.Trait.Segments)-1]
+					if (seg.Name == "Fn" || seg.Name == "FnMut" || seg.Name == "FnOnce") && seg.Args != nil && seg.Args.Output != nil {
+						in.unifyAST(seg.Args.Output, out, im.Mod, env)
+					}
+				}
+			}
+		}
+		for k, v := range env {
+			if v == nil {
+				env[k] = &Ty{K: TyParam, Name: k}
+			}
+		}
+		if r := in.resolveTyIn(at, im.Mod, env, t); r.known() {
+			return r
+		}
+	}
+	return nil
 }
 
 // assocTypeArgs resolves `<T as Tr<targs>>::Name`: only impls of Tr whose
@@ -1245,6 +1292,11 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 				t.Assoc = map[string]*Ty{"Output": c.Closure.retTy}
 			}
 			return t
+		}
+		if c.Kind == CUser && c.Fn != nil && c.Fn.Item != nil && c.Fn.Impl == nil && c.Fn.Item.Sig.SelfParam == nil && len(c.Fn.Item.Sig.Generics.Params) == 0 && c.Fn.Item.Sig.Ret != nil {
+			// A non-generic free fn item: its return type is the Fn
+			// output (blanket `impl<F: FnOnce(..) -> T>` binds T from it).
+			return &Ty{K: TyDef, Def: fnPtrDef, Assoc: map[string]*Ty{"Output": in.resolveTyIn(c.Fn.Item.Sig.Ret, c.Fn.Mod, nil, nil)}}
 		}
 	}
 	d := typeDefOf(v)

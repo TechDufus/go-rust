@@ -1910,6 +1910,9 @@ func freeNamedLifetimes(t syntax.Type, bound, sigLts map[string]bool) []string {
 
 var syntaxPkg = reflect.TypeOf(syntax.Pos{}).PkgPath()
 
+// VisitSyntax is visitSyntax for other packages (MIR lowering).
+func VisitSyntax(root any, visit func(n any) bool) { visitSyntax(root, visit) }
+
 // visitSyntax calls visit on every pointer node of the syntax tree under
 // root, once each, descending into a node's children when visit returns
 // true. Values of other packages (interpreter caches hung on nodes) and

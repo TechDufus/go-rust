@@ -1,0 +1,8 @@
+Some("one") None
+None
+first
+first
+Err("third")
+Some([1, 2])
+42
+Some(6) None

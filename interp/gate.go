@@ -182,7 +182,9 @@ func (g *gateWalker) walk(v reflect.Value, ctx gateCtx) {
 			}
 		}
 		for i := 0; i < v.NumField(); i++ {
-			if !v.Type().Field(i).IsExported() {
+			fd := v.Type().Field(i)
+			// Inferred / DynArgs hold the checker's types, not source.
+			if !fd.IsExported() || fd.Name == "Inferred" || fd.Name == "DynArgs" {
 				continue
 			}
 			g.walk(v.Field(i), ctx)

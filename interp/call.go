@@ -207,6 +207,11 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 			}
 		}
 	}
+	if sig.SelfParam == nil && fn.Impl != nil && fn.Impl.SelfDef != nil && fr.tyEnv != nil {
+		// `LiteMap::new()` with `S = Vec<(K, V)>` and nothing pinning S: rustc
+		// falls back to the type's default, so `S::EMPTY` resolves.
+		in.bindImplParamDefaults(fn.Impl, fr)
+	}
 	if fr.selfTy == nil && fn.Impl != nil && fn.Impl.SelfDef != nil {
 		fr.selfTy = defTy(fn.Impl.SelfDef)
 		if len(fn.Impl.SelfDef.Generics) > 0 {
@@ -307,11 +312,66 @@ func (in *Interp) bindConstParam(fr *Frame, g syntax.GenericParam, sig *syntax.F
 			return
 		}
 	}
+	// `other: TinyAsciiStr<M>` / `-> TinyAsciiStr<Q>`: the const argument at
+	// that position of the argument's type, or of the wanted return type.
+	for j, p := range sig.Params {
+		if c, ok := structConstArg(p.Type, g.Name, in.valueTy(deref(fr.args[off+j]))); ok {
+			fr.bind(g.Name, 0, in.coerce(c, in.resolveTy(g.Type, fr)))
+			return
+		}
+	}
+	if sig.Ret != nil {
+		if c, ok := structConstArg(sig.Ret, g.Name, fr.want); ok {
+			fr.bind(g.Name, 0, in.coerce(c, in.resolveTy(g.Type, fr)))
+			return
+		}
+	}
 	if fr.want.known() && fr.want.Def == arrayDef {
 		fr.bind(g.Name, 0, usizeV(fr.want.Len))
 		return
 	}
 	fr.bind(g.Name, 0, usizeV(0))
+}
+
+// structConstArg returns the value of the const argument that the path type t
+// (`S<M>`, behind references) names name at, read from the same position of
+// ty's arguments.
+func structConstArg(t syntax.Type, name string, ty *Ty) (Value, bool) {
+	for {
+		rt, ok := t.(*syntax.RefType)
+		if !ok {
+			break
+		}
+		t = rt.Elem
+	}
+	for ty.known() && ty.Def == refDef && len(ty.Args) > 0 {
+		ty = ty.arg(0)
+	}
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 || !ty.known() {
+		return Value{}, false
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	if ga == nil {
+		return Value{}, false
+	}
+	k := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" {
+			continue
+		}
+		nm := ""
+		if apt, isPT := a.Type.(*syntax.PathType); isPT && apt.Path != nil && len(apt.Path.Segments) == 1 {
+			nm = apt.Path.Segments[0].Name
+		} else if pe, isPE := a.Const.(*syntax.PathExpr); isPE && pe.Path != nil && len(pe.Path.Segments) == 1 {
+			nm = pe.Path.Segments[0].Name
+		}
+		if nm == name && k < len(ty.Args) && ty.Args[k] != nil && ty.Args[k].Const != nil {
+			return *ty.Args[k].Const, true
+		}
+		k++
+	}
+	return Value{}, false
 }
 
 func constLenFrom(t syntax.Type, name string, v Value) (int, bool) {
@@ -2060,7 +2120,7 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 
 func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
 	var recvPlace *Value
-	if w := convResultWant(e, want); w != nil {
+	if w := in.convResultWant(e, fr, want); w != nil {
 		// `let x: u8 = s.parse().unwrap()`: type the receiver call.
 		v := in.evalMethodCall(e.Recv.(*syntax.MethodCallExpr), fr, w)
 		recvPlace = new(Value)
@@ -3329,4 +3389,58 @@ func fmtTraitSpec(name string) (string, bool) {
 		return "p", true
 	}
 	return "", false
+}
+
+// bindImplParamDefaults binds each impl type parameter that is still unbound
+// in fr and names a defaulted parameter of the impl's self type (`impl<K, V, S>
+// Map<K, V, S>` with `struct Map<K, V, S = Vec<(K, V)>>`) to that default,
+// resolved with the self type's other parameters as the impl bound them.
+func (in *Interp) bindImplParamDefaults(im *Impl, fr *Frame) {
+	pt, ok := im.SelfAST.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 {
+		return
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	si, ok := im.SelfDef.Item.(*syntax.StructItem)
+	if !ok || ga == nil {
+		return
+	}
+	// Self-type parameter name -> impl parameter name at its position.
+	byPos := map[string]string{}
+	var order []syntax.GenericParam
+	ai := 0
+	for _, gp := range si.Generics.Params {
+		if gp.Kind == syntax.LifetimeParam {
+			continue
+		}
+		for ai < len(ga.Args) && ga.Args[ai].Lifetime != "" {
+			ai++
+		}
+		if ai >= len(ga.Args) {
+			break
+		}
+		if apt, isPT := ga.Args[ai].Type.(*syntax.PathType); isPT && apt.Path != nil && apt.Path.QSelf == nil && len(apt.Path.Segments) == 1 {
+			byPos[gp.Name] = apt.Path.Segments[0].Name
+		}
+		order = append(order, gp)
+		ai++
+	}
+	for _, gp := range order {
+		p, named := byPos[gp.Name]
+		if !named || gp.Kind != syntax.TypeParam || gp.Default == nil {
+			continue
+		}
+		if t, has := fr.tyEnv[p]; !has || t.known() {
+			continue
+		}
+		env := map[string]*Ty{}
+		for sp, ip := range byPos {
+			if t := fr.tyEnv[ip]; t != nil {
+				env[sp] = t
+			}
+		}
+		if d := in.resolveTyIn(gp.Default, im.SelfDef.Mod, env, nil); d.known() {
+			fr.tyEnv[p] = d
+		}
+	}
 }

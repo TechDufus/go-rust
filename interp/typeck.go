@@ -1668,7 +1668,7 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 			if s.Else == nil {
 				ck.refutable(s.Pat, bt, "local binding")
 			}
-			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && bt.known() && bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
+			if ip, ok := s.Pat.(*syntax.IdentPat); ok && s.Else == nil && (bt.known() && (bt.Def == vecDef && (len(bt.Args) == 0 || bt.Args[0] == nil || bt.Args[0].K == TyInfer) || isOpenADT(bt)) || !bt.known() && isCallExpr(s.Init)) && len(ck.vars) == mark+1 && ck.vars[mark].name == ip.Name {
 				ck.vars[mark].pending = s
 			}
 			if ip, ok := s.Pat.(*syntax.IdentPat); ok && !ip.ByRef && ip.Sub == nil && len(ck.vars) == mark+1 && s.Init != nil {
@@ -2730,6 +2730,7 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			return ret
 		}
 		for i := range min(len(params), len(args)) {
+			ck.resolvePendingArg(e.Args[i], params[i])
 			ck.expect(startPos(e.Args[i]), args[i], params[i], "E0308")
 		}
 		ck.checkImplicitMutReborrow(d, e.Args, args)
@@ -2789,6 +2790,13 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 			for _, im := range d.Ty.Def.Impls {
 				if f, ok := im.Fns[d.Name]; ok && im.Trait == nil {
 					ck.constCall(f, startPos(e.Fn))
+					if f.Item != nil && f.Item.Sig.SelfParam == nil {
+						if params, _, ok := ck.sigTypes(f, p.Segments[len(p.Segments)-1].Args); ok {
+							for i := range min(len(params), len(e.Args)) {
+								ck.resolvePendingArg(e.Args[i], params[i])
+							}
+						}
+					}
 					break
 				}
 			}
@@ -3957,7 +3965,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 		}
 	}
 	if e.Method == "push" && len(e.Args) == 1 {
-		if i := ck.varIdx(e.Recv); i >= 0 && ck.vars[i].pending != nil {
+		if i := ck.varIdx(e.Recv); i >= 0 && ck.vars[i].pending != nil && ck.vars[i].ty.known() && ck.vars[i].ty.Def == vecDef {
 			// `let mut x = Vec::new(); ...; x.push(v)`: v's type is x's
 			// element type from the start (rustc infers it statically).
 			if at := ck.exprTys[e.Args[0]]; at.known() && at.Def != litIntDef && at.Def != litFloatDef && at.Def != fnItemDef && at.Def != closureDef && !mentionsParam(at, 0) {
@@ -6394,4 +6402,46 @@ func (ck *checker) crateUsesOsStr() bool {
 		return !found
 	})
 	return found
+}
+
+// isOpenADT reports whether t is a user struct or enum with an argument still
+// unknown (`let result = a.concat(b);` typed TinyAsciiStr<_> until a later use).
+func isOpenADT(t *Ty) bool {
+	if !t.known() || t.Def == nil || (t.Def.Kind != TDStruct && t.Def.Kind != TDEnum) || len(t.Args) == 0 {
+		return false
+	}
+	for _, a := range t.Args {
+		if a == nil || (!a.known() && a.Const == nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePendingArg fixes the type of a pending `let` binding (an open user
+// type, or unknown after a call the checker could not type) when it is passed
+// as a whole to a by-value parameter of a concrete user struct or enum type:
+// that admits no coercion, so the parameter's type is the binding's
+// (`Subtag::from_tinystr_unvalidated(result)` pins result's const argument),
+// and the interpreter evaluates the initializer with it.
+func (ck *checker) resolvePendingArg(arg syntax.Expr, param *Ty) {
+	i := ck.varIdx(arg)
+	if i < 0 || ck.vars[i].pending == nil || !param.known() || !isConcrete(param) || param.Def == nil || (param.Def.Kind != TDStruct && param.Def.Kind != TDEnum) || param.Def == vecDef {
+		return
+	}
+	if vt := ck.vars[i].ty; vt.known() && vt.Def != param.Def {
+		return
+	}
+	ck.vars[i].pending.Inferred = param
+	ck.vars[i].ty = param
+	ck.vars[i].pending = nil
+}
+
+// isCallExpr reports whether e is a function or method call.
+func isCallExpr(e syntax.Expr) bool {
+	switch unparenExpr(e).(type) {
+	case *syntax.CallExpr, *syntax.MethodCallExpr:
+		return true
+	}
+	return false
 }

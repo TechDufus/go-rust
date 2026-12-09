@@ -1,0 +1,6 @@
+Err(Bad)
+Err(Bad)
+Ok(Small([Sub(3), Sub(4)]))
+Err(Bad)
+Ok([(Key(99), [Sub(3)]), (Key(110), [Sub(4), Sub(3)])])
+Ok([])
