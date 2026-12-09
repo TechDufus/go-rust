@@ -62,6 +62,10 @@ type fnBuilder struct {
 	// constTemps are the temporaries holding a dropping const's value that
 	// a use reads as a place (`BAR.0`); they drop at the statement's end.
 	constTemps map[LocalID]bool
+	// promotedRoot stands for the expression promotedRootExpr (a const
+	// item's path) while promoteConstPlace lowers a borrowed place on it.
+	promotedRoot     *Place
+	promotedRootExpr syntax.Expr
 	// synBinds types names that `if let Ok(y) = <expr>` (or Some / Err) binds
 	// while a `let` hint scan walks the `then` block, when <expr>'s type shows
 	// syntactically (`if let Ok(tkey) = Key::try_from_utf8(s) { x = Some(tkey) }`).

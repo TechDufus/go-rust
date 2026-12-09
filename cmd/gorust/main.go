@@ -4,6 +4,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/signal"
 	"runtime/debug"
 	"runtime/pprof"
 	"strconv"
@@ -54,6 +55,27 @@ func main() {
 	if cmd == "cargo" {
 		if len(rest) == 0 {
 			usage()
+		}
+		if path := os.Getenv("GORUST_CPUPROFILE"); path != "" {
+			f, err := os.Create(path)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			pprof.StartCPUProfile(f)
+			// A capped run (`timeout -s INT`) still writes the profile.
+			sig := make(chan os.Signal, 1)
+			signal.Notify(sig, os.Interrupt)
+			go func() {
+				<-sig
+				pprof.StopCPUProfile()
+				f.Close()
+				os.Exit(130)
+			}()
+			code := cargo.RunCommand(rest[0], rest[1:], os.Stdin, os.Stdout, os.Stderr)
+			pprof.StopCPUProfile()
+			f.Close()
+			os.Exit(code)
 		}
 		os.Exit(cargo.RunCommand(rest[0], rest[1:], os.Stdin, os.Stdout, os.Stderr))
 	}

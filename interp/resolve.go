@@ -901,6 +901,44 @@ func (in *Interp) applyArgsCtx(d *TypeDef, args *syntax.GenericArgs, m *Module, 
 	return t
 }
 
+// fillDefaultArgs appends the defaults of trailing defaulted type
+// parameters a written type left out (`Map<K, V>` for `struct Map<K, V, S =
+// RandomState>`), each resolved with the arguments before it, as rustc
+// does.
+func (in *Interp) fillDefaultArgs(d *TypeDef, t *Ty) {
+	var gps []syntax.GenericParam
+	switch it := d.Item.(type) {
+	case *syntax.StructItem:
+		gps = it.Generics.Params
+	case *syntax.EnumItem:
+		gps = it.Generics.Params
+	default:
+		return
+	}
+	env := map[string]*Ty{}
+	i := 0
+	for _, gp := range gps {
+		if gp.Kind == syntax.LifetimeParam {
+			continue
+		}
+		if i < len(t.Args) {
+			env[gp.Name] = t.Args[i]
+			i++
+			continue
+		}
+		if gp.Kind != syntax.TypeParam || gp.Default == nil {
+			return
+		}
+		dt := in.resolveTyIn(gp.Default, d.Mod, env, nil)
+		if !dt.known() {
+			return
+		}
+		t.Args = append(t.Args, dt)
+		env[gp.Name] = dt
+		i++
+	}
+}
+
 // constArgParam returns the name a const argument `N` or `{N}` refers to.
 func constArgParam(e syntax.Expr) string {
 	if b, ok := e.(*syntax.BlockExpr); ok && len(b.Stmts) == 1 {

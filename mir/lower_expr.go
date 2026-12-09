@@ -90,6 +90,38 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 				return fb.lowerSliceWant(ix.X, rng, x.Mut, want)
 			}
 		}
+		// `&(42,).0` returned as `&'static u32`: rustc promotes a borrowed
+		// constant rvalue to a static. Done when the pointee type is known
+		// and sized, so the static's type is final.
+		if !x.Mut && !x.Raw && !fb.inStaticInit && want != nil && isPromotable(x.X) {
+			var pointee *Type
+			switch {
+			case want.Kind == TyRef && want.Elem != nil && want.Elem.Kind != TySlice && want.Elem.Kind != TyStr && want.Elem.Kind != TyDynTrait:
+				pointee = want.Elem
+			case want.Kind == TySlice && want.Elem != nil:
+				// `&["Sun", "Mon"]` returned as `&'static [&str]`.
+				if arr, isArr := unwrapParens(x.X).(*syntax.ArrayExpr); isArr {
+					pointee = &Type{Kind: TyArray, Elem: want.Elem, Len: int64(len(arr.Elems))}
+				}
+			}
+			if pointee != nil {
+				if op, ok := fb.promoteRef(x.X, pointee); ok {
+					return fb.coerce(op, want)
+				}
+			}
+		}
+		if !x.Mut && !x.Raw && !fb.inStaticInit && fb.promotedRootExpr == nil {
+			if cp, ok := fb.promoteConstPlace(x.X); ok {
+				rt := &Type{Kind: TyRef, Elem: cp.Type}
+				tmp := fb.newTemp(rt)
+				fb.emitAssign(tmp, Rvalue{Kind: RvRef, Place: cp, Type: rt})
+				op := Operand{Kind: OpCopy, Place: tmp}
+				if want != nil {
+					op = fb.coerce(op, want)
+				}
+				return op
+			}
+		}
 		// Propagate expected element/pointee type into rvalue operands like `&[1, 2, 3]` or `&42`.
 		var p Place
 		isRvalue := false
@@ -159,7 +191,14 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 					innerWant = want.Elem
 				}
 			}
-			p = fb.toPlace(fb.lowerExpr(x.X, innerWant))
+			v := fb.lowerExpr(x.X, innerWant)
+			// `&(a as i32)` with a: i32: the cast is a new value, not a's place.
+			if _, isCast := unwrapParens(x.X).(*syntax.CastExpr); isCast && v.Kind == OpCopy && v.Type() != nil {
+				t := fb.newTemp(v.Type())
+				fb.emitAssign(t, Rvalue{Kind: RvUse, Left: v, Type: v.Type()})
+				v = Operand{Kind: OpCopy, Place: t}
+			}
+			p = fb.toPlace(v)
 		}
 		if x.Raw {
 			pt := &Type{Kind: TyPtr, Elem: p.Type, Mut: x.Mut}
@@ -1055,6 +1094,14 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		body := &syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Fn: x, Args: args}
 		return fb.lowerExpr(&syntax.ClosureExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Params: params, Body: body}, want)
 	}
+	// `Self` as a value in a unit struct's impl (trait impls included).
+	if len(p.Segments) == 1 && p.Segments[0].Name == "Self" && fb.selfTy != nil && fb.selfTy.Kind == TyStruct {
+		if sd := fb.l.structMap[fb.selfTy.Name]; sd != nil && len(sd.Fields) == 0 {
+			tmp := fb.newTemp(fb.selfTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: fb.selfTy.Name, Type: fb.selfTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+	}
 	fb.fail(x.Pos, "unresolved path `%s` in MIR (in %s)", pathString(p), fb.fn.Name)
 	return fb.unitOp()
 }
@@ -1467,6 +1514,9 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 	case *syntax.ParenExpr:
 		return fb.lowerPlace(x.X)
 	case *syntax.PathExpr:
+		if fb.promotedRootExpr == e {
+			return *fb.promotedRoot
+		}
 		if len(x.Path.Segments) == 1 && x.Path.QSelf == nil {
 			seg0 := x.Path.Segments[0]
 			if id, ok := fb.lookupLocalMarked(seg0.Name, seg0.Mark); ok {
@@ -4598,6 +4648,183 @@ func (fb *fnBuilder) constParamUnbound(name string) bool {
 	for _, g := range scopes {
 		for _, gp := range g.Params {
 			if gp.Kind == syntax.ConstParam && gp.Name == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPromotable reports a constant expression rustc promotes to a static
+// when borrowed (`&5`, `&(42,).0`, `&[1, 2]`): literals, negated
+// literals, and tuples / arrays / field reads built only from those.
+func isPromotable(e syntax.Expr) bool {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return isPromotable(x.X)
+	case *syntax.LitExpr:
+		return x.Kind != syntax.LitByteStr && x.Kind != syntax.LitCStr
+	case *syntax.UnaryExpr:
+		return x.Op == "-" && isPromotable(x.X)
+	case *syntax.TupleExpr:
+		for _, el := range x.Elems {
+			if !isPromotable(el) {
+				return false
+			}
+		}
+		return len(x.Elems) > 0
+	case *syntax.ArrayExpr:
+		for _, el := range x.Elems {
+			if !isPromotable(el) {
+				return false
+			}
+		}
+		return len(x.Elems) > 0
+	case *syntax.FieldExpr:
+		return isPromotable(x.X)
+	}
+	return false
+}
+
+// promoKey identifies a promoted constant: its expression and type.
+type promoKey struct {
+	e syntax.Expr
+	t string
+}
+
+// promoteConstPlace is the place `CONST[..]` / `CONST.f` borrows when its
+// root is a non-static const item of a freeze type with no drop glue: the
+// const's value promoted to a static (`&ALL_THE_NUMS[i]` is `'static`).
+func (fb *fnBuilder) promoteConstPlace(e syntax.Expr) (Place, bool) {
+	var projs []syntax.Expr
+	root := unwrapParens(e)
+	for {
+		switch x := root.(type) {
+		case *syntax.IndexExpr:
+			projs = append(projs, x)
+			root = unwrapParens(x.X)
+			continue
+		case *syntax.FieldExpr:
+			projs = append(projs, x)
+			root = unwrapParens(x.X)
+			continue
+		}
+		break
+	}
+	pe, ok := root.(*syntax.PathExpr)
+	if !ok || len(projs) == 0 {
+		return Place{}, false
+	}
+	if len(pe.Path.Segments) == 1 {
+		if _, isLocal := fb.lookupLocalMarked(pe.Path.Segments[0].Name, pe.Path.Segments[0].Mark); isLocal {
+			return Place{}, false
+		}
+	}
+	cd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.ConstDef)
+	if !ok || cd.Static || cd.Expr == nil || cd.Type == nil {
+		return Place{}, false
+	}
+	t := fb.l.resolveType(cd.Type, cd.Mod, nil, nil)
+	if t == nil || fb.l.needsDrop(t) || !isFreezeTy(t) {
+		return Place{}, false
+	}
+	key := promoKey{e: root, t: t.Mangle()}
+	sd := fb.l.promoted[key]
+	if sd == nil {
+		fnName, err := fb.l.ensureConstFn(cd, t)
+		if err != nil {
+			return Place{}, false
+		}
+		sd = &StaticDef{Name: "gr_static_" + strings.TrimPrefix(fnName, "gr_const_") + "_promoted", Type: t, InitFn: fnName}
+		if fb.l.promoted == nil {
+			fb.l.promoted = map[promoKey]*StaticDef{}
+		}
+		fb.l.promoted[key] = sd
+		fb.l.staticMap[sd.Name] = sd
+		fb.l.prog.Statics = append(fb.l.prog.Statics, sd)
+	}
+	pt := &Type{Kind: TyPtr, Elem: sd.Type, Mut: true}
+	addr := fb.newTemp(pt)
+	fb.emitAssign(addr, Rvalue{Kind: RvIntrinsic, Intrinsic: "static_addr", AggName: sd.Name, Type: pt})
+	fb.promotedRoot = &Place{Local: addr.Local, Projs: []Projection{{Kind: ProjDeref, Type: sd.Type}}, Type: sd.Type}
+	fb.promotedRootExpr = root
+	defer func() { fb.promotedRoot, fb.promotedRootExpr = nil, nil }()
+	return fb.lowerPlace(e), true
+}
+
+// isFreezeTy reports whether t has no interior mutability (no Cell,
+// RefCell, UnsafeCell, locks or atomics), so a shared static can stand in
+// for each use of a const of type t.
+func isFreezeTy(t *Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case TyCell, TyRefCell, TyUnsafeCell, TyMutex, TyRwLock, TyAtomic:
+		return false
+	case TyArray:
+		return isFreezeTy(t.Elem)
+	case TyTuple:
+		for _, el := range t.Elems {
+			if !isFreezeTy(el) {
+				return false
+			}
+		}
+		return true
+	case TyStruct, TyEnum:
+		return false
+	}
+	return t.IsNumeric() || t.Kind == TyBool || t.Kind == TyChar || t.Kind == TyStr
+}
+
+// promoteRef lowers `&e` for a promotable e as a reference to a static
+// initialised (once, on first use) with e's value.
+func (fb *fnBuilder) promoteRef(e syntax.Expr, want *Type) (Operand, bool) {
+	key := promoKey{e: e, t: want.Mangle()}
+	sd := fb.l.promoted[key]
+	if sd == nil {
+		t := want
+		// A placeholder part (`&[_]` partially inferred as `[(); 3]`) is not
+		// the literal's type: lower it the ordinary way.
+		if fb.l.needsDrop(t) || hasUnitPart(t) {
+			return Operand{}, false
+		}
+		cd := &interp.ConstDef{Name: fmt.Sprintf("promoted%d", len(fb.l.promoted)), Expr: e, Mod: fb.mod}
+		fnName, err := fb.l.ensureConstFn(cd, t)
+		if err != nil {
+			return Operand{}, false
+		}
+		fb.l.fnMap[fnName].Memo = false
+		sd = &StaticDef{Name: "gr_static_" + strings.TrimPrefix(fnName, "gr_const_"), Type: t, InitFn: fnName}
+		if fb.l.promoted == nil {
+			fb.l.promoted = map[promoKey]*StaticDef{}
+		}
+		fb.l.promoted[key] = sd
+		fb.l.staticMap[sd.Name] = sd
+		fb.l.prog.Statics = append(fb.l.prog.Statics, sd)
+	}
+	pt := &Type{Kind: TyPtr, Elem: sd.Type, Mut: true}
+	addr := fb.newTemp(pt)
+	fb.emitAssign(addr, Rvalue{Kind: RvIntrinsic, Intrinsic: "static_addr", AggName: sd.Name, Type: pt})
+	p := Place{Local: addr.Local, Projs: []Projection{{Kind: ProjDeref, Type: sd.Type}}, Type: sd.Type}
+	rt := &Type{Kind: TyRef, Elem: sd.Type}
+	tmp := fb.newTemp(rt)
+	fb.emitAssign(tmp, Rvalue{Kind: RvRef, Place: p, Type: rt})
+	return Operand{Kind: OpCopy, Place: tmp}, true
+}
+
+// hasUnitPart reports whether t is, or has an element / field type that is,
+// unit or unknown: a not-yet-inferred placeholder.
+func hasUnitPart(t *Type) bool {
+	if t == nil || t.Kind == TyUnit {
+		return true
+	}
+	switch t.Kind {
+	case TyArray, TySlice, TyRef:
+		return hasUnitPart(t.Elem)
+	case TyTuple:
+		for _, el := range t.Elems {
+			if hasUnitPart(el) {
 				return true
 			}
 		}

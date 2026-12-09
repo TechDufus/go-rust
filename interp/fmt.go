@@ -462,7 +462,8 @@ func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.P
 		vd := en.Def.Variants[en.V]
 		in.debugFields(sb, vd.Name, vd.Kind, vd.Fields, en.F, st, pos)
 	case VFn:
-		sb.WriteString("fn")
+		// Fn pointers format as their address (`0x..`), as in rustc.
+		sb.WriteString("0x" + strconv.FormatUint(ptrAddr(v), 16))
 	case VPtr:
 		sb.WriteString("0x" + strconv.FormatUint(in.addrOf(v), 16))
 	case VNative:

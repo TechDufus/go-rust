@@ -1176,9 +1176,24 @@ func (in *Interp) paramWants(fn *FnDef, fr *Frame, tyArgs map[string]*Ty) []*Ty 
 			}
 		}
 	}
+	// Impl parameters the call already pinned (from `Self` / a written
+	// `Map::<K, V, S>`) type the arguments that mention them.
+	var implUnbound []string
+	if fn.Impl != nil {
+		for _, p := range fn.Impl.Params {
+			if t := tyArgs[p]; t.known() {
+				if env == nil {
+					env = map[string]*Ty{}
+				}
+				env[p] = t
+			} else {
+				implUnbound = append(implUnbound, p)
+			}
+		}
+	}
 	wants := make([]*Ty, len(params))
 	for i, p := range params {
-		if fn.Impl != nil && len(fn.Impl.Params) > 0 && typeMentionsAny(p.Type, fn.Impl.Params) {
+		if len(implUnbound) > 0 && typeMentionsAny(p.Type, implUnbound) {
 			continue
 		}
 		if fn.Trait != nil {
@@ -1476,7 +1491,28 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		}
 		var wants []*Ty
 		if fn.Item.Sig.SelfParam == nil {
-			wants = in.paramWants(fn, fr, tyArgs)
+			wantArgs := tyArgs
+			if t.known() && t.Def != nil && len(t.Args) > 0 && len(t.Args) < len(t.Def.Generics) {
+				full := *t
+				full.Args = append([]*Ty(nil), t.Args...)
+				in.fillDefaultArgs(t.Def, &full)
+				t = &full
+			}
+			if im != nil && im.Trait == nil && len(im.Params) > 0 {
+				// `Self::with_hasher(n, <_>::default())` where Self is
+				// `Map<K, V, RandomState>`: the impl parameters the type
+				// pins type the arguments.
+				wantArgs = map[string]*Ty{}
+				for k, v := range in.implEnvFor(im, t) {
+					if v.known() {
+						wantArgs[k] = v
+					}
+				}
+				for k, v := range tyArgs {
+					wantArgs[k] = v
+				}
+			}
+			wants = in.paramWants(fn, fr, wantArgs)
 		}
 		args := in.evalArgs(argExprs, fr, wants)
 		if in.ctl != ctlNone {
@@ -2698,9 +2734,13 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 	gens := &fr.fn.Item.Sig.Generics
 	try := func(name string, bounds []syntax.Bound) *methodRef {
 		// A parameter still unbound (`f::<u8, _>(x)`) is the receiver's type.
-		pt, ok := fr.tyEnv[name]
-		if !ok || pt.known() && pt.Def != t.Def {
-			return nil
+		// name "" is a where-predicate on a concrete type already checked
+		// to be the receiver's (`where Standard: Distribution<T>`).
+		if name != "" {
+			pt, ok := fr.tyEnv[name]
+			if !ok || pt.known() && pt.Def != t.Def {
+				return nil
+			}
 		}
 		for _, b := range bounds {
 			if b.Trait == nil || len(b.Trait.Segments) == 0 {
@@ -2752,8 +2792,20 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 		}
 	}
 	for _, wp := range gens.Where {
-		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
-			if m := try(pt.Path.Segments[0].Name, wp.Bounds); m != nil {
+		pt, ok := wp.Type.(*syntax.PathType)
+		if !ok || pt.Path.QSelf != nil {
+			continue
+		}
+		if len(pt.Path.Segments) == 1 {
+			if _, isParam := fr.tyEnv[pt.Path.Segments[0].Name]; isParam {
+				if m := try(pt.Path.Segments[0].Name, wp.Bounds); m != nil {
+					return m
+				}
+				continue
+			}
+		}
+		if wt := in.resolveTy(wp.Type, fr); wt.known() && wt.Def == t.Def {
+			if m := try("", wp.Bounds); m != nil {
 				return m
 			}
 		}

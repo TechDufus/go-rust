@@ -2325,7 +2325,7 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		*cell = v
 		return refV(cell, false)
 	}
-	if lit, ok := e.X.(*syntax.LitExpr); ok && !e.Mut && v.R == nil && definiteScalar(v) && lit.Suffix != "" {
+	if lit, ok := e.X.(*syntax.LitExpr); ok && !e.Mut && v.R == nil && definiteScalar(v) && (lit.Suffix != "" || inner.known()) {
 		key := [3]uint64{uint64(v.T), uint64(v.K), v.N}
 		if cell, ok := in.g.promoted[key]; ok {
 			return refV(cell, false)

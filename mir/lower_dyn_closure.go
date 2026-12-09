@@ -296,8 +296,78 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 				}
 			}
 		}
+		// `&mut String` / `&mut Formatter` / `&mut Vec<u8>` as `&mut dyn
+		// fmt::Write` / `io::Write`: their trait impls are native, so the slot
+		// calls a shim lowering the method the way a direct call does. Other
+		// std types (iterator views, closures) keep their own dyn paths.
+		if fn == nil && !isFmt && isNativeWriter(implTy) && m.Ret != nil {
+			if name := l.nativeMethodShim(implTy, m); name != "" {
+				vt.Methods[i] = name
+			}
+		}
 	}
 	return vt
+}
+
+// isNativeWriter reports a std type whose Write impl is native.
+func isNativeWriter(t *Type) bool {
+	switch t.Kind {
+	case TyString, TyFormatter:
+		return true
+	case TyVec:
+		return !t.IterView && t.Elem != nil && t.Elem.Kind == TyU8
+	}
+	return false
+}
+
+// nativeMethodShim returns a function `fn(self: &mut T, args..) -> Ret`
+// whose body is the method call `self.m(args..)` on a std type T (lowered
+// natively), for a vtable slot; "" when the call does not lower.
+func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
+	name := "gr_shim_" + implTy.Mangle() + "__" + sanitizeIdent(m.Name)
+	if _, ok := l.fnMap[name]; ok {
+		return name
+	}
+	selfT := &Type{Kind: TyRef, Elem: implTy, Mut: true}
+	mfn := &Function{Name: name, Rust: m.Name, RetType: m.Ret, Locals: []Local{{ID: 0, Name: "_ret", Type: m.Ret, Mut: true}}}
+	fb := &fnBuilder{
+		l:           l,
+		fn:          mfn,
+		mod:         l.cp.Crate.Root,
+		terminated:  map[BlockID]bool{},
+		localFns:    map[string]*interp.FnDef{},
+		localConsts: map[string]*syntax.ConstItem{},
+		localTypes:  map[string]*interp.TypeDef{},
+		movedLocals: map[LocalID]bool{},
+	}
+	fb.cur = fb.newBlock()
+	fb.pushScope()
+	path := func(s string) syntax.Expr {
+		return &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: s}}}}
+	}
+	selfID := fb.newLocal("__shim_self", selfT, false)
+	mfn.Params = append(mfn.Params, selfID)
+	fb.bindName("__shim_self", selfID)
+	call := &syntax.MethodCallExpr{Recv: path("__shim_self"), Method: m.Name}
+	for i, pt := range m.Params {
+		an := fmt.Sprintf("__shim_a%d", i)
+		id := fb.newLocal(an, pt, false)
+		mfn.Params = append(mfn.Params, id)
+		fb.bindName(an, id)
+		call.Args = append(call.Args, path(an))
+	}
+	l.fnMap[name] = mfn
+	v := fb.lowerExpr(call, m.Ret)
+	if fb.err != nil {
+		delete(l.fnMap, name)
+		return ""
+	}
+	if !fb.termSet(fb.cur) {
+		fb.emitAssign(Place{Local: 0, Type: m.Ret}, Rvalue{Kind: RvUse, Left: fb.coerce(v, m.Ret), Type: m.Ret})
+		fb.terminate(Terminator{Kind: TermReturn})
+	}
+	l.prog.Functions = append(l.prog.Functions, mfn)
+	return name
 }
 
 // coerceToDynTrait converts `&T`, `&mut T`, `Box<T>`, or `Rc<T>` into a `TyDynTrait` fat pointer.
@@ -1448,7 +1518,7 @@ func (l *lowerer) ensureCloneFn(ty *Type) string {
 		disc := fb.newTemp(I32Ty)
 		fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
 		okBB, errBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
-		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 0, Target: okBB}}, Otherwise: errBB})
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: errBB})
 		fb.cur = okBB
 		okP := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: ty.Ok}}, Type: ty.Ok}
 		cvOk := clonePlace(okP)

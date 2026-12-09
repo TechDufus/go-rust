@@ -78,7 +78,7 @@ func (e *emitter) nextTmp() string {
 func (e *emitter) emitProgram() (string, error) {
 	e.tlsInit = map[string]string{}
 	for _, sd := range e.prog.Statics {
-		if sd.ThreadLocal {
+		if sd.InitFn != "" {
 			e.tlsInit[sd.Name] = sd.InitFn
 		}
 	}
@@ -111,6 +111,14 @@ func (e *emitter) emitProgram() (string, error) {
 	}
 	for _, sd := range e.prog.Statics {
 		e.ensureType(sd.Type)
+	}
+	// Extern declarations name their parameter and return types before any
+	// function body (`Option<unsafe extern "C" fn(..)>` callbacks).
+	for _, ex := range e.prog.Externs {
+		e.ensureType(ex.Ret)
+		for _, pt := range ex.Params {
+			e.ensureType(pt)
+		}
 	}
 	for _, fn := range e.prog.Functions {
 		e.ensureType(fn.RetType)
@@ -218,9 +226,14 @@ func (e *emitter) emitProgram() (string, error) {
 
 	// Statics.
 	for _, sd := range e.prog.Statics {
-		if sd.ThreadLocal {
-			// One copy per thread, initialised on first access (static_addr).
-			fmt.Fprintf(&out, "static _Thread_local %s %s;\nstatic _Thread_local bool %s__ready;\n", e.cType(sd.Type), sd.Name, sd.Name)
+		if sd.InitFn != "" {
+			// Initialised on first access (static_addr): per thread for a
+			// thread_local!, once for a promoted constant.
+			tl := ""
+			if sd.ThreadLocal {
+				tl = "_Thread_local "
+			}
+			fmt.Fprintf(&out, "static %s%s %s;\nstatic %sbool %s__ready;\n", tl, e.cType(sd.Type), sd.Name, tl, sd.Name)
 			continue
 		}
 		if sd.HasConstInit {
@@ -2500,11 +2513,56 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		} else {
 			fmt.Fprintf(out, "    %s = (%s)gr_pow_i64((int64_t)(%s), (uint32_t)(%s));\n", dst, e.cType(rv.Type), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 		}
+	case "num_rem_euclid", "num_div_euclid", "num_abs_diff":
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		at := rv.Elems[0].Type()
+		ct := e.cType(at)
+		ta, tb := e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; %s %s = %s;\n", ct, ta, a, ct, tb, b)
+		switch {
+		case rv.Intrinsic == "num_abs_diff":
+			fmt.Fprintf(out, "      %s = (%s)(%s > %s ? (%s)%s - (%s)%s : (%s)%s - (%s)%s); }\n", dst, e.cType(rv.Type), ta, tb, e.cType(rv.Type), ta, e.cType(rv.Type), tb, e.cType(rv.Type), tb, e.cType(rv.Type), ta)
+		case at.IsFloat():
+			fm := "fmod"
+			if at.Kind == mir.TyF32 {
+				fm = "fmodf"
+			}
+			if rv.Intrinsic == "num_rem_euclid" {
+				fmt.Fprintf(out, "      %s r = %s(%s, %s); %s = r < 0 ? r + (%s < 0 ? -%s : %s) : r; }\n", ct, fm, ta, tb, dst, tb, tb, tb)
+			} else {
+				fmt.Fprintf(out, "      %s q = trunc(%s / %s); if (%s(%s, %s) < 0) q = %s > 0 ? q - 1 : q + 1; %s = q; }\n", ct, ta, tb, fm, ta, tb, tb, dst)
+			}
+		case at.IsSignedInt():
+			fmt.Fprintf(out, "      if (%s == 0) gr_panic(\"attempt to calculate the remainder with a divisor of zero\");\n", tb)
+			if rv.Intrinsic == "num_rem_euclid" {
+				fmt.Fprintf(out, "      %s r = %s %% %s; %s = r < 0 ? (%s < 0 ? r - %s : r + %s) : r; }\n", ct, ta, tb, dst, tb, tb, tb)
+			} else {
+				fmt.Fprintf(out, "      %s q = %s / %s; if (%s %% %s < 0) q = %s > 0 ? q - 1 : q + 1; %s = q; }\n", ct, ta, tb, ta, tb, tb, dst)
+			}
+		default:
+			fmt.Fprintf(out, "      if (%s == 0) gr_panic(\"attempt to calculate the remainder with a divisor of zero\");\n", tb)
+			op := "%"
+			if rv.Intrinsic == "num_div_euclid" {
+				op = "/"
+			}
+			fmt.Fprintf(out, "      %s = %s %s %s; }\n", dst, ta, op, tb)
+		}
 	case "math_min", "math_max":
 		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
 		op := "<"
 		if rv.Intrinsic == "math_max" {
 			op = ">"
+		}
+		if t := rv.Elems[0].Type(); t != nil && needsStructuralCmp(t) {
+			// `cmp::min(a, b)` on structs / tuples: derived Ord order; max
+			// keeps b and min keeps a when they compare equal, as std does.
+			c := e.emitStructuralCmpExpr(t, a, b)
+			if rv.Intrinsic == "math_max" {
+				fmt.Fprintf(out, "    %s = (%s) > 0 ? (%s) : (%s);\n", dst, c, a, b)
+			} else {
+				fmt.Fprintf(out, "    %s = (%s) <= 0 ? (%s) : (%s);\n", dst, c, a, b)
+			}
+			break
 		}
 		fmt.Fprintf(out, "    %s = (%s) %s (%s) ? (%s) : (%s);\n", dst, a, op, b, a, b)
 	case "int_wrapping_mul", "int_wrapping_add", "int_wrapping_sub":
@@ -3064,6 +3122,9 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		intTrait = "gr_dbg_int_trait()"
 	}
 	switch ty.Kind {
+	case mir.TyPtr, mir.TyFnPtr:
+		// Pointer formatting, as rustc's Debug for raw and fn pointers: `0x..`.
+		fmt.Fprintf(out, "      gr_fmt_u64(%s, (uint64_t)(uintptr_t)(%s), ' ', 0, 0, \"#x\");\n", bufExpr, exprS)
 	case mir.TyBool:
 		fmt.Fprintf(out, "      gr_fmt_bool(%s, %s, ' ', 0, 0);\n", bufExpr, exprS)
 	case mir.TyChar:

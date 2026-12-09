@@ -158,6 +158,9 @@ type lowerer struct {
 	// constFns maps a const item lowered once into a Memo function (see
 	// ensureConstFn) to that function's name.
 	constFns map[*interp.ConstDef]string
+	// promoted maps a promoted constant rvalue (`&(42,).0`) to the lazily
+	// initialised static holding it.
+	promoted map[promoKey]*StaticDef
 	// adtSrc maps a mangled struct / enum name to its definition and the
 	// generic arguments it was instantiated with (for rustc layouts).
 	adtSrc         map[string]adtSource
@@ -1364,6 +1367,8 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return InstantTy
 	case "Thread", "ThreadId", "TypeId":
 		return U64Ty
+	case "Discriminant":
+		return I32Ty
 	case "Formatter":
 		return FormatterTy
 	case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
@@ -1728,6 +1733,8 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return InstantTy
 		case "Thread", "ThreadId", "TypeId":
 			return U64Ty
+		case "Discriminant":
+			return I32Ty
 		case "Location":
 			return l.locationTy()
 		case "Arguments":
@@ -2183,7 +2190,15 @@ afterFnName:
 // `&impl Fn(..)` stays a `&dyn Fn` (closures get their signature from it).
 func isAPITParam(t syntax.Type) bool {
 	if r, ok := t.(*syntax.RefType); ok {
-		it, ok := r.Elem.(*syntax.ImplTraitType)
+		el := r.Elem
+		for {
+			pt, isParen := el.(*syntax.ParenType)
+			if !isParen {
+				break
+			}
+			el = pt.Elem
+		}
+		it, ok := el.(*syntax.ImplTraitType)
 		if !ok {
 			return false
 		}
@@ -3270,7 +3285,7 @@ func (l *lowerer) lookupTraitMethodWithTraitArgs(target *Type, traitName, method
 		}
 		if tr != nil {
 			if tf, ok2 := tr.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-				return tf, selfCand, sub
+				return tf, selfCand, unshadowed(sub, tf)
 			}
 		}
 		return nil, nil, nil
@@ -3293,6 +3308,13 @@ func (l *lowerer) lookupTraitMethodWithTraitArgs(target *Type, traitName, method
 			continue
 		}
 		for _, im := range tr.Impls {
+			// `&self` / `&mut self` on a `&T` / `&mut T` receiver: Self = T
+			// first (see lookupMethodIn).
+			if target.Kind == TyRef && target.Elem != nil && refSelfFits(im.Fns[methodName], tr.Fns[methodName], target.Mut) {
+				if fn, st, sub := tryImpl(im, tr, target.Elem); fn != nil {
+					return fn, st, sub
+				}
+			}
 			if fn, st, sub := tryImpl(im, tr, target); fn != nil {
 				return fn, st, sub
 			}
@@ -3385,8 +3407,15 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 			}
 		}
 		if wantRet != nil && fn.Item.Sig.Ret != nil {
-			rt := l.resolveType(fn.Item.Sig.Ret, fn.Mod, st, sub)
-			if TypeEq(rt, wantRet) {
+			if len(unbound) > 0 && mentionsUnboundParam(fn.Item.Sig.Ret, unbound, sub) {
+				// `impl<T, const N: usize> Distribution<[T; N]> for Standard`:
+				// the return type `[T; N]` unifies with the wanted `[u8; 4]`.
+				if sub != nil && l.matchTypePattern(fn.Item.Sig.Ret, fn.Mod, wantRet, unbound, sub) {
+					sc += 8
+				} else {
+					sc -= 5
+				}
+			} else if rt := l.resolveType(fn.Item.Sig.Ret, fn.Mod, st, sub); TypeEq(rt, wantRet) {
 				sc += 10
 			} else if rt != nil && rt.Kind != TyUnit {
 				sc -= 5
@@ -3397,6 +3426,17 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 	var best *candMatch
 	consider := func(fn *interp.FnDef, st *Type, sub map[string]*Type, baseBonus int) {
 		sc := baseBonus + scoreMatch(fn, st, sub)
+		// A `&self` / `&mut self` method on a `&T` / `&mut T` receiver of the
+		// same mutability is matched by value at Self = T (rustc's first
+		// probe step), ahead of Self = the reference type, which blanket
+		// impls over `R: Trait + ?Sized` also cover.
+		if target.Kind == TyRef && target.Elem != nil && refSelfFits(fn, nil, target.Mut) {
+			if st == target {
+				sc -= 3
+			} else if TypeEq(st, target.Elem) {
+				sc += 3
+			}
+		}
 		if best == nil || sc > best.score {
 			best = &candMatch{fn: fn, self: st, sub: sub, score: sc}
 		}
@@ -3437,7 +3477,7 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 				if fn, ok2 := im.Fns[methodName]; ok2 {
 					consider(fn, cand, sub, cBonus+5)
 				} else if tf, ok2 := im.Trait.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-					consider(tf, cand, sub, cBonus+4)
+					consider(tf, cand, unshadowed(sub, tf), cBonus+4)
 				}
 			}
 		}
@@ -3464,7 +3504,7 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 					if fn, ok2 := im.Fns[methodName]; ok2 {
 						consider(fn, cand, sub, pBonus)
 					} else if tf, ok2 := tr.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-						consider(tf, cand, sub, pBonus-1)
+						consider(tf, cand, unshadowed(sub, tf), pBonus-1)
 					}
 				}
 			}
@@ -3474,6 +3514,33 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 		return best.fn, best.self, best.sub
 	}
 	return nil, nil, nil
+}
+
+// unshadowed drops from an impl's parameter bindings the names fn's own
+// generic parameters reuse: a trait's provided method reached through
+// `impl<R: RngCore> Rng for R` has its own `R` (`gen_range<T, R>`), not
+// the impl's.
+func unshadowed(sub map[string]*Type, fn *interp.FnDef) map[string]*Type {
+	if len(sub) == 0 || fn.Item == nil {
+		return sub
+	}
+	var out map[string]*Type
+	for _, gp := range fn.Item.Sig.Generics.Params {
+		if _, ok := sub[gp.Name]; !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*Type, len(sub))
+			for k, v := range sub {
+				out[k] = v
+			}
+		}
+		delete(out, gp.Name)
+	}
+	if out == nil {
+		return sub
+	}
+	return out
 }
 
 // lookupFromImplForArg finds a concrete `impl From<srcTy> for Target` when `.into()` is called
@@ -3670,7 +3737,7 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 								return fn, recvTy, sub
 							}
 							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-								return tf, recvTy, sub
+								return tf, recvTy, unshadowed(sub, tf)
 							}
 						}
 					}
@@ -3693,63 +3760,58 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 					return fn, base, sub
 				}
 				if tf, ok := im.Trait.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
-					return tf, base, sub
+					return tf, base, unshadowed(sub, tf)
 				}
 			}
+		}
+		// tryImpl resolves name through trait impl im of tr. A `&self` /
+		// `&mut self` method on a receiver `&T` / `&mut T` of the same
+		// mutability takes Self = T first: rustc's by-value probe matches
+		// the receiver exactly there, before the reference type itself
+		// (which a blanket `impl<R: Tr + ?Sized> Tr2 for R` also covers) is
+		// tried with an autoref. Otherwise the receiver type, then its base.
+		tryImpl := func(im *interp.Impl, tr *interp.TraitDef) (*interp.FnDef, *Type, map[string]*Type) {
+			pick := func(self *Type) (*interp.FnDef, *Type, map[string]*Type) {
+				sub, ok := l.matchImplSelf(im, self)
+				if !ok {
+					return nil, nil, nil
+				}
+				if fn, ok2 := im.Fns[name]; ok2 {
+					return fn, self, sub
+				}
+				if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+					return tf, self, unshadowed(sub, tf)
+				}
+				return nil, nil, nil
+			}
+			if recvTy.Kind == TyRef && recvTy.Elem != nil && refSelfFits(im.Fns[name], tr.Fns[name], recvTy.Mut) {
+				if fn, st, sub := pick(recvTy.Elem); fn != nil {
+					return fn, st, sub
+				}
+			}
+			if fn, st, sub := pick(recvTy); fn != nil {
+				return fn, st, sub
+			}
+			return pick(base)
 		}
 		for pass := 0; pass < 2; pass++ {
 			for _, tr := range l.allTraits {
 				if requireScope && !l.traitInScope(tr, callerMod) {
 					continue
 				}
-				if tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std" {
-					// Only check user-crate impls of std traits (plus std's RangeBounds on tuples/ranges),
-					// NOT std's own internal trait impls on primitives/collections.
-					for _, im := range tr.Impls {
-						if im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" && tr.Name != "RangeBounds" {
-							continue
-						}
-						if (pass == 0) == isBlanketImpl(im) {
-							continue
-						}
-						if sub, ok := l.matchImplSelf(im, recvTy); ok {
-							if fn, ok2 := im.Fns[name]; ok2 {
-								return fn, recvTy, sub
-							}
-							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-								return tf, recvTy, sub
-							}
-						}
-						if sub, ok := l.matchImplSelf(im, base); ok {
-							if fn, ok2 := im.Fns[name]; ok2 {
-								return fn, base, sub
-							}
-							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-								return tf, base, sub
-							}
-						}
-					}
-					continue
-				}
+				isStdTr := tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std"
 				for _, im := range tr.Impls {
+					// Of std traits only user-crate impls (plus std's RangeBounds
+					// on tuples/ranges), not std's own impls on primitives and
+					// collections.
+					if isStdTr && im.Mod != nil && im.Mod.Crate != nil && im.Mod.Crate.Name == "std" && tr.Name != "RangeBounds" {
+						continue
+					}
 					if (pass == 0) == isBlanketImpl(im) {
 						continue
 					}
-					if sub, ok := l.matchImplSelf(im, recvTy); ok {
-						if fn, ok2 := im.Fns[name]; ok2 {
-							return fn, recvTy, sub
-						}
-						if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-							return tf, recvTy, sub
-						}
-					}
-					if sub, ok := l.matchImplSelf(im, base); ok {
-						if fn, ok2 := im.Fns[name]; ok2 {
-							return fn, base, sub
-						}
-						if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-							return tf, base, sub
-						}
+					if fn, st, sub := tryImpl(im, tr); fn != nil {
+						return fn, st, sub
 					}
 				}
 			}
@@ -3768,6 +3830,20 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 		}
 	}
 	return nil, nil, nil
+}
+
+// refSelfFits reports whether the method (the impl's fn, else the trait's)
+// takes `&self` (on a `&T` receiver) or `&mut self` (on `&mut T`).
+func refSelfFits(implFn, traitFn *interp.FnDef, recvMut bool) bool {
+	fn := implFn
+	if fn == nil {
+		fn = traitFn
+	}
+	if fn == nil || fn.Item == nil {
+		return false
+	}
+	sp := fn.Item.Sig.SelfParam
+	return sp != nil && sp.Ref && sp.Type == nil && sp.Mut == recvMut
 }
 
 // lookupFmtImpl finds the user `impl fmt::<trait> for ty` (trait "Display" or "Debug").

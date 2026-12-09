@@ -1,0 +1,8 @@
+Less Greater Equal
+Some(Less)
+P { x: 1, y: 3 } P { x: 1, y: 2 }
+false false false false 
+true false true false 
+true false false false 
+true true true false 
+[P { x: 0, y: 9 }, P { x: 1, y: 2 }, P { x: 1, y: 3 }]

@@ -1,0 +1,3 @@
+Ok(9) Ok(3)
+Err(7) Ok(3)
+Ok("ok") Err([1, 2]) Err("x")

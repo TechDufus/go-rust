@@ -172,6 +172,7 @@ var nativeTypeSpecs = []struct {
 	{"hash", "DefaultHasher", nil},
 	{"collections::hash_map", "DefaultHasher", nil},
 	{"hash", "RandomState", nil},
+	{"collections::hash_map", "RandomState", nil},
 	{"ffi", "CString", nil},
 	{"ffi", "CStr", nil},
 	{"ffi", "OsString", nil},
