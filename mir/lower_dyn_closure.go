@@ -174,7 +174,8 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 					if fn.Item.Sig.Ret != nil {
 						ret = l.resolveType(fn.Item.Sig.Ret, cur.Mod, nil, sub)
 					}
-					def.Methods = append(def.Methods, DynMethodSig{Name: sn, Params: ps, Ret: ret})
+					sp := fn.Item.Sig.SelfParam
+					def.Methods = append(def.Methods, DynMethodSig{Name: sn, Params: ps, Ret: ret, Consumes: !sp.Ref && sp.Type != nil && isBoxSelfAST(sp.Type)})
 				}
 				if cur.Item != nil {
 					for _, b := range cur.Item.Supertraits {
@@ -286,8 +287,12 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 			mangled, err := l.enqueueFn(fn, st, sub)
 			if err == nil {
 				vt.Methods[i] = mangled
-				if fn.Item != nil && fn.Item.Sig.SelfParam != nil && !fn.Item.Sig.SelfParam.Ref {
-					vt.ByVal[i] = true
+				// `self` / `self: Self` move the value out of the box; `self:
+				// Box<Self>` (Rc, Pin, ..) takes the data pointer itself.
+				if fn.Item != nil {
+					if sp := fn.Item.Sig.SelfParam; sp != nil && !sp.Ref && (sp.Type == nil || isSelfTypeAST(sp.Type)) {
+						vt.ByVal[i] = true
+					}
 				}
 			}
 		}

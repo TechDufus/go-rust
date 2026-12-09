@@ -518,6 +518,35 @@ func (in *Interp) sameElemSize(l *List, u *Ty) bool {
 	return src.known() && u.known() && in.layoutOf(src).size == in.layoutOf(u).size
 }
 
+// reshapeArray re-reads the bytes of l as the array type t (`[E; N]`) when
+// both occupy the same number of bytes and differ in element shape.
+func (in *Interp) reshapeArray(l *List, t *Ty) (*List, bool) {
+	if !t.known() || t.Def != arrayDef || len(l.E) == 0 || in.sameElemSize(l, t.arg(0)) {
+		return nil, false
+	}
+	src := l.Elem
+	if !src.known() {
+		src = in.valueTy(l.E[0])
+	}
+	u := t.arg(0)
+	if !src.known() || !u.known() {
+		return nil, false
+	}
+	ss, us := in.layoutOf(src).size, in.layoutOf(u).size
+	if ss*uint64(len(l.E)) != us*uint64(t.Len) {
+		return nil, false
+	}
+	buf := make([]byte, ss*uint64(len(l.E)))
+	for i, x := range l.E {
+		in.enc(x, src, buf, uint64(i)*ss)
+	}
+	out := make([]Value, t.Len)
+	for i := range out {
+		out[i] = in.dec(u, buf, uint64(i)*us)
+	}
+	return &List{E: out, Elem: u}, true
+}
+
 // ptrAlias maps the first element of a reinterpreted view to the place it
 // views, so pointers to either compare equal.
 var ptrAlias = map[*Value]*Value{}

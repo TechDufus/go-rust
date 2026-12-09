@@ -2842,9 +2842,17 @@ func (e *emitter) emitFormatArgs(out *strings.Builder, fn *mir.Function, dst str
 		if piece.Spec.Alternate {
 			alt = 1
 		}
-		fmt.Fprintf(out, "    { int _alt_sv = gr_dbg_alt; gr_dbg_alt = %d;\n", alt)
+		// `{:x?}` / `{:X?}`: Debug with integers in hex (debug_lower_hex).
+		hex := 0
+		switch piece.Spec.Trait {
+		case "x?":
+			hex = 'x'
+		case "X?":
+			hex = 'X'
+		}
+		fmt.Fprintf(out, "    { int _alt_sv = gr_dbg_alt, _hex_sv = gr_dbg_hex; gr_dbg_alt = %d; gr_dbg_hex = %d;\n", alt, hex)
 		e.emitFormatValue(out, fn, "&"+dst, arg, piece.Spec)
-		out.WriteString("    gr_dbg_alt = _alt_sv; }\n")
+		out.WriteString("    gr_dbg_alt = _alt_sv; gr_dbg_hex = _hex_sv; }\n")
 	}
 }
 
@@ -2867,6 +2875,13 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	width := spec.Width
 	prec := spec.Prec
 	traitKey := spec.Trait
+	// Debug in hex: scalars print as {:x} / {:X}, aggregates as Debug with
+	// hex integers (gr_dbg_hex, set per piece).
+	debug := spec.Trait == "?"
+	if spec.Trait == "x?" || spec.Trait == "X?" {
+		debug = true
+		traitKey = spec.Trait[:1]
+	}
 	if spec.Alternate && traitKey != "" {
 		traitKey = "#" + traitKey
 	}
@@ -2881,7 +2896,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 		fmt.Fprintf(out, "    gr_fmt_bool(%s, %s, '%c', %d, %d);\n", bufExpr, valS, fillC, alignC, width)
 	case mir.TyChar:
 		tc := e.nextTmp()
-		if spec.Trait == "?" {
+		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_char(%s, %s);\n", bufExpr, valS)
 		} else {
@@ -2901,14 +2916,14 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	case mir.TyF64:
 		fmt.Fprintf(out, "    gr_fmt_f64(%s, %s, '%c', %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec)
 	case mir.TyStr:
-		if spec.Trait == "?" {
+		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, %s);\n", bufExpr, valS)
 		} else {
 			fmt.Fprintf(out, "    gr_fmt_push_padded(%s, %s, '%c', %d, %d, '<');\n", bufExpr, valS, fillC, alignC, width)
 		}
 	case mir.TyString:
-		if spec.Trait == "?" {
+		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, gr_string_as_str(%s));\n", bufExpr, valS)
 		} else {
@@ -2917,7 +2932,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	case mir.TyDynTrait:
 		if dtDef := e.dynByKey[ty.Name]; dtDef != nil {
 			slots := []string{"fmt"}
-			if spec.Trait == "?" {
+			if debug {
 				slots = []string{"fmt_debug", "fmt"}
 			}
 			for _, want := range slots {
@@ -2931,7 +2946,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 				}
 			}
 		}
-		e.emitFormatValueRaw(out, bufExpr, valS, ty, spec.Trait == "?")
+		e.emitFormatValueRaw(out, bufExpr, valS, ty, debug)
 	case mir.TyStruct, mir.TyEnum:
 		if spec.Trait == "" {
 			if msg := stdErrorDisplay(ty, valS); msg != "" {
@@ -2950,7 +2965,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 		}
 		e.emitFormatValueRaw(out, bufExpr, valS, ty, true)
 	default:
-		e.emitFormatValueRaw(out, bufExpr, valS, ty, spec.Trait == "?")
+		e.emitFormatValueRaw(out, bufExpr, valS, ty, debug)
 	}
 }
 
@@ -2970,6 +2985,11 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, \"()\");\n", bufExpr)
 		return
 	}
+	// Integers inside Debug honor {:x?} / {:X?} (gr_dbg_hex).
+	intTrait := `""`
+	if debugMode {
+		intTrait = "gr_dbg_int_trait()"
+	}
 	switch ty.Kind {
 	case mir.TyBool:
 		fmt.Fprintf(out, "      gr_fmt_bool(%s, %s, ' ', 0, 0);\n", bufExpr, exprS)
@@ -2981,13 +3001,13 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 			fmt.Fprintf(out, "      gr_string_push_char(%s, %s);\n", bufExpr, exprS)
 		}
 	case mir.TyI8, mir.TyI16, mir.TyI32, mir.TyI64, mir.TyIsize:
-		fmt.Fprintf(out, "      gr_fmt_i64(%s, (int64_t)(%s), ' ', 0, 0, \"\");\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_i64(%s, (int64_t)(%s), ' ', 0, 0, %s);\n", bufExpr, exprS, intTrait)
 	case mir.TyI128:
-		fmt.Fprintf(out, "      gr_fmt_i128(%s, %s, ' ', 0, 0, \"\");\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_i128(%s, %s, ' ', 0, 0, %s);\n", bufExpr, exprS, intTrait)
 	case mir.TyU8, mir.TyU16, mir.TyU32, mir.TyU64, mir.TyUsize:
-		fmt.Fprintf(out, "      gr_fmt_u64(%s, (uint64_t)(%s), ' ', 0, 0, \"\");\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_u64(%s, (uint64_t)(%s), ' ', 0, 0, %s);\n", bufExpr, exprS, intTrait)
 	case mir.TyU128:
-		fmt.Fprintf(out, "      gr_fmt_u128(%s, %s, ' ', 0, 0, \"\");\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_u128(%s, %s, ' ', 0, 0, %s);\n", bufExpr, exprS, intTrait)
 	case mir.TyF32:
 		fmt.Fprintf(out, "      gr_fmt_f32(%s, %s, ' ', 0, 0, -1);\n", bufExpr, exprS)
 	case mir.TyF64:

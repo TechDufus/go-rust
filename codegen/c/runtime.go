@@ -210,6 +210,14 @@ static inline void gr_string_push_cstr(gr_string *s, const char *c) {
 // they share the parent Formatter in Rust. Pretty ({:#?}) entries are
 // indented like PadAdapter: every newline inside an entry gets 4 spaces.
 static _Thread_local int gr_dbg_alt;
+// gr_dbg_hex is 'x' / 'X' while a {:x?} / {:X?} argument is rendered:
+// integers inside Debug print in hex ({:#x?} adds 0x).
+static _Thread_local int gr_dbg_hex;
+static inline const char *gr_dbg_int_trait(void) {
+    if (gr_dbg_hex == 'x') return gr_dbg_alt ? "#x" : "x";
+    if (gr_dbg_hex == 'X') return gr_dbg_alt ? "#X" : "X";
+    return "";
+}
 enum { GR_DBG_STRUCT, GR_DBG_TUPLE, GR_DBG_LIST, GR_DBG_SET, GR_DBG_MAP };
 typedef struct { gr_string *buf; int alt; int kind; int unnamed; size_t n; size_t start; } gr_dbgb;
 static inline gr_dbgb gr_dbgb_new(gr_string *buf, int alt, int kind, gr_str name) {

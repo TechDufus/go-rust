@@ -70,6 +70,139 @@ func (fb *fnBuilder) isUnnamedTemp(p Place) bool {
 	return len(p.Projs) == 0 && int(p.Local) < len(fb.fn.Locals) && fb.fn.Locals[p.Local].Name == ""
 }
 
+// lowerStepBy lowers `it.step_by(n)` into a Vec of every n-th item: it is a
+// range or user iterator (collected first) or an iterator MIR holds as a
+// Vec. Items not taken are dropped; n == 0 panics as in std.
+func (fb *fnBuilder) lowerStepBy(base Place, bty *Type, e *syntax.MethodCallExpr) (Operand, bool) {
+	var src Place
+	switch {
+	case bty.Kind == TyVec:
+		src = base
+	case bty.Kind == TyStruct:
+		if v, ok := fb.rangeToVec(base, bty); ok {
+			src = v
+			break
+		}
+		col, ok := fb.lowerCustomIterCollect(base, nil, nil, e.Pos)
+		if !ok || col.Type() == nil || col.Type().Kind != TyVec || col.Type().Elem == nil {
+			return Operand{}, false
+		}
+		src = fb.toPlace(col)
+	default:
+		return Operand{}, false
+	}
+	elemTy := src.Type.Elem
+	step := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
+	zero := fb.newTemp(BoolTy)
+	fb.emitAssign(zero, Rvalue{Kind: RvBinary, Op: "==", Left: step, Right: fb.intOp(0, UsizeTy), Type: BoolTy})
+	panicBB, okBB := fb.newBlock(), fb.newBlock()
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: zero}, Targets: []SwitchTarget{{Value: 1, Target: panicBB}}, Otherwise: okBB})
+	fb.cur = panicBB
+	fb.terminate(Terminator{Kind: TermPanic, PanicMsg: fb.strOp("assertion failed: step != 0")})
+	fb.cur = okBB
+
+	vt := &Type{Kind: TyVec, Elem: elemTy}
+	out := fb.newTemp(vt)
+	fb.emitAssign(out, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: vt})
+	lenP := fb.newTemp(UsizeTy)
+	fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: src, Type: UsizeTy})
+	idx := fb.newTemp(UsizeTy)
+	fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+	next := fb.newTemp(UsizeTy)
+	fb.emitAssign(next, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+	condBB, bodyBB, takeBB, skipBB, stepBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock()
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	fb.cur = condBB
+	more := fb.newTemp(BoolTy)
+	fb.emitAssign(more, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: more}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+	fb.cur = bodyBB
+	elP := Place{Local: src.Local, Projs: append(append([]Projection{}, src.Projs...), Projection{Kind: ProjIndex, IndexLocal: idx.Local, Type: elemTy}), Type: elemTy}
+	hit := fb.newTemp(BoolTy)
+	fb.emitAssign(hit, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: next}, Type: BoolTy})
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: hit}, Targets: []SwitchTarget{{Value: 1, Target: takeBB}}, Otherwise: skipBB})
+	fb.cur = takeBB
+	fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(out, true)}, {Kind: OpCopy, Place: elP}}, Type: UnitTy})
+	nn := fb.newTemp(UsizeTy)
+	fb.emitAssign(nn, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: next}, Right: step, Type: UsizeTy})
+	fb.emitAssign(next, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nn}, Type: UsizeTy})
+	fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+	fb.cur = skipBB
+	if fb.l.needsDrop(elemTy) {
+		fb.emitDropPlace(elP)
+	}
+	fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+	fb.cur = stepBB
+	ni := fb.newTemp(UsizeTy)
+	fb.emitAssign(ni, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+	fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: ni}, Type: UsizeTy})
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	fb.cur = exitBB
+	// Every item moved out or dropped: only the buffer is left.
+	fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_free_buffer", Elems: []Operand{{Kind: OpCopy, Place: src}}, Type: UnitTy})
+	fb.markMoved(Operand{Kind: OpCopy, Place: src})
+	return Operand{Kind: OpCopy, Place: out}, true
+}
+
+// rangeToVec materializes a std integer `Range` / `RangeInclusive` value
+// (base, of type bty) into a Vec of its items. ok is false for other types.
+func (fb *fnBuilder) rangeToVec(base Place, bty *Type) (Place, bool) {
+	td := fb.l.structDefs[bty.Name]
+	if td == nil || td.Mod == nil || td.Mod.Crate != fb.l.cp.Std || (td.Name != "Range" && td.Name != "RangeInclusive") {
+		return Place{}, false
+	}
+	st := fb.l.structMap[bty.Name]
+	if st == nil || len(st.Fields) < 2 || st.Fields[0].Type == nil || !st.Fields[0].Type.IsInt() {
+		return Place{}, false
+	}
+	inclusive := td.Name == "RangeInclusive"
+	it := st.Fields[0].Type
+	field := func(i int) Place {
+		f := st.Fields[i]
+		return Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type}), Type: f.Type}
+	}
+	cur := fb.newTemp(it)
+	fb.emitAssign(cur, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: field(0)}, Type: it})
+	end := fb.newTemp(it)
+	fb.emitAssign(end, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: field(1)}, Type: it})
+	vt := &Type{Kind: TyVec, Elem: it}
+	out := fb.newTemp(vt)
+	fb.emitAssign(out, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: vt})
+	condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+	if inclusive {
+		// An exhausted inclusive range yields nothing.
+		ex := fb.newTemp(BoolTy)
+		fb.emitAssign(ex, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: field(2)}, Type: BoolTy})
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: ex}, Targets: []SwitchTarget{{Value: 1, Target: exitBB}}, Otherwise: condBB})
+	} else {
+		fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	}
+	fb.cur = condBB
+	op := "<"
+	if inclusive {
+		op = "<="
+	}
+	more := fb.newTemp(BoolTy)
+	fb.emitAssign(more, Rvalue{Kind: RvBinary, Op: op, Left: Operand{Kind: OpCopy, Place: cur}, Right: Operand{Kind: OpCopy, Place: end}, Type: BoolTy})
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: more}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
+	fb.cur = bodyBB
+	fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(out, true)}, {Kind: OpCopy, Place: cur}}, Type: UnitTy})
+	if inclusive {
+		// `start..=MAX` must stop at end without overflowing.
+		last := fb.newTemp(BoolTy)
+		fb.emitAssign(last, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: cur}, Right: Operand{Kind: OpCopy, Place: end}, Type: BoolTy})
+		incBB := fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: last}, Targets: []SwitchTarget{{Value: 1, Target: exitBB}}, Otherwise: incBB})
+		fb.cur = incBB
+	}
+	nx := fb.newTemp(it)
+	fb.emitAssign(nx, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: cur}, Right: fb.intOp(1, it), Type: it})
+	fb.emitAssign(cur, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nx}, Type: it})
+	fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
+	fb.cur = exitBB
+	return out, true
+}
+
 // iterLocalByMutRef returns the place of `it` when e is `&mut it` and it is
 // an iterator local (see fnBuilder.iterLocals).
 func (fb *fnBuilder) iterLocalByMutRef(e syntax.Expr) (Place, bool) {
@@ -267,7 +400,7 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	} else if isStr {
 		acc = fb.newTemp(StringTy)
 		fb.emitAssign(acc, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_new", Type: StringTy})
-		outHint = CharTy
+		// No item hint: a String collects char, &str or String items.
 	} else {
 		elemT := srcElem
 		hasConcreteElem = innerWant != nil && innerWant.Kind == TyVec && innerWant.Elem != nil && innerWant.Elem.Kind != TyUnit && !isDefaultGenericTy(innerWant)
@@ -1065,7 +1198,7 @@ func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want
 	} else if isStr {
 		acc = fb.newTemp(StringTy)
 		fb.emitAssign(acc, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_new", Type: StringTy})
-		outHint = CharTy
+		// No item hint: a String collects char, &str or String items.
 	} else {
 		elemT := I32Ty
 		hasConcreteElem = innerWant != nil && innerWant.Kind == TyVec && innerWant.Elem != nil && innerWant.Elem.Kind != TyUnit && !isDefaultGenericTy(innerWant)

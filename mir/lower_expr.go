@@ -104,6 +104,18 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 			p = fb.lowerPlace(x.X)
 		case *syntax.UnaryExpr:
 			if inner.Op == "*" {
+				// `&*(p as *const _)` wanted as `&T`: the cast's `_` is T.
+				if ce, ok2 := unwrapParens(inner.X).(*syntax.CastExpr); ok2 && want != nil && want.Kind == TyRef && want.Elem != nil {
+					if pt, ok3 := ce.Type.(*syntax.PtrType); ok3 {
+						if _, isInf := pt.Elem.(*syntax.InferType); isInf {
+							ptr := fb.lowerExpr(ce, &Type{Kind: TyPtr, Elem: want.Elem, Mut: want.Mut})
+							if ptr.Type() != nil && ptr.Type().Kind == TyPtr {
+								p = fb.derefPlace(fb.toPlace(ptr))
+								break
+							}
+						}
+					}
+				}
 				if want != nil && want.Kind == TyRef && want.Elem != nil && want.Elem.IsInt() && !TypeEq(want.Elem, I32Ty) {
 					if pe, ok2 := unwrapParens(inner.X).(*syntax.PathExpr); ok2 && len(pe.Path.Segments) == 1 {
 						if lid, found := fb.lookupLocal(pe.Path.Segments[0].Name); found {
@@ -218,6 +230,9 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 					}
 					n, _ := fb.l.evalConstInt(at.Len, fb.mod, fb.selfTy, fb.tyArgs)
 					toTy = &Type{Kind: TyPtr, Elem: &Type{Kind: TyArray, Elem: elem, Len: n}, Mut: tx.Mut}
+				} else if _, isInf := tx.Elem.(*syntax.InferType); isInf && want != nil && want.Kind == TyPtr && want.Elem != nil && want.Elem.Kind != TyUnit {
+					// `p as *const _` passed where `*const T` is expected: `_` is T.
+					toTy = &Type{Kind: TyPtr, Elem: want.Elem, Mut: tx.Mut}
 				} else if vt != nil && vt.Kind == TySlice {
 					toTy = &Type{Kind: TySlice, Elem: vt.Elem, Mut: tx.Mut, FatPtr: true}
 				} else if vt != nil && vt.Kind == TyStr {

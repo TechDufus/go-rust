@@ -5374,6 +5374,21 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	if !skipUserClone && foundFn == nil && !(recvTy != nil && recvTy.IsNumeric() && isInherentPrimMethod(e.Method)) {
 		foundFn, foundSelf, foundSub = fb.l.lookupMethodIn(recvTy, e.Method, fb.mod)
 	}
+	// `self.output_size()` names a method: an associated fn without `self`
+	// of the same name (digest's `Digest::output_size()` beside
+	// `DynDigest::output_size(&self)`) is not a candidate.
+	if foundFn != nil && foundFn.Item != nil && foundFn.Item.Sig.SelfParam == nil {
+		foundFn, foundSelf, foundSub = nil, nil, nil
+		for _, tr := range fb.l.allTraits {
+			if tf := tr.Fns[e.Method]; tf == nil || tf.Item == nil || tf.Item.Sig.SelfParam == nil {
+				continue
+			}
+			if fn, st, sub := fb.l.lookupTraitMethod(recvTy, tr.Name, e.Method); fn != nil && fn.Item != nil && fn.Item.Sig.SelfParam != nil {
+				foundFn, foundSelf, foundSub = fn, st, sub
+				break
+			}
+		}
+	}
 	// Inherent std methods beat trait methods: `s.as_bytes()` on `str` is
 	// `str::as_bytes`, not a user trait's default `as_bytes` implemented for `str`.
 	isStdFn := foundFn != nil && foundFn.Mod != nil && foundFn.Mod.Crate != nil && foundFn.Mod.Crate.Name == "std"
@@ -5604,6 +5619,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 						dest = &tmp
 					}
 					dynVal := Operand{Kind: OpCopy, Place: dynP}
+					if m.Consumes && recvPlace.Type != nil && recvPlace.Type.Kind == TyDynTrait {
+						fb.markMoved(Operand{Kind: OpCopy, Place: recvPlace})
+					}
 					fb.terminate(Terminator{
 						Kind:      TermCall,
 						DynRecv:   &dynVal,
@@ -7013,6 +7031,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 	if bty.Kind == TyFormatter || bty.Kind == TyDebugBuilder {
 		if op, ok := fb.lowerFmtBuilderMethod(base, bty, e); ok {
 			return op
+		}
+	}
+	if e.Method == "step_by" && len(e.Args) == 1 {
+		if op, ok := fb.lowerStepBy(base, bty, e); ok {
+			return op
+		}
+	}
+	if e.Method == "rev" && len(e.Args) == 0 && bty.Kind == TyStruct {
+		// `(a..=b).rev()` as a value (e.g. then `.step_by(n)`): the items reversed.
+		if v, ok := fb.rangeToVec(base, bty); ok {
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_reverse", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(v, true)}}, Type: UnitTy})
+			return Operand{Kind: OpCopy, Place: v}
 		}
 	}
 	if (e.Method == "rotate_left" || e.Method == "rotate_right") && len(e.Args) == 1 && (bty.Kind == TyVec || bty.Kind == TySlice || bty.Kind == TyArray) {

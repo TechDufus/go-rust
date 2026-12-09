@@ -2275,6 +2275,17 @@ func (in *Interp) evalRef(e *syntax.RefExpr, fr *Frame, want *Ty) Value {
 		if in.ctl != ctlNone {
 			return unitV
 		}
+		// `&*(ms as *const [__m128i; 8] as *const _)` read as `&[u64; 16]`:
+		// a shared view of the same bytes in another element shape.
+		if !e.Mut {
+			if src := in.derefPlace(*p, u.Pos); src != nil && src.T == VArray {
+				if r, ok := in.reshapeArray(src.List(), inner); ok {
+					cell := new(Value)
+					*cell = Value{T: VArray, R: r}
+					return refV(cell, false)
+				}
+			}
+		}
 		if v := in.castPtr(*p, defTy(ptrDef, inner)); v.T == VPtr {
 			if cell, ok := v.R.(*Value); ok && cell != nil && cell.T == VArray {
 				return refV(cell, e.Mut)

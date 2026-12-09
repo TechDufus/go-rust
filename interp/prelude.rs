@@ -1240,6 +1240,258 @@ pub mod arch {
         pub unsafe fn _xgetbv(xcr: u32) -> u64 {
             crate::arch::__gorust_xgetbv(xcr)
         }
+
+        // SSE2/SSSE3/SSE4.1/SHA/AVX2 intrinsics (the ones the sha1/sha2
+        // crates use), as portable Rust on 32-bit lanes: lane 0 holds bits
+        // 31:0. Immediates rustc takes as const generics are plain args.
+        #[derive(Clone, Copy, Debug)]
+        pub struct __m128i([u32; 4]);
+        #[derive(Clone, Copy, Debug)]
+        pub struct __m256i([u32; 8]);
+
+        fn m_bytes(a: __m128i) -> [u8; 16] {
+            let mut b = [0u8; 16];
+            for i in 0..4 {
+                let l = a.0[i].to_le_bytes();
+                for j in 0..4 {
+                    b[i * 4 + j] = l[j];
+                }
+            }
+            b
+        }
+        fn m_from_bytes(b: [u8; 16]) -> __m128i {
+            let mut l = [0u32; 4];
+            for i in 0..4 {
+                l[i] = u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+            }
+            __m128i(l)
+        }
+        fn m_q(a: __m128i) -> [u64; 2] {
+            [(a.0[0] as u64) | ((a.0[1] as u64) << 32), (a.0[2] as u64) | ((a.0[3] as u64) << 32)]
+        }
+        fn m_from_q(q: [u64; 2]) -> __m128i {
+            __m128i([q[0] as u32, (q[0] >> 32) as u32, q[1] as u32, (q[1] >> 32) as u32])
+        }
+        fn m256_lo(a: __m256i) -> __m128i {
+            __m128i([a.0[0], a.0[1], a.0[2], a.0[3]])
+        }
+        fn m256_hi(a: __m256i) -> __m128i {
+            __m128i([a.0[4], a.0[5], a.0[6], a.0[7]])
+        }
+        fn m256_of(lo: __m128i, hi: __m128i) -> __m256i {
+            __m256i([lo.0[0], lo.0[1], lo.0[2], lo.0[3], hi.0[0], hi.0[1], hi.0[2], hi.0[3]])
+        }
+
+        pub unsafe fn _mm_setzero_si128() -> __m128i {
+            __m128i([0; 4])
+        }
+        pub unsafe fn _mm_set_epi32(e3: i32, e2: i32, e1: i32, e0: i32) -> __m128i {
+            __m128i([e0 as u32, e1 as u32, e2 as u32, e3 as u32])
+        }
+        pub unsafe fn _mm_setr_epi32(e0: i32, e1: i32, e2: i32, e3: i32) -> __m128i {
+            __m128i([e0 as u32, e1 as u32, e2 as u32, e3 as u32])
+        }
+        pub unsafe fn _mm_set_epi64x(e1: i64, e0: i64) -> __m128i {
+            m_from_q([e0 as u64, e1 as u64])
+        }
+        pub unsafe fn _mm_loadu_si128(mem_addr: *const __m128i) -> __m128i {
+            let p = mem_addr as *const u8;
+            let mut b = [0u8; 16];
+            for i in 0..16 {
+                b[i] = *p.add(i);
+            }
+            m_from_bytes(b)
+        }
+        pub unsafe fn _mm_storeu_si128(mem_addr: *mut __m128i, a: __m128i) {
+            let p = mem_addr as *mut u8;
+            let b = m_bytes(a);
+            for i in 0..16 {
+                *p.add(i) = b[i];
+            }
+        }
+        pub unsafe fn _mm_add_epi32(a: __m128i, b: __m128i) -> __m128i {
+            let mut r = [0u32; 4];
+            for i in 0..4 {
+                r[i] = a.0[i].wrapping_add(b.0[i]);
+            }
+            __m128i(r)
+        }
+        pub unsafe fn _mm_add_epi64(a: __m128i, b: __m128i) -> __m128i {
+            let (x, y) = (m_q(a), m_q(b));
+            m_from_q([x[0].wrapping_add(y[0]), x[1].wrapping_add(y[1])])
+        }
+        pub unsafe fn _mm_xor_si128(a: __m128i, b: __m128i) -> __m128i {
+            __m128i([a.0[0] ^ b.0[0], a.0[1] ^ b.0[1], a.0[2] ^ b.0[2], a.0[3] ^ b.0[3]])
+        }
+        pub unsafe fn _mm_shuffle_epi8(a: __m128i, b: __m128i) -> __m128i {
+            let (x, m) = (m_bytes(a), m_bytes(b));
+            let mut r = [0u8; 16];
+            for i in 0..16 {
+                r[i] = if m[i] & 0x80 != 0 { 0 } else { x[(m[i] & 15) as usize] };
+            }
+            m_from_bytes(r)
+        }
+        pub unsafe fn _mm_shuffle_epi32(a: __m128i, imm8: i32) -> __m128i {
+            let mut r = [0u32; 4];
+            for i in 0..4 {
+                r[i] = a.0[((imm8 >> (2 * i)) & 3) as usize];
+            }
+            __m128i(r)
+        }
+        pub unsafe fn _mm_extract_epi32(a: __m128i, imm8: i32) -> i32 {
+            a.0[(imm8 & 3) as usize] as i32
+        }
+        pub unsafe fn _mm_alignr_epi8(a: __m128i, b: __m128i, imm8: i32) -> __m128i {
+            let (hi, lo) = (m_bytes(a), m_bytes(b));
+            let n = (imm8 & 0xff) as usize;
+            let mut r = [0u8; 16];
+            for i in 0..16 {
+                let k = i + n;
+                r[i] = if k < 16 { lo[k] } else if k < 32 { hi[k - 16] } else { 0 };
+            }
+            m_from_bytes(r)
+        }
+        pub unsafe fn _mm_blend_epi16(a: __m128i, b: __m128i, imm8: i32) -> __m128i {
+            let (x, y) = (m_bytes(a), m_bytes(b));
+            let mut r = [0u8; 16];
+            for i in 0..8 {
+                let src = if imm8 & (1 << i) != 0 { &y } else { &x };
+                r[2 * i] = src[2 * i];
+                r[2 * i + 1] = src[2 * i + 1];
+            }
+            m_from_bytes(r)
+        }
+        pub unsafe fn _mm_srli_epi64(a: __m128i, imm8: i32) -> __m128i {
+            let q = m_q(a);
+            let n = imm8 as u32;
+            if n > 63 {
+                return __m128i([0; 4]);
+            }
+            m_from_q([q[0] >> n, q[1] >> n])
+        }
+        pub unsafe fn _mm_slli_epi64(a: __m128i, imm8: i32) -> __m128i {
+            let q = m_q(a);
+            let n = imm8 as u32;
+            if n > 63 {
+                return __m128i([0; 4]);
+            }
+            m_from_q([q[0] << n, q[1] << n])
+        }
+
+        fn sha1_f(func: i32, b: u32, c: u32, d: u32) -> (u32, u32) {
+            match func & 3 {
+                0 => ((b & c) ^ (!b & d), 0x5A82_7999),
+                1 => (b ^ c ^ d, 0x6ED9_EBA1),
+                2 => ((b & c) ^ (b & d) ^ (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            }
+        }
+        pub unsafe fn _mm_sha1rnds4_epu32(a: __m128i, b: __m128i, func: i32) -> __m128i {
+            let (mut aa, mut bb, mut cc, mut dd) = (a.0[3], a.0[2], a.0[1], a.0[0]);
+            let mut ee = 0u32;
+            let w = [b.0[3], b.0[2], b.0[1], b.0[0]];
+            for i in 0..4 {
+                let (f, k) = sha1_f(func, bb, cc, dd);
+                let na = f.wrapping_add(aa.rotate_left(5)).wrapping_add(w[i]).wrapping_add(ee).wrapping_add(k);
+                ee = dd;
+                dd = cc;
+                cc = bb.rotate_left(30);
+                bb = aa;
+                aa = na;
+            }
+            __m128i([dd, cc, bb, aa])
+        }
+        pub unsafe fn _mm_sha1nexte_epu32(a: __m128i, b: __m128i) -> __m128i {
+            __m128i([b.0[0], b.0[1], b.0[2], b.0[3].wrapping_add(a.0[3].rotate_left(30))])
+        }
+        pub unsafe fn _mm_sha1msg1_epu32(a: __m128i, b: __m128i) -> __m128i {
+            let (w0, w1, w2, w3, w4, w5) = (a.0[3], a.0[2], a.0[1], a.0[0], b.0[3], b.0[2]);
+            __m128i([w5 ^ w3, w4 ^ w2, w3 ^ w1, w2 ^ w0])
+        }
+        pub unsafe fn _mm_sha1msg2_epu32(a: __m128i, b: __m128i) -> __m128i {
+            let (w13, w14, w15) = (b.0[2], b.0[1], b.0[0]);
+            let w16 = (a.0[3] ^ w13).rotate_left(1);
+            let w17 = (a.0[2] ^ w14).rotate_left(1);
+            let w18 = (a.0[1] ^ w15).rotate_left(1);
+            let w19 = (a.0[0] ^ w16).rotate_left(1);
+            __m128i([w19, w18, w17, w16])
+        }
+        pub unsafe fn _mm_sha256rnds2_epu32(a: __m128i, b: __m128i, k: __m128i) -> __m128i {
+            let (mut sa, mut sb, mut sc, mut sd) = (b.0[3], b.0[2], a.0[3], a.0[2]);
+            let (mut se, mut sf, mut sg, mut sh) = (b.0[1], b.0[0], a.0[1], a.0[0]);
+            let wk = [k.0[0], k.0[1]];
+            for i in 0..2 {
+                let ch = (se & sf) ^ (!se & sg);
+                let maj = (sa & sb) ^ (sa & sc) ^ (sb & sc);
+                let s1 = se.rotate_right(6) ^ se.rotate_right(11) ^ se.rotate_right(25);
+                let s0 = sa.rotate_right(2) ^ sa.rotate_right(13) ^ sa.rotate_right(22);
+                let t = ch.wrapping_add(s1).wrapping_add(wk[i]).wrapping_add(sh);
+                let na = t.wrapping_add(maj).wrapping_add(s0);
+                let ne = t.wrapping_add(sd);
+                sh = sg;
+                sg = sf;
+                sf = se;
+                se = ne;
+                sd = sc;
+                sc = sb;
+                sb = sa;
+                sa = na;
+            }
+            __m128i([sf, se, sb, sa])
+        }
+        pub unsafe fn _mm_sha256msg1_epu32(a: __m128i, b: __m128i) -> __m128i {
+            let s0 = |x: u32| x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let (w0, w1, w2, w3, w4) = (a.0[0], a.0[1], a.0[2], a.0[3], b.0[0]);
+            __m128i([
+                w0.wrapping_add(s0(w1)),
+                w1.wrapping_add(s0(w2)),
+                w2.wrapping_add(s0(w3)),
+                w3.wrapping_add(s0(w4)),
+            ])
+        }
+        pub unsafe fn _mm_sha256msg2_epu32(a: __m128i, b: __m128i) -> __m128i {
+            let s1 = |x: u32| x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10);
+            let (w14, w15) = (b.0[2], b.0[3]);
+            let w16 = a.0[0].wrapping_add(s1(w14));
+            let w17 = a.0[1].wrapping_add(s1(w15));
+            let w18 = a.0[2].wrapping_add(s1(w16));
+            let w19 = a.0[3].wrapping_add(s1(w17));
+            __m128i([w16, w17, w18, w19])
+        }
+
+        pub unsafe fn _mm256_setzero_si256() -> __m256i {
+            __m256i([0; 8])
+        }
+        pub unsafe fn _mm256_set_epi64x(e3: i64, e2: i64, e1: i64, e0: i64) -> __m256i {
+            m256_of(m_from_q([e0 as u64, e1 as u64]), m_from_q([e2 as u64, e3 as u64]))
+        }
+        pub unsafe fn _mm256_set_m128i(hi: __m128i, lo: __m128i) -> __m256i {
+            m256_of(lo, hi)
+        }
+        pub unsafe fn _mm256_insertf128_si256(a: __m256i, b: __m128i, imm8: i32) -> __m256i {
+            if imm8 & 1 == 0 { m256_of(b, m256_hi(a)) } else { m256_of(m256_lo(a), b) }
+        }
+        pub unsafe fn _mm256_extracti128_si256(a: __m256i, imm8: i32) -> __m128i {
+            if imm8 & 1 == 0 { m256_lo(a) } else { m256_hi(a) }
+        }
+        pub unsafe fn _mm256_add_epi64(a: __m256i, b: __m256i) -> __m256i {
+            m256_of(_mm_add_epi64(m256_lo(a), m256_lo(b)), _mm_add_epi64(m256_hi(a), m256_hi(b)))
+        }
+        pub unsafe fn _mm256_xor_si256(a: __m256i, b: __m256i) -> __m256i {
+            m256_of(_mm_xor_si128(m256_lo(a), m256_lo(b)), _mm_xor_si128(m256_hi(a), m256_hi(b)))
+        }
+        pub unsafe fn _mm256_shuffle_epi8(a: __m256i, b: __m256i) -> __m256i {
+            m256_of(_mm_shuffle_epi8(m256_lo(a), m256_lo(b)), _mm_shuffle_epi8(m256_hi(a), m256_hi(b)))
+        }
+        pub unsafe fn _mm256_alignr_epi8(a: __m256i, b: __m256i, imm8: i32) -> __m256i {
+            m256_of(_mm_alignr_epi8(m256_lo(a), m256_lo(b), imm8), _mm_alignr_epi8(m256_hi(a), m256_hi(b), imm8))
+        }
+        pub unsafe fn _mm256_srli_epi64(a: __m256i, imm8: i32) -> __m256i {
+            m256_of(_mm_srli_epi64(m256_lo(a), imm8), _mm_srli_epi64(m256_hi(a), imm8))
+        }
+        pub unsafe fn _mm256_slli_epi64(a: __m256i, imm8: i32) -> __m256i {
+            m256_of(_mm_slli_epi64(m256_lo(a), imm8), _mm_slli_epi64(m256_hi(a), imm8))
+        }
     }
     // is_x86_feature_detected!: CPUID bits, with AVX / AVX-512 also
     // requiring the OS to save their registers (XCR0), as std does.

@@ -3511,6 +3511,16 @@ func isSelfTypeAST(t syntax.Type) bool {
 	return ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self"
 }
 
+// isBoxSelfAST reports whether t is `Box<Self>`.
+func isBoxSelfAST(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || len(pt.Path.Segments) == 0 {
+		return false
+	}
+	seg := pt.Path.Segments[len(pt.Path.Segments)-1]
+	return seg.Name == "Box" && seg.Args != nil && len(seg.Args.Args) == 1 && seg.Args.Args[0].Type != nil && isSelfTypeAST(seg.Args.Args[0].Type)
+}
+
 // untypedCtorDef returns the generic type an expression `Type::f(..)` calls
 // an associated fn of when the type is written without arguments, else nil.
 func (fb *fnBuilder) untypedCtorDef(e syntax.Expr) *interp.TypeDef {

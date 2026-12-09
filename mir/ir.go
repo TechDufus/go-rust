@@ -251,6 +251,9 @@ type DynMethodSig struct {
 	Name   string
 	Params []*Type // excluding self (void *)
 	Ret    *Type
+	// Consumes marks a `self: Box<Self>` receiver: the call takes the
+	// trait object's box, so the caller must not drop it again.
+	Consumes bool
 }
 
 // VTableDef is a concrete vtable instance pairing a DynTraitDef with an implementing type.

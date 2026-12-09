@@ -1,0 +1,35 @@
+[7a55300b, ee9c49f, a27d5833, 3611ecc7] [caa5805b, 5e3914ef, f2cda883, 86613c17] [7fffffff, badf00d, 89abcdef, 1234567] [1, 2, 3, 4] [c0d0e0f, 8090a0b, 4050607, 10203]
+[fa55300a, 1a97b4ac, 2c292622, 3735322e]
+[fa55300a, 1a97b4ac, 2c292622, 3735322f]
+[b0f0b050, 50d0d070, 50b0f0b0, b070d0d0]
+[c7ec1136, 33587da2, 9fc4e90e, b30557a]
+[1234567, 89abcdef, badf00d, 7fffffff]
+[badf00d, 7fffffff, 1234567, 89abcdef]
+7fffffff 1234567
+[5e3914ef, f2cda883, 86613c17, 7a55300b]
+[f2cda883, 86613c17, 7a55300b, ee9c49f]
+[7a55300b, ee9c49f, f2cda883, 86613c17]
+[1affffff, 175be0, cf13579b, 2468a]
+[fffffe00, 5be01aff, 579bde00, 468acf13]
+[0, 0, 0, 0]
+[7f62abac, a87d1b20, d3c85db8, f43342cb]
+[638e9b51, 1cec7acd, fd5b6c35, ab47541b]
+[8df87d, 5c75261e, ff6918cc, 7108a55b]
+[ba70d0de, 50156205, f0f0c53, 972a4698]
+[caa5805b, 5e3914ef, f2cda883, 53e5b748]
+[88989888, 8888f888, d8286838, 38f82858]
+[e7db7105, 88988989, f88899b9, 89b88889]
+[23cd9d76, ab58aab9, bd6613df, 159707bb]
+[c93c58ab, 33f17dc8, 961d2bf8, 4e8f669]
+[dbc26460, c8927052, 2107de33, ac23068e]
+([caa5805b, 5e3914ef, f2cda883, 86613c17], [7a55300b, ee9c49f, a27d5833, 3611ecc7])
+([fffffffc, ffffffff, 3, 0], [fffffffe, ffffffff, 1, 0])
+([caa58057, 5e3914ef, f2cda886, 86613c17], [7a553009, ee9c49f, a27d5834, 3611ecc7])
+([355a7fa7, a1c6eb10, f2cda880, 86613c17], [85aacff5, f1163b60, a27d5832, 3611ecc7])
+([173c6186, 83a8cdf2, ef14395e, 5b80a5ca], [c7ec1136, 33587da2, 9fc4e90e, b30557a])
+([3, 0, caa5805b, 5e3914ef], [1, 0, 7a55300b, ee9c49f])
+([f954b00b, bc7229d, fe59b510, 10cc2782], [ef4aa601, 1dd3893, f44fab06, 6c23d98])
+([54b00b60, c7229df9, 59b51060, cc2782fe], [4aa60160, dd3893ef, 4fab0660, c23d98f4])
+([fffffffc, ffffffff, 3, 0], [7a55300b, ee9c49f, a27d5833, 3611ecc7])
+([7a55300b, ee9c49f, a27d5833, 3611ecc7], [fffffffe, ffffffff, 1, 0])
+([0, 0, 0, 0], [0, 0, 0, 0])
