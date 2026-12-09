@@ -357,7 +357,11 @@ func (ck *checker) varIdx(e syntax.Expr) int {
 		return -1
 	}
 	s := pe.Path.Segments[0]
-	for i := len(ck.vars) - 1; i >= 0; i-- {
+	top := len(ck.vars)
+	if ck.initScope > 0 && ck.initScope < top {
+		top = ck.initScope
+	}
+	for i := top - 1; i >= 0; i-- {
 		if ck.vars[i].name == s.Name {
 			if ck.vars[i].mark == s.Mark {
 				return i
@@ -1645,11 +1649,15 @@ func (ck *checker) stmts(stmts []syntax.Stmt) *Ty {
 				ck.fillLetElseTupleTypes(s.Pat, got, mark)
 			}
 			ck.immutScrut, ck.scrutVar = "", 0
+			// The initializer runs before the pattern binds: its names are
+			// the enclosing scope's (`let ref mut x = &*x;`).
+			ck.initScope = mark
 			ck.noteRefBindings(s.Pat, s.Init, mark)
 			ck.notePatBorrowExtra(s.Pat, s.Init, mark, true)
 			ck.notePatRefMutClosure(s.Pat, s.Init)
 			ck.noteMatchRefLoans(s.Pat, s.Init, mark)
 			ck.staticPatLoans(s.Init, s.Pat)
+			ck.initScope = 0
 			if s.Init != nil {
 				reported := ck.checkPatIndexArrayMove(s.Pat, s.Init, scrutTy)
 				if !reported && isSlicePatOrRef(s.Pat) {

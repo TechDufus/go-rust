@@ -1478,16 +1478,25 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 				}
 			}
 		}
-		if ent := fb.l.cp.ResolveValue(x.Path, fb.mod); ent != nil {
-			if d, ok := ent.(*interp.ConstDef); ok && d.Static {
-				sd := fb.l.ensureStatic(d)
-				pt := &Type{Kind: TyPtr, Elem: sd.Type, Mut: true}
-				addrTmp := fb.newTemp(pt)
-				fb.emitAssign(addrTmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "static_addr", AggName: sd.Name, Type: pt})
-				return Place{Local: addrTmp.Local, Projs: []Projection{{Kind: ProjDeref, Type: sd.Type}}, Type: sd.Type}
-			}
+		ent := fb.l.cp.ResolveValue(x.Path, fb.mod)
+		if d, ok := ent.(*interp.ConstDef); ok && d.Static {
+			sd := fb.l.ensureStatic(d)
+			pt := &Type{Kind: TyPtr, Elem: sd.Type, Mut: true}
+			addrTmp := fb.newTemp(pt)
+			fb.emitAssign(addrTmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "static_addr", AggName: sd.Name, Type: pt})
+			return Place{Local: addrTmp.Local, Projs: []Projection{{Kind: ProjDeref, Type: sd.Type}}, Type: sd.Type}
 		}
-		return fb.toPlace(fb.lowerExpr(x, nil))
+		p := fb.toPlace(fb.lowerExpr(x, nil))
+		// `BAR.0` / `A::BAZ.0` with `const BAR: A` (A: Drop), or a Drop
+		// unit struct used as a place: the path is not a local, so its value
+		// is a fresh temporary, dropped at the end of the statement.
+		if len(p.Projs) == 0 && fb.fn.Locals[p.Local].Name == "" && fb.l.needsDrop(p.Type) {
+			if fb.constTemps == nil {
+				fb.constTemps = map[LocalID]bool{}
+			}
+			fb.constTemps[p.Local] = true
+		}
+		return p
 	case *syntax.UnaryExpr:
 		if x.Op == "*" {
 			p := fb.lowerPlace(x.X)
@@ -2603,6 +2612,17 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 	}
 	tmp := fb.newTemp(sty)
 	fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: sty.Name, Elems: elems, Type: sty})
+	// `S { a: x, ..S { a: y, b } }`: the base is a temporary, so the fields
+	// the literal overrides (y) are dropped here; the rest moved out.
+	if basePlace != nil && !isPlaceExpr(x.Base) && len(basePlace.Projs) == 0 && fb.fn.Locals[basePlace.Local].Name == "" {
+		for fi, fld := range st.Fields {
+			for _, fiInit := range x.Fields {
+				if fiInit.Name == fld.Name && fb.l.needsDrop(fld.Type) {
+					fb.emitDropPlace(Place{Local: basePlace.Local, Projs: []Projection{{Kind: ProjField, FieldIdx: fi, FieldName: fld.Name, Type: fld.Type}}, Type: fld.Type})
+				}
+			}
+		}
+	}
 	return Operand{Kind: OpCopy, Place: tmp}
 }
 

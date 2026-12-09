@@ -1,5 +1,7 @@
 // `let ref (mut) x = e` borrows a place, or a temporary holding an rvalue
-// (`let ref mut x = &*x` rebinds a copy, leaving the outer x alone);
+// (`let ref mut x = &*x` rebinds a copy, leaving the outer x alone; the
+// initializer names the outer x, so writing through the new one is no
+// conflict);
 // destructuring assignment into a single-variant enum; an unsuffixed float
 // literal passed for a generic parameter takes the one float type
 // implementing its bound.
@@ -33,6 +35,8 @@ fn main() {
         let y = "y".to_string();
         let ref mut x = &*x;
         *x = &*y;
+        // The initializer's `x` is the outer one: no loan of the new x.
+        println!("{}", x);
     }
     println!("{}", x);
     let mut v = vec![1, 2];

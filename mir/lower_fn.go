@@ -59,6 +59,9 @@ type fnBuilder struct {
 	// turboConsts holds const generic arguments written in a call's
 	// turbofish (`m::<3>()`), from collectTurboArgs to the call emission.
 	turboConsts map[*interp.FnDef]map[string]int64
+	// constTemps are the temporaries holding a dropping const's value that
+	// a use reads as a place (`BAR.0`); they drop at the statement's end.
+	constTemps map[LocalID]bool
 	// synBinds types names that `if let Ok(y) = <expr>` (or Some / Err) binds
 	// while a `let` hint scan walks the `then` block, when <expr>'s type shows
 	// syntactically (`if let Ok(tkey) = Key::try_from_utf8(s) { x = Some(tkey) }`).
@@ -982,14 +985,23 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				fb.hintRecvDef = nil
 				// `let mut v = vec![1, 2]; f(&mut v)` with `f(&mut [usize])`:
 				// the use shows the slice; the binding itself is the Vec.
-				if initHint != nil && initHint.Kind == TySlice && initHint.Elem != nil && isVecInit(x.Init) {
-					initHint = &Type{Kind: TyVec, Elem: initHint.Elem}
+				if initHint != nil && (isVecInit(x.Init) || isVecTypeAST(x.Type)) {
+					sh := initHint
+					for sh.Kind == TyRef && sh.Elem != nil {
+						sh = sh.Elem
+					}
+					if sh.Kind == TySlice && sh.Elem != nil {
+						initHint = &Type{Kind: TyVec, Elem: sh.Elem}
+					}
 				}
 				if initHint == nil {
 					initHint = fb.inferGenericBuilderHint(pat.Name, x.Init, rest)
 				}
 				if initHint == nil && isUntypedEmptyVec(x.Init) && fb.usedAsByteVec(pat.Name, rest) {
 					initHint = &Type{Kind: TyVec, Elem: U8Ty}
+				}
+				if lit, isLit := unwrapParens(x.Init).(*syntax.LitExpr); initHint == nil && isLit && lit.Suffix == "" && (lit.Kind == syntax.LitInt || lit.Kind == syntax.LitFloat) {
+					initHint = fb.litLetBoundHint(pat.Name, rest, lit.Kind == syntax.LitFloat)
 				}
 			case *syntax.TuplePat:
 				// Partial hints (unknown elements nil) still drive tuple literals,
@@ -1261,8 +1273,91 @@ func isPlaceExpr(e syntax.Expr) bool {
 	return false
 }
 
+// litLetBoundHint types `let a = 42;` from a later call `f(a)` / `f(&a)`
+// to a generic fn whose parameter T (or &T) is bounded by a trait one
+// numeric type implements (`fn foo2<I: Foo>(x: I)` with only `impl Foo
+// for isize`), as rustc's inference does; else nil.
+func (fb *fnBuilder) litLetBoundHint(name string, rest []syntax.Stmt, float bool) *Type {
+	isName := func(e syntax.Expr) bool {
+		pe, ok := unwrapParens(e).(*syntax.PathExpr)
+		return ok && pe.Path != nil && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name
+	}
+	var out *Type
+	var visit func(node any)
+	visit = func(node any) {
+		interp.VisitSyntax(node, func(n any) bool {
+			if out != nil {
+				return false
+			}
+			// `println!("{}", foo2(a))`: look into the expansion.
+			switch m := n.(type) {
+			case *syntax.MacroStmt:
+				if m.Mac != nil {
+					e, ss := fb.l.cp.ExpandStmtMacro(m.Mac, fb.mod)
+					if e != nil {
+						visit(e)
+					}
+					for _, s := range ss {
+						visit(s)
+					}
+				}
+				return false
+			case *syntax.MacroExpr:
+				if m.Mac != nil {
+					if e := fb.l.cp.ExpandExprMacro(m.Mac, fb.mod); e != nil {
+						visit(e)
+					}
+				}
+				return false
+			}
+			ce, ok := n.(*syntax.CallExpr)
+			if !ok {
+				return true
+			}
+			pe, ok := unwrapParens(ce.Fn).(*syntax.PathExpr)
+			if !ok {
+				return true
+			}
+			fd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.FnDef)
+			if !ok || fd.Item == nil || fd.Item.Sig.SelfParam != nil {
+				return true
+			}
+			for i, ae := range ce.Args {
+				if i >= len(fd.Item.Sig.Params) {
+					break
+				}
+				pTy := fd.Item.Sig.Params[i].Type
+				if re, isRe := unwrapParens(ae).(*syntax.RefExpr); isRe && isName(re.X) {
+					rt, isRef := pTy.(*syntax.RefType)
+					if !isRef {
+						continue
+					}
+					pTy = rt.Elem
+				} else if !isName(ae) {
+					continue
+				}
+				pt, isPT := pTy.(*syntax.PathType)
+				if !isPT || len(pt.Path.Segments) != 1 {
+					continue
+				}
+				if h := fb.litTraitBoundHint(fd, pt.Path.Segments[0].Name, float); h != nil {
+					out = h
+					return false
+				}
+			}
+			return true
+		})
+	}
+	for _, st := range rest {
+		if visit(st); out != nil {
+			break
+		}
+	}
+	return out
+}
+
 // isVecInit reports whether e builds a Vec (`vec![..]`, `Vec::new()`,
-// `Vec::with_capacity(n)`, `.to_vec()`).
+// `Vec::with_capacity(n)`, `.to_vec()`, `.collect::<Vec<_>>()`).
 func isVecInit(e syntax.Expr) bool {
 	switch x := unwrapParens(e).(type) {
 	case *syntax.MacroExpr:
@@ -1273,9 +1368,18 @@ func isVecInit(e syntax.Expr) bool {
 			return segs[len(segs)-2].Name == "Vec" && (segs[len(segs)-1].Name == "new" || segs[len(segs)-1].Name == "with_capacity")
 		}
 	case *syntax.MethodCallExpr:
+		if x.Method == "collect" && x.Turbo != nil && len(x.Turbo.Args) == 1 {
+			return isVecTypeAST(x.Turbo.Args[0].Type)
+		}
 		return x.Method == "to_vec"
 	}
 	return false
+}
+
+// isVecTypeAST reports whether t is written `Vec<..>`.
+func isVecTypeAST(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	return ok && pt.Path != nil && len(pt.Path.Segments) > 0 && pt.Path.Segments[len(pt.Path.Segments)-1].Name == "Vec"
 }
 
 // bindPat binds all pattern variables from place p into the current scope.
@@ -2781,6 +2885,22 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 	// the value of its enclosing expression (`let w = if c { w } else { .. }`),
 	// not the function's return, so matchRetHint applies only at depth 0.
 	nested := 0
+	// laterLetTy is the written type of `let name: T = ..` among the
+	// statements scanned (a comparison partner declared after varName).
+	laterLetTy := func(e syntax.Expr) *Type {
+		pe, ok := unwrapParens(e).(*syntax.PathExpr)
+		if !ok || pe.Path == nil || len(pe.Path.Segments) != 1 {
+			return nil
+		}
+		for _, s := range rest {
+			if ls, isLet := s.(*syntax.LetStmt); isLet && ls.Type != nil && !containsInfer(ls.Type) {
+				if ip, isIP := ls.Pat.(*syntax.IdentPat); isIP && ip.Name == pe.Path.Segments[0].Name {
+					return fb.l.resolveType(ls.Type, fb.mod, fb.selfTy, fb.tyArgs)
+				}
+			}
+		}
+		return nil
+	}
 
 	scanExpr = func(e syntax.Expr) *Type {
 		if e == nil {
@@ -3262,6 +3382,28 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				}
 			}
 		case *syntax.BuiltinExpr:
+			// `assert_eq!(x, expected)` with `expected: &[usize]`: x's
+			// element type is the other side's (a slice hint becomes the
+			// Vec at a Vec-building let).
+			if x.Name == "assert_cmp" && len(x.Args) == 2 {
+				for i := range 2 {
+					if kind := matchVarUse(x.Args[i]); kind == 1 {
+						ot := fb.syntacticExprType(x.Args[1-i])
+						if ot == nil {
+							ot = laterLetTy(x.Args[1-i])
+						}
+						if ot != nil && !isDefaultGenericTy(ot) {
+							for ot.Kind == TyRef && ot.Elem != nil {
+								ot = ot.Elem
+							}
+							if ot.Kind == TyArray && ot.Elem != nil {
+								ot = &Type{Kind: TySlice, Elem: ot.Elem}
+							}
+							return ot
+						}
+					}
+				}
+			}
 			if x.Fmt != nil {
 				return scanExpr(x.Fmt)
 			}
@@ -3820,7 +3962,7 @@ func (fb *fnBuilder) dropTempGuardsExcept(firstTemp int, keep Operand) {
 		if id == keepID || loc.Name != "" || loc.Type == nil || fb.movedLocals[LocalID(id)] {
 			continue
 		}
-		if isGuardTy(loc.Type) || (loc.Type.Kind == TyResult && isGuardTy(loc.Type.Ok)) || (loc.Type.Kind == TyOption && isGuardTy(loc.Type.Elem)) {
+		if isGuardTy(loc.Type) || (loc.Type.Kind == TyResult && isGuardTy(loc.Type.Ok)) || (loc.Type.Kind == TyOption && isGuardTy(loc.Type.Elem)) || fb.constTemps[LocalID(id)] {
 			fb.emitDropLocal(LocalID(id))
 		}
 	}

@@ -1250,6 +1250,9 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 			return false
 		}
 		seen[ty.Name] = true
+		if l.derivesCopy(ty) {
+			return false
+		}
 		if fn, _, _ := l.lookupTraitMethod(ty, "Clone", "clone"); fn != nil {
 			return true
 		}
@@ -1266,6 +1269,9 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 			return false
 		}
 		seen[ty.Name] = true
+		if l.derivesCopy(ty) {
+			return false
+		}
 		if fn, _, _ := l.lookupTraitMethod(ty, "Clone", "clone"); fn != nil {
 			return true
 		}
@@ -1292,6 +1298,38 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 		return l.needsDeepCloneSeen(ty.Ok, seen) || l.needsDeepCloneSeen(ty.Err, seen)
 	}
 	return false
+}
+
+// derivesCopy reports whether struct / enum ty derives both Copy and
+// Clone: its derived Clone is then a bitwise copy (`*self`), never calling
+// the fields' Clone impls.
+func (l *lowerer) derivesCopy(ty *Type) bool {
+	src, ok := l.adtSrc[ty.Name]
+	if !ok || src.def == nil {
+		return false
+	}
+	var attrs []syntax.Attr
+	switch it := src.def.Item.(type) {
+	case *syntax.StructItem:
+		attrs = it.Attrs
+	case *syntax.EnumItem:
+		attrs = it.Attrs
+	default:
+		return false
+	}
+	copyD, cloneD := false, false
+	for _, a := range attrs {
+		if a.Path != "derive" {
+			continue
+		}
+		for _, t := range a.Tokens {
+			if t.Kind == syntax.Ident {
+				copyD = copyD || t.Text == "Copy"
+				cloneD = cloneD || t.Text == "Clone"
+			}
+		}
+	}
+	return copyD && cloneD
 }
 
 // ensureCloneFn synthesizes `gr_clone_<T.Mangle()>(const T *self) -> T` implementing deep Clone.

@@ -342,6 +342,10 @@ type checker struct {
 	// scrutVar is 1 + the index of the local a `match`/`let` scrutinee is
 	// rooted in (0: none), which its `ref mut` bindings borrow mutably.
 	scrutVar int
+	// initScope, when nonzero, is the number of locals in scope for a
+	// `let` initializer inspected after its pattern bound (varIdx ignores
+	// the pattern's own bindings).
+	initScope int
 	// derivedDefs are the main-crate ADTs with #[derive(...)] attributes,
 	// checked for duplicate/conflicting derived impls in coherence.
 	derivedDefs []*TypeDef

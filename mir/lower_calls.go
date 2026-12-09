@@ -2409,6 +2409,10 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 							hint = fb.litTraitBoundHint(fn, pname, lit.Kind == syntax.LitFloat)
 						}
 					}
+				} else if h := fb.refLitBoundHint(fn, pTy, ae, unbound); h != nil {
+					// `with_trait(&22)` for `c: &C` with `C: CompareToInts`
+					// implemented only by i64: the literal is an i64.
+					hint = h
 				} else if h := fb.refFnBoundHint(fn, pTy, unbound, sub, selfTy); h != nil {
 					hint = h
 				} else if at, isArr := pTy.(*syntax.ArrayType); isArr && len(unboundConsts) > 0 && !mentionsUnboundParam(at.Elem, unbound, sub) {
@@ -2541,6 +2545,33 @@ func (fb *fnBuilder) emitUserCallOps(fn *interp.FnDef, selfTy *Type, sub map[str
 	return fb.emitUserCallOpsWithConsts(fn, selfTy, sub, nil, selfArg, argOps, want, pos)
 }
 
+// refLitBoundHint is the hint for a borrowed unsuffixed numeric literal
+// argument (`&22`) to a `&T` parameter whose T is an unbound type param
+// with a trait bound one numeric type implements, else nil.
+func (fb *fnBuilder) refLitBoundHint(fn *interp.FnDef, pTy syntax.Type, ae syntax.Expr, unbound map[string]bool) *Type {
+	rt, ok := pTy.(*syntax.RefType)
+	if !ok {
+		return nil
+	}
+	pt, ok := rt.Elem.(*syntax.PathType)
+	if !ok || len(pt.Path.Segments) != 1 || !unbound[pt.Path.Segments[0].Name] {
+		return nil
+	}
+	re, ok := unwrapParens(ae).(*syntax.RefExpr)
+	if !ok {
+		return nil
+	}
+	lit, ok := unwrapParens(re.X).(*syntax.LitExpr)
+	if !ok || lit.Suffix != "" || (lit.Kind != syntax.LitInt && lit.Kind != syntax.LitFloat) {
+		return nil
+	}
+	h := fb.litTraitBoundHint(fn, pt.Path.Segments[0].Name, lit.Kind == syntax.LitFloat)
+	if h == nil {
+		return nil
+	}
+	return &Type{Kind: TyRef, Elem: h, Mut: re.Mut}
+}
+
 // litTraitBoundHint types an unsuffixed literal argument for generic
 // parameter paramName the way rustc's inference does: when a bound trait is
 // not implemented for the literal's default type (i32 / f64) but for
@@ -2550,48 +2581,50 @@ func (fb *fnBuilder) litTraitBoundHint(fn *interp.FnDef, paramName string, float
 		return nil
 	}
 	var traitNames []string
-	collect := func(g syntax.Generics) {
-		for _, gp := range g.Params {
-			if gp.Kind == syntax.TypeParam && gp.Name == paramName {
-				for _, b := range gp.Bounds {
-					if b.Trait != nil && len(b.Trait.Segments) > 0 {
-						traitNames = append(traitNames, b.Trait.Segments[len(b.Trait.Segments)-1].Name)
-					}
-				}
-			}
-		}
-		for _, wp := range g.Where {
-			if pt, ok := wp.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == paramName {
-				for _, b := range wp.Bounds {
-					if b.Trait != nil && len(b.Trait.Segments) > 0 {
-						traitNames = append(traitNames, b.Trait.Segments[len(b.Trait.Segments)-1].Name)
-					}
-				}
-			}
-		}
-	}
 	if fn.Item != nil {
-		collect(fn.Item.Sig.Generics)
+		traitNames = append(traitNames, boundTraitNames(fn.Item.Sig.Generics, paramName)...)
 	}
 	if fn.Impl != nil && fn.Impl.Item != nil {
-		collect(fn.Impl.Item.Generics)
+		traitNames = append(traitNames, boundTraitNames(fn.Impl.Item.Generics, paramName)...)
 	}
-	hasConcreteImpl := func(ty *Type, trName string) bool {
+	// implFor reports whether trait trName is implemented for ty, by a
+	// concrete impl or a blanket `impl<T: B> Tr for T` whose bounds ty
+	// meets (`impl<T: Foo> Quux for T` with `impl Foo for isize`).
+	var implFor func(ty *Type, trName string, depth int) bool
+	implFor = func(ty *Type, trName string, depth int) bool {
+		if depth > 4 {
+			return false
+		}
 		for _, tr := range fb.l.allTraits {
 			if tr.Name != trName {
 				continue
 			}
 			for _, im := range tr.Impls {
-				if im.SelfDef == nil {
+				if im.SelfDef != nil {
+					if _, ok := fb.l.matchImplSelf(im, ty); ok {
+						return true
+					}
 					continue
 				}
-				if _, ok := fb.l.matchImplSelf(im, ty); ok {
+				pt, ok := im.SelfAST.(*syntax.PathType)
+				if !ok || im.Item == nil || len(pt.Path.Segments) != 1 || !slices.Contains(im.Params, pt.Path.Segments[0].Name) {
+					continue
+				}
+				all := true
+				for _, b := range boundTraitNames(im.Item.Generics, pt.Path.Segments[0].Name) {
+					if !implFor(ty, b, depth+1) {
+						all = false
+						break
+					}
+				}
+				if all {
 					return true
 				}
 			}
 		}
 		return false
 	}
+	hasConcreteImpl := func(ty *Type, trName string) bool { return implFor(ty, trName, 0) }
 	cands, dflt := []*Type{UsizeTy, IsizeTy, U64Ty, I64Ty, U32Ty, U16Ty, I16Ty, U8Ty, I8Ty, U128Ty, I128Ty}, I32Ty
 	if float {
 		cands, dflt = []*Type{F32Ty}, F64Ty
@@ -2611,6 +2644,30 @@ func (fb *fnBuilder) litTraitBoundHint(fn *interp.FnDef, paramName string, float
 		}
 	}
 	return nil
+}
+
+// boundTraitNames lists the trait names bounding type parameter name in g
+// (inline bounds and where clauses).
+func boundTraitNames(g syntax.Generics, name string) []string {
+	var out []string
+	add := func(bs []syntax.Bound) {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 {
+				out = append(out, b.Trait.Segments[len(b.Trait.Segments)-1].Name)
+			}
+		}
+	}
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.TypeParam && gp.Name == name {
+			add(gp.Bounds)
+		}
+	}
+	for _, wp := range g.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name {
+			add(wp.Bounds)
+		}
+	}
+	return out
 }
 
 func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool, sub map[string]*Type) {
