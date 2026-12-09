@@ -203,6 +203,7 @@ type Global struct {
 	// recoverParse (set by Check) parses the user file with syntax error
 	// recovery; syntaxErrs counts the errors recovered from.
 	crateType         string // optional CLI --crate-type override ("bin", "lib", ...)
+	crateNameOverride string // root crate name from cargo (else the file stem)
 	cfgFlags          syntax.CfgFlags
 	recoverParse      bool
 	recoverItemMacros bool
@@ -595,6 +596,9 @@ func (in *Interp) loadProgram(file, src string) (*Crate, *syntax.File, int) {
 		in.g.cfgFlags = savedCfg
 	}
 	crateName = strings.ReplaceAll(strings.TrimSuffix(filepath.Base(file), ".rs"), "-", "_")
+	if in.g.crateNameOverride != "" {
+		crateName = in.g.crateNameOverride
+	}
 	var f *syntax.File
 	var err error
 	if in.g.recoverParse {

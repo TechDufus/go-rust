@@ -32,6 +32,7 @@ func LoadAndCheck(file, src string, ed syntax.Edition, opts CheckOptions, stderr
 	defer syntax.SetCfgFlags(cfgFlags)()
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
 	in.g.crateType = opts.CrateType
+	in.g.crateNameOverride = opts.CrateName
 	in.g.cfgFlags = cfgFlags
 	in.g.externSpecs = opts.Externs
 	in.g.procMacroSpecs = opts.ProcMacros

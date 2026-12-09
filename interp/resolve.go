@@ -1980,7 +1980,7 @@ func (in *Interp) adtTyEnv(def *TypeDef, selfTy, want *Ty) map[string]*Ty {
 		src = want
 	}
 	for i, g := range def.Generics {
-		if src.known() && src.Def == def && i < len(src.Args) && src.Args[i] != nil && src.Args[i].K != TyInfer {
+		if src.known() && src.Def == def && i < len(src.Args) && src.Args[i] != nil && (src.Args[i].K != TyInfer || src.Args[i].Const != nil) {
 			env[g] = src.Args[i]
 		} else {
 			env[g] = &Ty{K: TyParam, Name: g}

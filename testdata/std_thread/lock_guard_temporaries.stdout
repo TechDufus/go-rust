@@ -1,0 +1,22 @@
+Ok(())
+Err(())
+["a", "b"]
+["a", "b"]
+["x", "y"]
+[1, 0, 1, 10, 2, 99] 3
+6
+held true
+block true [1, 2]
+fn true
+3 [1, 2, 3] 5 false
+6 true
+1 2 3 true
+a
+3 [2, 3, 4]
+held while g lives: true
+free after drop: true
+held via expect: true
+held in if-let: true
+[1, 2] false
+write held: true
+shared reads: 1 true true

@@ -40,6 +40,41 @@ static inline void *gr_calloc_nz(size_t c, size_t n) { return calloc(c ? c : 1, 
 #define realloc(p, n) gr_realloc_nz(p, n)
 #define calloc(c, n) gr_calloc_nz(c, n)
 
+#ifndef _WIN32
+// thread::park / Thread::unpark: one token per thread id (pthread_self),
+// guarded by a single mutex; parked threads wait on one condition variable.
+static pthread_mutex_t gr_park_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gr_park_cv = PTHREAD_COND_INITIALIZER;
+typedef struct { uint64_t id; int token; } gr_park_entry;
+static gr_park_entry *gr_park_tab;
+static size_t gr_park_n, gr_park_cap;
+static int *gr_park_slot(uint64_t id) {
+    for (size_t i = 0; i < gr_park_n; i++) {
+        if (gr_park_tab[i].id == id) return &gr_park_tab[i].token;
+    }
+    if (gr_park_n == gr_park_cap) {
+        gr_park_cap = gr_park_cap ? gr_park_cap * 2 : 8;
+        gr_park_tab = (gr_park_entry *)realloc(gr_park_tab, gr_park_cap * sizeof(gr_park_entry));
+    }
+    gr_park_tab[gr_park_n].id = id;
+    gr_park_tab[gr_park_n].token = 0;
+    return &gr_park_tab[gr_park_n++].token;
+}
+static inline void gr_thread_park(void) {
+    uint64_t me = (uint64_t)(uintptr_t)pthread_self();
+    pthread_mutex_lock(&gr_park_mu);
+    while (!*gr_park_slot(me)) pthread_cond_wait(&gr_park_cv, &gr_park_mu);
+    *gr_park_slot(me) = 0;
+    pthread_mutex_unlock(&gr_park_mu);
+}
+static inline void gr_thread_unpark(uint64_t id) {
+    pthread_mutex_lock(&gr_park_mu);
+    *gr_park_slot(id) = 1;
+    pthread_cond_broadcast(&gr_park_cv);
+    pthread_mutex_unlock(&gr_park_mu);
+}
+#endif
+
 typedef uint8_t gr_unit;
 typedef struct { const char *ptr; size_t len; } gr_str;
 typedef struct { char *ptr; size_t len; size_t cap; } gr_string;
@@ -106,7 +141,7 @@ static inline uint64_t gr_hash_bytes(const void *p, size_t n) {
 static inline int gr_str_cmp(gr_str a, gr_str b) {
     size_t m = a.len < b.len ? a.len : b.len;
     int c = m ? memcmp(a.ptr, b.ptr, m) : 0;
-    if (c != 0) return c;
+    if (c != 0) return c < 0 ? -1 : 1;
     return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
 }
 

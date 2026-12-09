@@ -67,6 +67,7 @@ type emitter struct {
 	eqDecls       strings.Builder
 	eqFwdDecls    strings.Builder
 	tmpSeq        int
+	tlsInit       map[string]string // thread_local! static -> its init fn
 }
 
 func (e *emitter) nextTmp() string {
@@ -75,6 +76,12 @@ func (e *emitter) nextTmp() string {
 }
 
 func (e *emitter) emitProgram() (string, error) {
+	e.tlsInit = map[string]string{}
+	for _, sd := range e.prog.Statics {
+		if sd.ThreadLocal {
+			e.tlsInit[sd.Name] = sd.InitFn
+		}
+	}
 	// 1. Collect and emit all composite type definitions in dependency order.
 	for _, st := range e.prog.Structs {
 		e.ensureType(&mir.Type{Kind: mir.TyStruct, Name: st.Name})
@@ -211,6 +218,11 @@ func (e *emitter) emitProgram() (string, error) {
 
 	// Statics.
 	for _, sd := range e.prog.Statics {
+		if sd.ThreadLocal {
+			// One copy per thread, initialised on first access (static_addr).
+			fmt.Fprintf(&out, "static _Thread_local %s %s;\nstatic _Thread_local bool %s__ready;\n", e.cType(sd.Type), sd.Name, sd.Name)
+			continue
+		}
 		if sd.HasConstInit {
 			if sd.InitVal.Kind == mir.ConstStr {
 				fmt.Fprintf(&out, "static %s %s = { (const uint8_t *)%s, %d };\n", e.cType(sd.Type), sd.Name, cQuote(sd.InitVal.Str), len(sd.InitVal.Str))
@@ -1176,7 +1188,8 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 				}
 				fmt.Fprintf(out, "    %s = (gr_str_cmp(%s, %s) %s 0);\n", dst, ls, rs, rv.Op)
 			} else if (rv.Op == "<" || rv.Op == "<=" || rv.Op == ">" || rv.Op == ">=") && needsStructuralCmp(lt) {
-				fmt.Fprintf(out, "    %s = (%s %s 0);\n", dst, e.emitStructuralCmpExpr(lt, ls, rs), rv.Op)
+				c := e.nextTmp()
+				fmt.Fprintf(out, "    { int %s = %s; %s = %s; }\n", c, e.emitStructuralCmpExpr(lt, ls, rs), dst, cmpRel(c, rv.Op))
 			} else if rv.Op == "%" && lt != nil && lt.IsFloat() {
 				fnm := "fmod"
 				if lt.Kind == mir.TyF32 {
@@ -1908,23 +1921,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		ht := rv.Elems[0].Type().Elem
 		vname := e.cType(rv.Type)
 		elemC := e.cType(rv.Type.Elem)
-		tm, ti, tj := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		tm, ti := e.nextTmp(), e.nextTmp()
 		fmt.Fprintf(out, "    { %s %s = %s; %s = %s_new(); size_t _n = %s->len; size_t *_ord = (size_t *)malloc((_n ? _n : 1) * sizeof(size_t)); for (size_t %s = 0; %s < _n; %s++) _ord[%s] = %s;",
 			e.cType(rv.Elems[0].Type()), tm, e.emitOp(fn, rv.Elems[0]), dst, vname, tm, ti, ti, ti, ti, ti)
 		// Sort indices by key so BTreeMap iteration order matches rustc byte-for-byte!
-		var cmpExpr string
-		switch {
-		case ht.Key.Kind == mir.TyString:
-			cmpExpr = fmt.Sprintf("gr_str_cmp(gr_string_as_str(%s->ptr[_ord[_j]].key), gr_string_as_str(%s->ptr[_ord[_j-1]].key)) < 0", tm, tm)
-		case ht.Key.Kind == mir.TyStr:
-			cmpExpr = fmt.Sprintf("gr_str_cmp(%s->ptr[_ord[_j]].key, %s->ptr[_ord[_j-1]].key) < 0", tm, tm)
-		case ht.Key.IsNumeric():
-			cmpExpr = fmt.Sprintf("(%s->ptr[_ord[_j]].key < %s->ptr[_ord[_j-1]].key)", tm, tm)
-		}
-		if cmpExpr != "" {
-			fmt.Fprintf(out, " for (size_t %s = 1; %s < _n; %s++) { for (size_t _j = %s; _j > 0 && %s; _j--) { size_t _sw = _ord[_j]; _ord[_j] = _ord[_j-1]; _ord[_j-1] = _sw; } }",
-				tj, tj, tj, tj, cmpExpr)
-		}
+		e.emitSortIdx(out, ht.Key, func(j string) string { return fmt.Sprintf("%s->ptr[%s].key", tm, j) })
 		fmt.Fprintf(out, " for (size_t %s = 0; %s < _n; %s++) { size_t _idx = _ord[%s];", ti, ti, ti, ti)
 		switch rv.Intrinsic {
 		case "hashmap_iter", "hashmap_iter_mut":
@@ -1959,13 +1960,16 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		st := rv.Elems[0].Type().Elem
 		vname := e.cType(rv.Type)
 		ts := e.nextTmp()
-		fmt.Fprintf(out, "    { %s *%s = %s; %s = %s_new(); for (size_t _i = 0; _i < %s->len; _i++) {", e.cType(st), ts, e.emitOp(fn, rv.Elems[0]), dst, vname, ts)
+		fmt.Fprintf(out, "    { %s *%s = %s; %s = %s_new(); size_t _n = %s->len; size_t *_ord = (size_t *)malloc((_n ? _n : 1) * sizeof(size_t)); for (size_t _i = 0; _i < _n; _i++) _ord[_i] = _i;", e.cType(st), ts, e.emitOp(fn, rv.Elems[0]), dst, vname, ts)
+		// Element order: sorted, as BTreeSet iterates (HashSet's is unspecified).
+		e.emitSortIdx(out, st.Elem, func(j string) string { return fmt.Sprintf("%s->ptr[%s]", ts, j) })
+		fmt.Fprintf(out, " for (size_t _i = 0; _i < _n; _i++) {")
 		if rv.Intrinsic == "hashset_iter" {
-			fmt.Fprintf(out, " %s_push(&%s, &%s->ptr[_i]);", vname, dst, ts)
+			fmt.Fprintf(out, " %s_push(&%s, &%s->ptr[_ord[_i]]);", vname, dst, ts)
 		} else {
-			fmt.Fprintf(out, " %s_push(&%s, %s->ptr[_i]);", vname, dst, ts)
+			fmt.Fprintf(out, " %s_push(&%s, %s->ptr[_ord[_i]]);", vname, dst, ts)
 		}
-		fmt.Fprintf(out, " } }\n")
+		fmt.Fprintf(out, " } free(_ord); }\n")
 	case "rc_new":
 		boxName := "gr_t_" + rv.Type.Mangle()
 		fmt.Fprintf(out, "    %s = (%s *)malloc(sizeof(%s)); %s->strong = 1; %s->val = %s;\n", dst, boxName, boxName, dst, dst, e.emitOp(fn, rv.Elems[0]))
@@ -2427,6 +2431,12 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    abort();\n")
 	case "thread_current_id":
 		fmt.Fprintf(out, "    %s = (uint64_t)(uintptr_t)pthread_self();\n", dst)
+	case "join_handle_thread":
+		fmt.Fprintf(out, "    %s = (uint64_t)(uintptr_t)(%s).tid;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "thread_park":
+		fmt.Fprintf(out, "    gr_thread_park();\n")
+	case "thread_unpark":
+		fmt.Fprintf(out, "    gr_thread_unpark((uint64_t)(%s));\n", e.emitOp(fn, rv.Elems[0]))
 	case "usize_min":
 		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
 		fmt.Fprintf(out, "    %s = (%s) < (%s) ? (%s) : (%s);\n", dst, a, b, a, b)
@@ -2467,6 +2477,15 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		cfn := "pow"
 		if rv.Type.Kind == mir.TyF32 {
 			cfn = "powf"
+		}
+		fmt.Fprintf(out, "    %s = %s(%s, %s);\n", dst, cfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
+	case "bytes_eq_ignore_ascii_case":
+		a, b := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		fmt.Fprintf(out, "    { bool _r = (%s).len == (%s).len; for (size_t _i = 0; _r && _i < (%s).len; _i++) { uint8_t _x = (%s).ptr[_i], _y = (%s).ptr[_i]; if (_x >= 'A' && _x <= 'Z') _x += 32; if (_y >= 'A' && _y <= 'Z') _y += 32; _r = _x == _y; } %s = _r; }\n", a, b, a, a, b, dst)
+	case "math_copysign", "math_atan2", "math_hypot":
+		cfn := strings.TrimPrefix(rv.Intrinsic, "math_")
+		if rv.Type.Kind == mir.TyF32 {
+			cfn += "f"
 		}
 		fmt.Fprintf(out, "    %s = %s(%s, %s);\n", dst, cfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "math_powi":
@@ -2598,8 +2617,14 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		}
 		fmt.Fprintf(out, "    %s = (%s)%s(%s, %s);\n", dst, e.cType(rv.Type), cfn, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "static_load":
+		if initFn, ok := e.tlsInit[rv.AggName]; ok && initFn != "" {
+			fmt.Fprintf(out, "    if (!%s__ready) { %s = %s(); %s__ready = true; }\n", rv.AggName, rv.AggName, initFn, rv.AggName)
+		}
 		fmt.Fprintf(out, "    %s = %s;\n", dst, rv.AggName)
 	case "static_addr":
+		if initFn, ok := e.tlsInit[rv.AggName]; ok && initFn != "" {
+			fmt.Fprintf(out, "    if (!%s__ready) { %s = %s(); %s__ready = true; }\n", rv.AggName, rv.AggName, initFn, rv.AggName)
+		}
 		fmt.Fprintf(out, "    %s = &%s;\n", dst, rv.AggName)
 	case "static_store":
 		fmt.Fprintf(out, "    %s = %s;\n", rv.AggName, e.emitOp(fn, rv.Elems[0]))
@@ -2635,6 +2660,16 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "mutex_lock":
 		mp := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    pthread_mutex_lock(&(%s)->mu); (%s).is_ok = true; (%s).u.ok.mu = &(%s)->mu; (%s).u.ok.val = &(%s)->val;\n", mp, dst, dst, mp, dst, mp)
+	case "mutex_try_lock":
+		mp := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    if (pthread_mutex_trylock(&(%s)->mu) == 0) { (%s).is_ok = true; (%s).u.ok.mu = &(%s)->mu; (%s).u.ok.val = &(%s)->val; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"try_lock failed because the operation would block\", 50)); }\n", mp, dst, dst, mp, dst, mp, dst, dst)
+	case "rwlock_try_read", "rwlock_try_write":
+		rp := e.emitOp(fn, rv.Elems[0])
+		fn2 := "pthread_rwlock_tryrdlock"
+		if rv.Intrinsic == "rwlock_try_write" {
+			fn2 = "pthread_rwlock_trywrlock"
+		}
+		fmt.Fprintf(out, "    if (%s(&(%s)->rw) == 0) { (%s).is_ok = true; (%s).u.ok.rw = &(%s)->rw; (%s).u.ok.val = &(%s)->val; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"try_lock failed because the operation would block\", 50)); }\n", fn2, rp, dst, dst, rp, dst, rp, dst, dst)
 	case "mutex_guard_drop":
 		gp := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    if ((%s)->mu) { pthread_mutex_unlock((%s)->mu); (%s)->mu = NULL; }\n", gp, gp, gp)
@@ -2773,6 +2808,12 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = NULL;\n", dst)
 	case "ptr_offset":
 		fmt.Fprintf(out, "    %s = (%s) %s (%s);\n", dst, e.emitOp(fn, rv.Elems[0]), rv.Op, e.emitOp(fn, rv.Elems[1]))
+	case "ptr_wrapping_offset":
+		// `wrapping_offset` / `wrapping_add` may leave the allocation (tagged
+		// pointers): C pointer arithmetic there is UB, and the optimizer then
+		// assumes a non-null result. Compute on the address instead.
+		p := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (%s)((uintptr_t)(%s) %s (uintptr_t)((intptr_t)(%s) * (intptr_t)sizeof(*(%s))));\n", dst, e.cType(rv.Type), p, rv.Op, e.emitOp(fn, rv.Elems[1]), p)
 	case "ptr_offset_from":
 		fmt.Fprintf(out, "    %s = (intptr_t)((%s) - (%s));\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "ptr_byte_offset":
@@ -2883,9 +2924,14 @@ func (e *emitter) emitFormatArgs(out *strings.Builder, fn *mir.Function, dst str
 func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExpr string, arg mir.Operand, spec syntax.FmtSpec) {
 	ty := arg.Type()
 	valS := e.emitOp(fn, arg)
-	// Strip refs for formatting primitives / strings / structs
-	for ty != nil && ty.Kind == mir.TyRef {
-		valS = fmt.Sprintf("(*(%s))", valS)
+	// Strip refs (and lock guards, whose Display / Debug are the guarded
+	// value's) for formatting primitives / strings / structs.
+	for ty != nil && (ty.Kind == mir.TyRef || ty.Kind == mir.TyMutexGuard || ty.Kind == mir.TyRwGuard) {
+		if ty.Kind == mir.TyRef {
+			valS = fmt.Sprintf("(*(%s))", valS)
+		} else {
+			valS = fmt.Sprintf("(*((%s).val))", valS)
+		}
 		ty = ty.Elem
 	}
 	fillC := byte(' ')
@@ -2997,10 +3043,13 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 	if ty == nil {
 		return
 	}
-	for ty != nil && (ty.Kind == mir.TyRef || ty.Kind == mir.TyBox || ty.Kind == mir.TyRc) {
-		if ty.Kind == mir.TyRc {
+	for ty != nil && (ty.Kind == mir.TyRef || ty.Kind == mir.TyBox || ty.Kind == mir.TyRc || ty.Kind == mir.TyMutexGuard || ty.Kind == mir.TyRwGuard) {
+		switch ty.Kind {
+		case mir.TyRc:
 			exprS = fmt.Sprintf("((%s)->val)", exprS)
-		} else {
+		case mir.TyMutexGuard, mir.TyRwGuard:
+			exprS = fmt.Sprintf("(*((%s).val))", exprS)
+		default:
 			exprS = fmt.Sprintf("(*(%s))", exprS)
 		}
 		ty = ty.Elem
@@ -3084,6 +3133,30 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 		b = e.dbgOpen(out, bufExpr, "GR_DBG_TUPLE", "Err")
 		e.dbgEntry(out, b, "", tv+".u.err", ty.Err)
 		fmt.Fprintf(out, "      gr_dbgb_finish(&%s); } }\n", b)
+	case mir.TyHashMap:
+		// Entries in key order, as BTreeMap prints and as gorust iterates
+		// maps (rustc's HashMap order is unspecified).
+		tv, ti, tx := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "      { %s %s = %s; size_t _n = %s.len; size_t *_ord = (size_t *)malloc((_n ? _n : 1) * sizeof(size_t)); for (size_t _i = 0; _i < _n; _i++) _ord[_i] = _i;", e.cType(ty), tv, exprS, tv)
+		e.emitSortIdx(out, ty.Key, func(j string) string { return fmt.Sprintf("%s.ptr[%s].key", tv, j) })
+		out.WriteString("\n")
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_MAP", "")
+		fmt.Fprintf(out, "      for (size_t %s = 0; %s < _n; %s++) { size_t %s = _ord[%s];\n", ti, ti, ti, tx, ti)
+		fmt.Fprintf(out, "      gr_dbgb_begin(&%s, gr_str_lit(\"\", 0));\n", b)
+		e.emitFormatValueRaw(out, b+".buf", fmt.Sprintf("%s.ptr[%s].key", tv, tx), ty.Key, true)
+		fmt.Fprintf(out, "      gr_string_push_cstr(%s.buf, \": \");\n", b)
+		e.emitFormatValueRaw(out, b+".buf", fmt.Sprintf("%s.ptr[%s].val", tv, tx), ty.Val, true)
+		fmt.Fprintf(out, "      gr_dbgb_end(&%s);\n", b)
+		fmt.Fprintf(out, "      } gr_dbgb_finish(&%s); free(_ord); }\n", b)
+	case mir.TyHashSet:
+		tv, ti, tx := e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "      { %s %s = %s; size_t _n = %s.len; size_t *_ord = (size_t *)malloc((_n ? _n : 1) * sizeof(size_t)); for (size_t _i = 0; _i < _n; _i++) _ord[_i] = _i;", e.cType(ty), tv, exprS, tv)
+		e.emitSortIdx(out, ty.Elem, func(j string) string { return fmt.Sprintf("%s.ptr[%s]", tv, j) })
+		out.WriteString("\n")
+		b := e.dbgOpen(out, bufExpr, "GR_DBG_SET", "")
+		fmt.Fprintf(out, "      for (size_t %s = 0; %s < _n; %s++) { size_t %s = _ord[%s];\n", ti, ti, ti, tx, ti)
+		e.dbgEntry(out, b, "", fmt.Sprintf("%s.ptr[%s]", tv, tx), ty.Elem)
+		fmt.Fprintf(out, "      } gr_dbgb_finish(&%s); free(_ord); }\n", b)
 	case mir.TyStruct, mir.TyEnum:
 		if debugMode {
 			if userFmt := e.userFmtFn(ty, "Debug"); userFmt != "" {
@@ -3252,7 +3325,7 @@ func (e *emitter) needsStructuralEq(lt, rt *mir.Type) bool {
 	}
 	isAgg := func(t *mir.Type) bool {
 		switch t.Kind {
-		case mir.TyArray, mir.TySlice, mir.TyTuple, mir.TyStruct, mir.TyEnum, mir.TyOption, mir.TyResult, mir.TyVec, mir.TyString, mir.TyStr, mir.TyBox, mir.TyRef:
+		case mir.TyArray, mir.TySlice, mir.TyTuple, mir.TyStruct, mir.TyEnum, mir.TyOption, mir.TyResult, mir.TyVec, mir.TyString, mir.TyStr, mir.TyBox, mir.TyRef, mir.TyHashMap:
 			return true
 		}
 		return false
@@ -3376,6 +3449,13 @@ func (e *emitter) ensureEqHelper(t *mir.Type) string {
 		} else {
 			body.WriteString("    return true;\n")
 		}
+	case mir.TyHashMap:
+		// Same length and every key of a maps to an equal value in b
+		// (insertion order is not part of map equality).
+		cname := e.cType(t)
+		body.WriteString("    if (a.len != b.len) return false;\n")
+		fmt.Fprintf(&body, "    for (size_t i = 0; i < a.len; i++) {\n        %s *p = %s_find(&b, a.ptr[i].key);\n        if (!p || !(%s)) return false;\n    }\n    return true;\n",
+			e.cType(t.Val), cname, e.emitStructuralEqExpr(t.Val, t.Val, "a.ptr[i].val", "(*p)"))
 	default:
 		body.WriteString("    return memcmp(&a, &b, sizeof(a)) == 0;\n")
 	}
@@ -3398,9 +3478,11 @@ func needsStructuralCmp(t *mir.Type) bool {
 }
 
 // emitStructuralCmpExpr returns a C int expression ordering ls against rs
-// (negative, zero, positive) the way derived PartialOrd/Ord does: scalars by
-// value, strings and sequences lexicographically, tuples and structs field by
-// field, enums by discriminant then payload, None before Some, Ok before Err.
+// (-1, 0, 1, or 2 when unordered: partial_cmp is None, as for NaN) the way
+// derived PartialOrd/Ord does: scalars by value, strings and sequences
+// lexicographically, tuples and structs field by field (the first unequal
+// or unordered field decides), enums by discriminant then payload, None
+// before Some, Ok before Err.
 func (e *emitter) emitStructuralCmpExpr(t *mir.Type, ls, rs string) string {
 	for t != nil && (t.Kind == mir.TyRef || t.Kind == mir.TyBox) {
 		ls, rs = fmt.Sprintf("(*(%s))", ls), fmt.Sprintf("(*(%s))", rs)
@@ -3408,6 +3490,9 @@ func (e *emitter) emitStructuralCmpExpr(t *mir.Type, ls, rs string) string {
 	}
 	if t == nil || t.Kind == mir.TyUnit {
 		return "0"
+	}
+	if t.IsFloat() {
+		return fmt.Sprintf("((%s) == (%s) ? 0 : (%s) < (%s) ? -1 : (%s) > (%s) ? 1 : 2)", ls, rs, ls, rs, ls, rs)
 	}
 	if t.IsNumeric() || t.Kind == mir.TyBool || t.Kind == mir.TyChar || t.Kind == mir.TyPtr {
 		return fmt.Sprintf("(((%s) > (%s)) - ((%s) < (%s)))", ls, rs, ls, rs)
@@ -3419,6 +3504,20 @@ func (e *emitter) emitStructuralCmpExpr(t *mir.Type, ls, rs string) string {
 		return fmt.Sprintf("gr_str_cmp(gr_string_as_str(%s), gr_string_as_str(%s))", ls, rs)
 	}
 	return fmt.Sprintf("%s(%s, %s)", e.ensureCmpHelper(t), ls, rs)
+}
+
+// cmpRel turns a structural comparison result c (see emitStructuralCmpExpr)
+// into the value of the relational operator op: unordered is false for all.
+func cmpRel(c, op string) string {
+	switch op {
+	case "<":
+		return fmt.Sprintf("(%s == -1)", c)
+	case "<=":
+		return fmt.Sprintf("(%s == -1 || %s == 0)", c, c)
+	case ">":
+		return fmt.Sprintf("(%s == 1)", c)
+	}
+	return fmt.Sprintf("(%s == 0 || %s == 1)", c, c)
 }
 
 func (e *emitter) ensureCmpHelper(t *mir.Type) string {
@@ -3757,4 +3856,39 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// emitSortIdx sorts the index array _ord[0.._n] (declared by the caller) by
+// the key keyAt(index) of each entry, as BTreeMap / BTreeSet iterate. Keys
+// whose order is not plain structural (user Ord impls on structs / enums)
+// keep storage order.
+func (e *emitter) emitSortIdx(out *strings.Builder, keyTy *mir.Type, keyAt func(j string) string) {
+	if !plainOrd(keyTy) {
+		return
+	}
+	cmp := e.emitStructuralCmpExpr(keyTy, keyAt("_ord[_j]"), keyAt("_ord[_j-1]"))
+	fmt.Fprintf(out, " for (size_t _k = 1; _k < _n; _k++) { for (size_t _j = _k; _j > 0 && (%s) == -1; _j--) { size_t _sw = _ord[_j]; _ord[_j] = _ord[_j-1]; _ord[_j-1] = _sw; } }", cmp)
+}
+
+// plainOrd reports whether t's Ord is the structural one emitStructuralCmpExpr
+// computes: scalars, strings, and tuples / arrays / slices / Vecs / Options
+// of them (no user types, whose Ord may be hand-written).
+func plainOrd(t *mir.Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case mir.TyStr, mir.TyString, mir.TyBool, mir.TyChar, mir.TyUnit:
+		return true
+	case mir.TyRef, mir.TyBox, mir.TyOption, mir.TyVec, mir.TySlice, mir.TyArray:
+		return plainOrd(t.Elem)
+	case mir.TyTuple:
+		for _, el := range t.Elems {
+			if !plainOrd(el) {
+				return false
+			}
+		}
+		return true
+	}
+	return t.IsNumeric()
 }

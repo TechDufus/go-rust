@@ -25,6 +25,7 @@ type BuildOptions struct {
 	Emit       string   // "bin" (default), "mir", "c"
 	CC         string   // C compiler override (default: $CC or "cc")
 	LinkFlags  []string // extra linker flags, e.g. -lfoo, -Ldir
+	CrateName  string   // root crate name (cargo target); empty: file stem
 }
 
 // Build loads, statically checks, lowers to MIR, emits C11, and compiles to a
@@ -36,12 +37,18 @@ func Build(file, src string, opts BuildOptions, stdout, stderr io.Writer) int {
 	if opts.Emit == "" {
 		opts.Emit = "bin"
 	}
+	cfg := opts.Cfg
+	if opts.Optimize {
+		// rustc turns debug_assertions / overflow_checks off when optimizing.
+		cfg = append(append([]string{}, cfg...), syntax.ReleaseCfgSpec)
+	}
 
 	cp, code := interp.LoadAndCheck(file, src, opts.Edition, interp.CheckOptions{
 		CrateType:  "bin",
-		Cfg:        opts.Cfg,
+		Cfg:        cfg,
 		Externs:    opts.Externs,
 		ProcMacros: opts.ProcMacros,
+		CrateName:  opts.CrateName,
 	}, stderr)
 	if code != 0 || cp == nil {
 		return code

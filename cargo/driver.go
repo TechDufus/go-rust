@@ -598,10 +598,13 @@ func resolveCrateGraph(root *manifest, rootDeps []depSpec, rootFeats map[string]
 	return ordered, nil
 }
 
-func crateToExternSpec(rc *resolvedCrate) interp.ExternCrateSpec {
+func crateToExternSpec(rc *resolvedCrate, release bool) interp.ExternCrateSpec {
 	cfgs := append([]string{}, rc.Cfgs...)
 	for f := range rc.Features {
 		cfgs = append(cfgs, fmt.Sprintf(`feature="%s"`, f))
+	}
+	if release {
+		cfgs = append(cfgs, syntax.ReleaseCfgSpec)
 	}
 	vMaj, vMin, vPat, vPre := splitSemver(rc.Manifest.Version)
 	envs := map[string]string{
@@ -664,7 +667,7 @@ func runBuildScript(rc *resolvedCrate, wsM *manifest, lockVers map[string]string
 					buildCleanup = append(buildCleanup, brc.OutDir)
 				}
 				if brc.Manifest.LibPath != "" {
-					buildExterns = append(buildExterns, crateToExternSpec(brc))
+					buildExterns = append(buildExterns, crateToExternSpec(brc, release))
 				}
 			}
 		}
@@ -680,11 +683,33 @@ func runBuildScript(rc *resolvedCrate, wsM *manifest, lockVers map[string]string
 	if ed == 0 {
 		ed = syntax.Edition2021
 	}
+	// Cargo sets CARGO_PKG_* / CARGO_MANIFEST_DIR for the build script's
+	// compilation too (env! in build.rs, e.g. crossbeam-utils).
+	restore := map[string]*string{}
+	for k, v := range crateToExternSpec(rc, release).Envs {
+		if k == "OUT_DIR" {
+			continue
+		}
+		if old, ok := os.LookupEnv(k); ok {
+			restore[k] = &old
+		} else {
+			restore[k] = nil
+		}
+		os.Setenv(k, v)
+	}
 	code := cgen.Build(buildPath, string(src), cgen.BuildOptions{
-		Edition: ed,
-		Externs: buildExterns,
-		Output:  binPath,
+		Edition:   ed,
+		Externs:   buildExterns,
+		Output:    binPath,
+		CrateName: "build_script_build",
 	}, &bOut, &bErr)
+	for k, old := range restore {
+		if old == nil {
+			os.Unsetenv(k)
+		} else {
+			os.Setenv(k, *old)
+		}
+	}
 	if code != 0 {
 		fmt.Fprintf(stderr, "warning: build.rs for `%s` failed to compile: %s\n", m.Name, strings.TrimSpace(bErr.String()))
 		return nil
@@ -1045,7 +1070,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			continue
 		}
 		if rc.Manifest.LibPath != "" {
-			spec := crateToExternSpec(rc)
+			spec := crateToExternSpec(rc, opts.Release)
 			allExterns = append(allExterns, spec)
 			externByRC[rc] = spec
 			if targetReachable[rc] {
@@ -1078,6 +1103,9 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 	rootCfgs := append([]string{}, rootRC.Cfgs...)
 	for f := range rootFeats {
 		rootCfgs = append(rootCfgs, fmt.Sprintf(`feature="%s"`, f))
+	}
+	if opts.Release {
+		rootCfgs = append(rootCfgs, syntax.ReleaseCfgSpec)
 	}
 
 	// Set CARGO_PKG_* & OUT_DIR environment variables for env!() / include!() macros.
@@ -1156,6 +1184,15 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		return 1
 	}
 
+	rootCrate := binName
+	if rootCrate == "" {
+		rootCrate = targetM.Name
+	}
+	if entryFile == targetM.LibPath && targetM.LibName != "" {
+		rootCrate = targetM.LibName
+	}
+	rootCrate = strings.ReplaceAll(rootCrate, "-", "_")
+
 	switch subcmd {
 	case "check":
 		ct := "bin"
@@ -1167,6 +1204,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			Cfg:        rootCfgs,
 			Externs:    externs,
 			ProcMacros: procMacros,
+			CrateName:  rootCrate,
 		}, stderr)
 
 	case "build":
@@ -1192,6 +1230,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			Cfg:        rootCfgs,
 			Externs:    externs,
 			ProcMacros: procMacros,
+			CrateName:  rootCrate,
 			Optimize:   opts.Release,
 			Output:     outPath,
 			Emit:       opts.Emit,
@@ -1219,6 +1258,7 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 			Cfg:        rootCfgs,
 			Externs:    externs,
 			ProcMacros: procMacros,
+			CrateName:  rootCrate,
 			Optimize:   opts.Release,
 			Output:     outPath,
 			LinkFlags:  linkFlags,

@@ -159,6 +159,25 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 	return unitV
 }
 
+// localKeyCall calls method name of a thread_local!'s Cell / RefCell.
+func (in *Interp) localKeyCall(recv *Value, name string, args []Value, c *callCtx) Value {
+	cell := recv.R.(*LocalKey).get(in)
+	if name == "set" && in.tryLookupMethod(*cell, "set") == nil {
+		name = "replace"
+	}
+	m, p := in.lookupMethodPlace(cell, name, c.pos)
+	return in.invokeMethod(m, refV(p, false), args, c.want, c.pos)
+}
+
+// localKeyWithBorrow calls f with a reference into a thread_local!
+// RefCell's contents, borrowed (and released) as RefCell::borrow{,_mut}.
+func (in *Interp) localKeyWithBorrow(recv *Value, borrow string, f Value, c *callCtx) Value {
+	g := in.localKeyCall(recv, borrow, nil, &callCtx{pos: c.pos})
+	r := in.callValue(f, []Value{refV(in.derefPlace(g, c.pos), borrow == "borrow_mut")}, c.want, c.pos)
+	in.dropValue(g)
+	return r
+}
+
 // LocalKey is a thread_local! static.
 type LocalKey struct {
 	init  syntax.Expr
@@ -187,38 +206,25 @@ func init() {
 			return in.callValue(args[0], []Value{refV(k.get(in), false)}, c.want, c.pos)
 		},
 		"with_borrow": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			inner := k.get(in)
-			return in.callValue(args[0], []Value{refV(in.derefPlace(*inner, c.pos), false)}, c.want, c.pos)
+			return in.localKeyWithBorrow(recv, "borrow", args[0], c)
 		},
 		"with_borrow_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			inner := k.get(in)
-			return in.callValue(args[0], []Value{refV(in.derefPlace(*inner, c.pos), true)}, c.want, c.pos)
+			return in.localKeyWithBorrow(recv, "borrow_mut", args[0], c)
 		},
+		// LocalKey<Cell<T>> / LocalKey<RefCell<T>>: the inner cell's own
+		// methods (RefCell has no `set`: it replaces the contents).
 		"set": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			inner := in.derefPlace(*k.get(in), c.pos)
-			*inner = args[0]
+			in.localKeyCall(recv, "set", args, c)
 			return unitV
 		},
 		"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			return copyVal(*in.derefPlace(*k.get(in), c.pos))
+			return in.localKeyCall(recv, "get", args, c)
 		},
 		"take": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			inner := in.derefPlace(*k.get(in), c.pos)
-			old := *inner
-			*inner = in.defaultFor(in.valueTy(old), c.pos)
-			return old
+			return in.localKeyCall(recv, "take", args, c)
 		},
 		"replace": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			k := recv.R.(*LocalKey)
-			inner := in.derefPlace(*k.get(in), c.pos)
-			old := *inner
-			*inner = args[0]
-			return old
+			return in.localKeyCall(recv, "replace", args, c)
 		},
 	})
 

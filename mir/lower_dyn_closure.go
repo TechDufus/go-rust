@@ -848,7 +848,7 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 		scopeDepth: 0,
 	}
 	sub.closureRets = append(sub.closureRets, ct)
-	v := sub.lowerExpr(cl.Body, bodyWant)
+	v := sub.lowerTail(cl.Body, bodyWant)
 	sub.closureRets = sub.closureRets[:len(sub.closureRets)-1]
 	if !sub.termSet(sub.cur) {
 		if v.Type() != nil && v.Type().Kind != TyNever {
@@ -1145,6 +1145,23 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 				Type:  ty.Elem,
 			}
 			emitFieldDrop(fp)
+			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+			fb.cur = exitBB
+		}
+	case TyResult:
+		// Only lock guards are released here: other Result payloads are
+		// still moved out by lowerings that do not mark the Result moved.
+		if isGuardTy(ty.Ok) {
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
+			okBB, exitBB := fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: exitBB})
+			fb.cur = okBB
+			emitFieldDrop(Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: ty.Ok}},
+				Type:  ty.Ok,
+			})
 			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
 			fb.cur = exitBB
 		}

@@ -16,7 +16,14 @@ import (
 type CfgFlags struct {
 	Keys   map[string]bool
 	Values map[string][]string
+	// Release is an optimized profile (`cargo --release`, `-O`): rustc then
+	// turns debug_assertions and overflow_checks off.
+	Release bool
 }
+
+// ReleaseCfgSpec is the internal --cfg specification selecting the release
+// profile (not a valid user cfg key).
+const ReleaseCfgSpec = "-debug-assertions"
 
 // HasKey reports whether bare key k was enabled via `--cfg <k>`.
 func (f CfgFlags) HasKey(k string) bool {
@@ -34,6 +41,10 @@ func ParseCfgSpecs(specs []string) (CfgFlags, error) {
 	var f CfgFlags
 	for _, raw := range specs {
 		spec := strings.TrimSpace(raw)
+		if spec == ReleaseCfgSpec {
+			f.Release = true
+			continue
+		}
 		if spec == "" {
 			return CfgFlags{}, fmt.Errorf("empty --cfg specification")
 		}
@@ -255,8 +266,10 @@ func evalCfg(toks []Token, flags CfgFlags) (bool, int) {
 		return false, i + 2
 	}
 	switch name {
-	case "true", "unix", "debug_assertions", "target_has_atomic", "overflow_checks":
+	case "true", "unix", "target_has_atomic":
 		return true, 1
+	case "debug_assertions", "overflow_checks":
+		return !flags.Release, 1
 	case "false":
 		return false, 1
 	}

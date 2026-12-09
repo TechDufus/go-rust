@@ -1,0 +1,4 @@
+Cli { verbose: 2, mode: Slow, cmd: Add { a: 2, b: 40 } }
+sum 42
+Greet { name: "rust" } Fast 0
+InvalidSubcommand

@@ -555,9 +555,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			if p.Segments[0].Args != nil && len(p.Segments[0].Args.Args) > 0 && p.Segments[0].Args.Args[0].Type != nil {
 				targ = fb.l.resolveType(p.Segments[0].Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
 			}
-			tmp := fb.newTemp(UsizeTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_" + name, TyArgs: []*Type{targ}, Type: UsizeTy})
-			return Operand{Kind: OpCopy, Place: tmp}
+			return fb.userSizeAlign("mem_"+name, targ)
 		}
 		if (name == "size_of_val" || name == "align_of_val") && len(e.Args) == 1 {
 			v := fb.lowerExpr(e.Args[0], nil)
@@ -576,10 +574,9 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				if vt != nil && vt.Kind == TySlice {
 					lenP := fb.newTemp(UsizeTy)
 					fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: fb.toPlace(v), Type: UsizeTy})
-					es := fb.newTemp(UsizeTy)
-					fb.emitAssign(es, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_size_of", TyArgs: []*Type{vt.Elem}, Type: UsizeTy})
+					es := fb.userSizeAlign("mem_size_of", vt.Elem)
 					tmp := fb.newTemp(UsizeTy)
-					fb.emitAssign(tmp, Rvalue{Kind: RvBinary, Op: "*", Left: Operand{Kind: OpCopy, Place: lenP}, Right: Operand{Kind: OpCopy, Place: es}, Type: UsizeTy})
+					fb.emitAssign(tmp, Rvalue{Kind: RvBinary, Op: "*", Left: Operand{Kind: OpCopy, Place: lenP}, Right: es, Type: UsizeTy})
 					return Operand{Kind: OpCopy, Place: tmp}
 				}
 			}
@@ -598,9 +595,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			if name == "align_of_val" {
 				intr = "mem_align_of"
 			}
-			tmp := fb.newTemp(UsizeTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, TyArgs: []*Type{targ}, Type: UsizeTy})
-			return Operand{Kind: OpCopy, Place: tmp}
+			return fb.userSizeAlign(intr, targ)
 		}
 		// Prelude constructors: Some(x), Ok(x), Err(e), stdout()
 		if name == "stdout" && len(e.Args) == 0 {
@@ -1552,6 +1547,28 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 					}
 				}
 			}
+			// `Foo::<usize>(5)`: explicit type arguments.
+			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil {
+				if si, ok := d.Item.(*syntax.StructItem); ok && si != nil {
+					ai := 0
+					for _, gp := range si.Generics.Params {
+						if gp.Kind == syntax.LifetimeParam {
+							continue
+						}
+						for ai < len(ga.Args) && ga.Args[ai].Lifetime != "" {
+							ai++
+						}
+						if ai >= len(ga.Args) {
+							break
+						}
+						a := ga.Args[ai]
+						ai++
+						if gp.Kind == syntax.TypeParam && a.Type != nil && !containsInfer(a.Type) && inferred[gp.Name] == nil {
+							inferred[gp.Name] = fb.l.resolveType(a.Type, fb.mod, fb.selfTy, fb.tyArgs)
+						}
+					}
+				}
+			}
 			if (len(inferred) < len(d.Fields) && len(inferred) < len(d.Generics)) || len(consts) < len(cset) {
 				preOps = make([]Operand, len(e.Args))
 				for i, a := range e.Args {
@@ -1616,6 +1633,15 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 		if isStd {
 			return fb.lowerMethodCall(&syntax.MethodCallExpr{ExprBase: e.ExprBase, Recv: e.Args[0], Method: p.Segments[1].Name, Turbo: p.Segments[1].Args, Args: e.Args[1:]}, want)
 		}
+	}
+	// `F(42)` with `static F: fn(isize) -> isize = f;` or a const holding a
+	// closure / `&dyn Fn`: call the item's value.
+	if _, ok := ent.(*interp.ConstDef); ok {
+		callee := fb.lowerPathExpr(&syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: e.Pos}, Path: p}, nil)
+		if fb.err != nil {
+			return fb.unitOp()
+		}
+		return fb.lowerIndirectCall(callee, e.Args, want, e.Pos)
 	}
 	fb.fail(e.Pos, "unsupported call `%s` in MIR (in %s)", pathString(p), fb.fn.Name)
 	return fb.unitOp()
@@ -2179,6 +2205,10 @@ func inferConstParamsFromAST(pat syntax.Type, concrete *Type, cset map[string]bo
 	}
 }
 
+// collectTurboArgs binds fn's generic parameters from an explicit turbofish
+// (`f::<u8, 3>()`, `x.method::<1u8>()`), in declaration order (lifetimes
+// skipped). Type arguments go into the returned map; const arguments are
+// stashed in fb.turboConsts[fn] for the call emission that follows.
 func (fb *fnBuilder) collectTurboArgs(fn *interp.FnDef, ga *syntax.GenericArgs, base map[string]*Type) map[string]*Type {
 	out := copyTyMap(base)
 	if out == nil {
@@ -2189,29 +2219,62 @@ func (fb *fnBuilder) collectTurboArgs(fn *interp.FnDef, ga *syntax.GenericArgs, 
 	}
 	gi := 0
 	for _, gp := range fn.Item.Sig.Generics.Params {
-		if gp.Kind != syntax.TypeParam {
+		if gp.Kind == syntax.LifetimeParam {
 			continue
 		}
-		for gi < len(ga.Args) && ga.Args[gi].Type == nil {
+		for gi < len(ga.Args) && ga.Args[gi].Type == nil && ga.Args[gi].Const == nil {
 			gi++
 		}
-		if gi < len(ga.Args) {
-			if !containsInfer(ga.Args[gi].Type) {
-				var resolved *Type
-				if pt, isPT := ga.Args[gi].Type.(*syntax.PathType); isPT && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.QSelf == nil {
-					if td, isLocal := fb.localTypes[pt.Path.Segments[0].Name]; isLocal {
-						resolved = fb.l.instantiateTypeDef(td, nil)
-					}
+		if gi >= len(ga.Args) {
+			break
+		}
+		arg := ga.Args[gi]
+		gi++
+		if gp.Kind == syntax.ConstParam {
+			if v, ok := fb.turboConstValue(arg); ok {
+				if fb.turboConsts == nil {
+					fb.turboConsts = map[*interp.FnDef]map[string]int64{}
 				}
-				if resolved == nil {
-					resolved = fb.l.resolveType(ga.Args[gi].Type, fb.mod, fb.selfTy, fb.tyArgs)
+				if fb.turboConsts[fn] == nil {
+					fb.turboConsts[fn] = map[string]int64{}
 				}
-				out[gp.Name] = resolved
+				fb.turboConsts[fn][gp.Name] = v
 			}
-			gi++
+			continue
 		}
+		if arg.Type == nil || containsInfer(arg.Type) {
+			continue
+		}
+		var resolved *Type
+		if pt, isPT := arg.Type.(*syntax.PathType); isPT && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.QSelf == nil {
+			if td, isLocal := fb.localTypes[pt.Path.Segments[0].Name]; isLocal {
+				resolved = fb.l.instantiateTypeDef(td, nil)
+			}
+		}
+		if resolved == nil {
+			resolved = fb.l.resolveType(arg.Type, fb.mod, fb.selfTy, fb.tyArgs)
+		}
+		out[gp.Name] = resolved
 	}
 	return out
+}
+
+// turboConstValue evaluates a const generic argument: an expression
+// (`{ 1 + 2 }`, `3u8`) or a path that parsed as a type (`N`, `MAX`).
+func (fb *fnBuilder) turboConstValue(arg syntax.GenericArg) (int64, bool) {
+	if arg.Const != nil {
+		return fb.l.evalConstInt(arg.Const, fb.mod, fb.selfTy, fb.tyArgs)
+	}
+	pt, ok := arg.Type.(*syntax.PathType)
+	if !ok || pt.Path == nil {
+		return 0, false
+	}
+	if len(pt.Path.Segments) == 1 && fb.l.curConstArgs != nil {
+		if v, ok := fb.l.curConstArgs[pt.Path.Segments[0].Name]; ok {
+			return v, true
+		}
+	}
+	return fb.l.evalConstInt(&syntax.PathExpr{Path: pt.Path}, fb.mod, fb.selfTy, fb.tyArgs)
 }
 
 func (fb *fnBuilder) inferCallGenerics(fn *interp.FnDef, args []syntax.Expr, want *Type) map[string]*Type {
@@ -2239,6 +2302,17 @@ func (fb *fnBuilder) emitUserCall(fn *interp.FnDef, selfTy *Type, sub map[string
 }
 
 func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub map[string]*Type, constArgs map[string]int64, selfArg *Operand, argExprs []syntax.Expr, want *Type, pos syntax.Pos) Operand {
+	if tc := fb.turboConsts[fn]; tc != nil {
+		delete(fb.turboConsts, fn)
+		merged := make(map[string]int64, len(constArgs)+len(tc))
+		for k, v := range constArgs {
+			merged[k] = v
+		}
+		for k, v := range tc {
+			merged[k] = v
+		}
+		constArgs = merged
+	}
 	// Check if any generic type/const parameters or argument-position `impl Trait` params on `fn` are still unbound;
 	// if so, infer them from lowered arguments BEFORE enqueueFn!
 	var unbound map[string]bool
@@ -2331,8 +2405,8 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 						}
 					}
 					if hint == nil {
-						if lit, isLit := unwrapParens(ae).(*syntax.LitExpr); isLit && lit.Kind == syntax.LitInt && lit.Suffix == "" {
-							hint = fb.intTraitBoundHint(fn, pname)
+						if lit, isLit := unwrapParens(ae).(*syntax.LitExpr); isLit && (lit.Kind == syntax.LitInt || lit.Kind == syntax.LitFloat) && lit.Suffix == "" {
+							hint = fb.litTraitBoundHint(fn, pname, lit.Kind == syntax.LitFloat)
 						}
 					}
 				} else if h := fb.refFnBoundHint(fn, pTy, unbound, sub, selfTy); h != nil {
@@ -2467,7 +2541,11 @@ func (fb *fnBuilder) emitUserCallOps(fn *interp.FnDef, selfTy *Type, sub map[str
 	return fb.emitUserCallOpsWithConsts(fn, selfTy, sub, nil, selfArg, argOps, want, pos)
 }
 
-func (fb *fnBuilder) intTraitBoundHint(fn *interp.FnDef, paramName string) *Type {
+// litTraitBoundHint types an unsuffixed literal argument for generic
+// parameter paramName the way rustc's inference does: when a bound trait is
+// not implemented for the literal's default type (i32 / f64) but for
+// exactly one other numeric type of its kind, that type.
+func (fb *fnBuilder) litTraitBoundHint(fn *interp.FnDef, paramName string, float bool) *Type {
 	if fn == nil {
 		return nil
 	}
@@ -2514,9 +2592,12 @@ func (fb *fnBuilder) intTraitBoundHint(fn *interp.FnDef, paramName string) *Type
 		}
 		return false
 	}
-	cands := []*Type{UsizeTy, IsizeTy, U64Ty, I64Ty, U32Ty, U16Ty, I16Ty, U8Ty, I8Ty, U128Ty, I128Ty}
+	cands, dflt := []*Type{UsizeTy, IsizeTy, U64Ty, I64Ty, U32Ty, U16Ty, I16Ty, U8Ty, I8Ty, U128Ty, I128Ty}, I32Ty
+	if float {
+		cands, dflt = []*Type{F32Ty}, F64Ty
+	}
 	for _, trName := range traitNames {
-		if hasConcreteImpl(I32Ty, trName) {
+		if hasConcreteImpl(dflt, trName) {
 			continue
 		}
 		var matches []*Type
@@ -3097,7 +3178,7 @@ func mergeClosureRetTypes(cur, next *Type) *Type {
 
 func (fb *fnBuilder) lowerInlineClosureBody(cl *syntax.ClosureExpr, want *Type) Operand {
 	if !exprHasClosureReturn(cl.Body) {
-		return fb.lowerExpr(cl.Body, want)
+		return fb.lowerTail(cl.Body, want)
 	}
 	var retTy *Type
 	if cl.Ret != nil {
@@ -3119,7 +3200,7 @@ func (fb *fnBuilder) lowerInlineClosureBody(cl *syntax.ClosureExpr, want *Type) 
 		scopeDepth: len(fb.scopes),
 	}
 	fb.closureRets = append(fb.closureRets, ct)
-	res := fb.lowerExpr(cl.Body, ct.retTy)
+	res := fb.lowerTail(cl.Body, ct.retTy)
 	fb.closureRets = fb.closureRets[:len(fb.closureRets)-1]
 	if !fb.isTerminated() {
 		fb.emitClosureReturnVal(ct, res)
@@ -3302,6 +3383,55 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			}
 		}
 	}
+	if prev == "Location" && last == "caller" && len(args) == 0 {
+		// `Location::caller()`: the call site, as a `&'static Location`.
+		// #[track_caller] propagation is not modelled natively: inside such
+		// a fn this is the fn's own call to caller().
+		lt := fb.l.locationTy()
+		loc := fb.newTemp(lt)
+		fb.emitAssign(loc, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: lt.Name, Elems: []Operand{fb.strOp(fb.mod.File), fb.intOp(int64(pos.Line), U32Ty), fb.intOp(int64(pos.Col), U32Ty)}, Type: lt})
+		bt := &Type{Kind: TyBox, Elem: lt}
+		bx := fb.newTemp(bt)
+		fb.emitAssign(bx, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{{Kind: OpCopy, Place: loc}}, Type: bt})
+		rt := &Type{Kind: TyRef, Elem: lt}
+		ref := fb.newTemp(rt)
+		fb.emitAssign(ref, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: bx}, CastTy: rt, Type: rt})
+		return Operand{Kind: OpCopy, Place: ref}, true
+	}
+	if prev == "panic" && (last == "resume_unwind" || last == "panic_any") && len(args) == 1 {
+		// Unwinding is not modelled natively: the payload's panic ends the
+		// process with exit 101, as an uncaught panic does.
+		_ = fb.lowerExpr(args[0], nil)
+		fb.terminate(Terminator{Kind: TermPanic, PanicMsg: fb.strOp("Box<dyn Any>")})
+		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}, true
+	}
+	if prev == "panic" && last == "catch_unwind" && len(args) == 1 {
+		// Native panics abort the process (exit 101, as an uncaught
+		// panic), so a call that returns is always Ok.
+		f := unwrapParens(args[0])
+		if ce, ok := f.(*syntax.CallExpr); ok && len(ce.Args) == 1 {
+			if fp, ok2 := unwrapParens(ce.Fn).(*syntax.PathExpr); ok2 && len(fp.Path.Segments) > 0 && fp.Path.Segments[len(fp.Path.Segments)-1].Name == "AssertUnwindSafe" {
+				f = ce.Args[0]
+			}
+		}
+		var okWant *Type
+		errTy := StringTy
+		if want != nil && want.Kind == TyResult {
+			okWant, errTy = want.Ok, want.Err
+		}
+		v := fb.lowerExpr(&syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Fn: f}, okWant)
+		if fb.termSet(fb.cur) {
+			return v, true
+		}
+		okTy := v.Type()
+		if okTy == nil {
+			okTy = UnitTy
+		}
+		rt := &Type{Kind: TyResult, Ok: okTy, Err: errTy}
+		res := fb.newTemp(rt)
+		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{v}, Type: rt})
+		return Operand{Kind: OpCopy, Place: res}, true
+	}
 	// Resolve type aliases / generic type params / Self pointing to primitives or std containers
 	// (e.g. `type Chunk = usize; Chunk::from_le_bytes(...)`, `type MapImpl = BTreeMap<...>; MapImpl::new()`).
 	if primTypeByName(prev) == nil && prev != "Vec" && prev != "String" && prev != "Box" && prev != "Option" && prev != "Result" && prev != "HashMap" && prev != "BTreeMap" && prev != "HashSet" && prev != "BTreeSet" {
@@ -3332,6 +3462,17 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				prev = "HashMap"
 			} else if resolved.Kind == TyHashSet {
 				prev = "HashSet"
+			} else if resolved.Kind == TyAtomic && resolved.Elem != nil {
+				// `type AtomicIndex = AtomicU64; AtomicIndex::new(0)`.
+				switch {
+				case resolved.Elem.Kind == TyBool:
+					prev = "AtomicBool"
+				case resolved.Elem.Kind == TyPtr:
+					prev = "AtomicPtr"
+				case resolved.Elem.IsInt():
+					n := resolved.Elem.String()
+					prev = "Atomic" + strings.ToUpper(n[:1]) + n[1:]
+				}
 			}
 		}
 	}
@@ -3999,6 +4140,11 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "thread_current_id", Type: U64Ty})
 				return Operand{Kind: OpCopy, Place: tmp}, true
 			}
+		case "park":
+			if len(args) == 0 {
+				fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "thread_park", Type: UnitTy})
+				return fb.unitOp(), true
+			}
 		case "panicking":
 			if len(args) == 0 {
 				return fb.boolOp(false), true
@@ -4620,9 +4766,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) > 0 && ga.Args[0].Type != nil {
 				targ = fb.l.resolveType(ga.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
 			}
-			tmp := fb.newTemp(UsizeTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_" + last, TyArgs: []*Type{targ}, Type: UsizeTy})
-			return Operand{Kind: OpCopy, Place: tmp}, true
+			return fb.userSizeAlign("mem_"+last, targ), true
 		case "size_of_val", "align_of_val":
 			if len(args) == 1 {
 				v := fb.lowerExpr(args[0], nil)
@@ -4640,10 +4784,9 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 					if vt != nil && vt.Kind == TySlice {
 						lenP := fb.newTemp(UsizeTy)
 						fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: fb.toPlace(v), Type: UsizeTy})
-						es := fb.newTemp(UsizeTy)
-						fb.emitAssign(es, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_size_of", TyArgs: []*Type{vt.Elem}, Type: UsizeTy})
+						es := fb.userSizeAlign("mem_size_of", vt.Elem)
 						tmp := fb.newTemp(UsizeTy)
-						fb.emitAssign(tmp, Rvalue{Kind: RvBinary, Op: "*", Left: Operand{Kind: OpCopy, Place: lenP}, Right: Operand{Kind: OpCopy, Place: es}, Type: UsizeTy})
+						fb.emitAssign(tmp, Rvalue{Kind: RvBinary, Op: "*", Left: Operand{Kind: OpCopy, Place: lenP}, Right: es, Type: UsizeTy})
 						return Operand{Kind: OpCopy, Place: tmp}, true
 					}
 				}
@@ -4662,9 +4805,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				if last == "align_of_val" {
 					intr = "mem_align_of"
 				}
-				tmp := fb.newTemp(UsizeTy)
-				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, TyArgs: []*Type{targ}, Type: UsizeTy})
-				return Operand{Kind: OpCopy, Place: tmp}, true
+				return fb.userSizeAlign(intr, targ), true
 			}
 		case "zeroed", "uninitialized":
 			// All-zero bytes of T (from the turbofish, else the expected type).
@@ -4726,7 +4867,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_replace", Elems: []Operand{a, def}, Type: et})
 				return Operand{Kind: OpCopy, Place: tmp}, true
 			}
-		case "transmute":
+		case "transmute", "transmute_copy":
 			if len(args) == 1 {
 				toTy := want
 				if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) > 0 {
@@ -4739,6 +4880,12 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 					toTy = U64Ty
 				}
 				v := fb.lowerExpr(args[0], nil)
+				if last == "transmute_copy" {
+					// transmute_copy(&src) reinterprets the referent by value.
+					if vt := v.Type(); vt != nil && (vt.Kind == TyRef || vt.Kind == TyPtr) {
+						v = Operand{Kind: OpCopy, Place: fb.derefPlace(fb.toPlace(v))}
+					}
+				}
 				if op, ok := fb.wrapSliceNewtype(v, toTy); ok {
 					return op, true
 				}
@@ -5321,12 +5468,57 @@ func stdInherentMethod(t *Type, name string) bool {
 	case TySlice, TyArray:
 		return sliceInherentMethods[name]
 	case TyVec:
+		if t.IterView {
+			// vec::IntoIter and friends: only the slice views are inherent.
+			return name == "as_slice" || name == "as_mut_slice"
+		}
 		return sliceInherentMethods[name] || vecInherentMethods[name]
 	}
 	return false
 }
 
+// literalRecvType types an unsuffixed numeric literal receiver (`5.meow()`)
+// the way rustc's inference does: when the method comes from a user impl
+// on exactly one numeric type of the literal's kind (and not on its
+// default i32 / f64), the literal takes that type. Else nil.
+func (fb *fnBuilder) literalRecvType(e *syntax.MethodCallExpr) *Type {
+	r := unwrapParens(e.Recv)
+	if u, ok := r.(*syntax.UnaryExpr); ok && u.Op == "-" {
+		r = unwrapParens(u.X)
+	}
+	lit, ok := r.(*syntax.LitExpr)
+	if !ok || lit.Suffix != "" {
+		return nil
+	}
+	var cands []*Type
+	switch lit.Kind {
+	case syntax.LitInt:
+		cands = []*Type{I32Ty, I8Ty, I16Ty, I64Ty, I128Ty, IsizeTy, U8Ty, U16Ty, U32Ty, U64Ty, U128Ty, UsizeTy}
+	case syntax.LitFloat:
+		cands = []*Type{F64Ty, F32Ty}
+	default:
+		return nil
+	}
+	var found *Type
+	for i, t := range cands {
+		fn, _, _ := fb.l.lookupMethodIn(t, e.Method, fb.mod)
+		if fn == nil || fn.Item == nil {
+			continue
+		}
+		if i == 0 || found != nil {
+			return nil
+		}
+		found = t
+	}
+	return found
+}
+
 func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Operand {
+	if fb.isTLSRecv(e.Recv) {
+		if op, ok := fb.lowerLocalKeyMethod(e, want); ok {
+			return op
+		}
+	}
 	if e.Method == "unwrap" || e.Method == "expect" || e.Method == "unwrap_unchecked" || e.Method == "unwrap_or_default" {
 		if want != nil {
 			recv := unwrapParens(e.Recv)
@@ -5394,7 +5586,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	}
 
 	// Iterator pipelines: `.sum()`, `.collect()`, `.count()`, `.for_each(...)`, `.reduce(...)`, `.position(...)`
-	if (e.Method == "sum" || e.Method == "collect" || e.Method == "count") && len(e.Args) == 0 {
+	if (e.Method == "sum" || e.Method == "product" || e.Method == "collect" || e.Method == "count") && len(e.Args) == 0 {
 		if op, ok := fb.tryLowerIterTerminal(e, want); ok {
 			return op
 		}
@@ -5485,6 +5677,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		if recvPlace.Type == nil {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
+	} else if lt := fb.literalRecvType(e); lt != nil {
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, lt))
 	} else {
 		recvPlace = fb.lowerPlace(e.Recv)
 	}
@@ -5573,6 +5767,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	}
 	if foundFn != nil {
 		fn, st, sub := foundFn, foundSelf, foundSub
+		var refMode, refMut bool
 		sub = fb.collectTurboArgs(fn, e.Turbo, sub)
 		// If method itself has generic type params not supplied via turbofish (e.g. `rng.shuffle(&mut docs)`),
 		// infer them from call argument types!
@@ -5719,14 +5914,35 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 				goto callUser
 			}
 		}
-		if sp != nil && sp.Ref {
+		refMode, refMut = sp != nil && sp.Ref, sp != nil && sp.Mut
+		if sp != nil && sp.Type != nil && !sp.Ref {
+			// `self: &mut Self` / `self: &Test` take a reference; `self:
+			// Rc<Self>` / `Box<Self>` take that smart pointer by value.
+			if wantSelf := fb.l.resolveType(sp.Type, fn.Mod, st, sub); wantSelf != nil {
+				switch {
+				case wantSelf.Kind == TyRef && wantSelf.Elem != nil && st != nil && TypeEq(wantSelf.Elem, st):
+					refMode, refMut = true, wantSelf.Mut
+				case wantSelf.Kind == TyRc || wantSelf.Kind == TyBox:
+					base := recvPlace
+					for base.Type != nil && base.Type.Kind == TyRef && !TypeEq(base.Type, wantSelf) {
+						base = fb.derefPlace(base)
+					}
+					if TypeEq(base.Type, wantSelf) {
+						fb.markMoved(Operand{Kind: OpCopy, Place: base})
+						selfArg = Operand{Kind: OpCopy, Place: base}
+						goto callUser
+					}
+				}
+			}
+		}
+		if refMode {
 			// Ensure we pass `&T` / `&mut T` matching receiver mutability and `st` (`Self`).
 			if st != nil && TypeEq(recvPlace.Type, st) {
-				selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(recvPlace, sp.Mut)}
+				selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(recvPlace, refMut)}
 			} else {
 				base := recvPlace
 				for base.Type != nil && (base.Type.Kind == TyRef || base.Type.Kind == TyRc || base.Type.Kind == TyBox) {
-					if base.Type.Kind == TyRef && base.Type.Elem != nil && ((st != nil && TypeEq(base.Type.Elem, st)) || (st == nil && base.Type.Elem.Kind != TyRc && base.Type.Elem.Kind != TyBox)) && (base.Type.Mut == sp.Mut || !sp.Mut) {
+					if base.Type.Kind == TyRef && base.Type.Elem != nil && ((st != nil && TypeEq(base.Type.Elem, st)) || (st == nil && base.Type.Elem.Kind != TyRc && base.Type.Elem.Kind != TyBox)) && (base.Type.Mut == refMut || !refMut) {
 						selfArg = Operand{Kind: OpCopy, Place: base}
 						goto callUser
 					}
@@ -5735,7 +5951,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 					}
 					base = fb.derefPlace(base)
 				}
-				rp := fb.refOfPlace(base, sp.Mut)
+				rp := fb.refOfPlace(base, refMut)
 				selfArg = Operand{Kind: OpCopy, Place: rp}
 			}
 		} else if st != nil && TypeEq(recvPlace.Type, st) {
@@ -5807,6 +6023,60 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 
 	// Builtin std methods!
 	return fb.lowerStdMethod(recvPlace, e, want)
+}
+
+// isTLSRecv reports whether e names a `thread_local!` static (a LocalKey).
+func (fb *fnBuilder) isTLSRecv(e syntax.Expr) bool {
+	pe, ok := unwrapParens(e).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || len(pe.Path.Segments) == 0 {
+		return false
+	}
+	if len(pe.Path.Segments) == 1 {
+		if _, local := fb.lookupVarPlace(pe.Path.Segments[0].Name); local {
+			return false
+		}
+	}
+	cd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.ConstDef)
+	if !ok {
+		return false
+	}
+	_, tls := tlsInit(cd)
+	return tls
+}
+
+// lowerLocalKeyMethod lowers LocalKey methods on a thread_local! static,
+// whose MIR place holds the T itself: `with(f)` calls f(&T),
+// `with_borrow(f)` / `with_borrow_mut(f)` call f with the RefCell's
+// contents, and `set(v)` on a RefCell replaces them. The Cell / RefCell
+// methods (get, set, take, replace) apply to the place as they are.
+func (fb *fnBuilder) lowerLocalKeyMethod(e *syntax.MethodCallExpr, want *Type) (Operand, bool) {
+	pos := e.Pos
+	switch e.Method {
+	case "with", "with_borrow", "with_borrow_mut":
+		if len(e.Args) != 1 {
+			return Operand{}, false
+		}
+		var item syntax.Expr = &syntax.RefExpr{ExprBase: syntax.ExprBase{Pos: pos}, X: e.Recv}
+		if e.Method != "with" {
+			m := "borrow"
+			if e.Method == "with_borrow_mut" {
+				m = "borrow_mut"
+			}
+			item = &syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Recv: e.Recv, Method: m}
+		}
+		itemOp := fb.lowerExpr(item, nil)
+		return fb.applyMapper(e.Args[0], itemOp, want, pos), true
+	case "set":
+		p := fb.lowerPlace(e.Recv)
+		if len(e.Args) != 1 || p.Type == nil || p.Type.Kind != TyRefCell {
+			return Operand{}, false
+		}
+		rep := &syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Recv: e.Recv, Method: "replace", Args: e.Args}
+		old := fb.lowerMethodCall(rep, nil)
+		fb.dropDiscardedCall(rep, old)
+		return fb.unitOp(), true
+	}
+	return Operand{}, false
 }
 
 // calledByValue reports whether calling local id (named name) uses FnOnce:
@@ -5953,7 +6223,17 @@ func (fb *fnBuilder) recvTraitBounds(recv syntax.Expr) []traitBoundSpec {
 	return out
 }
 
+// foldOpFor is the accumulator operator and identity of Iterator::sum /
+// Iterator::product.
+func foldOpFor(method string) (string, int64) {
+	if method == "product" {
+		return "*", 1
+	}
+	return "+", 0
+}
+
 func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) (Operand, bool) {
+	accOp, accID := foldOpFor(e.Method)
 	// `env::args().collect()` -> already returns Vec<String>
 	if ce, ok := unwrapParens(e.Recv).(*syntax.CallExpr); ok && e.Method == "collect" {
 		if pe, ok2 := unwrapParens(ce.Fn).(*syntax.PathExpr); ok2 && pe.Path.Segments[len(pe.Path.Segments)-1].Name == "args" {
@@ -6025,9 +6305,9 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			}
 			acc = fb.newTemp(sumTy)
 			if sumTy.IsFloat() {
-				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(0, sumTy), Type: sumTy})
+				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(float64(accID), sumTy), Type: sumTy})
 			} else {
-				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(0, sumTy), Type: sumTy})
+				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(accID, sumTy), Type: sumTy})
 			}
 		}
 
@@ -6069,7 +6349,7 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refAcc}, item}, Type: UnitTy})
 		} else {
 			nv := fb.newTemp(acc.Type)
-			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
+			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: accOp, Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
 			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nv}, Type: acc.Type})
 		}
 		nxt := fb.newTemp(idxTy)
@@ -6114,9 +6394,9 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			}
 			acc = fb.newTemp(sumTy)
 			if sumTy.IsFloat() {
-				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(0, sumTy), Type: sumTy})
+				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(float64(accID), sumTy), Type: sumTy})
 			} else {
-				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(0, sumTy), Type: sumTy})
+				fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(accID, sumTy), Type: sumTy})
 			}
 		}
 		condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
@@ -6155,7 +6435,7 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refAcc}, fb.coerce(item, acc.Type.Elem)}, Type: UnitTy})
 		} else {
 			nv := fb.newTemp(acc.Type)
-			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
+			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: accOp, Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
 			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nv}, Type: acc.Type})
 		}
 		nxt := fb.newTemp(UsizeTy)
@@ -6213,9 +6493,9 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 		}
 		acc = fb.newTemp(sumTy)
 		if sumTy.IsFloat() {
-			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(0, sumTy), Type: sumTy})
+			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(float64(accID), sumTy), Type: sumTy})
 		} else {
-			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(0, sumTy), Type: sumTy})
+			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(accID, sumTy), Type: sumTy})
 		}
 	}
 
@@ -6254,7 +6534,7 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			fb.fn.Locals[acc.Local].Type = acc.Type
 		}
 		nv := fb.newTemp(acc.Type)
-		fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
+		fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: accOp, Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
 		fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nv}, Type: acc.Type})
 	}
 	nxt := fb.newTemp(UsizeTy)
@@ -7052,6 +7332,14 @@ func (fb *fnBuilder) lowerMapEntryMethod(me *mapEntryInfo, base Place, e *syntax
 }
 
 func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, want *Type) Operand {
+	if e.Method == "clone" && len(e.Args) == 0 && want != nil && recvPlace.Type != nil && recvPlace.Type.Kind == TyRef && !recvPlace.Type.Mut && TypeEq(want, recvPlace.Type) {
+		// `x.clone()` with `x: &T` wanted as `&T`: in the generic source it
+		// was `<I::Item as Clone>::clone` with I::Item = &T (the reference
+		// is copied); `T::clone` would not type-check there.
+		tmp := fb.newTemp(recvPlace.Type)
+		fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: recvPlace}, Type: recvPlace.Type})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
 	base := fb.derefPlaceIfRef(recvPlace)
 	if (e.Method == "deref" || e.Method == "deref_mut") && len(e.Args) == 0 && base.Type != nil {
 		// `Deref::deref` called by name (`cart.deref()` with `cart: Box<String>`):
@@ -8629,11 +8917,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		if bty.Kind == TyOption {
 			tmp := fb.newTemp(bty.Elem)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_unwrap", Elems: []Operand{{Kind: OpCopy, Place: base}, msg}, Type: bty.Elem})
+			if isGuardTy(bty.Elem) {
+				// The guard moved out: the Option no longer holds the lock.
+				fb.markMoved(Operand{Kind: OpCopy, Place: base})
+			}
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 		if bty.Kind == TyResult {
 			tmp := fb.newTemp(bty.Ok)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_unwrap", Elems: []Operand{{Kind: OpCopy, Place: base}, msg}, Type: bty.Ok})
+			if isGuardTy(bty.Ok) {
+				fb.markMoved(Operand{Kind: OpCopy, Place: base})
+			}
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
@@ -10877,6 +11172,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return fb.lowerOrdSelect(base, bty, e)
 		}
 
+	case "copysign", "atan2", "hypot":
+		if bty.IsFloat() && len(e.Args) == 1 {
+			rhs := fb.coerce(fb.lowerExpr(e.Args[0], bty), bty)
+			tmp := fb.newTemp(bty)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "math_" + e.Method, Elems: []Operand{{Kind: OpCopy, Place: base}, rhs}, Type: bty})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
 	case "clamp":
 		if len(e.Args) == 2 {
 			return fb.lowerOrdSelect(base, bty, e)
@@ -10902,7 +11205,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				op = "-"
 			}
 			tmp := fb.newTemp(bty)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "ptr_offset", Op: op, Elems: []Operand{{Kind: OpCopy, Place: base}, idx}, Type: bty})
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "ptr_wrapping_offset", Op: op, Elems: []Operand{{Kind: OpCopy, Place: base}, idx}, Type: bty})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 		if bty.IsInt() && len(e.Args) == 1 {
@@ -11308,6 +11611,85 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
+	case "checked_neg", "checked_abs", "overflowing_neg", "overflowing_abs":
+		if bty.IsInt() && len(e.Args) == 0 && (bty.IsSignedInt() || strings.HasSuffix(e.Method, "_neg")) {
+			// Negation overflows for every nonzero unsigned value, and both
+			// overflow for the signed minimum (the only nonzero value that is
+			// its own negation).
+			neg := fb.newTemp(bty)
+			fb.emitAssign(neg, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_wrapping_neg", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty})
+			val := neg
+			if strings.HasSuffix(e.Method, "_abs") {
+				val = fb.newTemp(bty)
+				fb.emitAssign(val, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_wrapping_abs", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty})
+			}
+			oob := fb.newTemp(BoolTy)
+			fb.emitAssign(oob, Rvalue{Kind: RvBinary, Op: "!=", Left: Operand{Kind: OpCopy, Place: base}, Right: fb.intOp(0, bty), Type: BoolTy})
+			if bty.IsSignedInt() {
+				same := fb.newTemp(BoolTy)
+				fb.emitAssign(same, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: neg}, Right: Operand{Kind: OpCopy, Place: base}, Type: BoolTy})
+				fb.emitAssign(oob, Rvalue{Kind: RvBinary, Op: "&", Left: Operand{Kind: OpCopy, Place: oob}, Right: Operand{Kind: OpCopy, Place: same}, Type: BoolTy})
+			}
+			if strings.HasPrefix(e.Method, "overflowing_") {
+				tt := &Type{Kind: TyTuple, Elems: []*Type{bty, BoolTy}}
+				tmp := fb.newTemp(tt)
+				fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: []Operand{{Kind: OpCopy, Place: val}, {Kind: OpCopy, Place: oob}}, Type: tt})
+				return Operand{Kind: OpCopy, Place: tmp}
+			}
+			ot := &Type{Kind: TyOption, Elem: bty}
+			res := fb.newTemp(ot)
+			noneBB, someBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: oob}, Targets: []SwitchTarget{{Value: 1, Target: noneBB}}, Otherwise: someBB})
+			fb.cur = noneBB
+			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: ot})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = someBB
+			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{{Kind: OpCopy, Place: val}}, Type: ot})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = joinBB
+			return Operand{Kind: OpCopy, Place: res}
+		}
+
+	case "overflowing_shl", "overflowing_shr":
+		if bty.IsInt() && len(e.Args) == 1 {
+			// (x << (n mod bits), n >= bits)
+			rhs := fb.coerce(fb.lowerExpr(e.Args[0], U32Ty), U32Ty)
+			bits := int64(intTypeBits(bty))
+			if bits == 0 {
+				bits = 128
+			}
+			amt := fb.newTemp(U32Ty)
+			fb.emitAssign(amt, Rvalue{Kind: RvBinary, Op: "&", Left: rhs, Right: fb.intOp(bits-1, U32Ty), Type: U32Ty})
+			op := "<<"
+			if e.Method == "overflowing_shr" {
+				op = ">>"
+			}
+			sh := fb.newTemp(bty)
+			fb.emitAssign(sh, Rvalue{Kind: RvBinary, Op: op, Left: Operand{Kind: OpCopy, Place: base}, Right: Operand{Kind: OpCopy, Place: amt}, Type: bty})
+			oob := fb.newTemp(BoolTy)
+			fb.emitAssign(oob, Rvalue{Kind: RvBinary, Op: ">=", Left: rhs, Right: fb.intOp(bits, U32Ty), Type: BoolTy})
+			tt := &Type{Kind: TyTuple, Elems: []*Type{bty, BoolTy}}
+			tmp := fb.newTemp(tt)
+			fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggTuple, Elems: []Operand{{Kind: OpCopy, Place: sh}, {Kind: OpCopy, Place: oob}}, Type: tt})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "mul", "div", "rem", "bitand", "bitor", "bitxor", "shl", "shr":
+		if op, ok := fb.lowerNumOpsMethod(base, bty, e); ok {
+			return op
+		}
+
+	case "neg", "not":
+		if (bty.IsNumeric() || (e.Method == "not" && bty.Kind == TyBool)) && len(e.Args) == 0 {
+			op := "-"
+			if e.Method == "not" {
+				op = "!"
+			}
+			tmp := fb.newTemp(bty)
+			fb.emitAssign(tmp, Rvalue{Kind: RvUnary, Op: op, Left: Operand{Kind: OpCopy, Place: base}, Type: bty})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
 	case "to_le_bytes", "to_be_bytes", "to_ne_bytes":
 		if bty.IsNumeric() {
 			n := int64(4)
@@ -11418,6 +11800,21 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			rt := &Type{Kind: TyResult, Ok: gt, Err: StringTy}
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_lock", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+	case "try_lock", "try_read", "try_write":
+		// Non-blocking acquisition: Err (TryLockError::WouldBlock) when held.
+		if (bty.Kind == TyMutex && e.Method == "try_lock" || bty.Kind == TyRwLock && e.Method != "try_lock") && len(e.Args) == 0 {
+			refP := fb.refOfPlace(base, true)
+			gt := &Type{Kind: TyMutexGuard, Elem: bty.Elem}
+			intr := "mutex_try_lock"
+			if bty.Kind == TyRwLock {
+				gt = &Type{Kind: TyRwGuard, Elem: bty.Elem, Mut: e.Method == "try_write"}
+				intr = "rwlock_" + e.Method
+			}
+			rt := &Type{Kind: TyResult, Ok: gt, Err: StringTy}
+			tmp := fb.newTemp(rt)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
@@ -11655,6 +12052,9 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "add", "sub", "offset", "wrapping_offset":
+		if op, ok := fb.lowerNumOpsMethod(base, bty, e); ok {
+			return op
+		}
 		if bty.Kind == TyPtr && len(e.Args) == 1 {
 			idx := fb.coerce(fb.lowerExpr(e.Args[0], IsizeTy), IsizeTy)
 			op := "+"
@@ -11662,7 +12062,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				op = "-"
 			}
 			tmp := fb.newTemp(bty)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "ptr_offset", Op: op, Elems: []Operand{{Kind: OpCopy, Place: base}, idx}, Type: bty})
+			intr := "ptr_offset"
+			if e.Method == "wrapping_offset" {
+				intr = "ptr_wrapping_offset"
+			}
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Op: op, Elems: []Operand{{Kind: OpCopy, Place: base}, idx}, Type: bty})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
@@ -11925,6 +12329,44 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.cur = joinBB
 			return Operand{Kind: OpCopy, Place: res}
 		}
+		if bty.Kind == TyResult && len(e.Args) == 1 {
+			outTy := want
+			if outTy == nil || outTy.Kind != TyResult {
+				outTy = nil
+			}
+			okF := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: bty.Ok}), Type: bty.Ok}
+			errF := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "err", Type: bty.Err}), Type: bty.Err}
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: base, Type: I32Ty})
+			okBB, errBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: errBB})
+			fb.cur = okBB
+			val := fb.newTemp(bty.Ok)
+			fb.emitAssign(val, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: okF}, Type: bty.Ok})
+			fb.markMoved(Operand{Kind: OpCopy, Place: base})
+			var mapped Operand
+			if cl, ok := unwrapParens(e.Args[0]).(*syntax.ClosureExpr); ok {
+				mapped = fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: val}}, outTy)
+			} else {
+				mapped = fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: val}, outTy, e.Pos)
+			}
+			if outTy == nil {
+				outTy = mapped.Type()
+				if outTy == nil || outTy.Kind != TyResult {
+					outTy = &Type{Kind: TyResult, Ok: UnitTy, Err: bty.Err}
+				}
+			}
+			res := fb.newTemp(outTy)
+			if !fb.termSet(fb.cur) {
+				fb.emitAssign(res, Rvalue{Kind: RvUse, Left: fb.coerce(mapped, outTy), Type: outTy})
+				fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			}
+			fb.cur = errBB
+			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{fb.coerce(Operand{Kind: OpCopy, Place: errF}, outTy.Err)}, Type: outTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = joinBB
+			return Operand{Kind: OpCopy, Place: res}
+		}
 
 	case "then_some":
 		if bty.Kind == TyBool && len(e.Args) == 1 {
@@ -12147,6 +12589,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "replace":
+		if bty.Kind == TyPtr && bty.Elem != nil && len(e.Args) == 1 {
+			// `p.replace(v)`: mem::replace(&mut *p, v).
+			v := fb.coerce(fb.lowerExpr(e.Args[0], bty.Elem), bty.Elem)
+			fb.markMoved(v)
+			refP := fb.refOfPlace(fb.derefPlace(base), true)
+			old := fb.newTemp(bty.Elem)
+			fb.emitAssign(old, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_replace", Elems: []Operand{{Kind: OpCopy, Place: refP}, v}, Type: bty.Elem})
+			return Operand{Kind: OpCopy, Place: old}
+		}
 		if bty.Kind == TyOption && len(e.Args) == 1 {
 			v := fb.coerce(fb.lowerExpr(e.Args[0], bty.Elem), bty.Elem)
 			fb.markMoved(v)
@@ -12163,6 +12614,17 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			old := fb.newTemp(bty.Elem)
 			fb.emitAssign(old, Rvalue{Kind: RvIntrinsic, Intrinsic: "cell_get", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: bty.Elem})
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "cell_set", Elems: []Operand{{Kind: OpCopy, Place: refP}, v}, Type: UnitTy})
+			return Operand{Kind: OpCopy, Place: old}
+		}
+		if bty.Kind == TyRefCell && len(e.Args) == 1 {
+			v := fb.coerce(fb.lowerExpr(e.Args[0], bty.Elem), bty.Elem)
+			fb.markMoved(v)
+			rt := &Type{Kind: TyRef, Elem: bty.Elem, Mut: true}
+			refP := fb.refOfPlace(base, true)
+			inner := fb.newTemp(rt)
+			fb.emitAssign(inner, Rvalue{Kind: RvIntrinsic, Intrinsic: "refcell_borrow_mut", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
+			old := fb.newTemp(bty.Elem)
+			fb.emitAssign(old, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_replace", Elems: []Operand{{Kind: OpCopy, Place: inner}, v}, Type: bty.Elem})
 			return Operand{Kind: OpCopy, Place: old}
 		}
 		if (bty.Kind == TyStr || bty.Kind == TyString) && len(e.Args) == 2 {
@@ -12208,6 +12670,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "path_with_extension", Elems: []Operand{a, b}, Type: StringTy})
 			fb.emitAssign(base, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: tmp}, Type: StringTy})
 			return fb.boolOp(true)
+		}
+
+	case "thread":
+		// `handle.thread()`: the spawned thread's handle (its pthread id).
+		if bty.Kind == TyJoinHandle && len(e.Args) == 0 {
+			tmp := fb.newTemp(U64Ty)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "join_handle_thread", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: U64Ty})
+			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
 	case "join":
@@ -12386,6 +12856,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "eq_ignore_ascii_case":
+		if (bty.Kind == TySlice || bty.Kind == TyVec || bty.Kind == TyArray) && bty.Elem != nil && bty.Elem.Kind == TyU8 && len(e.Args) == 1 {
+			st := &Type{Kind: TySlice, Elem: U8Ty}
+			a := fb.placeAsSlice(base, false)
+			b := fb.coerce(fb.lowerExpr(e.Args[0], &Type{Kind: TyRef, Elem: st}), st)
+			tmp := fb.newTemp(BoolTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "bytes_eq_ignore_ascii_case", Elems: []Operand{a, b}, Type: BoolTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
 		// Compare ASCII-lowercased forms; receiver and argument are bound
 		// to locals so each is evaluated once.
 		if (bty.IsInt() || bty.Kind == TyChar || bty.Kind == TyStr || bty.Kind == TyString) && len(e.Args) == 1 {
@@ -12586,6 +13064,27 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 	case "id":
 		if bty.Kind == TyU64 && len(e.Args) == 0 {
 			return Operand{Kind: OpCopy, Place: base}
+		}
+
+	case "file", "line", "column":
+		// std::panic::Location accessors (fields file, line, col).
+		if bty.Kind == TyStruct && bty.Name == "gr_ty_std__Location" && len(e.Args) == 0 {
+			idx, ft := 0, StrTy
+			switch e.Method {
+			case "line":
+				idx, ft = 1, U32Ty
+			case "column":
+				idx, ft = 2, U32Ty
+			}
+			fp := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: idx, FieldName: []string{"file", "line", "col"}[idx], Type: ft}), Type: ft}
+			return Operand{Kind: OpCopy, Place: fp}
+		}
+
+	case "unpark":
+		// `Thread` is its pthread id (a u64): wake it from thread::park.
+		if bty.Kind == TyU64 && len(e.Args) == 0 {
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "thread_unpark", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: UnitTy})
+			return fb.unitOp()
 		}
 
 	case "drain", "splice":
@@ -14509,4 +15008,24 @@ func (fb *fnBuilder) mapCtorRecvWant(e *syntax.MethodCallExpr, want *Type) *Type
 		return &Type{Kind: TyResult, Ok: arg, Err: want.Err}
 	}
 	return &Type{Kind: TyOption, Elem: arg}
+}
+
+// lowerNumOpsMethod lowers a std::ops trait method called by name on a
+// primitive (`15_i8.add(6)`, `x.shl(2)`) to the operator.
+func (fb *fnBuilder) lowerNumOpsMethod(base Place, bty *Type, e *syntax.MethodCallExpr) (Operand, bool) {
+	op, known := map[string]string{"add": "+", "sub": "-", "mul": "*", "div": "/", "rem": "%", "bitand": "&", "bitor": "|", "bitxor": "^", "shl": "<<", "shr": ">>"}[e.Method]
+	if !known || bty == nil || !bty.IsNumeric() || len(e.Args) != 1 {
+		return Operand{}, false
+	}
+	at := bty
+	if op == "<<" || op == ">>" {
+		at = nil
+	}
+	rhs := fb.lowerExpr(e.Args[0], at)
+	if at != nil {
+		rhs = fb.coerce(rhs, at)
+	}
+	tmp := fb.newTemp(bty)
+	fb.emitAssign(tmp, Rvalue{Kind: RvBinary, Op: op, Left: Operand{Kind: OpCopy, Place: base}, Right: rhs, Type: bty})
+	return Operand{Kind: OpCopy, Place: tmp}, true
 }

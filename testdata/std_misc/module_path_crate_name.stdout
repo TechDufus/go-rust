@@ -1,0 +1,4 @@
+module_path_crate_name
+module_path_crate_name::inner
+module_path_crate_name::inner::deep
+true

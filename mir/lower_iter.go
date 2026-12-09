@@ -223,6 +223,15 @@ func (fb *fnBuilder) iterLocalByMutRef(e syntax.Expr) (Place, bool) {
 
 // resolveIterSource lowers a root iterator source (Vec/Slice/Array/HashSet/str.lines()/str.chars())
 // into a sliceable/indexable collection Place plus yield-by-ref flags.
+// derefRefsAndGuards derefs p through references and lock guards
+// (`m.lock().unwrap().iter()` iterates the guarded collection).
+func (fb *fnBuilder) derefRefsAndGuards(p Place) Place {
+	for p.Type != nil && (p.Type.Kind == TyRef || p.Type.Kind == TyMutexGuard || p.Type.Kind == TyRwGuard) {
+		p = fb.derefPlace(p)
+	}
+	return p
+}
+
 func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bool, yieldMut bool, ok bool) {
 	defer func() {
 		if ok && !yieldRef && base.Type != nil && (base.Type.Kind == TyVec || base.Type.Kind == TyArray) {
@@ -245,14 +254,14 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 			}
 		case "iter":
 			if len(mc.Args) == 0 {
-				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				p := fb.derefRefsAndGuards(fb.lowerPlace(mc.Recv))
 				if isIndexableColl(p.Type) {
 					return p, true, false, true
 				}
 			}
 		case "iter_mut":
 			if len(mc.Args) == 0 {
-				p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+				p := fb.derefRefsAndGuards(fb.lowerPlace(mc.Recv))
 				if isIndexableColl(p.Type) {
 					return p, true, true, true
 				}
@@ -812,7 +821,7 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 		}
 	}
 
-	fb.loops = append(fb.loops, loopTarget{label: x.Label, continueBB: stepBB, breakBB: exitBB})
+	fb.loops = append(fb.loops, loopTarget{dropDepth: len(fb.scopeDropVars), label: x.Label, continueBB: stepBB, breakBB: exitBB})
 	fb.pushScope()
 	fb.bindPat(x.Pat, fb.toPlace(item))
 	fb.lowerBlock(x.Body, UnitTy)
@@ -1427,7 +1436,7 @@ func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stag
 					fb.cur = bodyBB
 					itemTy := m.Ret.Elem
 					itemP := Place{Local: optP.Local, Projs: []Projection{{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: itemTy}}, Type: itemTy}
-					fb.loops = append(fb.loops, loopTarget{label: x.Label, continueBB: loopBB, breakBB: exitBB})
+					fb.loops = append(fb.loops, loopTarget{dropDepth: len(fb.scopeDropVars), label: x.Label, continueBB: loopBB, breakBB: exitBB})
 					fb.pushScope()
 					fb.bindPat(x.Pat, itemP)
 					fb.lowerBlock(x.Body, UnitTy)
@@ -1447,7 +1456,7 @@ func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stag
 		return Operand{}, false
 	}
 	fb.runCustomIterLoop(iterP, nextFn, nextSelf, nextSub, stages, nil, x.Pos, func(item Operand, stepBB, exitBB BlockID) {
-		fb.loops = append(fb.loops, loopTarget{label: x.Label, continueBB: stepBB, breakBB: exitBB})
+		fb.loops = append(fb.loops, loopTarget{dropDepth: len(fb.scopeDropVars), label: x.Label, continueBB: stepBB, breakBB: exitBB})
 		fb.pushScope()
 		fb.bindPat(x.Pat, fb.toPlace(item))
 		fb.lowerBlock(x.Body, UnitTy)
@@ -1460,8 +1469,13 @@ func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stag
 func (fb *fnBuilder) lowerCustomIterFor(x *syntax.ForExpr) (Operand, bool) {
 	root, stages := peelIterChain(x.Iter)
 	if mc, ok := root.(*syntax.MethodCallExpr); ok && len(mc.Args) == 0 && (mc.Method == "iter" || mc.Method == "iter_mut" || mc.Method == "into_iter") {
-		p := fb.derefPlaceIfRef(fb.lowerPlace(mc.Recv))
+		p := fb.derefRefsAndGuards(fb.lowerPlace(mc.Recv))
 		if isIndexableColl(p.Type) {
+			if len(stages) == 0 && mc.Method != "into_iter" {
+				// The receiver is already lowered (it may lock or call):
+				// loop over it here rather than lowering it again.
+				return fb.lowerForSlicePlace(x, p, true, mc.Method == "iter_mut"), true
+			}
 			return Operand{}, false
 		}
 		if mc.Method == "into_iter" {
@@ -1514,16 +1528,17 @@ func (fb *fnBuilder) lowerCustomIterTerminal(base Place, stages []iterStage, mod
 			fb.emitAssign(cnt, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
 		})
 		return Operand{Kind: OpCopy, Place: cnt}, true
-	case "sum":
+	case "sum", "product":
+		accOp, accID := foldOpFor(mode)
 		sumTy := want
 		if sumTy == nil {
 			sumTy = I32Ty
 		}
 		acc := fb.newTemp(sumTy)
 		if sumTy.IsFloat() {
-			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(0, sumTy), Type: sumTy})
+			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.floatOp(float64(accID), sumTy), Type: sumTy})
 		} else {
-			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(0, sumTy), Type: sumTy})
+			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: fb.intOp(accID, sumTy), Type: sumTy})
 		}
 		fb.runCustomIterLoop(iterP, nextFn, nextSelf, nextSub, stages, sumTy, pos, func(item Operand, stepBB, exitBB BlockID) {
 			if item.Type() != nil && item.Type().Kind == TyRef {
@@ -1534,7 +1549,7 @@ func (fb *fnBuilder) lowerCustomIterTerminal(base Place, stages []iterStage, mod
 				fb.fn.Locals[acc.Local].Type = acc.Type
 			}
 			nv := fb.newTemp(acc.Type)
-			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
+			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: accOp, Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
 			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nv}, Type: acc.Type})
 		})
 		return Operand{Kind: OpCopy, Place: acc}, true

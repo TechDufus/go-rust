@@ -1,88 +1,65 @@
-// Const generics as tinystr's `concat::<M, Q>(self, other: TinyAsciiStr<M>) ->
-// TinyAsciiStr<Q>` uses them: M from the argument's type, Q from the wanted
-// result (an annotation, or a later `Subtag::from_tiny(result)` argument use),
-// and `Tiny { bytes: [..; 3] }` literals taking N from their array field.
+// Const generic arguments from a turbofish on methods and associated fns,
+// a trait's const parameters seen by its default methods (from the impl's
+// trait arguments, else the parameter default), and a struct's const
+// parameter default.
+const L: usize = 4;
 
-mod concat {
-    #![allow(dead_code)]
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    struct Tiny<const N: usize> {
-        bytes: [u8; N],
+struct R;
+
+impl R {
+    fn method<const N: u8>(&self) -> u8 {
+        N
     }
-
-    impl<const N: usize> Tiny<N> {
-        const fn len(&self) -> usize {
-            let mut i = 0;
-            while i < N && self.bytes[i] != 0 {
-                i += 1;
-            }
-            i
-        }
-        const fn resize<const M: usize>(self) -> Tiny<M> {
-            let mut out = [0u8; M];
-            let mut i = 0;
-            while i < M && i < N {
-                out[i] = self.bytes[i];
-                i += 1;
-            }
-            Tiny { bytes: out }
-        }
-        const fn concat<const M: usize, const Q: usize>(self, other: Tiny<M>) -> Tiny<Q> {
-            let mut result = self.resize::<Q>();
-            let mut i = self.len();
-            let mut j = 0;
-            while i < Q && j < M {
-                result.bytes[i] = other.bytes[j];
-                i += 1;
-                j += 1;
-            }
-            result
-        }
-    }
-
-    struct Subtag(Tiny<8>);
-    impl Subtag {
-        const fn from_tiny(t: Tiny<8>) -> Self {
-            Subtag(t)
-        }
-    }
-
-    fn into_subtag(a: Tiny<3>, b: Tiny<4>) -> Subtag {
-        let result = a.concat(b);
-        Subtag::from_tiny(result)
-    }
-
-    pub fn run() {
-        let a = Tiny { bytes: [b'u', b's', 0] };
-        let b = Tiny { bytes: [b'c', b'a', 0, 0] };
-        println!("{:?}", into_subtag(a, b).0.bytes);
-        let c: Tiny<3> = a.concat(b);
-        println!("{:?}", c.bytes);
+    fn assoc<const N: usize>() -> usize {
+        N + 1
     }
 }
 
-mod literal {
-    #![allow(dead_code)]
-    #[derive(Debug, Clone, Copy)]
-    struct Tiny<const N: usize> {
-        bytes: [u8; N],
+trait T {
+    fn test<const A: i32>(&self) -> i32 {
+        A
     }
+}
 
-    impl<const N: usize> Tiny<N> {
-        fn cap(&self) -> usize {
-            N
-        }
+impl T for R {}
+
+trait Print<const N: usize> {
+    fn print(&self) -> usize {
+        N
     }
+}
 
-    pub fn run() {
-        let a = Tiny { bytes: [b'u', b's', 0] };
-        println!("{} {:?}", a.cap(), a.bytes);
-        let b: Tiny<2> = Tiny { bytes: [1, 2] };
-        println!("{}", b.cap());
+struct Printer;
+
+impl Print<L> for Printer {}
+
+trait Dflt<const N: u8 = 12, const M: u8 = N> {
+    fn get(&self) -> (u8, u8) {
+        (N, M)
+    }
+}
+
+impl Dflt for u32 {}
+impl Dflt<2> for bool {}
+
+pub struct ConstDefault<const N: usize = 3>;
+
+impl<const N: usize> ConstDefault<N> {
+    fn foo(self) -> usize {
+        N
+    }
+}
+
+impl ConstDefault {
+    fn new() -> Self {
+        ConstDefault
     }
 }
 
 fn main() {
-    concat::run();
-    literal::run();
+    println!("{} {}", R.method::<7u8>(), R::assoc::<9>());
+    println!("{} {}", R.test::<8i32>(), R.test::<-3i32>());
+    println!("{}", Printer.print());
+    println!("{:?} {:?}", 5u32.get(), true.get());
+    println!("{}", ConstDefault::new().foo());
 }

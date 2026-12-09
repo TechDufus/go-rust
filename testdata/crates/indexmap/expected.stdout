@@ -1,0 +1,5 @@
+{"zeta": 1, "alpha": 12, "mid": 3, "new": 7}
+Some(("alpha", 12)) Some(2)
+["new", "alpha", "mid"]
+{"alpha": 12, "new": 7} 2
+{5, 3, 1} true

@@ -157,7 +157,10 @@ type lowerer struct {
 	usedStaticNames map[string]int
 	// constFns maps a const item lowered once into a Memo function (see
 	// ensureConstFn) to that function's name.
-	constFns       map[*interp.ConstDef]string
+	constFns map[*interp.ConstDef]string
+	// adtSrc maps a mangled struct / enum name to its definition and the
+	// generic arguments it was instantiated with (for rustc layouts).
+	adtSrc         map[string]adtSource
 	resolvingAssoc map[string]bool
 	checkingTrait  map[string]bool
 	curConstArgs   map[string]int64
@@ -177,6 +180,26 @@ func (l *lowerer) ensureWrappingStruct(elem *Type) *Type {
 			Tuple: true,
 			Fields: []Field{
 				{Name: "0", Type: elem},
+			},
+		}
+		l.structMap[name] = sd
+		l.prog.Structs = append(l.prog.Structs, sd)
+	}
+	return &Type{Kind: TyStruct, Name: name}
+}
+
+// locationTy is std::panic::Location: the file, line and column of a call
+// site (its derived Debug prints like std's).
+func (l *lowerer) locationTy() *Type {
+	const name = "gr_ty_std__Location"
+	if _, exists := l.structMap[name]; !exists {
+		sd := &StructDef{
+			Name: name,
+			Rust: "Location",
+			Fields: []Field{
+				{Name: "file", Type: StrTy},
+				{Name: "line", Type: U32Ty},
+				{Name: "col", Type: U32Ty},
 			},
 		}
 		l.structMap[name] = sd
@@ -279,6 +302,9 @@ func (l *lowerer) ensureStatic(cd *interp.ConstDef) *StaticDef {
 	ty := l.resolveType(cd.Type, cd.Mod, nil, nil)
 	cv, ok := l.tryEvalConstScalar(cd.Expr, cd.Mod, ty)
 	sd := &StaticDef{Name: name, Type: ty, Mut: cd.Mut, HasConstInit: ok, InitVal: cv}
+	if _, isTLS := tlsInit(cd); isTLS {
+		sd.ThreadLocal, sd.Mut = true, true
+	}
 	l.staticMap[name] = sd
 	l.staticDefs = append(l.staticDefs, staticEntry{sd: sd, cd: cd})
 	l.prog.Statics = append(l.prog.Statics, sd)
@@ -417,6 +443,18 @@ func (l *lowerer) lowerStaticInits() error {
 		if se.sd.HasConstInit || se.cd.Expr == nil {
 			continue
 		}
+		if init, isTLS := tlsInit(se.cd); isTLS {
+			// Each thread computes its own value on first access.
+			inner := *se.cd
+			inner.Expr = init
+			name, err := l.ensureConstFn(&inner, se.sd.Type)
+			if err != nil {
+				return err
+			}
+			l.fnMap[name].Memo = false
+			se.sd.InitFn = name
+			continue
+		}
 		fb.mod = se.cd.Mod
 		val := fb.lowerExpr(se.cd.Expr, se.sd.Type)
 		if fb.err != nil {
@@ -430,6 +468,18 @@ func (l *lowerer) lowerStaticInits() error {
 	l.prog.Functions = append(l.prog.Functions, mfn)
 	l.prog.InitFn = mfn.Name
 	return nil
+}
+
+// tlsInit returns the initializer of a `thread_local!` static (expanded as
+// `static NAME: T = local_key(init)`).
+func tlsInit(cd *interp.ConstDef) (syntax.Expr, bool) {
+	if cd == nil || !cd.Static {
+		return nil, false
+	}
+	if be, ok := cd.Expr.(*syntax.BuiltinExpr); ok && be.Name == "local_key" && len(be.Args) == 1 {
+		return be.Args[0], true
+	}
+	return nil, false
 }
 
 func (l *lowerer) evalConstInt(e syntax.Expr, mod *interp.Module, selfTy *Type, tyArgs map[string]*Type) (int64, bool) {
@@ -1070,7 +1120,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
 			}
-			return &Type{Kind: TyVec, Elem: elem}
+			return &Type{Kind: TyVec, Elem: elem, IterView: true}
 		}
 		var cargs map[string]int64
 		if last.Args != nil && d.Item != nil {
@@ -1162,7 +1212,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
 		}
-		return &Type{Kind: TyVec, Elem: elem}
+		return &Type{Kind: TyVec, Elem: elem, IterView: true}
 	}
 	if psegs := p.Segments; len(psegs) >= 2 && (psegs[len(psegs)-2].Name == "btree_set" || psegs[len(psegs)-2].Name == "hash_set") {
 		elem := I32Ty
@@ -1171,9 +1221,9 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 		switch name {
 		case "Iter":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: elem}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: elem}, IterView: true}
 		case "IntoIter":
-			return &Type{Kind: TyVec, Elem: elem}
+			return &Type{Kind: TyVec, Elem: elem, IterView: true}
 		}
 	}
 	if psegs := p.Segments; len(psegs) >= 2 && (psegs[len(psegs)-2].Name == "btree_map" || psegs[len(psegs)-2].Name == "hash_map") {
@@ -1186,19 +1236,19 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 		switch name {
 		case "Iter":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{{Kind: TyRef, Elem: kT}, {Kind: TyRef, Elem: vT}}}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{{Kind: TyRef, Elem: kT}, {Kind: TyRef, Elem: vT}}}, IterView: true}
 		case "IterMut":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{{Kind: TyRef, Elem: kT}, {Kind: TyRef, Elem: vT, Mut: true}}}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{{Kind: TyRef, Elem: kT}, {Kind: TyRef, Elem: vT, Mut: true}}}, IterView: true}
 		case "IntoIter":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{kT, vT}}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyTuple, Elems: []*Type{kT, vT}}, IterView: true}
 		case "Keys":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: kT}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: kT}, IterView: true}
 		case "Values":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: vT}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: vT}, IterView: true}
 		case "ValuesMut":
-			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: vT, Mut: true}}
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TyRef, Elem: vT, Mut: true}, IterView: true}
 		case "IntoValues":
-			return &Type{Kind: TyVec, Elem: vT}
+			return &Type{Kind: TyVec, Elem: vT, IterView: true}
 		}
 	}
 
@@ -1678,6 +1728,13 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return InstantTy
 		case "Thread", "ThreadId", "TypeId":
 			return U64Ty
+		case "Location":
+			return l.locationTy()
+		case "Arguments":
+			// `format_args!` lowers to the formatted String.
+			if d.Mod != nil && (d.Mod.Path == "fmt" || strings.HasSuffix(d.Mod.Path, "::fmt")) {
+				return StringTy
+			}
 		case "Formatter":
 			return FormatterTy
 		case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
@@ -1715,7 +1772,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				if len(gargs) > 0 && gargs[0] != nil {
 					elem = gargs[0]
 				}
-				return &Type{Kind: TyVec, Elem: elem}
+				return &Type{Kind: TyVec, Elem: elem, IterView: true}
 			}
 		case "Filter", "Take", "Skip", "Rev", "Peekable", "Cloned", "Copied", "Enumerate", "Chain", "Zip", "Once", "Empty", "Map":
 			if d.Mod != nil && (d.Mod.Path == "iter" || strings.HasSuffix(d.Mod.Path, "::iter")) {
@@ -1838,6 +1895,23 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				}
 				gpDefaults[gp.Name] = gp.Default
 			}
+			// `struct S<const N: usize = 3>` named without that argument.
+			if gp.Kind == syntax.ConstParam && gp.ConstDefault != nil {
+				if _, has := cargs[gp.Name]; !has {
+					saved := l.curConstArgs
+					l.curConstArgs = cargs
+					v, ok := l.evalConstInt(gp.ConstDefault, d.Mod, nil, nil)
+					l.curConstArgs = saved
+					if ok {
+						nc := make(map[string]int64, len(cargs)+1)
+						for k, cv := range cargs {
+							nc[k] = cv
+						}
+						nc[gp.Name] = v
+						cargs = nc
+					}
+				}
+			}
 		}
 	}
 	var suffix strings.Builder
@@ -1880,6 +1954,19 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		baseName = cand
 	}
 	mangled := baseName + suffix.String()
+	if _, seen := l.adtSrc[mangled]; !seen {
+		if l.adtSrc == nil {
+			l.adtSrc = map[string]adtSource{}
+		}
+		src := adtSource{def: d, sub: map[string]*Type{}, consts: map[string]int64{}}
+		for k, v := range sub {
+			src.sub[k] = v
+		}
+		for k, v := range cargs {
+			src.consts[k] = v
+		}
+		l.adtSrc[mangled] = src
+	}
 	// Field types like `data: U::ArrayType` see the definition's bounds.
 	var defGens *syntax.Generics
 	switch it := d.Item.(type) {
@@ -2075,7 +2162,7 @@ afterFnName:
 				}
 			} else if gp.Kind == syntax.ConstParam && l.curConstArgs != nil {
 				if cv, ok := l.curConstArgs[gp.Name]; ok {
-					fmt.Fprintf(&b, "__c%d", cv)
+					fmt.Fprintf(&b, "__c%x", uint64(cv))
 				}
 			}
 		}
@@ -2174,6 +2261,19 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 				if _, ok := ccopy[k]; !ok {
 					ccopy[k] = v
 				}
+			}
+		}
+	}
+	// A trait's default method sees the trait's const params as the impl
+	// for Self names them (`impl Print<L> for Printer`), else their defaults
+	// (`trait Trait<const N: u8 = 12>`).
+	if fn.Trait != nil && fn.Impl == nil && fn.Trait.Item != nil && selfTy != nil {
+		for k, v := range l.traitConstArgs(fn.Trait, selfTy, ccopy) {
+			if ccopy == nil {
+				ccopy = map[string]int64{}
+			}
+			if _, ok := ccopy[k]; !ok {
+				ccopy[k] = v
 			}
 		}
 	}
@@ -2278,6 +2378,81 @@ func (l *lowerer) inferImplConstsFromStruct(selfAST syntax.Type, selfTy *Type, c
 		}
 		i++
 	}
+}
+
+// traitConstArgs evaluates the const generic parameters of trait tr as the
+// impl of tr for selfTy instantiates them: the impl's trait arguments, then
+// the parameters' defaults (which may name earlier parameters).
+func (l *lowerer) traitConstArgs(tr *interp.TraitDef, selfTy *Type, have map[string]int64) map[string]int64 {
+	hasConst := false
+	for _, gp := range tr.Item.Generics.Params {
+		if gp.Kind == syntax.ConstParam {
+			hasConst = true
+		}
+	}
+	if !hasConst {
+		return nil
+	}
+	base := selfTy
+	for base != nil && base.Kind == TyRef {
+		base = base.Elem
+	}
+	var im *interp.Impl
+	for _, cand := range tr.Impls {
+		if _, ok := l.matchImplSelf(cand, base); ok {
+			im = cand
+			break
+		}
+	}
+	if im == nil {
+		return nil
+	}
+	var args []syntax.GenericArg
+	if im.TraitPath != nil && len(im.TraitPath.Segments) > 0 {
+		if ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args; ga != nil {
+			for _, a := range ga.Args {
+				if a.Lifetime == "" && a.AssocName == "" {
+					args = append(args, a)
+				}
+			}
+		}
+	}
+	out := map[string]int64{}
+	saved := l.curConstArgs
+	defer func() { l.curConstArgs = saved }()
+	ai := 0
+	for _, gp := range tr.Item.Generics.Params {
+		if gp.Kind == syntax.LifetimeParam {
+			continue
+		}
+		var arg *syntax.GenericArg
+		if ai < len(args) {
+			arg = &args[ai]
+		}
+		ai++
+		if gp.Kind != syntax.ConstParam {
+			continue
+		}
+		var v int64
+		ok := false
+		switch {
+		case arg != nil && arg.Const != nil:
+			l.curConstArgs = have
+			v, ok = l.evalConstInt(arg.Const, im.Mod, selfTy, nil)
+		case arg != nil && arg.Type != nil:
+			if pt, isPT := arg.Type.(*syntax.PathType); isPT && pt.Path != nil {
+				l.curConstArgs = have
+				v, ok = l.evalConstInt(&syntax.PathExpr{Path: pt.Path}, im.Mod, selfTy, nil)
+			}
+		case gp.ConstDefault != nil:
+			l.curConstArgs = out
+			v, ok = l.evalConstInt(gp.ConstDefault, tr.Mod, selfTy, nil)
+		}
+		if ok {
+			out[gp.Name] = v
+		}
+	}
+	return out
 }
 
 func (l *lowerer) enqueueFnWithConsts(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Type, constArgs map[string]int64) (string, error) {

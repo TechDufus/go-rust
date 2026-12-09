@@ -736,6 +736,33 @@ func init() {
 			}
 			return boolV(false)
 		},
+		"eq_ignore_ascii_case": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			// [u8]: equal lengths and bytes equal after ASCII lowercasing.
+			e, p := listOf(recv).E, in.elemsOf(args[0], c.pos)
+			if len(e) != len(p) {
+				return boolV(false)
+			}
+			lower := func(b uint64) uint64 {
+				if b >= 'A' && b <= 'Z' {
+					return b + 32
+				}
+				return b
+			}
+			for i := range e {
+				if lower(uint64(deref(e[i]).Int())) != lower(uint64(deref(p[i]).Int())) {
+					return boolV(false)
+				}
+			}
+			return boolV(true)
+		},
+		"is_ascii": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			for _, v := range listOf(recv).E {
+				if deref(v).Int() >= 0x80 {
+					return boolV(false)
+				}
+			}
+			return boolV(true)
+		},
 		"starts_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			e, p := listOf(recv).E, in.elemsOf(args[0], c.pos)
 			return boolV(len(p) <= len(e) && in.seqEq(e[:len(p)], p, c.pos))

@@ -117,6 +117,11 @@ type Type struct {
 	// Uninit marks MaybeUninit<T> (erased to T with NoDrop; ManuallyDrop<T>
 	// is NoDrop alone): its as_ptr points at the place itself. Not part of identity.
 	Uninit bool
+	// IterView marks a TyVec that models a std iterator (`vec::IntoIter<T>`,
+	// a map's `IntoIter` / `Keys` / ...): Vec's layout, but Vec's inherent
+	// methods (`dedup`, `push`) are not its methods, so trait methods such
+	// as Itertools::dedup apply. Not part of identity.
+	IterView bool
 }
 
 // Common singleton primitive types.
@@ -274,6 +279,10 @@ type StaticDef struct {
 	Mut          bool
 	HasConstInit bool
 	InitVal      ConstVal
+	// ThreadLocal marks a `thread_local!` static: one copy per thread,
+	// initialised on first access by calling InitFn.
+	ThreadLocal bool
+	InitFn      string
 }
 
 // ExternFn is an `extern "C"` foreign function declaration.

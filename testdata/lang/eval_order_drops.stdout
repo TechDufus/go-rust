@@ -1,0 +1,7 @@
+3 1
+1
+2
+iter 1 drops 3
+iter 2 drops 4
+iter 3 drops 5
+if drops 6

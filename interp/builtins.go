@@ -18,6 +18,14 @@ func builtinExpr(pos syntax.Pos, name string, args ...syntax.Expr) *syntax.Built
 func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) syntax.Expr {
 	pos := mac.Pos
 	toks := mac.Tokens
+	if strings.HasPrefix(name, "debug_assert") && m != nil && m.Crate != nil && m.Crate.Cfg.Release {
+		// Without debug_assertions (the release profile) rustc expands
+		// `debug_assert!(..)` as `if cfg!(debug_assertions) { assert!(..) }`:
+		// type-checked, never evaluated.
+		inner := in.expandBuiltin(strings.TrimPrefix(name, "debug_"), mac, m)
+		return &syntax.IfExpr{ExprBase: syntax.ExprBase{Pos: pos}, Cond: &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitBool, Bool: false},
+			Then: &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: pos}, Stmts: []syntax.Stmt{&syntax.ExprStmt{Expr: inner, Semi: true}}}}
+	}
 	switch name {
 	case "asm", "naked_asm":
 		panic(&CompileError{Pos: pos, Msg: "inline assembly is not supported by gorust", Opaque: true})
@@ -208,7 +216,16 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 	case "file":
 		return lit(pos, in.g.file)
 	case "module_path":
-		return lit(pos, strings.ReplaceAll(m.Path, "crate", "main"))
+		// The root segment `crate` is the crate's name (`probe_log::net`).
+		crate := crateName
+		if m.Crate != nil && m.Crate != in.g.main && m.Crate.Name != "main" && m.Crate.Name != "" {
+			crate = m.Crate.Name
+		}
+		p := m.Path
+		if p == "crate" || strings.HasPrefix(p, "crate::") {
+			p = crate + strings.TrimPrefix(p, "crate")
+		}
+		return lit(pos, p)
 	case "offset_of":
 		return &syntax.LitExpr{ExprBase: syntax.ExprBase{Pos: pos}, Kind: syntax.LitInt, Text: strconv.FormatUint(in.offsetOf(toks, pos, m), 10), Suffix: "usize"}
 	case "cfg":

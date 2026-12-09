@@ -45,6 +45,9 @@ type CheckOptions struct {
 	Cfg        []string
 	Externs    []ExternCrateSpec
 	ProcMacros []ProcMacroSpec
+	// CrateName is rustc's name for the root crate (cargo's target name with
+	// `-` as `_`); empty means the file stem, as for `rustc file.rs`.
+	CrateName string
 }
 
 // Check loads a program and checks it statically without running it. It
@@ -75,6 +78,7 @@ func CheckWithOptions(file, src string, ed syntax.Edition, opts CheckOptions, st
 	defer syntax.SetCfgFlags(cfgFlags)()
 	in := &Interp{g: newGlobal(file, ed, nil, nil, io.Discard, stderr)}
 	in.g.crateType = opts.CrateType
+	in.g.crateNameOverride = opts.CrateName
 	in.g.cfgFlags = cfgFlags
 	in.g.externSpecs = opts.Externs
 	in.g.procMacroSpecs = opts.ProcMacros

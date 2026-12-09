@@ -1,0 +1,15 @@
+Config { name: "probe", version: 3, debug: true, tags: ["a", "b"], server: Server { host: "localhost", port: 8080 }, extra: {"x": 1, "y": -2} }
+name = "probe"
+version = 3
+debug = true
+tags = ["a", "b"]
+
+[server]
+host = "localhost"
+port = 8080
+
+[extra]
+x = 1
+y = -2
+2 "d"
+invalid type: integer `1`, expected a string

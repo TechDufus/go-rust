@@ -1,0 +1,12 @@
+true
+{1: 2} O({})
+{1: "one", 2: "two", 3: "three"}
+{
+    1: "one",
+    2: "two",
+    3: "three",
+}
+{"a", "b", "c"}
+{5}
+None false false
+None false true
