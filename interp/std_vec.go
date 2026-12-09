@@ -340,7 +340,8 @@ func init() {
 			other := deref(args[0]).List()
 			in.vecGrow(l, len(l.E)+len(other.E), false)
 			l.E = append(l.E, other.E...)
-			other.E = nil
+			// The moved-from Vec keeps its buffer (capacity), like rustc.
+			other.E = other.E[:0]
 			return unitV
 		},
 		"drain": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {

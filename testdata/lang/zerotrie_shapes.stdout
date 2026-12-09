@@ -1,0 +1,22 @@
+[2, 3, 4] 3
+err bad
+some 4
+ok 7
+Err("bad") Some(4) None Ok(7)
+[0, 0] [7, 7] 2
+[1, 2, 3, 4, 5] [] true
+[9]
+["x", "y", "z"] 0
+moved 3 0
+after m
+drop 1
+drop 2
+drop 3
+[1, 2, 3] 0
+Some(4)
+None
+None
+[0, 0, 2, 44] 2
+7
+[M(1), M(2)] 2
+[1, 2, 3]

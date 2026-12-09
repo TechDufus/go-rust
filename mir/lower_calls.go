@@ -1078,6 +1078,21 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 								fb.inferTypeParamFromAST(fn.Item.Sig.Params[i-paramOffset].Type, op.Type(), gset, inferred)
 							}
 						}
+						// `B::new([M(1), M(2)])` with `fn new(data: [T; N])` in
+						// `impl<const N: usize, T> B<N, T>`: the arguments pin the
+						// impl's const params, which name the type's through its self type.
+						if im.Item != nil && im.SelfAST != nil {
+							if implConsts := implConstsFromArgs(&im.Item.Generics, params, preArgs, paramOffset); len(implConsts) > 0 {
+								for k, v := range implConstsToTypeDef(im.SelfAST, td, implConsts) {
+									if inferredConsts == nil {
+										inferredConsts = map[string]int64{}
+									}
+									if _, set := inferredConsts[k]; !set {
+										inferredConsts[k] = v
+									}
+								}
+							}
+						}
 						// Back-infer remaining generic params from default type params (e.g., `struct Lazy<T, F = fn() -> T>`)!
 						if si, okS := td.Item.(*syntax.StructItem); okS && si != nil {
 							for _, gp := range si.Generics.Params {
@@ -1138,7 +1153,10 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 						if st == nil || (st.Kind != TyStruct && st.Kind != TyEnum) {
 							var gargs []*Type
 							for _, gp := range td.Generics {
-								gargs = append(gargs, inferred[gp])
+								// Const params take no type-argument slot.
+								if _, isConst := inferredConsts[gp]; !isConst {
+									gargs = append(gargs, inferred[gp])
+								}
 							}
 							st = fb.l.instantiateTypeDefWithConsts(td, gargs, inferredConsts)
 						}
@@ -1533,7 +1551,10 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				}
 			}
 			for _, gp := range d.Generics {
-				gargs = append(gargs, inferred[gp])
+				// Const params take no type-argument slot.
+				if _, isConst := consts[gp]; !isConst {
+					gargs = append(gargs, inferred[gp])
+				}
 			}
 		}
 		var sty *Type
@@ -7226,6 +7247,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: base}, Type: bty})
 		return Operand{Kind: OpCopy, Place: tmp}
 
+	case "append":
+		// `v.append(&mut other)`: other's elements move (bitwise) onto the end of
+		// v and other is left empty, so they are dropped once, by v.
+		if bty.Kind == TyVec && len(e.Args) == 1 {
+			argT := &Type{Kind: TyRef, Elem: bty, Mut: true}
+			other := fb.toPlace(fb.coerce(fb.lowerExpr(e.Args[0], argT), argT))
+			otherV := fb.derefPlace(other)
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_extend", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(base, true)}, {Kind: OpCopy, Place: otherV}}, Type: UnitTy})
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_clear", Elems: []Operand{{Kind: OpCopy, Place: other}}, Type: UnitTy})
+			return fb.unitOp()
+		}
+
 	case "extend", "extend_from_slice":
 		if bty.Kind == TyString && e.Method == "extend" && len(e.Args) == 1 {
 			iterVal := fb.toPlace(fb.lowerExpr(e.Args[0], nil))
@@ -9379,6 +9412,38 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
 			fb.cur = exitBB
 			return Operand{Kind: OpCopy, Place: outVec}
+		}
+
+	case "inspect", "inspect_err":
+		// `r.inspect(f)` / `r.inspect_err(f)` / `o.inspect(f)`: call f with a
+		// reference to the payload of the matching variant, then yield self.
+		if len(e.Args) == 1 && (bty.Kind == TyResult || (bty.Kind == TyOption && e.Method == "inspect")) {
+			field, fty, hitIsOne := "val", bty.Elem, true
+			if bty.Kind == TyResult {
+				field, fty = "ok", bty.Ok
+				if e.Method == "inspect_err" {
+					field, fty, hitIsOne = "err", bty.Err, false
+				}
+			}
+			fp := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: field, Type: fty}), Type: fty}
+			hitBB, joinBB := fb.newBlock(), fb.newBlock()
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: base, Type: I32Ty})
+			if hitIsOne {
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: hitBB}}, Otherwise: joinBB})
+			} else {
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: joinBB}}, Otherwise: hitBB})
+			}
+			fb.cur = hitBB
+			fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: fb.refOfPlace(fp, false)}, UnitTy, e.Pos)
+			if !fb.termSet(fb.cur) {
+				fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			}
+			fb.cur = joinBB
+			out := fb.newTemp(bty)
+			fb.emitAssign(out, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: base}, Type: bty})
+			fb.markMoved(Operand{Kind: OpCopy, Place: base})
+			return Operand{Kind: OpCopy, Place: out}
 		}
 
 	case "map_err":
@@ -14137,4 +14202,74 @@ func uninitTy(t *Type) *Type {
 func (fb *fnBuilder) hasNextBack(t *Type) bool {
 	fn, _, _ := fb.l.lookupTraitMethod(t, "DoubleEndedIterator", "next_back")
 	return fn != nil
+}
+
+// implConstsFromArgs infers an impl's const params from the lowered arguments of
+// an associated fn call (`[T; N]` against an argument of type `[M; 2]`).
+func implConstsFromArgs(gens *syntax.Generics, params []syntax.Param, args []Operand, paramOffset int) map[string]int64 {
+	cset := map[string]bool{}
+	for _, gp := range gens.Params {
+		if gp.Kind == syntax.ConstParam {
+			cset[gp.Name] = true
+		}
+	}
+	if len(cset) == 0 {
+		return nil
+	}
+	out := map[string]int64{}
+	for i, op := range args {
+		if pi := i - paramOffset; pi >= 0 && pi < len(params) {
+			inferConstParamsFromAST(params[pi].Type, op.Type(), cset, out)
+		}
+	}
+	return out
+}
+
+// implConstsToTypeDef renames const values bound to an impl's params to the
+// type definition's params, matching the impl's self type arguments by
+// position (`impl<const K: usize, U> S<K, U>` binds S's N from K).
+func implConstsToTypeDef(selfAST syntax.Type, td *interp.TypeDef, implConsts map[string]int64) map[string]int64 {
+	pt, ok := selfAST.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 {
+		return nil
+	}
+	ga := pt.Path.Segments[len(pt.Path.Segments)-1].Args
+	if ga == nil {
+		return nil
+	}
+	var gparams []syntax.GenericParam
+	switch it := td.Item.(type) {
+	case *syntax.StructItem:
+		gparams = it.Generics.Params
+	case *syntax.EnumItem:
+		gparams = it.Generics.Params
+	}
+	out := map[string]int64{}
+	ai := 0
+	for _, gp := range gparams {
+		if gp.Kind == syntax.LifetimeParam {
+			continue
+		}
+		for ai < len(ga.Args) && ga.Args[ai].Lifetime != "" {
+			ai++
+		}
+		if ai >= len(ga.Args) {
+			break
+		}
+		a := ga.Args[ai]
+		ai++
+		if gp.Kind != syntax.ConstParam {
+			continue
+		}
+		name := ""
+		if apt, isPT := a.Type.(*syntax.PathType); isPT && apt.Path != nil && len(apt.Path.Segments) == 1 {
+			name = apt.Path.Segments[0].Name
+		} else if pe, isPE := a.Const.(*syntax.PathExpr); isPE && pe.Path != nil && len(pe.Path.Segments) == 1 {
+			name = pe.Path.Segments[0].Name
+		}
+		if v, has := implConsts[name]; has {
+			out[gp.Name] = v
+		}
+	}
+	return out
 }

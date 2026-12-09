@@ -1082,6 +1082,19 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 				gparams = it.Generics.Params
 			}
 			gi := 0
+			// gargs holds every argument written as a type, so a const argument
+			// written as a path (`B<K, u8>` with K a const param) takes a slot
+			// there; drop those so the type arguments line up with the type params.
+			slot := func(argIdx int) int {
+				n := -1
+				for j := 0; j <= argIdx && j < len(last.Args.Args); j++ {
+					if last.Args.Args[j].Type != nil {
+						n++
+					}
+				}
+				return n
+			}
+			var dropSlots map[int]bool
 			for _, gp := range gparams {
 				if gp.Kind == syntax.LifetimeParam {
 					continue
@@ -1093,14 +1106,28 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 					break
 				}
 				arg := last.Args.Args[gi]
+				argIdx := gi
 				gi++
 				if gp.Kind == syntax.ConstParam {
 					var val int64
 					var ok bool
 					if arg.Const != nil {
 						val, ok = l.evalConstInt(arg.Const, mod, selfTy, tyArgs)
-					} else if pt, isPT := arg.Type.(*syntax.PathType); isPT && len(pt.Path.Segments) == 1 && l.curConstArgs != nil {
-						val, ok = l.curConstArgs[pt.Path.Segments[0].Name]
+					} else if pt, isPT := arg.Type.(*syntax.PathType); isPT && pt.Path != nil {
+						if len(pt.Path.Segments) == 1 && l.curConstArgs != nil {
+							val, ok = l.curConstArgs[pt.Path.Segments[0].Name]
+						}
+						if !ok {
+							// `B<MAX, u8>` with `const MAX: usize`: a const item
+							// named by a path that parsed as a type.
+							val, ok = l.evalConstInt(&syntax.PathExpr{Path: pt.Path}, mod, selfTy, tyArgs)
+						}
+					}
+					if arg.Type != nil {
+						if dropSlots == nil {
+							dropSlots = map[int]bool{}
+						}
+						dropSlots[slot(argIdx)] = true
 					}
 					if ok {
 						if cargs == nil {
@@ -1109,6 +1136,15 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 						cargs[gp.Name] = val
 					}
 				}
+			}
+			if len(dropSlots) > 0 {
+				kept := make([]*Type, 0, len(gargs))
+				for i, g := range gargs {
+					if !dropSlots[i] {
+						kept = append(kept, g)
+					}
+				}
+				gargs = kept
 			}
 		}
 		return l.instantiateTypeDefWithConsts(d, gargs, cargs)
@@ -2096,6 +2132,56 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 			}
 		}
 	}
+	var ccopy map[string]int64
+	if selfTy != nil {
+		base := selfTy
+		for base != nil && (base.Kind == TyRef || base.Kind == TyBox || base.Kind == TyRc) {
+			base = base.Elem
+		}
+		if base != nil && base.Kind == TyStruct {
+			if sc := l.structConstSubs[base.Name]; len(sc) > 0 {
+				ccopy = make(map[string]int64, len(sc)+len(l.curConstArgs))
+				for k, v := range sc {
+					ccopy[k] = v
+				}
+			}
+		}
+	}
+	if len(l.curConstArgs) > 0 {
+		if ccopy == nil {
+			ccopy = make(map[string]int64, len(l.curConstArgs))
+		}
+		for k, v := range l.curConstArgs {
+			ccopy[k] = v
+		}
+	}
+	// `impl<T, const N: usize> Trait for [T; N]`: bind the impl's const params from the concrete Self.
+	if fn.Impl != nil && fn.Impl.Item != nil && fn.Impl.SelfAST != nil && selfTy != nil {
+		cset := map[string]bool{}
+		for _, gp := range fn.Impl.Item.Generics.Params {
+			if gp.Kind == syntax.ConstParam {
+				cset[gp.Name] = true
+			}
+		}
+		if len(cset) > 0 {
+			inferred := map[string]int64{}
+			inferConstParamsFromAST(fn.Impl.SelfAST, selfTy, cset, inferred)
+			l.inferImplConstsFromStruct(fn.Impl.SelfAST, selfTy, cset, inferred)
+			for k, v := range inferred {
+				if ccopy == nil {
+					ccopy = map[string]int64{}
+				}
+				if _, ok := ccopy[k]; !ok {
+					ccopy[k] = v
+				}
+			}
+		}
+	}
+	// The signature sees the impl's const params bound from the concrete Self
+	// (`fn f(&self) -> B<K, u8>` in `impl<const K: usize> B<K, M>`).
+	savedConsts := l.curConstArgs
+	l.curConstArgs = ccopy
+	defer func() { l.curConstArgs = savedConsts }()
 	retTy := UnitTy
 	if fn.Item != nil && fn.Item.Sig.Ret != nil {
 		retTy = l.resolveType(fn.Item.Sig.Ret, fn.Mod, selfTy, tyArgs)
@@ -2143,50 +2229,6 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 
 	l.fnMap[mangled] = mfn
 	l.prog.Functions = append(l.prog.Functions, mfn)
-	var ccopy map[string]int64
-	if selfTy != nil {
-		base := selfTy
-		for base != nil && (base.Kind == TyRef || base.Kind == TyBox || base.Kind == TyRc) {
-			base = base.Elem
-		}
-		if base != nil && base.Kind == TyStruct {
-			if sc := l.structConstSubs[base.Name]; len(sc) > 0 {
-				ccopy = make(map[string]int64, len(sc)+len(l.curConstArgs))
-				for k, v := range sc {
-					ccopy[k] = v
-				}
-			}
-		}
-	}
-	if len(l.curConstArgs) > 0 {
-		if ccopy == nil {
-			ccopy = make(map[string]int64, len(l.curConstArgs))
-		}
-		for k, v := range l.curConstArgs {
-			ccopy[k] = v
-		}
-	}
-	// `impl<T, const N: usize> Trait for [T; N]`: bind the impl's const params from the concrete Self.
-	if fn.Impl != nil && fn.Impl.Item != nil && fn.Impl.SelfAST != nil && selfTy != nil {
-		cset := map[string]bool{}
-		for _, gp := range fn.Impl.Item.Generics.Params {
-			if gp.Kind == syntax.ConstParam {
-				cset[gp.Name] = true
-			}
-		}
-		if len(cset) > 0 {
-			inferred := map[string]int64{}
-			inferConstParamsFromAST(fn.Impl.SelfAST, selfTy, cset, inferred)
-			for k, v := range inferred {
-				if ccopy == nil {
-					ccopy = map[string]int64{}
-				}
-				if _, ok := ccopy[k]; !ok {
-					ccopy[k] = v
-				}
-			}
-		}
-	}
 	l.queue = append(l.queue, monoWork{
 		mangled:   mangled,
 		fn:        fn,
@@ -2195,6 +2237,47 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 		constArgs: ccopy,
 	})
 	return mangled, nil
+}
+
+// inferImplConstsFromStruct binds an impl's const params named in its self
+// type's arguments (`impl<const K: usize> ConstArrayBuilder<K, BranchMeta>`)
+// from the concrete struct's const arguments at the same positions, which are
+// recorded under the struct's own parameter names (`struct
+// ConstArrayBuilder<const N: usize, T>`).
+func (l *lowerer) inferImplConstsFromStruct(selfAST syntax.Type, selfTy *Type, cset map[string]bool, out map[string]int64) {
+	pt, ok := selfAST.(*syntax.PathType)
+	for selfTy != nil && (selfTy.Kind == TyRef || selfTy.Kind == TyBox || selfTy.Kind == TyRc) {
+		selfTy = selfTy.Elem
+	}
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 || selfTy == nil || selfTy.Kind != TyStruct {
+		return
+	}
+	sc, td := l.structConstSubs[selfTy.Name], l.structDefs[selfTy.Name]
+	last := pt.Path.Segments[len(pt.Path.Segments)-1]
+	if len(sc) == 0 || td == nil || last.Args == nil {
+		return
+	}
+	i := 0
+	for _, a := range last.Args.Args {
+		if a.Lifetime != "" {
+			continue
+		}
+		if i >= len(td.Generics) {
+			return
+		}
+		name := ""
+		if apt, isPT := a.Type.(*syntax.PathType); isPT && apt.Path != nil && len(apt.Path.Segments) == 1 {
+			name = apt.Path.Segments[0].Name
+		} else if pe, isPE := unwrapParens(a.Const).(*syntax.PathExpr); isPE && pe.Path != nil && len(pe.Path.Segments) == 1 {
+			name = pe.Path.Segments[0].Name
+		}
+		if v, has := sc[td.Generics[i]]; has && cset[name] {
+			if _, set := out[name]; !set {
+				out[name] = v
+			}
+		}
+		i++
+	}
 }
 
 func (l *lowerer) enqueueFnWithConsts(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Type, constArgs map[string]int64) (string, error) {

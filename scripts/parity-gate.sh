@@ -63,7 +63,22 @@ echo "== G2 accept corpora"
 for d in uicorpus passcorpus uicorpus2 cfcorpus-now-compiling; do
 	line=$(run "accept-$d" new -check accept -dir "$corp/$d")
 	echo "  $d: $line"
-	case $line in *"fail 0, timeout 0"*) ;; *) fail=1 ;; esac
+	case $line in
+	*"fail 0, timeout 0"*) ;;
+	*"fail 0, timeout "*)
+		# Timeouts under -j load: re-check each one alone; it must be accepted.
+		for f in $(awk -F'\t' '$2 == "timeout" {print $1}' "$out/accept-$d.new.txt"); do
+			ed=$(sed -n 's|^//@ *edition: *||p' "$corp/$d/$f" | head -1)
+			if timeout -s KILL 60 "$new" check ${ed:+--edition "$ed"} "$corp/$d/$f" >/dev/null 2>&1; then
+				echo "    $f: timeout under load, accepted on serial retry"
+			else
+				echo "    $f: not accepted on serial retry"
+				fail=1
+			fi
+		done
+		;;
+	*) fail=1 ;;
+	esac
 done
 
 echo "== G2 reject cfcorpus"

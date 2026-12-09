@@ -2568,6 +2568,10 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 
 	var scanExpr func(e syntax.Expr) *Type
 	var scanStmts func(stmts []syntax.Stmt) *Type
+	// nested counts the blocks scanExpr has entered: a nested block's tail is
+	// the value of its enclosing expression (`let w = if c { w } else { .. }`),
+	// not the function's return, so matchRetHint applies only at depth 0.
+	nested := 0
 
 	scanExpr = func(e syntax.Expr) *Type {
 		if e == nil {
@@ -2580,7 +2584,10 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			return scanExpr(x.X)
 		case *syntax.BlockExpr:
 			if x != nil {
-				return scanStmts(x.Stmts)
+				nested++
+				h := scanStmts(x.Stmts)
+				nested--
+				return h
 			}
 		case *syntax.CallExpr:
 			if pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr); ok && len(pe.Path.Segments) >= 1 {
@@ -3070,7 +3077,7 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					return nil
 				}
 			case *syntax.ExprStmt:
-				if !st.Semi {
+				if !st.Semi && nested == 0 {
 					if h := matchRetHint(st.Expr); h != nil {
 						return h
 					}
