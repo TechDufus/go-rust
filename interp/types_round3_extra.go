@@ -3917,9 +3917,10 @@ func stmtCallsAmbigElemMethodOnR3(st syntax.Stmt, name string) bool {
 			found = true
 			return false
 		}
-		// `name.last().unwrap().0.clone()`
+		// `name.last().unwrap().0.clone()`; a field of name itself
+		// (`b.items.push(x)` on a generic user struct) has a known type.
 		if fe, ok := unparenExpr(mc.Recv).(*syntax.FieldExpr); ok {
-			if exprMentionsIdentR3(fe.X, name) {
+			if exprMentionsIdentR3(fe.X, name) && !exprIsIdentR3(fe.X, name) {
 				found = true
 				return false
 			}
