@@ -1054,6 +1054,16 @@ func RunCommand(subcmd string, args []string, stdin io.Reader, stdout, stderr io
 		}
 	}
 	_ = allExterns
+	// `proc_macro` is a sysroot crate: ordinary crates may `extern crate
+	// proc_macro;` too (quote, syn and proc-macro2 with their default
+	// `proc-macro` feature), where `proc_macro::is_available()` is false.
+	if pmSpec, pmDir, err := procMacroRuntimeExtern(); err == nil {
+		cleanupDirs = append(cleanupDirs, pmDir)
+		externs = append([]interp.ExternCrateSpec{pmSpec}, externs...)
+	} else {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 
 	// If the target package itself has a lib.rs AND we are building a bin, expose the package's own lib as an extern crate!
 	rootRC := &resolvedCrate{Manifest: targetM, Alias: targetM.LibName, Features: rootFeats, Envs: map[string]string{}}

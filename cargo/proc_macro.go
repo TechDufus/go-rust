@@ -400,6 +400,21 @@ impl IntoIterator for TokenStream {
 }
 `
 
+// procMacroRuntimeExtern writes the built-in `proc_macro` crate to a fresh
+// temporary directory and returns its extern spec and the directory.
+func procMacroRuntimeExtern() (interp.ExternCrateSpec, string, error) {
+	dir, err := os.MkdirTemp("", "gorust-proc_macro-*")
+	if err != nil {
+		return interp.ExternCrateSpec{}, "", err
+	}
+	path := filepath.Join(dir, "proc_macro.rs")
+	if err := os.WriteFile(path, []byte(procMacroRuntimeSrc), 0o644); err != nil {
+		os.RemoveAll(dir)
+		return interp.ExternCrateSpec{}, "", err
+	}
+	return interp.ExternCrateSpec{Name: "proc_macro", Path: path, Edition: syntax.Edition2021}, dir, nil
+}
+
 type discoveredProcMacro struct {
 	Kind        string // "derive", "attr", "bang"
 	ExportName  string
