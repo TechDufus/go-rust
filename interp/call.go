@@ -2548,6 +2548,13 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 	if m == nil {
 		return in.dynamicMethod(def, name, v)
 	}
+	if m.native != nil {
+		// `|x: &T| x.is_ascii()` in `fn f<T: Unit>` with T = char: the bound's
+		// trait method, not char's inherent one, as rustc resolves on T.
+		if alt := in.boundTraitOverNative(def, name, v); alt != nil {
+			return alt
+		}
+	}
 	if m.alts != nil {
 		// Several impls of this type define the method (e.g. `impl Foo for
 		// Vec<i32>` and `impl Foo for Vec<u64>`), or one whose generic
@@ -2598,6 +2605,28 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 	return m
 }
 
+// boundTraitOverNative returns the user trait impl method of def named name
+// when the calling generic fn binds a type parameter to def under a bound of
+// that trait (see pickByCallerBound), else nil.
+func (in *Interp) boundTraitOverNative(def *TypeDef, name string, v Value) *methodRef {
+	fr := in.callerFr
+	if fr == nil || fr.fn == nil || fr.fn.Item == nil || len(fr.fn.Item.Sig.Generics.Params) == 0 {
+		return nil
+	}
+	var alts []*methodRef
+	for _, im := range def.Impls {
+		if im.Trait != nil {
+			if f, ok := im.Fns[name]; ok && f.HasSelf() {
+				alts = append(alts, &methodRef{fn: f, impl: im})
+			}
+		}
+	}
+	if len(alts) == 0 {
+		return nil
+	}
+	return in.pickByCallerBound(alts, in.valueTy(v))
+}
+
 // pickByCallerBound selects, among impls of one trait with different trait
 // arguments, the one a bound of the calling generic function names for the
 // receiver's type parameter.
@@ -2617,30 +2646,30 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 			if b.Trait == nil || len(b.Trait.Segments) == 0 {
 				continue
 			}
+			// `T: Unit` (no trait arguments) matches an impl of Unit with none.
 			ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
-			if ga == nil {
-				continue
-			}
 			tr, ok := in.resolvePathIn(b.Trait, nsType, fr.fn.Mod, nil).(*TraitDef)
 			if !ok {
 				continue
 			}
 			var want []*Ty
-			for _, a := range ga.Args {
-				if a.Type != nil && a.AssocName == "" {
-					want = append(want, in.resolveTy(a.Type, fr))
+			if ga != nil {
+				for _, a := range ga.Args {
+					if a.Type != nil && a.AssocName == "" {
+						want = append(want, in.resolveTy(a.Type, fr))
+					}
 				}
 			}
 			for _, alt := range alts {
 				if alt.impl.Trait != tr || alt.impl.TraitPath == nil {
 					continue
 				}
-				iga := alt.impl.TraitPath.Segments[len(alt.impl.TraitPath.Segments)-1].Args
-				if iga == nil {
-					continue
-				}
 				i, ok := 0, true
-				for _, a := range iga.Args {
+				var iargs []syntax.GenericArg
+				if iga := alt.impl.TraitPath.Segments[len(alt.impl.TraitPath.Segments)-1].Args; iga != nil {
+					iargs = iga.Args
+				}
+				for _, a := range iargs {
 					if a.Type == nil || a.AssocName != "" {
 						continue
 					}

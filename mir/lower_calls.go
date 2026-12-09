@@ -782,7 +782,16 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				if preArg0 != nil {
 					selfArg = *preArg0
 				} else {
-					selfArg = fb.lowerExpr(e.Args[0], nil)
+					// `<u8 as Unit>::is_ascii(&1)`: the receiver is Self (or a
+					// reference to it), which types its literals.
+					var selfWant *Type
+					if sp := fn.Item.Sig.SelfParam; st != nil && sp.Type == nil {
+						selfWant = st
+						if sp.Ref {
+							selfWant = &Type{Kind: TyRef, Elem: st, Mut: sp.Mut}
+						}
+					}
+					selfArg = fb.lowerExpr(e.Args[0], selfWant)
 				}
 				return fb.emitUserCall(fn, st, sub, &selfArg, e.Args[1:], want, e.Pos)
 			}
@@ -5175,6 +5184,41 @@ func isInherentPrimMethod(name string) bool {
 	return false
 }
 
+// boundParamOffers reports whether t (behind references) is the instantiation
+// of one of the current fn's type params whose bounds provide method: there the
+// receiver was typed as the param (`|x: &T| x.is_ascii()` with `T: Unit`), so
+// rustc picks the bound trait's method, not the primitive's inherent one.
+func (fb *fnBuilder) boundParamOffers(t *Type, method string) bool {
+	for t != nil && t.Kind == TyRef {
+		t = t.Elem
+	}
+	if t == nil {
+		return false
+	}
+	for name, ty := range fb.tyArgs {
+		if ty == nil || !TypeEq(ty, t) {
+			continue
+		}
+		for _, b := range fb.typeParamBounds(name) {
+			if fn, _, _ := fb.l.lookupTraitMethod(t, b.traitName, method); fn != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPrimRecv reports whether t, behind any references, is a numeric, char or
+// bool type: their inherent methods (`is_ascii`, `abs`, ..) win over a user
+// trait's method of the same name (idna's `PunycodeCodeUnit::is_ascii` for
+// char) unless a generic bound picks the trait.
+func isPrimRecv(t *Type) bool {
+	for t != nil && t.Kind == TyRef {
+		t = t.Elem
+	}
+	return t != nil && (t.IsNumeric() || t.Kind == TyChar || t.Kind == TyBool)
+}
+
 // Stable inherent methods of str/String and slices/Vec that user extension traits
 // commonly shadow by name. Rust resolves the inherent method first, so these win
 // over trait methods on those receivers. (Unstable inherent methods such as
@@ -5454,7 +5498,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			skipUserClone = true
 		}
 	}
-	if !skipUserClone && foundFn == nil && !(recvTy != nil && recvTy.IsNumeric() && isInherentPrimMethod(e.Method)) {
+	if !skipUserClone && foundFn == nil && !(isPrimRecv(recvTy) && isInherentPrimMethod(e.Method) && !fb.boundParamOffers(recvTy, e.Method)) {
 		foundFn, foundSelf, foundSub = fb.l.lookupMethodIn(recvTy, e.Method, fb.mod)
 	}
 	// `self.output_size()` names a method: an associated fn without `self`
