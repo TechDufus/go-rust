@@ -1475,6 +1475,10 @@ func isConcrete(t *Ty) bool {
 		return false
 	}
 	for _, a := range t.Args {
+		// A const argument (`Tiny<4>`) is concrete once its value is known.
+		if a != nil && a.Const != nil {
+			continue
+		}
 		if !isConcrete(a) {
 			return false
 		}

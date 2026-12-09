@@ -2277,6 +2277,11 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 		sty = fb.l.resolvePathType(p, fb.mod, fb.selfTy, fb.tyArgs)
 	}
 	st := fb.l.structMap[sty.Name]
+	if st == nil && sty.Kind == TyString && len(x.Fields) == 0 && x.Base == nil {
+		// `core::fmt::Error {}`: a std unit struct MIR models as a String
+		// (fmt::Error); the literal is the value its path names.
+		return fb.lowerExpr(&syntax.PathExpr{ExprBase: x.ExprBase, Path: p}, want)
+	}
 	if st == nil {
 		fb.fail(x.Pos, "unknown struct `%s`", pathString(p))
 		return fb.unitOp()
@@ -2401,6 +2406,16 @@ func refineMergedType(a, b *Type) *Type {
 }
 
 func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
+	// `if a && let P = x && c { T } else { E }` (let chains): nested ifs that
+	// share E, so each `let` binds for the conditions after it and for T.
+	if conds := letChainConds(x.Cond); conds != nil {
+		inner := x.Then
+		for i := len(conds) - 1; i >= 1; i-- {
+			ie := &syntax.IfExpr{ExprBase: x.ExprBase, Cond: conds[i], Then: inner, Else: x.Else}
+			inner = &syntax.BlockExpr{ExprBase: x.ExprBase, Stmts: []syntax.Stmt{&syntax.ExprStmt{Expr: ie}}}
+		}
+		return fb.lowerIf(&syntax.IfExpr{ExprBase: x.ExprBase, Cond: conds[0], Then: inner, Else: x.Else}, want)
+	}
 	// `if let A(v) | B(v) = e { .. } else { .. }`: each alternative binds its
 	// own places, so lower it as the equivalent match.
 	if le, ok := x.Cond.(*syntax.LetExpr); ok && orBinds(le.Pat, false) {
@@ -2635,7 +2650,7 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		// and `match e { Ok(v) => Some(v), Err(_) => { ... None } }`!
 		isOkUnwrap, isErrRet := false, false
 		isOkSome := false
-		isSomeUnwrap, isNoneDiverge := false, false
+		isSomeUnwrap, isNoneDiverge, isErrDiverge := false, false, false
 		for _, arm := range x.Arms {
 			if tp, ok := arm.Pat.(*syntax.TupleStructPat); ok && tp.Path != nil && len(tp.Path.Segments) > 0 {
 				nm := tp.Path.Segments[len(tp.Path.Segments)-1].Name
@@ -2661,6 +2676,8 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 				} else if nm == "Err" {
 					if _, isRet := unwrapParens(arm.Body).(*syntax.ReturnExpr); isRet {
 						isErrRet = true
+					} else if armDiverges(arm.Body) {
+						isErrDiverge = true
 					}
 				}
 			} else if pp, ok := arm.Pat.(*syntax.PathPat); ok && pp.Path != nil && len(pp.Path.Segments) > 0 && pp.Path.Segments[len(pp.Path.Segments)-1].Name == "None" && armDiverges(arm.Body) {
@@ -2675,6 +2692,9 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 				errTy = fb.fn.RetType.Err
 			}
 			scrutWant = &Type{Kind: TyResult, Ok: want, Err: errTy}
+		} else if isOkUnwrap && isErrDiverge {
+			// `match e { Ok(v) => v, Err(_) => panic!(..) }`: e is a Result<want, _>.
+			scrutWant = &Type{Kind: TyResult, Ok: want}
 		} else if isOkSome && want.Kind == TyOption && want.Elem != nil {
 			var errTy *Type
 			if fb.fn != nil && fb.fn.RetType != nil && fb.fn.RetType.Kind == TyResult {
@@ -3059,6 +3079,13 @@ func (fb *fnBuilder) findLoop(label string) *loopTarget {
 }
 
 func (fb *fnBuilder) lowerWhile(x *syntax.WhileExpr) Operand {
+	// `while let P = x && c { B }` (let chain): `loop { if CHAIN { B } else { break } }`.
+	if letChainConds(x.Cond) != nil {
+		brk := &syntax.BlockExpr{ExprBase: x.ExprBase, Stmts: []syntax.Stmt{&syntax.ExprStmt{Expr: &syntax.BreakExpr{ExprBase: x.ExprBase, Label: x.Label}, Semi: true}}}
+		ie := &syntax.IfExpr{ExprBase: x.ExprBase, Cond: x.Cond, Then: x.Body, Else: brk}
+		body := &syntax.BlockExpr{ExprBase: x.ExprBase, Stmts: []syntax.Stmt{&syntax.ExprStmt{Expr: ie}}}
+		return fb.lowerExpr(&syntax.LoopExpr{ExprBase: x.ExprBase, Label: x.Label, Body: body}, nil)
+	}
 	condBB := fb.newBlock()
 	bodyBB := fb.newBlock()
 	exitBB := fb.newBlock()
@@ -4185,4 +4212,28 @@ func expandOrPat(p syntax.Pat) []syntax.Pat {
 		})
 	}
 	return []syntax.Pat{p}
+}
+
+// letChainConds flattens a let-chain condition (`a && let P = x && c`) into
+// its `&&` operands, or returns nil when cond holds no `let`.
+func letChainConds(cond syntax.Expr) []syntax.Expr {
+	var out []syntax.Expr
+	hasLet := false
+	var walk func(e syntax.Expr)
+	walk = func(e syntax.Expr) {
+		if b, ok := e.(*syntax.BinaryExpr); ok && b.Op == "&&" {
+			walk(b.L)
+			walk(b.R)
+			return
+		}
+		if _, ok := e.(*syntax.LetExpr); ok {
+			hasLet = true
+		}
+		out = append(out, e)
+	}
+	walk(cond)
+	if !hasLet || len(out) < 2 {
+		return nil
+	}
+	return out
 }

@@ -1,0 +1,5 @@
+Some(("key", "value=more")) Some(("key=value", "more"))
+Some(("key", "alue=more")) None
+Some(("héllo", "wörld")) Some(("héllo w", "rld"))
+Some(("héllo wör", "d"))
+a|b

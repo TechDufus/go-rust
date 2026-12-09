@@ -1669,6 +1669,8 @@ func (in *Interp) matchScrutWant(e *syntax.MatchExpr, want *Ty, fr *Frame) *Ty {
 		if fr != nil && fr.retTy.known() && fr.retTy.Def == resultDef && len(fr.retTy.Args) == 2 {
 			return defTy(resultDef, want, fr.retTy.Args[1])
 		}
+		// `Err(_) => panic!(..)`: the error type stays open.
+		return defTy(resultDef, want, inferTy)
 	}
 	return nil
 }

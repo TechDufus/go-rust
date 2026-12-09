@@ -114,6 +114,9 @@ type Type struct {
 	// (`*const [T]`, `NonNull<[T]>`): same layout as `&[T]`, but its methods
 	// are the pointer's (`as_ptr` keeps the fat pointer). Not part of identity.
 	FatPtr bool
+	// Uninit marks MaybeUninit<T> (erased to T with NoDrop; ManuallyDrop<T>
+	// is NoDrop alone): its as_ptr points at the place itself. Not part of identity.
+	Uninit bool
 }
 
 // Common singleton primitive types.
@@ -217,9 +220,13 @@ type Field struct {
 
 // EnumDef is a concrete monomorphized tagged union enum type.
 type EnumDef struct {
-	Name     string // mangled C-safe identifier
-	Rust     string // display name (for Debug)
-	ReprC    bool
+	Name  string // mangled C-safe identifier
+	Rust  string // display name (for Debug)
+	ReprC bool
+	// ReprInt is the integer type of `#[repr(u8)]`-style enums (nil otherwise):
+	// the tag is stored in it, giving rustc's size and stride (byte arrays of
+	// such an enum reinterpret as [u8; N] and back).
+	ReprInt  *Type
 	Variants []EnumVariant
 }
 

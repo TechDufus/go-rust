@@ -444,7 +444,11 @@ func (e *emitter) ensureType(t *mir.Type) {
 				}
 			}
 			fmt.Fprintf(&e.typeDecls, "struct %s {\n", en.Name)
-			e.typeDecls.WriteString("    int64_t tag;\n")
+			tagC := "int64_t"
+			if en.ReprInt != nil {
+				tagC = e.cType(en.ReprInt)
+			}
+			fmt.Fprintf(&e.typeDecls, "    %s tag;\n", tagC)
 			hasPayload := false
 			for _, v := range en.Variants {
 				if len(v.Fields) > 0 {
@@ -2785,6 +2789,13 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "int_ilog2":
 		ct := e.cType(rv.Elems[0].Type())
 		fmt.Fprintf(out, "    { %s _v = %s; uint32_t _r = 0; while (_v >= 2) { _v >>= 1; _r++; } %s = _r; }\n", ct, e.emitOp(fn, rv.Elems[0]), dst)
+	case "arch_cpuid":
+		// CPUID leaf/sub-leaf into the (eax, ebx, ecx, edx) tuple.
+		fmt.Fprintf(out, "    { uint32_t _a = %s, _b = 0, _c = %s, _d = 0;\n#if defined(__x86_64__) || defined(__i386__)\n    __asm__ volatile(\"cpuid\" : \"+a\"(_a), \"=b\"(_b), \"+c\"(_c), \"=d\"(_d));\n#else\n    _a = 0; _c = 0;\n#endif\n    (%s).f0 = _a; (%s).f1 = _b; (%s).f2 = _c; (%s).f3 = _d; }\n",
+			e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst, dst, dst, dst)
+	case "arch_xgetbv":
+		fmt.Fprintf(out, "    { uint32_t _lo = 0, _hi = 0, _x = %s;\n#if defined(__x86_64__) || defined(__i386__)\n    __asm__ volatile(\".byte 0x0f, 0x01, 0xd0\" : \"=a\"(_lo), \"=d\"(_hi) : \"c\"(_x));\n#else\n    (void)_x;\n#endif\n    %s = ((uint64_t)_hi << 32) | _lo; }\n",
+			e.emitOp(fn, rv.Elems[0]), dst)
 	case "int_is_power_of_two":
 		ct := e.cType(rv.Elems[0].Type())
 		fmt.Fprintf(out, "    { %s _v = %s; %s = (_v != 0 && (_v & (_v - 1)) == 0); }\n", ct, e.emitOp(fn, rv.Elems[0]), dst)

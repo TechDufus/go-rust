@@ -277,7 +277,16 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 		}
 		if elemKnown {
 			elSz := in.layoutOf(elem).size
-			if elSz != ep.Stride {
+			var srcEl *Ty
+			if ep.L != nil {
+				srcEl = ep.L.Elem
+				if !srcEl.known() && ep.I >= 0 && ep.I < len(ep.L.E) {
+					srcEl = in.valueTy(ep.L.E[ep.I])
+				}
+			}
+			// A different stride, or the same size but another element type
+			// (`[E]::as_ptr() as *const u8` for a repr(u8) enum E): a byte view.
+			if elSz != ep.Stride || srcEl.known() && !tyCompatible(srcEl, elem) && !tyCompatible(elem, srcEl) {
 				root, off := ep.L.root()
 				return Value{T: VPtr, R: &BytePtr{List: root, Off: int64(ep.I+off) * int64(ep.Stride), Elem: elem}}
 			}
@@ -321,6 +330,17 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			if r, ok := in.reinterpretSlice(p.List(), elem.arg(0)); ok {
 				cell := new(Value)
 				*cell = Value{T: VSlice, R: r}
+				return Value{T: VPtr, R: cell}
+			}
+		}
+		if p := v.Ref0(); p != nil && elem.known() && elem.Def == arrayDef && p.T == VArray && elem.Len == len(p.List().E) && in.sameElemSize(p.List(), elem.arg(0)) {
+			// `&[u8; N] as *const [u8; N] as *const [E; N]` (tinystr's
+			// to_ascii_byte_array): the same bytes read as E elements. Only for
+			// equal element sizes: other casts keep the address (`[u16; 2]` as
+			// `[u8; 2]` and back must still see the original storage).
+			if r, ok := in.reinterpretSlice(p.List(), elem.arg(0)); ok {
+				cell := new(Value)
+				*cell = Value{T: VArray, R: r}
 				return Value{T: VPtr, R: cell}
 			}
 		}
@@ -487,6 +507,15 @@ func (in *Interp) reinterpretSlice(l *List, u *Ty) (*List, bool) {
 	ptrIDs[&out[0]] = ptrAddr(Value{T: VPtr, R: &l.E[0]})
 	ptrAlias[&out[0]] = canonPlace(&l.E[0])
 	return &List{E: out, Elem: u}, true
+}
+
+// sameElemSize reports whether l's elements and u have the same size.
+func (in *Interp) sameElemSize(l *List, u *Ty) bool {
+	src := l.Elem
+	if !src.known() && len(l.E) > 0 {
+		src = in.valueTy(l.E[0])
+	}
+	return src.known() && u.known() && in.layoutOf(src).size == in.layoutOf(u).size
 }
 
 // ptrAlias maps the first element of a reinterpreted view to the place it
@@ -1208,6 +1237,19 @@ func (in *Interp) ptrSliceMode(p Value, n int, pos syntax.Pos, write bool) []Val
 		if n <= 1 {
 			return unsafe.Slice(r, 1)[:n]
 		}
+	case *BytePtr:
+		if !write && r.Elem.known() {
+			// A byte view of differently typed storage (`[E]::as_ptr() as
+			// *const u8` with E a repr(u8) enum): decode n elements.
+			sz := int64(in.layoutOf(r.Elem).size)
+			out := make([]Value, n)
+			for i := range out {
+				q := *r
+				q.Off += int64(i) * sz
+				out[i] = in.readBytePtr(&q, pos)
+			}
+			return out
+		}
 	}
 	in.panicf(pos, "pointer does not point to %d contiguous elements", n)
 	return nil
@@ -1350,6 +1392,15 @@ func init() {
 		{"cell", "UnsafeCell", []string{"T"}},
 	}...)
 
+	// core::arch::x86_64 builds CpuidResult / _xgetbv on these (prelude.rs).
+	freeFns["std::arch::__gorust_cpuid"] = func(in *Interp, args []Value, want *Ty) Value {
+		a, b, c, d := cpuidRaw(uint32(args[0].N), uint32(args[1].N))
+		return tupleV(uintV(U32, uint64(a)), uintV(U32, uint64(b)), uintV(U32, uint64(c)), uintV(U32, uint64(d)))
+	}
+	freeFns["std::arch::__gorust_xgetbv"] = func(in *Interp, args []Value, want *Ty) Value {
+		lo, hi := xgetbvRaw(uint32(args[0].N))
+		return uintV(U64, uint64(hi)<<32|uint64(lo))
+	}
 	freeFns["std::mem::size_of"] = func(in *Interp, args []Value, want *Ty) Value {
 		t := in.turboArg(0, nil, "size_of")
 		return usizeV(int(in.layoutOf(t).size))

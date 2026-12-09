@@ -213,6 +213,17 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 			fr.selfTy = in.implSelfTy(fn.Impl, fr)
 		}
 	}
+	if sig.SelfParam == nil && fn.Impl != nil && fn.Impl.Item != nil && fr.want.known() && !fullyTyped(fr.selfTy) {
+		// `Tiny::make(..)` without const arguments, wanted as `Tiny<3>` (or
+		// `Result<Tiny<3>, _>`): implConstParam pins Self from the want, so the
+		// return type and `Self::other(..)` calls in the body see it.
+		for _, gp := range fn.Impl.Item.Generics.Params {
+			if gp.Kind == syntax.ConstParam {
+				in.implConstParam(gp.Name, fr)
+				break
+			}
+		}
+	}
 	if sig.Ret != nil {
 		fr.retTy = in.resolveTy(sig.Ret, fr)
 	} else {
@@ -351,10 +362,24 @@ func (in *Interp) implConstParam(name string, fr *Frame) (Value, bool) {
 		// `let [(), (), ()] = Foo::<_>::make_arr();` with `-> [(); N]`.
 		env[name] = nil
 		ret := fn.Item.Sig.Ret
-		if pt, ok := ret.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self" && pt.Path.QSelf == nil {
-			ret = fn.Impl.SelfAST
+		want := fr.want
+		if pt, ok := ret.(*syntax.PathType); ok && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 {
+			seg := pt.Path.Segments[0]
+			switch {
+			case seg.Name == "Self":
+				ret = fn.Impl.SelfAST
+			case (seg.Name == "Result" && want.Def == resultDef || seg.Name == "Option" && want.Def == optionDef) &&
+				seg.Args != nil && len(seg.Args.Args) > 0 && len(want.Args) > 0 && isSelfPath(seg.Args.Args[0].Type):
+				// `fn make(..) -> Result<Self, E>` wanted as `Result<Tiny<3>, _>`.
+				ret, want = fn.Impl.SelfAST, want.Args[0]
+			}
 		}
-		in.unifyAST(ret, fr.want, fn.Mod, env)
+		in.unifyAST(ret, want, fn.Mod, env)
+		if t := env[name]; t != nil && t.Const != nil && ret == fn.Impl.SelfAST && fullyTyped(want) && !fullyTyped(fr.selfTy) {
+			// Self was named without arguments (`Tiny::make(..)`): the wanted
+			// type is Self, so `Self::other(..)` calls in this body see it too.
+			fr.selfTy = want
+		}
 	}
 	if t := env[name]; t != nil && t.Const != nil {
 		return in.coerce(*t.Const, ty), true
@@ -363,6 +388,12 @@ func (in *Interp) implConstParam(name string, fr *Frame) (Value, bool) {
 		return in.coerce(in.evalConstExpr(d, fn.Impl.SelfDef.Mod, ty), ty), true
 	}
 	return Value{}, false
+}
+
+// isSelfPath reports whether t is the bare type `Self`.
+func isSelfPath(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	return ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == "Self"
 }
 
 // traitConstParam computes a trait-level const parameter inside a provided
@@ -2387,6 +2418,14 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 				if m := universalMethod(in, name, v); m != nil {
 					return m, p
 				}
+			}
+			if name == "deref" || name == "deref_mut" {
+				// `Deref::deref` by name on a Box: a reference to the pointee.
+				mut := name == "deref_mut"
+				return &methodRef{native: func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+					b := recv.R.(*Box)
+					return refV(&b.V, mut)
+				}}, p
 			}
 			if name == "into_string" {
 				if bv := v.R.(*Box).V; bv.T == VStr || bv.T == VString {

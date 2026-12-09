@@ -1,0 +1,6 @@
+Num(5) other other
+Num(50) big other
+Word("hi") other other
+Word("hello") long word long word
+55 Some(Word("hello"))
+12

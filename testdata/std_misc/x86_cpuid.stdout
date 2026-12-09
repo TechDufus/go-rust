@@ -1,0 +1,13 @@
+sse true sse2 true fxsr true
+raw sse2 true max_leaf>=1 true
+sse3 consistent true
+ssse3 consistent true
+sse4.1 consistent true
+sse4.2 consistent true
+popcnt consistent true
+aes consistent true
+avx consistent true
+avx2 consistent true
+bmi1 consistent true
+bmi2 consistent true
+stable true

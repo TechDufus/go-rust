@@ -8,6 +8,12 @@ macro_rules! pin {
     };
 }
 
+macro_rules! is_x86_feature_detected {
+    ($f:tt) => {
+        $crate::arch::__gorust_x86_feature($f)
+    };
+}
+
 pub mod task {
     #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub enum Poll<T> {
@@ -1213,6 +1219,81 @@ pub mod error {
 
 pub mod mem {}
 pub mod ptr {}
+pub mod arch {
+    // __gorust_cpuid / __gorust_xgetbv are natives (CPUID / XGETBV).
+    pub mod x86_64 {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub struct CpuidResult {
+            pub eax: u32,
+            pub ebx: u32,
+            pub ecx: u32,
+            pub edx: u32,
+        }
+        pub const _XCR_XFEATURE_ENABLED_MASK: u32 = 0;
+        pub unsafe fn __cpuid(leaf: u32) -> CpuidResult {
+            __cpuid_count(leaf, 0)
+        }
+        pub unsafe fn __cpuid_count(leaf: u32, sub_leaf: u32) -> CpuidResult {
+            let r: (u32, u32, u32, u32) = crate::arch::__gorust_cpuid(leaf, sub_leaf);
+            CpuidResult { eax: r.0, ebx: r.1, ecx: r.2, edx: r.3 }
+        }
+        pub unsafe fn _xgetbv(xcr: u32) -> u64 {
+            crate::arch::__gorust_xgetbv(xcr)
+        }
+    }
+    // is_x86_feature_detected!: CPUID bits, with AVX / AVX-512 also
+    // requiring the OS to save their registers (XCR0), as std does.
+    pub fn __gorust_x86_feature(name: &str) -> bool {
+        let r = unsafe { x86_64::__cpuid(0) };
+        let max = r.eax;
+        let l1 = unsafe { x86_64::__cpuid(1) };
+        let l7 = if max >= 7 { unsafe { x86_64::__cpuid_count(7, 0) } } else { x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 } };
+        let ext = unsafe { x86_64::__cpuid(0x8000_0000) }.eax;
+        let e1 = if ext >= 0x8000_0001 { unsafe { x86_64::__cpuid(0x8000_0001) } } else { x86_64::CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 } };
+        let osxsave = l1.ecx & (1 << 27) != 0;
+        let xcr0 = if osxsave { unsafe { x86_64::_xgetbv(0) } } else { 0 };
+        let avx_os = xcr0 & 0b110 == 0b110;
+        let avx512_os = avx_os && xcr0 & 0b1110_0000 == 0b1110_0000;
+        let bit = |v: u32, b: u32| v & (1 << b) != 0;
+        match name {
+            "fxsr" => bit(l1.edx, 24),
+            "sse" => bit(l1.edx, 25),
+            "sse2" => bit(l1.edx, 26),
+            "sse3" => bit(l1.ecx, 0),
+            "pclmulqdq" => bit(l1.ecx, 1),
+            "ssse3" => bit(l1.ecx, 9),
+            "fma" => bit(l1.ecx, 12) && avx_os,
+            "cmpxchg16b" => bit(l1.ecx, 13),
+            "sse4.1" => bit(l1.ecx, 19),
+            "sse4.2" => bit(l1.ecx, 20),
+            "movbe" => bit(l1.ecx, 22),
+            "popcnt" => bit(l1.ecx, 23),
+            "aes" => bit(l1.ecx, 25),
+            "xsave" => bit(l1.ecx, 26),
+            "avx" => bit(l1.ecx, 28) && avx_os,
+            "f16c" => bit(l1.ecx, 29) && avx_os,
+            "rdrand" => bit(l1.ecx, 30),
+            "bmi1" => bit(l7.ebx, 3),
+            "avx2" => bit(l7.ebx, 5) && avx_os,
+            "bmi2" => bit(l7.ebx, 8),
+            "avx512f" => bit(l7.ebx, 16) && avx512_os,
+            "avx512dq" => bit(l7.ebx, 17) && avx512_os,
+            "rdseed" => bit(l7.ebx, 18),
+            "adx" => bit(l7.ebx, 19),
+            "avx512cd" => bit(l7.ebx, 28) && avx512_os,
+            "sha" => bit(l7.ebx, 29),
+            "avx512bw" => bit(l7.ebx, 30) && avx512_os,
+            "avx512vl" => bit(l7.ebx, 31) && avx512_os,
+            "lzcnt" => bit(e1.ecx, 5),
+            "sse4a" => bit(e1.ecx, 6),
+            "tbm" => bit(e1.ecx, 21),
+            _ => false,
+        }
+    }
+    pub mod x86 {
+        pub use super::x86_64::*;
+    }
+}
 pub mod process {
     pub trait Termination {}
 }

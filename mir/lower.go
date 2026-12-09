@@ -1209,6 +1209,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			cp := *gargs[0]
 			cp.NoDrop = true
+			cp.Uninit = name == "MaybeUninit"
 			return &cp
 		}
 		return UnitTy
@@ -1586,6 +1587,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			if len(gargs) > 0 && gargs[0] != nil {
 				cp := *gargs[0]
 				cp.NoDrop = true
+				cp.Uninit = d.Name == "MaybeUninit"
 				return &cp
 			}
 			return UnitTy
@@ -1778,9 +1780,10 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		ty := &Type{Kind: TyEnum, Name: mangled}
 		if _, exists := l.enumMap[mangled]; !exists {
 			en := &EnumDef{
-				Name:  mangled,
-				Rust:  d.Name,
-				ReprC: hasReprC(d.Item),
+				Name:    mangled,
+				Rust:    d.Name,
+				ReprC:   hasReprC(d.Item),
+				ReprInt: reprIntType(d.Item),
 			}
 			l.enumMap[mangled] = en
 			l.enumDefs[mangled] = d
@@ -1828,6 +1831,27 @@ func hasReprC(it syntax.Item) bool {
 		}
 	}
 	return false
+}
+
+// reprIntType returns the integer type named by an enum's `#[repr(..)]`
+// (`repr(u8)`, `repr(C, i32)`), or nil.
+func reprIntType(it syntax.Item) *Type {
+	en, ok := it.(*syntax.EnumItem)
+	if !ok {
+		return nil
+	}
+	ints := map[string]*Type{"u8": U8Ty, "u16": U16Ty, "u32": U32Ty, "u64": U64Ty, "i8": I8Ty, "i16": I16Ty, "i32": I32Ty, "i64": I64Ty, "usize": UsizeTy, "isize": IsizeTy}
+	for _, a := range en.Attrs {
+		if a.Path != "repr" {
+			continue
+		}
+		for _, tok := range a.Tokens {
+			if t := ints[tok.Text]; t != nil {
+				return t
+			}
+		}
+	}
+	return nil
 }
 
 func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Type) string {
@@ -1912,6 +1936,30 @@ afterFnName:
 	return b.String()
 }
 
+// isAPITParam reports whether a parameter's type is argument-position
+// `impl Trait`, directly or behind a reference (`&impl Writeable`): its type
+// is that of the argument at each call site (recorded as `__apit_<i>`).
+// `&impl Fn(..)` stays a `&dyn Fn` (closures get their signature from it).
+func isAPITParam(t syntax.Type) bool {
+	if r, ok := t.(*syntax.RefType); ok {
+		it, ok := r.Elem.(*syntax.ImplTraitType)
+		if !ok {
+			return false
+		}
+		for _, b := range it.Bounds {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 {
+				switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+				case "Fn", "FnMut", "FnOnce":
+					return false
+				}
+			}
+		}
+		return true
+	}
+	_, ok := t.(*syntax.ImplTraitType)
+	return ok
+}
+
 func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Type) (string, error) {
 	mangled := l.mangleFn(fn, selfTy, tyArgs)
 	if _, exists := l.fnMap[mangled]; exists {
@@ -1954,7 +2002,7 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	if fn.Item != nil {
 		for i, p := range fn.Item.Sig.Params {
 			var pt *Type
-			if _, isAPIT := p.Type.(*syntax.ImplTraitType); isAPIT && tyArgs != nil {
+			if isAPITParam(p.Type) && tyArgs != nil {
 				if subT, ok := tyArgs[fmt.Sprintf("__apit_%d", i)]; ok && subT != nil {
 					pt = subT
 				}
@@ -2068,6 +2116,20 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 				return false
 			}
 			return l.matchTypePattern(st.Elem, mod, concrete.Elem, paramSet, sub)
+		}
+		if concrete.Kind == TyStr || concrete.Kind == TySlice {
+			// `&T` against `&str` / `&[U]` (fat references, one MIR type each):
+			// T is the unsized pointee, represented by the same type, as
+			// generic-call inference binds it (`impl<T: ?Sized> Tr for &'static T`).
+			if pt, ok := x.Elem.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && paramSet[pt.Path.Segments[0].Name] && (!x.Mut || concrete.Mut) {
+				name := pt.Path.Segments[0].Name
+				if prev, bound := sub[name]; bound && prev != nil {
+					return TypeEq(prev, concrete)
+				}
+				sub[name] = concrete
+				return true
+			}
+			return false
 		}
 		if concrete.Kind != TyRef {
 			return false
