@@ -700,6 +700,17 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 	// Qualified trait call: `<T as Trait>::method(args...)` or `<_ as Trait>::method(args...)`
 	if p.QSelf != nil && len(p.Segments) >= 1 {
 		last := p.Segments[len(p.Segments)-1]
+		// `<Self as OutputSizeUser>::OutputSize::to_usize()`: the call's type is
+		// the projection before the last segment.
+		if len(p.Segments) >= 2 {
+			projPath := &syntax.Path{Pos: p.Pos, Global: p.Global, QSelf: p.QSelf, QTrait: p.QTrait, Segments: p.Segments[:len(p.Segments)-1]}
+			if pt := fb.l.resolveType(&syntax.PathType{Path: projPath}, fb.mod, fb.selfTy, fb.tyArgs); pt != nil && pt.Kind != TyUnit {
+				if fn, st, sub := fb.l.lookupMethodIn(pt, last.Name, fb.mod); fn != nil {
+					sub = fb.collectTurboArgs(fn, last.Args, sub)
+					return fb.emitUserCall(fn, st, sub, nil, e.Args, want, e.Pos)
+				}
+			}
+		}
 		var qSelf *Type
 		var preArg0 *Operand
 		if _, isInf := p.QSelf.(*syntax.InferType); isInf && len(e.Args) >= 1 {
@@ -1494,6 +1505,18 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
 
+	// `String::len(s)` / `str::trim(s)`: a std type's method called through
+	// its path is the method call on the first argument.
+	if len(p.Segments) == 2 && p.QSelf == nil && len(e.Args) >= 1 {
+		tp := &syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:1]}
+		isStd := primTypeByName(p.Segments[0].Name) != nil
+		if td, ok := fb.l.cp.ResolveType(tp, fb.mod).(*interp.TypeDef); ok && td.Mod != nil && td.Mod.Crate == fb.l.cp.Std {
+			isStd = true
+		}
+		if isStd {
+			return fb.lowerMethodCall(&syntax.MethodCallExpr{ExprBase: e.ExprBase, Recv: e.Args[0], Method: p.Segments[1].Name, Turbo: p.Segments[1].Args, Args: e.Args[1:]}, want)
+		}
+	}
 	fb.fail(e.Pos, "unsupported call `%s` in MIR (in %s)", pathString(p), fb.fn.Name)
 	return fb.unitOp()
 }

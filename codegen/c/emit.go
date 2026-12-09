@@ -418,12 +418,11 @@ func (e *emitter) ensureType(t *mir.Type) {
 				kw = "union"
 			}
 			fmt.Fprintf(&e.typeDecls, "%s %s {\n", kw, st.Name)
-			if len(st.Fields) == 0 {
-				e.typeDecls.WriteString("    uint8_t _zst;\n")
-			} else {
-				for _, f := range st.Fields {
-					fmt.Fprintf(&e.typeDecls, "    %s f_%s;\n", e.cType(f.Type), f.Name)
-				}
+			// A fieldless struct (PhantomData, unit structs) is zero-sized,
+			// as in Rust: GNU C gives an empty struct size 0, so layouts that
+			// embed one (generic_array's nested arrays) stay byte-exact.
+			for _, f := range st.Fields {
+				fmt.Fprintf(&e.typeDecls, "    %s f_%s;\n", e.cType(f.Type), f.Name)
 			}
 			e.typeDecls.WriteString("};\n")
 		}
@@ -497,12 +496,9 @@ func (e *emitter) ensureType(t *mir.Type) {
 			return
 		}
 		e.ensureType(t.Elem)
-		n := t.Len
-		if n <= 0 {
-			n = 1
-		}
+		// `[T; 0]` is zero-sized (GNU C zero-length array).
 		e.emitStructOpen(cname)
-		fmt.Fprintf(&e.typeDecls, "    %s data[%d];\n};\n", e.cType(t.Elem), n)
+		fmt.Fprintf(&e.typeDecls, "    %s data[%d];\n};\n", e.cType(t.Elem), max(t.Len, 0))
 		e.emittedTys[cname] = true
 		return
 	case mir.TyTuple:

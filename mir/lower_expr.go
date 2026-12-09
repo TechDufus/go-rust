@@ -971,6 +971,19 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		return fb.floatOp(f, ty)
 	}
 
+	// `self.map(Clone::clone)`: a trait or type function passed as a value
+	// where a callable is wanted is its eta-expansion `|a..| Path(a..)`.
+	if len(p.Segments) >= 2 && want != nil && want.Kind == TyFnPtr {
+		params := make([]syntax.ClosureParam, len(want.Elems))
+		args := make([]syntax.Expr, len(want.Elems))
+		for i := range want.Elems {
+			name := "__gr_eta" + strconv.Itoa(i)
+			params[i] = syntax.ClosureParam{Pat: &syntax.IdentPat{Name: name, Pos: x.Pos}}
+			args[i] = &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Path: &syntax.Path{Pos: x.Pos, Segments: []syntax.PathSegment{{Name: name, Pos: x.Pos}}}}
+		}
+		body := &syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Fn: x, Args: args}
+		return fb.lowerExpr(&syntax.ClosureExpr{ExprBase: syntax.ExprBase{Pos: x.Pos}, Params: params, Body: body}, want)
+	}
 	fb.fail(x.Pos, "unresolved path `%s` in MIR (in %s)", pathString(p), fb.fn.Name)
 	return fb.unitOp()
 }

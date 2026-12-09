@@ -1682,3 +1682,56 @@ fn main() {
 		}
 	}
 }
+
+// Zero-sized types take no bytes, as in Rust: PhantomData, fieldless
+// structs and [T; 0] inside repr(C) structs keep byte-exact layouts, so a
+// byte slice reinterpreted as nested blocks (generic_array / block_buffer)
+// reads the right bytes. Output recorded from rustc.
+func TestBuildZeroSizedLayout(t *testing.T) {
+	src := `use std::marker::PhantomData;
+use std::mem::size_of;
+
+#[repr(C)]
+struct Two<T> {
+    a: T,
+    b: T,
+    _m: PhantomData<T>,
+    _z: [T; 0],
+}
+
+#[repr(C)]
+struct Four<T> {
+    lo: Two<T>,
+    hi: Two<T>,
+}
+
+struct Unit;
+
+fn blocks(data: &[u8]) -> &[Four<u8>] {
+    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const Four<u8>, data.len() / 4) }
+}
+
+fn main() {
+    println!(
+        "{} {} {} {} {}",
+        size_of::<PhantomData<u64>>(),
+        size_of::<[u32; 0]>(),
+        size_of::<Unit>(),
+        size_of::<Two<u8>>(),
+        size_of::<Four<u16>>()
+    );
+    for b in blocks(b"abcdefghij") {
+        println!("{} {} {} {}", b.lo.a as char, b.lo.b as char, b.hi.a as char, b.hi.b as char);
+    }
+    let v: Vec<Unit> = (0..3).map(|_| Unit).collect();
+    println!("{}", v.len());
+}
+`
+	want := "0 0 0 2 8\na b c d\ne f g h\n3\n"
+	for _, opt := range []bool{false, true} {
+		got, code := buildAndRun(t, "zst_layout", src, opt)
+		if code != 0 || got != want {
+			t.Fatalf("opt=%v mismatch (code=%d):\ngot:  %q\nwant: %q", opt, code, got, want)
+		}
+	}
+}
