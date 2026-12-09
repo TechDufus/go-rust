@@ -281,6 +281,57 @@ func (fb *fnBuilder) lowerBlanketConversion(t *Type, name string, e *syntax.Call
 	return Operand{}, false
 }
 
+// hasUserMethod reports whether a user impl declares method name for t.
+func (fb *fnBuilder) hasUserMethod(t *Type, name string) bool {
+	fn, _, _ := fb.l.lookupMethodIn(t, name, fb.mod)
+	return fn != nil
+}
+
+// lowerPrimConversion lowers `T::from(x)` / `T::try_from(x)` for a primitive
+// T that also has user impls (`impl From<PotentialCodePoint> for u32`). By
+// the orphan rule those take a user type, so x's type picks the impl: a
+// struct or enum argument calls the impl declared for it, a primitive one
+// the std conversion.
+func (fb *fnBuilder) lowerPrimConversion(t *Type, name string, e *syntax.CallExpr, want *Type) (Operand, bool) {
+	hint := t
+	if name == "try_from" && t.Kind == TyChar {
+		hint = U32Ty // `impl TryFrom<u32> for char`
+	} else if name == "try_from" {
+		hint = nil
+	}
+	v := fb.lowerExpr(e.Args[0], hint)
+	at := v.Type()
+	if at == nil {
+		return Operand{}, false
+	}
+	trait := "From"
+	if name == "try_from" {
+		trait = "TryFrom"
+	}
+	if at.Kind == TyStruct || at.Kind == TyEnum {
+		fn, st, sub := fb.l.lookupTraitMethodWithTraitArgs(t, trait, name, []*Type{at})
+		if fn == nil {
+			fb.fail(e.Pos, "no impl of `%s<%s>` for %s in MIR (in %s)", trait, at, t, fb.fn.Name)
+			return fb.unitOp(), true
+		}
+		return fb.emitUserCallOps(fn, st, sub, nil, []Operand{v}, want, e.Pos), true
+	}
+	switch {
+	case name == "from" && TypeEq(at, t):
+		return v, true
+	case name == "from":
+		tmp := fb.newTemp(t)
+		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: v, CastTy: t, Type: t})
+		return Operand{Kind: OpCopy, Place: tmp}, true
+	case t.Kind == TyChar && at.Kind == TyU32:
+		return fb.lowerCharTryFrom(v), true
+	case t.IsInt() && at.IsInt():
+		return fb.lowerIntTryConvert(v, t), true
+	}
+	fb.fail(e.Pos, "unsupported call `%s` from %s to %s in MIR (in %s)", name, at, t, fb.fn.Name)
+	return fb.unitOp(), true
+}
+
 // lowerIntTryConvert lowers `T::try_from(v)` / `v.try_into()` between integer
 // types: Ok(v as T) when the value survives the round trip and keeps its sign,
 // otherwise Err(TryFromIntError).
@@ -768,6 +819,17 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 	}
 
 	// Well-known std associated & free functions.
+	// `u32::from(x)` / `char::try_from(x)` with user impls on the primitive:
+	// the argument's type picks the impl (before std's own conversions).
+	if len(p.Segments) == 2 && p.QSelf == nil && len(e.Args) == 1 && (p.Segments[1].Name == "from" || p.Segments[1].Name == "try_from") {
+		if t := primTypeByName(p.Segments[0].Name); t != nil && (t.IsNumeric() || t.Kind == TyChar) && fb.hasUserMethod(t, p.Segments[1].Name) {
+			if td, isTD := fb.l.cp.ResolveType(&syntax.Path{Segments: p.Segments[:1]}, fb.mod).(*interp.TypeDef); !isTD || td.Kind == interp.TDPrim {
+				if op, ok := fb.lowerPrimConversion(t, p.Segments[1].Name, e, want); ok {
+					return op
+				}
+			}
+		}
+	}
 	if op, handled := fb.tryLowerStdCall(p, e.Args, want, e.Pos); handled {
 		return op
 	}

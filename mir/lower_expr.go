@@ -617,7 +617,7 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		}
 		if ci, ok := fb.localConsts[name]; ok {
 			ty := fb.l.resolveType(ci.Type, fb.mod, fb.selfTy, fb.tyArgs)
-			return fb.lowerExpr(ci.Value, ty)
+			return fb.lowerConstInit(ci.Value, ty)
 		}
 		if td, ok := fb.localTypes[name]; ok && td.Kind == interp.TDStruct && len(td.Fields) == 0 {
 			sty := fb.l.instantiateTypeDef(td, nil)
@@ -669,7 +669,7 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		if d.Expr != nil {
 			savedMod := fb.mod
 			fb.mod = d.Mod
-			v := fb.coerce(fb.lowerExpr(d.Expr, ty), ty)
+			v := fb.coerce(fb.lowerConstInit(d.Expr, ty), ty)
 			fb.mod = savedMod
 			return v
 		}
@@ -817,7 +817,7 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				ct := fb.l.resolveType(ci.Type, mod, t, sub)
 				savedSelf, savedMod, savedArgs := fb.selfTy, fb.mod, fb.tyArgs
 				fb.selfTy, fb.mod, fb.tyArgs = t, mod, sub
-				v := fb.lowerExpr(ci.Value, ct)
+				v := fb.lowerConstInit(ci.Value, ct)
 				fb.selfTy, fb.mod, fb.tyArgs = savedSelf, savedMod, savedArgs
 				return v, true
 			}
@@ -1001,6 +1001,17 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 	}
 	fb.fail(x.Pos, "unresolved path `%s` in MIR (in %s)", pathString(p), fb.fn.Name)
 	return fb.unitOp()
+}
+
+// lowerConstInit lowers a const item's initializer at its use site. Rust
+// promotes the rvalues it borrows (`&Struct { .. }`, `&[..]`) to statics,
+// so, as in a static initializer, they are placed where the caller's
+// returned `&'static` can keep pointing (not in this frame).
+func (fb *fnBuilder) lowerConstInit(e syntax.Expr, ty *Type) Operand {
+	saved := fb.inStaticInit
+	fb.inStaticInit = true
+	defer func() { fb.inStaticInit = saved }()
+	return fb.lowerExpr(e, ty)
 }
 
 func (fb *fnBuilder) primAssocConst(t *Type, name string) (Operand, bool) {

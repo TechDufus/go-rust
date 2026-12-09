@@ -1441,6 +1441,16 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 					}
 				}
 			}
+			if !matches(im) && t.Def.Kind == TDPrim && (a.Name == "from" || a.Name == "try_from") {
+				// `u32::from(7u8)` beside a user `impl From<Cp> for u32`:
+				// no impl takes the argument, so it is std's conversion.
+				if v := deref(args[0]); v.T != VStruct && v.T != VEnum {
+					if a.Name == "from" {
+						return in.convertFrom(v, t, pos)
+					}
+					return in.tryConvert(v, t, pos)
+				}
+			}
 		}
 		tyArgs = in.implTyArgs(im, t, tyArgs)
 		tyArgs = in.traitArgBindings(im, traitArgs, fr, tyArgs)

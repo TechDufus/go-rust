@@ -574,30 +574,79 @@ static inline gr_str gr_str_trim_start_str(gr_str s, gr_str pat) {
     return gr_str_lit(s.ptr + start, s.len - start);
 }
 
-static inline void gr_fmt_f64(gr_string *dst, double v, char fill, char align, int width, int prec) {
-    char buf[128];
-    if (prec >= 0) {
-        snprintf(buf, sizeof(buf), "%.*f", prec, v);
-    } else if (isnan(v)) {
-        strcpy(buf, "NaN");
-    } else if (isinf(v)) {
-        strcpy(buf, v < 0 ? "-inf" : "inf");
+// gr_float_shortest writes the fewest significant digits of a (finite, > 0)
+// that read back as the same value (f32 when is32), and the decimal exponent
+// of the first digit: a = 0.d1d2.. * 10^(exp10+1).
+static int gr_float_shortest(double a, int is32, char *digits, int *exp10) {
+    char tmp[64];
+    int maxp = is32 ? 9 : 17;
+    for (int p = 1; p <= maxp; p++) {
+        snprintf(tmp, sizeof(tmp), "%.*e", p - 1, a);
+        if (is32 ? (strtof(tmp, NULL) == (float)a) : (strtod(tmp, NULL) == a)) break;
+    }
+    int n = 0;
+    char *s = tmp;
+    for (; *s && *s != 'e'; s++) {
+        if (*s >= '0' && *s <= '9') digits[n++] = *s;
+    }
+    *exp10 = atoi(s + 1);
+    while (n > 1 && digits[n - 1] == '0') n--;
+    digits[n] = 0;
+    return n;
+}
+
+// gr_float_render formats v the way Rust's Display (dbg = 0) and Debug
+// (dbg = 1) do without a precision: shortest round-trip digits, always
+// positional for Display; Debug adds ".0" to integral values and switches to
+// 1e21 / 1e-7 notation outside 1e-4 <= |v| < 1e16.
+static void gr_float_render(char *out, double v, int is32, int dbg) {
+    if (isnan(v)) { strcpy(out, "NaN"); return; }
+    if (isinf(v)) { strcpy(out, v < 0 ? "-inf" : "inf"); return; }
+    char *o = out;
+    if (signbit(v)) *o++ = '-';
+    double a = fabs(v);
+    if (a == 0) { strcpy(o, dbg ? "0.0" : "0"); return; }
+    char d[32];
+    int e;
+    int n = gr_float_shortest(a, is32, d, &e);
+    if (dbg && (e < -4 || e >= 16)) {
+        *o++ = d[0];
+        if (n > 1) { *o++ = '.'; memcpy(o, d + 1, (size_t)(n - 1)); o += n - 1; }
+        sprintf(o, "e%d", e);
+        return;
+    }
+    if (e < 0) {
+        *o++ = '0'; *o++ = '.';
+        for (int i = 0; i < -e - 1; i++) *o++ = '0';
+        memcpy(o, d, (size_t)n); o += n;
     } else {
-        snprintf(buf, sizeof(buf), "%.15g", v);
+        for (int i = 0; i <= e; i++) *o++ = i < n ? d[i] : '0';
+        if (n > e + 1) {
+            *o++ = '.';
+            memcpy(o, d + e + 1, (size_t)(n - e - 1)); o += n - e - 1;
+        } else if (dbg) {
+            *o++ = '.'; *o++ = '0';
+        }
+    }
+    *o = 0;
+}
+
+static inline void gr_fmt_f64(gr_string *dst, double v, char fill, char align, int width, int prec, int dbg) {
+    char buf[400];
+    if (prec >= 0 && !isnan(v) && !isinf(v)) {
+        snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    } else {
+        gr_float_render(buf, v, 0, dbg);
     }
     gr_fmt_push_padded(dst, gr_str_lit(buf, strlen(buf)), fill, align, width, '>');
 }
 
-static inline void gr_fmt_f32(gr_string *dst, float v, char fill, char align, int width, int prec) {
-    char buf[128];
-    if (prec >= 0) {
+static inline void gr_fmt_f32(gr_string *dst, float v, char fill, char align, int width, int prec, int dbg) {
+    char buf[400];
+    if (prec >= 0 && !isnan(v) && !isinf(v)) {
         snprintf(buf, sizeof(buf), "%.*f", prec, (double)v);
-    } else if (isnan(v)) {
-        strcpy(buf, "NaN");
-    } else if (isinf(v)) {
-        strcpy(buf, v < 0 ? "-inf" : "inf");
     } else {
-        snprintf(buf, sizeof(buf), "%.7g", (double)v);
+        gr_float_render(buf, (double)v, 1, dbg);
     }
     gr_fmt_push_padded(dst, gr_str_lit(buf, strlen(buf)), fill, align, width, '>');
 }

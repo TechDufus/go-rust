@@ -2912,9 +2912,9 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	case mir.TyU128:
 		fmt.Fprintf(out, "    gr_fmt_u128(%s, %s, '%c', %d, %d, %s);\n", bufExpr, valS, fillC, alignC, width, traitS)
 	case mir.TyF32:
-		fmt.Fprintf(out, "    gr_fmt_f32(%s, %s, '%c', %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec)
+		fmt.Fprintf(out, "    gr_fmt_f32(%s, %s, '%c', %d, %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec, boolInt(debug))
 	case mir.TyF64:
-		fmt.Fprintf(out, "    gr_fmt_f64(%s, %s, '%c', %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec)
+		fmt.Fprintf(out, "    gr_fmt_f64(%s, %s, '%c', %d, %d, %d, %d);\n", bufExpr, valS, fillC, alignC, width, prec, boolInt(debug))
 	case mir.TyStr:
 		if debug {
 			e.ensureDebugEscape()
@@ -3009,9 +3009,9 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 	case mir.TyU128:
 		fmt.Fprintf(out, "      gr_fmt_u128(%s, %s, ' ', 0, 0, %s);\n", bufExpr, exprS, intTrait)
 	case mir.TyF32:
-		fmt.Fprintf(out, "      gr_fmt_f32(%s, %s, ' ', 0, 0, -1);\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_f32(%s, %s, ' ', 0, 0, -1, %d);\n", bufExpr, exprS, boolInt(debugMode))
 	case mir.TyF64:
-		fmt.Fprintf(out, "      gr_fmt_f64(%s, %s, ' ', 0, 0, -1);\n", bufExpr, exprS)
+		fmt.Fprintf(out, "      gr_fmt_f64(%s, %s, ' ', 0, 0, -1, %d);\n", bufExpr, exprS, boolInt(debugMode))
 	case mir.TyStr:
 		if debugMode {
 			e.ensureDebugEscape()
@@ -3147,7 +3147,20 @@ func (e *emitter) ensureDbgHelper(ty *mir.Type) string {
 	switch ty.Kind {
 	case mir.TyStruct:
 		stDef := e.structByKey[ty.Name]
-		if len(stDef.Fields) == 0 {
+		if sep, ok := stdRangeSep[stDef.Rust]; ok && strings.HasPrefix(ty.Name, "gr_ty_std__") {
+			// std ranges print as `a..b`, `a..=b`, `a..`, `..b`, `..=b`.
+			for _, fld := range stDef.Fields {
+				if fld.Name == "end" {
+					fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(sep))
+				}
+				if fld.Name == "start" || fld.Name == "end" {
+					e.emitFormatValueRaw(&body, "buf", "val.f_"+fld.Name, fld.Type, true)
+				}
+			}
+			if stDef.Rust == "RangeFrom" {
+				body.WriteString("    gr_string_push_cstr(buf, \"..\");\n")
+			}
+		} else if len(stDef.Fields) == 0 {
 			fmt.Fprintf(&body, "    gr_string_push_cstr(buf, %s);\n", cQuote(stDef.Rust))
 		} else {
 			e.emitDbgFields(&body, stDef.Rust, stDef.Tuple, stDef.Fields, "val.")
@@ -3170,6 +3183,9 @@ func (e *emitter) ensureDbgHelper(ty *mir.Type) string {
 	e.eqDecls.WriteString(body.String())
 	return fnName
 }
+
+// stdRangeSep is the separator Debug prints before a std range's end.
+var stdRangeSep = map[string]string{"Range": "..", "RangeInclusive": "..=", "RangeFrom": "", "RangeTo": "..", "RangeToInclusive": "..="}
 
 // emitDbgFields writes derived Debug of a struct or variant named name into
 // buf: debug_tuple for tuple fields, debug_struct for named fields. acc is
@@ -3709,4 +3725,12 @@ func (e *emitter) unsignedMaxExpr(ty *mir.Type) string {
 		return "SIZE_MAX"
 	}
 	return "UINT64_MAX"
+}
+
+// boolInt is b as a C int literal (0 or 1).
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
