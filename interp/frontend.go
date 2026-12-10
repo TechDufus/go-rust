@@ -123,6 +123,16 @@ func (p *CheckedProgram) ResolveValue(path *syntax.Path, mod *Module) (ent any) 
 	return ent
 }
 
+// NativeFnPath returns the std path (`std::mem::swap`) of the native free
+// function path resolves to from mod (through any import, globs included),
+// or "".
+func (p *CheckedProgram) NativeFnPath(path *syntax.Path, mod *Module) string {
+	if nf, ok := p.ResolveValue(path, mod).(*nativeFnEntity); ok {
+		return nf.Path
+	}
+	return ""
+}
+
 // ResolveType resolves a path in the type namespace from module mod.
 func (p *CheckedProgram) ResolveType(path *syntax.Path, mod *Module) (ent any) {
 	p.quiet(func() {
@@ -155,6 +165,9 @@ func (p *CheckedProgram) ExpandExprMacro(mac *syntax.MacroCall, mod *Module) syn
 				}
 				if se, ok2 := cached.(stmtExpansion); ok2 {
 					e = se.expr
+					if se.block != nil {
+						e = se.block
+					}
 					return
 				}
 			}

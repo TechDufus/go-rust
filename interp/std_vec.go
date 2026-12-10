@@ -63,6 +63,9 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 			}
 			i := deref(idx)
 			if i.T != VInt {
+				if r, ok := in.userIndexAt(p, i, pos); ok {
+					return r
+				}
 				fail(pos, "the type `[T]` cannot be indexed by `%s`", in.typeName(i))
 			}
 			n := i.Int64()
@@ -82,6 +85,9 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 				*cell = strV(s[lo:hi])
 				return cell
 			}
+			if r, ok := in.userIndexAt(p, deref(idx), pos); ok {
+				return r
+			}
 			fail(pos, "the type `str` cannot be indexed by `%s`", in.typeName(idx))
 		case VRef, VBox:
 			p = in.derefPlace(*p, pos)
@@ -96,11 +102,12 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 			fail(pos, "cannot index into a value of type `%s`", in.typeName(*p))
 		case VStruct, VEnum:
 			def := typeDefOf(*p)
-			if m := in.userTraitMethod(def, "IndexMut", "index_mut"); m != nil && (in.mutPlace || in.userTraitMethod(def, "Index", "index") == nil) {
+			// Several impls (`Index<usize>` and `Index<&str>`): pick by the index.
+			if m := in.findTraitMethod(*p, "IndexMut", "index_mut", &idx); m != nil && (in.mutPlace || in.userTraitMethod(def, "Index", "index") == nil) {
 				r := in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos)
 				return in.derefPlace(r, pos)
 			}
-			if m := in.userTraitMethod(def, "Index", "index"); m != nil {
+			if m := in.findTraitMethod(*p, "Index", "index", &idx); m != nil {
 				r := in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos)
 				return in.derefPlace(r, pos)
 			}
@@ -113,6 +120,23 @@ func (in *Interp) indexAt(base *Value, idx Value, pos syntax.Pos) *Value {
 			fail(pos, "cannot index into a value of type `%s`", in.typeName(*p))
 		}
 	}
+}
+
+// userIndexAt indexes a slice or str by a user type through a user `impl
+// Index<Idx> for [T]` / `for str` (IndexMut in a mutable place).
+func (in *Interp) userIndexAt(p *Value, idx Value, pos syntax.Pos) (*Value, bool) {
+	if idx.T != VStruct && idx.T != VEnum {
+		return nil, false
+	}
+	if in.mutPlace {
+		if m := in.tryLookupMethod(refV(p, true), "index_mut"); m != nil && m.native == nil {
+			return in.derefPlace(in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos), pos), true
+		}
+	}
+	if m := in.tryLookupMethod(refV(p, false), "index"); m != nil && m.native == nil {
+		return in.derefPlace(in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos), pos), true
+	}
+	return nil, false
 }
 
 type indexer interface {

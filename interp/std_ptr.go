@@ -486,6 +486,10 @@ var rcAssocFns = map[string]NativeFn{
 		if v.T == VString {
 			v = strV(v.Str())
 		}
+		// `Arc::<[u8]>::from(&*repr)`: the Rc owns a copy of the elements.
+		if dv := deref(v); dv.T == VSlice || (v.T == VRef && dv.T == VArray) {
+			v = sliceV(append([]Value(nil), dv.List().E...), false)
+		}
 		return nativeV(&RcPtr{b: &rcInner{val: v, strong: 1}, arc: arc})
 	},
 	"default": func(in *Interp, args []Value, want *Ty) Value {

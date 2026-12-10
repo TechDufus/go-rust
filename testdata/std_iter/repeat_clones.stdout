@@ -1,0 +1,26 @@
+[~~~~~]
+[]
+["ab", "ab", "ab"]
+[14, 14, 14, 14]
+0 x
+1 x
+15
+clone 9
+clone 9
+drop 9
+len 2
+abbb
+clone 1
+clone 1
+w 3
+drop 2
+z 0
+drop 3
+e 0
+["q!", "q"]
+["r", "r"]
+drop 1
+drop 1
+drop 1
+drop 9
+drop 9

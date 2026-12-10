@@ -1,0 +1,9 @@
+drop S1
+inner 2
+inner 3
+drop U
+drop S5
+field 6
+drop U
+drop S3
+end

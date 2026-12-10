@@ -1,0 +1,8 @@
+vec[3]xy k=2
+true calls: counter[7]xy k=2
+stdout[6]xy k=2
+boxed[5]xy k=2
+lock 1
+raw
+4
+full

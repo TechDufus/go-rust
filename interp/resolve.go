@@ -317,14 +317,24 @@ func (in *Interp) memberOf(parent any, name string, ns int) any {
 // ---------------------------------------------------------------------------
 // Paths
 
+// resolveKey keys resolvePath's cache: the same path node resolves differently
+// from different scopes (a checker pass resolving a nested module's pattern
+// from the outer module) and namespaces.
+type resolveKey struct {
+	path *syntax.Path
+	mod  *Module
+	ns   int
+}
+
 // resolvePath resolves a path in the frame's scope.
 func (in *Interp) resolvePath(path *syntax.Path, ns int, fr *Frame) any {
-	if e, ok := in.g.pathCache[path]; ok {
+	key := resolveKey{path, fr.mod, ns}
+	if e, ok := in.g.pathCache[key]; ok {
 		return e
 	}
 	e, cacheable := in.resolvePathFull(path, ns, fr.mod, fr)
 	if cacheable && e != nil {
-		in.g.pathCache[path] = e
+		in.g.pathCache[key] = e
 	}
 	return e
 }

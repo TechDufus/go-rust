@@ -1,6 +1,8 @@
 package mir
 
 import (
+	"strings"
+
 	"github.com/TechDufus/go-rust/interp"
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -23,6 +25,10 @@ func peelIterChain(e syntax.Expr) (syntax.Expr, []iterStage) {
 		switch mc.Method {
 		case "map", "filter", "filter_map", "take_while", "flat_map", "take", "skip":
 			if len(mc.Args) == 1 {
+				if _, _, isRep := repeatTakeParts(mc); isRep {
+					// `repeat(x).take(n)` is the (finite) source itself.
+					break
+				}
 				rev = append(rev, iterStage{kind: mc.Method, arg: mc.Args[0]})
 				cur = unwrapParens(mc.Recv)
 				continue
@@ -142,6 +148,103 @@ func (fb *fnBuilder) lowerStepBy(base Place, bty *Type, e *syntax.MethodCallExpr
 	fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_free_buffer", Elems: []Operand{{Kind: OpCopy, Place: src}}, Type: UnitTy})
 	fb.markMoved(Operand{Kind: OpCopy, Place: src})
 	return Operand{Kind: OpCopy, Place: out}, true
+}
+
+// lowerRangeNext lowers `next()` / `next_back()` on a std integer `Range`
+// or `RangeInclusive` place: yield the front (back) bound and step it, the
+// inclusive form setting `exhausted` once its last item is taken.
+func (fb *fnBuilder) lowerRangeNext(base Place, bty *Type, back bool) (Operand, bool) {
+	td := fb.l.structDefs[bty.Name]
+	if td == nil || td.Mod == nil || td.Mod.Crate != fb.l.cp.Std || (td.Name != "Range" && td.Name != "RangeInclusive") {
+		return Operand{}, false
+	}
+	st := fb.l.structMap[bty.Name]
+	inclusive := td.Name == "RangeInclusive"
+	if st == nil || len(st.Fields) < 2 || (inclusive && len(st.Fields) < 3) || st.Fields[0].Type == nil || !(st.Fields[0].Type.IsInt() || st.Fields[0].Type.Kind == TyChar) {
+		return Operand{}, false
+	}
+	it := st.Fields[0].Type
+	field := func(i int) Place {
+		f := st.Fields[i]
+		return Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type}), Type: f.Type}
+	}
+	start, end := field(0), field(1)
+	ot := &Type{Kind: TyOption, Elem: it}
+	res := fb.newTemp(ot)
+	someBB, noneBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+	cmpOp := "<"
+	if inclusive {
+		cmpOp = "<="
+	}
+	cond := fb.newTemp(BoolTy)
+	fb.emitAssign(cond, Rvalue{Kind: RvBinary, Op: cmpOp, Left: Operand{Kind: OpCopy, Place: start}, Right: Operand{Kind: OpCopy, Place: end}, Type: BoolTy})
+	if inclusive {
+		live := fb.newTemp(BoolTy)
+		fb.emitAssign(live, Rvalue{Kind: RvUnary, Op: "!", Left: Operand{Kind: OpCopy, Place: field(2)}, Type: BoolTy})
+		both := fb.newTemp(BoolTy)
+		fb.emitAssign(both, Rvalue{Kind: RvBinary, Op: "&", Left: Operand{Kind: OpCopy, Place: cond}, Right: Operand{Kind: OpCopy, Place: live}, Type: BoolTy})
+		cond = both
+	}
+	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cond}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: noneBB})
+
+	fb.cur = someBB
+	step := func(p Place, op string) {
+		fb.emitAssign(p, Rvalue{Kind: RvBinary, Op: op, Left: Operand{Kind: OpCopy, Place: p}, Right: fb.intOp(1, it), Type: it})
+		if it.Kind != TyChar {
+			return
+		}
+		// char ranges skip the surrogate gap (U+D800..=U+DFFF).
+		gap, onto := uint64(0xD800), uint64(0xE000)
+		if op == "-" {
+			gap, onto = 0xDFFF, 0xD7FF
+		}
+		hit := fb.newTemp(BoolTy)
+		fb.emitAssign(hit, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: p}, Right: Operand{Kind: OpConst, Const: ConstVal{Kind: ConstChar, Type: CharTy, Char: rune(gap)}}, Type: BoolTy})
+		fixBB, okBB := fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: hit}, Targets: []SwitchTarget{{Value: 1, Target: fixBB}}, Otherwise: okBB})
+		fb.cur = fixBB
+		fb.emitAssign(p, Rvalue{Kind: RvUse, Left: Operand{Kind: OpConst, Const: ConstVal{Kind: ConstChar, Type: CharTy, Char: rune(onto)}}, Type: it})
+		fb.terminate(Terminator{Kind: TermGoto, Target: okBB})
+		fb.cur = okBB
+	}
+	v := fb.newTemp(it)
+	switch {
+	case !inclusive && !back:
+		fb.emitAssign(v, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: start}, Type: it})
+		step(start, "+")
+	case !inclusive:
+		step(end, "-")
+		fb.emitAssign(v, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: end}, Type: it})
+	default:
+		src := start
+		if back {
+			src = end
+		}
+		fb.emitAssign(v, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: src}, Type: it})
+		more := fb.newTemp(BoolTy)
+		fb.emitAssign(more, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: start}, Right: Operand{Kind: OpCopy, Place: end}, Type: BoolTy})
+		stepBB, lastBB, doneBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: more}, Targets: []SwitchTarget{{Value: 1, Target: stepBB}}, Otherwise: lastBB})
+		fb.cur = stepBB
+		if back {
+			step(end, "-")
+		} else {
+			step(start, "+")
+		}
+		fb.terminate(Terminator{Kind: TermGoto, Target: doneBB})
+		fb.cur = lastBB
+		fb.emitAssign(field(2), Rvalue{Kind: RvUse, Left: fb.boolOp(true), Type: BoolTy})
+		fb.terminate(Terminator{Kind: TermGoto, Target: doneBB})
+		fb.cur = doneBB
+	}
+	fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{{Kind: OpCopy, Place: v}}, Type: ot})
+	fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+
+	fb.cur = noneBB
+	fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: ot})
+	fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+	fb.cur = joinBB
+	return Operand{Kind: OpCopy, Place: res}, true
 }
 
 // rangeToVec materializes a std integer `Range` / `RangeInclusive` value
@@ -332,6 +435,20 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 	if isIndexableColl(p.Type) {
 		return p, p.Type.Kind == TySlice, p.Type.Mut, true
 	}
+	// An integer `Range` value (`r.clone().map(f).collect()` with r a binding
+	// or field): its items, materialized.
+	if p.Type != nil && p.Type.Kind == TyStruct {
+		if vp, ok := fb.rangeToVec(p, p.Type); ok {
+			return vp, false, false, true
+		}
+	}
+	// An `impl Iterator` / `Box<dyn Iterator>` source (`f().map(g).collect()`):
+	// run it through its vtable `next` into a Vec first.
+	if dp := fb.derefRefsAndGuards(p); dp.Type != nil && dp.Type.Kind == TyDynTrait {
+		if vp, ok := fb.drainDynIter(dp); ok {
+			return vp, false, false, true
+		}
+	}
 	return p, false, false, false
 }
 
@@ -340,6 +457,26 @@ func isIndexableColl(t *Type) bool {
 		return false
 	}
 	return t.Kind == TyVec || t.Kind == TySlice || t.Kind == TyArray || t.Kind == TyHashSet
+}
+
+// byRefStdRoot returns the place of a std iterator (slice / vec / range
+// iterator held in a local or field) that a chain borrows with `by_ref()`:
+// the chain must pull from it lazily (see resolveLoopIter), not materialize
+// a copy, so the items it does not take stay in it.
+func (fb *fnBuilder) byRefStdRoot(root syntax.Expr, stages []iterStage) (Place, bool) {
+	if !hasByRefStage(stages) {
+		return Place{}, false
+	}
+	switch unwrapParens(root).(type) {
+	case *syntax.PathExpr, *syntax.FieldExpr:
+	default:
+		return Place{}, false
+	}
+	p := fb.derefRefsAndGuards(fb.lowerPlace(root))
+	if !fb.isStdIterPlace(p.Type) {
+		return Place{}, false
+	}
+	return p, true
 }
 
 func (fb *fnBuilder) collElemType(t *Type) *Type {
@@ -360,6 +497,9 @@ func (fb *fnBuilder) collElemType(t *Type) *Type {
 func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos syntax.Pos) (Operand, bool) {
 	root, stages := peelIterChain(recv)
 	// Handle `(lo..hi)` range root with stages via existing path if simple; handle collection roots here!
+	if p, ok := fb.byRefStdRoot(root, stages); ok {
+		return fb.lowerCustomIterCollect(p, stages, want, pos)
+	}
 	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
 	if !ok {
 		if base.Type != nil {
@@ -713,6 +853,9 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 			return Operand{}, false
 		}
 	}
+	if p, ok := fb.byRefStdRoot(root, stages); ok {
+		return fb.lowerCustomIterForPlace(x, p, stages)
+	}
 	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
 	if !ok {
 		if base.Type != nil {
@@ -846,6 +989,9 @@ func (fb *fnBuilder) lowerChainedForEach(recv syntax.Expr, bodyFn syntax.Expr, p
 	root, stages := peelIterChain(recv)
 	if len(stages) == 0 {
 		return Operand{}, false
+	}
+	if p, ok := fb.byRefStdRoot(root, stages); ok {
+		return fb.lowerCustomIterTerminal(p, stages, "for_each", bodyFn, nil, UnitTy, pos)
 	}
 	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
 	if !ok {
@@ -1006,6 +1152,46 @@ func (fb *fnBuilder) resolveCustomIter(p Place, pos syntax.Pos) (Place, *interp.
 	return Place{}, nil, nil, nil, false
 }
 
+// resolveLoopIter is resolveCustomIter, plus a std iterator held in a place
+// and borrowed by `by_ref()` (stages): such a chain pulls items lazily, so
+// `it.by_ref().take(n)` leaves the rest in `it`. nextFn is nil for those.
+func (fb *fnBuilder) resolveLoopIter(base Place, stages []iterStage, pos syntax.Pos) (Place, *interp.FnDef, *Type, map[string]*Type, bool) {
+	if p, fn, st, sub, ok := fb.resolveCustomIter(base, pos); ok {
+		return p, fn, st, sub, true
+	}
+	if hasByRefStage(stages) {
+		if p := fb.derefRefsAndGuards(base); fb.isStdIterPlace(p.Type) {
+			return p, nil, nil, nil, true
+		}
+	}
+	return Place{}, nil, nil, nil, false
+}
+
+func hasByRefStage(stages []iterStage) bool {
+	for _, st := range stages {
+		if st.kind == "by_ref" {
+			return true
+		}
+	}
+	return false
+}
+
+// isStdIterPlace reports whether t is how MIR holds a std iterator whose
+// `next` advances in place: slice::Iter(Mut) (a slice), vec::IntoIter (a
+// Vec) or an integer / char Range.
+func (fb *fnBuilder) isStdIterPlace(t *Type) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case TySlice, TyVec:
+		return true
+	case TyStruct:
+		return strings.HasPrefix(t.Name, "gr_ty_std__Range") && !strings.HasPrefix(t.Name, "gr_ty_std__RangeTo") && !strings.HasPrefix(t.Name, "gr_ty_std__RangeFull")
+	}
+	return false
+}
+
 // reverseCustomIter handles `.rev()` over a user iterator: when every stage
 // before the last `rev` maps items one by one (map, filter, cloned, ..) and
 // the source implements DoubleEndedIterator, the loop calls `next_back`
@@ -1082,6 +1268,19 @@ func (fb *fnBuilder) runCustomIterLoop(
 	}
 
 	fb.cur = condBB
+	// `Take::next` with nothing left returns None without pulling: a later
+	// take (`it.by_ref().filter(p).take(2)`) that is used up ends the loop
+	// before the source is advanced again.
+	for si, st := range stages {
+		if st.kind != "take" || si == leadingTakeIdx {
+			continue
+		}
+		hasRem := fb.newTemp(BoolTy)
+		fb.emitAssign(hasRem, Rvalue{Kind: RvBinary, Op: ">", Left: Operand{Kind: OpCopy, Place: stageCounters[si]}, Right: fb.intOp(0, UsizeTy), Type: BoolTy})
+		goBB := fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: hasRem}, Targets: []SwitchTarget{{Value: 1, Target: goBB}}, Otherwise: exitBB})
+		fb.cur = goBB
+	}
 	if leadingTakeIdx >= 0 {
 		rem := stageCounters[leadingTakeIdx]
 		hasRem := fb.newTemp(BoolTy)
@@ -1093,13 +1292,20 @@ func (fb *fnBuilder) runCustomIterLoop(
 		fb.emitAssign(dec, Rvalue{Kind: RvBinary, Op: "-", Left: Operand{Kind: OpCopy, Place: rem}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
 		fb.emitAssign(rem, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: dec}, Type: UsizeTy})
 	}
-	var selfArg Operand
-	if iterPlace.Type != nil && iterPlace.Type.Kind == TyRef {
-		selfArg = Operand{Kind: OpCopy, Place: iterPlace}
+	var optOp Operand
+	if nextFn == nil {
+		// A std iterator place (`it.by_ref()` over a slice / vec / range
+		// iterator): its native `next` advances it in place.
+		optOp = fb.lowerStdMethod(iterPlace, &syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Method: "next"}, nil)
 	} else {
-		selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(iterPlace, true)}
+		var selfArg Operand
+		if iterPlace.Type != nil && iterPlace.Type.Kind == TyRef {
+			selfArg = Operand{Kind: OpCopy, Place: iterPlace}
+		} else {
+			selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(iterPlace, true)}
+		}
+		optOp = fb.emitUserCallOps(nextFn, nextSelf, nextSub, &selfArg, nil, nil, pos)
 	}
-	optOp := fb.emitUserCallOps(nextFn, nextSelf, nextSub, &selfArg, nil, nil, pos)
 	optP := fb.toPlace(optOp)
 	if optP.Type == nil || optP.Type.Kind != TyOption {
 		fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
@@ -1209,7 +1415,7 @@ func (fb *fnBuilder) runCustomIterLoop(
 }
 
 func (fb *fnBuilder) lowerCustomIterCollect(base Place, stages []iterStage, want *Type, pos syntax.Pos) (Operand, bool) {
-	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveCustomIter(base, pos)
+	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveLoopIter(base, stages, pos)
 	if !ok {
 		return Operand{}, false
 	}
@@ -1451,7 +1657,7 @@ func (fb *fnBuilder) lowerCustomIterForPlace(x *syntax.ForExpr, base Place, stag
 			}
 		}
 	}
-	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveCustomIter(base, x.Pos)
+	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveLoopIter(base, stages, x.Pos)
 	if !ok {
 		return Operand{}, false
 	}
@@ -1486,7 +1692,22 @@ func (fb *fnBuilder) lowerCustomIterFor(x *syntax.ForExpr) (Operand, bool) {
 	}
 	if re, isRef := root.(*syntax.RefExpr); isRef {
 		innerP := fb.derefPlaceIfRef(fb.lowerPlace(re.X))
-		if innerP.Type == nil || isIndexableColl(innerP.Type) {
+		if innerP.Type == nil {
+			return Operand{}, false
+		}
+		if isIndexableColl(innerP.Type) && innerP.Type.Kind != TyHashSet {
+			if len(stages) != 0 {
+				return Operand{}, false
+			}
+			// The operand is already lowered (it may call or build
+			// temporaries): loop over it here rather than lowering it again.
+			// A borrowed temporary (`&[D(1)]`) drops after the loop.
+			if len(innerP.Projs) == 0 && (isOwnedRvalue(re.X) || isVecInit(re.X)) {
+				fb.markStmtTemp(innerP.Local)
+			}
+			return fb.lowerForSlicePlace(x, innerP, true, re.Mut), true
+		}
+		if isIndexableColl(innerP.Type) {
 			return Operand{}, false
 		}
 		refP := fb.refOfPlace(innerP, re.Mut)
@@ -1514,7 +1735,7 @@ func (fb *fnBuilder) lowerCustomIterFor(x *syntax.ForExpr) (Operand, bool) {
 }
 
 func (fb *fnBuilder) lowerCustomIterTerminal(base Place, stages []iterStage, mode string, arg syntax.Expr, initExpr syntax.Expr, want *Type, pos syntax.Pos) (Operand, bool) {
-	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveCustomIter(base, pos)
+	iterP, nextFn, nextSelf, nextSub, ok := fb.resolveLoopIter(base, stages, pos)
 	if !ok {
 		return Operand{}, false
 	}

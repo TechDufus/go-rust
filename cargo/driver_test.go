@@ -522,6 +522,66 @@ fn main() {
 	}
 }
 
+// A crate reached first through a dependent with `default-features = false`
+// and then directly with defaults gets its default features (cargo unifies
+// features across dependents; regex-automata's `dfa` under regex + a direct
+// dependency).
+func TestCargoDefaultFeaturesUnifyAcrossDependents(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "zlib", "Cargo.toml"), `
+[package]
+name = "zlib"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["fancy"]
+fancy = []
+`)
+	writeFile(t, filepath.Join(dir, "zlib", "src", "lib.rs"), `
+pub fn fancy() -> bool {
+    cfg!(feature = "fancy")
+}
+`)
+	writeFile(t, filepath.Join(dir, "aaa", "Cargo.toml"), `
+[package]
+name = "aaa"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+zlib = { path = "../zlib", default-features = false }
+`)
+	writeFile(t, filepath.Join(dir, "aaa", "src", "lib.rs"), `
+pub fn via() -> bool {
+    zlib::fancy()
+}
+`)
+	appDir := filepath.Join(dir, "app")
+	writeFile(t, filepath.Join(appDir, "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aaa = { path = "../aaa" }
+zlib = { path = "../zlib" }
+`)
+	writeFile(t, filepath.Join(appDir, "src", "main.rs"), `
+fn main() {
+    println!("{} {}", aaa::via(), zlib::fancy());
+}
+`)
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(appDir, "Cargo.toml")}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	if want := "true true\n"; outBuf.String() != want {
+		t.Fatalf("got %q, want %q", outBuf.String(), want)
+	}
+}
+
 func TestCargoTargetCfgDeps(t *testing.T) {
 	dir := t.TempDir()
 
@@ -666,5 +726,165 @@ fn main() {
 	want := "label=pm_impl@2.3.4:Widget\n"
 	if outBuf.String() != want {
 		t.Fatalf("wave8 proc-macro output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}
+
+// A dependency's `instrument!(..)` statement expands to
+// `#[cfg(feature = "off")] { .. }`. The let-hint scan of `let slots = &mut [];`
+// expands the macro in expression position first, which loses the `#[cfg]`;
+// the statement expansion must still drop the disabled block.
+func TestExternCrateCfgBlockInStmtMacro(t *testing.T) {
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "vm.rs")
+	mainPath := filepath.Join(dir, "main.rs")
+	binPath := filepath.Join(dir, "main_bin")
+
+	writeFile(t, libPath, `
+macro_rules! instrument {
+    ($fun:expr) => {
+        #[cfg(feature = "off")]
+        {
+            let fun: &mut dyn FnMut(&str) = &mut $fun;
+            fun("x");
+        }
+    };
+}
+
+pub struct Vm {
+    pub nfa: u32,
+}
+
+impl Vm {
+    pub fn run(&self, n: u32) {
+        let mut acc = 0;
+        for at in 0..=n {
+            acc += at;
+        }
+        let slots = &mut [];
+        instrument!(|s| println!("instrumented {} {}", s, self.nfa));
+        fill(slots);
+        println!("acc {} {}", acc, slots.len());
+    }
+}
+
+fn fill(s: &mut [usize]) {
+    for x in s.iter_mut() {
+        *x = 1;
+    }
+}
+`)
+
+	mainSrc := `
+fn main() {
+    vm::Vm { nfa: 7 }.run(3);
+}
+`
+	writeFile(t, mainPath, mainSrc)
+
+	ext := []interp.ExternCrateSpec{{Name: "vm", Path: libPath}}
+	var buildOut, buildErr bytes.Buffer
+	if code := cgen.Build(mainPath, mainSrc, cgen.BuildOptions{
+		Edition: syntax.Edition2021,
+		Externs: ext,
+		Output:  binPath,
+	}, &buildOut, &buildErr); code != 0 {
+		t.Fatalf("cgen.Build failed (%d): %s", code, buildErr.String())
+	}
+	out, err := exec.Command(binPath).Output()
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if want := "acc 6 0\n"; string(out) != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}
+
+// aho-corasick and regex-automata both declare
+// `util::prefilter::PrefilterI` and hold it as `Arc<dyn PrefilterI>`: each
+// crate's trait object needs its own vtable layout.
+func TestExternCratesSameTraitPathDyn(t *testing.T) {
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.rs")
+	binPath := filepath.Join(dir, "main_bin")
+	writeFile(t, filepath.Join(dir, "acrate.rs"), `
+pub mod util {
+    pub mod prefilter {
+        use std::sync::Arc;
+        pub trait PrefilterI {
+            fn find_in(&self, hay: &[u8]) -> Option<usize>;
+        }
+        struct Byte(u8);
+        impl PrefilterI for Byte {
+            fn find_in(&self, hay: &[u8]) -> Option<usize> {
+                hay.iter().position(|&b| b == self.0)
+            }
+        }
+        pub struct Prefilter(Arc<dyn PrefilterI>);
+        pub fn new(b: u8) -> Prefilter {
+            Prefilter(Arc::new(Byte(b)))
+        }
+        impl Prefilter {
+            pub fn find_in(&self, hay: &[u8]) -> Option<usize> {
+                self.0.find_in(hay)
+            }
+        }
+    }
+}
+`)
+	writeFile(t, filepath.Join(dir, "bcrate.rs"), `
+pub mod util {
+    pub mod prefilter {
+        use std::sync::Arc;
+        pub trait PrefilterI {
+            fn name(&self) -> &'static str;
+            fn len(&self) -> usize;
+        }
+        struct Lit(&'static str);
+        impl PrefilterI for Lit {
+            fn name(&self) -> &'static str {
+                self.0
+            }
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+        }
+        pub struct Prefilter(Arc<dyn PrefilterI>);
+        pub fn new(s: &'static str) -> Prefilter {
+            Prefilter(Arc::new(Lit(s)))
+        }
+        impl Prefilter {
+            pub fn describe(&self) -> String {
+                format!("{}:{}", self.0.name(), self.0.len())
+            }
+        }
+    }
+}
+`)
+	mainSrc := `
+fn main() {
+    let a = acrate::util::prefilter::new(b'c');
+    let b = bcrate::util::prefilter::new("memchr");
+    println!("{:?} {}", a.find_in(b"abc"), b.describe());
+}
+`
+	writeFile(t, mainPath, mainSrc)
+	ext := []interp.ExternCrateSpec{
+		{Name: "acrate", Path: filepath.Join(dir, "acrate.rs")},
+		{Name: "bcrate", Path: filepath.Join(dir, "bcrate.rs")},
+	}
+	var buildOut, buildErr bytes.Buffer
+	if code := cgen.Build(mainPath, mainSrc, cgen.BuildOptions{
+		Edition: syntax.Edition2021,
+		Externs: ext,
+		Output:  binPath,
+	}, &buildOut, &buildErr); code != 0 {
+		t.Fatalf("cgen.Build failed (%d): %s", code, buildErr.String())
+	}
+	out, err := exec.Command(binPath).Output()
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if want := "Some(2) memchr:6\n"; string(out) != want {
+		t.Fatalf("got %q, want %q", out, want)
 	}
 }

@@ -104,6 +104,12 @@ func (in *Interp) writeKey(sb *strings.Builder, v Value) {
 		if in.writeUserHash(sb, s.Def, v) {
 			return
 		}
+		// `impl Borrow<[u8]> for State`: Borrow requires equal hashing and
+		// equality with the borrowed form, so `map.get(bytes)` finds the key.
+		if m := in.userTraitMethod(s.Def, "Borrow", "borrow"); m != nil {
+			in.writeKey(sb, in.invokeMethod(m, refTo(v), nil, nil, syntax.Pos{}))
+			return
+		}
 		sb.WriteString(s.Def.Name)
 		sb.WriteString("{")
 		for _, x := range s.F {

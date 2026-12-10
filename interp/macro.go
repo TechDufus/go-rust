@@ -927,6 +927,11 @@ func (in *Interp) resolveMacroDef(md *MacroDef) *MacroDef {
 type stmtExpansion struct {
 	expr  syntax.Expr
 	stmts []syntax.Stmt
+	// block is the expansion's expression form when it was first expanded
+	// in expression position (expression callers keep that node); the
+	// statement form is parsed separately, because an expression parse
+	// drops statement attributes (`#[cfg(..)] { .. }` stays a block).
+	block syntax.Expr
 }
 
 func isUnstableStdMacroPath(p *syntax.Path) bool {
@@ -1072,6 +1077,9 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 			return expr
 		}
 		if ex, ok := e.(stmtExpansion); ok {
+			if ex.block != nil {
+				return ex.block
+			}
 			if ex.expr != nil {
 				return ex.expr
 			}
@@ -1114,7 +1122,9 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 			if err2 != nil {
 				failNoCode(mac.Pos, "macro expansion error in `%s!`: %v", md.Name, err)
 			}
-			e = &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: stmts}
+			block := &syntax.BlockExpr{ExprBase: syntax.ExprBase{Pos: mac.Pos}, Stmts: stmts}
+			in.g.macroCache[mac] = stmtExpansion{stmts: stmts, block: block}
+			return block
 		}
 	}
 	if md.builtin != "offset_of" || fr.selfTy == nil { // a generic Self varies per call
@@ -1124,16 +1134,12 @@ func (in *Interp) expandExprMacro(mac *syntax.MacroCall, fr *Frame) syntax.Expr 
 }
 
 func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansion {
+	var prevExpr syntax.Expr
 	if e, ok := in.g.macroCache[mac]; ok {
 		if ex, ok := e.(stmtExpansion); ok {
 			return ex
 		}
-		if be, ok := e.(*syntax.BlockExpr); ok {
-			return stmtExpansion{stmts: be.Stmts}
-		}
-		if expr, ok := e.(syntax.Expr); ok {
-			return stmtExpansion{expr: expr}
-		}
+		prevExpr, _ = e.(syntax.Expr)
 	}
 	md := in.macroFor(mac, fr.mod)
 	var ex stmtExpansion
@@ -1141,7 +1147,11 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 		if md.builtin == "macro_rules" {
 			ex = stmtExpansion{}
 		} else {
-			ex.expr = in.expandBuiltinIn(md.builtin, mac, fr)
+			if prevExpr != nil {
+				ex.expr = prevExpr
+			} else {
+				ex.expr = in.expandBuiltinIn(md.builtin, mac, fr)
+			}
 		}
 	} else {
 		var toks []syntax.Token
@@ -1182,6 +1192,7 @@ func (in *Interp) expandStmtMacro(mac *syntax.MacroCall, fr *Frame) stmtExpansio
 			in.settleModule(fr.mod)
 		}
 		ex.stmts = stmts
+		ex.block = prevExpr
 	}
 	in.g.macroCache[mac] = ex
 	return ex

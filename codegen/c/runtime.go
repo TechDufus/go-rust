@@ -158,6 +158,14 @@ static inline gr_str gr_str_lit(const char *s, size_t n) {
     return r;
 }
 
+// gr_rc_dyn_strong locates the strong count of an Rc<dyn Trait> from its data
+// pointer: the box is { size_t strong; T val; }, so val follows the count at
+// max(sizeof(size_t), alignof(T)).
+static inline size_t *gr_rc_dyn_strong(void *data, size_t align) {
+    size_t off = align > sizeof(size_t) ? align : sizeof(size_t);
+    return (size_t *)((char *)data - off);
+}
+
 // ptr::align_offset: the elements of size s to add to address p so it is
 // a-aligned (usize::MAX when no count works); a must be a power of two.
 static inline size_t gr_ptr_align_offset(uintptr_t p, size_t s, size_t a) {

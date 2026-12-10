@@ -1,0 +1,6 @@
+0 root [] false
+2 a ["a"] true
+2 c ["a", "c"] false
+7 b ["b"] true
+[["a"]] ["a", "b"]
+[["x"]]

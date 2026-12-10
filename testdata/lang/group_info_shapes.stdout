@@ -1,0 +1,8 @@
+Ok(Info { names: [[None]] })
+Ok(Info { names: [] })
+add 0 1 a
+add 0 3 b
+Ok(Info { names: [[None, Some("a"), None, Some("b")]] })
+Err("first named 0")
+add 0 1 s
+Ok(Info { names: [[None, Some("s")]] })

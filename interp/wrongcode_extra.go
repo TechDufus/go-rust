@@ -316,6 +316,31 @@ func (ck *checker) wcWalkModItems(m *Module, items []syntax.Item, fn func(m *Mod
 	}
 }
 
+// visitScoped walks root like visitSyntax, calling fn with the innermost
+// scope at each node: nested inline modules are skipped (wcWalkModItems
+// visits them with their own module) and a block declaring items (`use
+// self::E::*;` in a fn body) is walked with its block module.
+func (ck *checker) visitScoped(m *Module, root any, fn func(m *Module, n any) bool) {
+	visitSyntax(root, func(n any) bool {
+		switch x := n.(type) {
+		case *syntax.ModItem:
+			if any(x) != root {
+				return false
+			}
+		case *syntax.BlockExpr:
+			if any(x) != root && m != nil {
+				var bm *Module
+				ck.quiet(func() { bm = ck.in.blockModule(x, &Frame{mod: m}) })
+				if bm != nil {
+					ck.visitScoped(bm, x, fn)
+					return false
+				}
+			}
+		}
+		return fn(m, n)
+	})
+}
+
 // ---------------------------------------------------------------------------
 // 1. Orphan rules: E0117, E0120, E0210
 
@@ -1689,7 +1714,7 @@ func (ck *checker) wcCheckStructPatAndDestructure(c *Crate, f *syntax.File) {
 		return
 	}
 	ck.wcWalkModItems(c.Root, f.Items, func(m *Module, it syntax.Item) {
-		visitSyntax(it, func(n any) bool {
+		ck.visitScoped(m, it, func(m *Module, n any) bool {
 			switch x := n.(type) {
 			case *syntax.StructPat:
 				if x.Path == nil || x.Path.Pos.Line == 0 {

@@ -1,0 +1,7 @@
+Some("hi") None
+Some(2)
+Some(7)
+Ok("ok") Err(3)
+Some([5, 2])
+Some([9, 8])
+matched

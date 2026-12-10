@@ -1,0 +1,9 @@
+it1 it2 d1 d2 after-for
+show3 d3 after-show
+show4 d5 d4 n=9
+m=0
+k=1
+l=3
+show8 d8 show8 d8 show8 d8 i=2
+9
+d9 end

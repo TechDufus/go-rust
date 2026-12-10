@@ -115,6 +115,11 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 	keyPath := tname
 	if tr != nil && tr.Path != "" {
 		keyPath = tr.Path
+		// Two dependency crates may each declare `util::prefilter::PrefilterI`
+		// (aho-corasick and regex-automata): qualify by crate, as type names are.
+		if c := tr.Mod; c != nil && c.Crate != nil && c.Crate != l.cp.Std && c.Crate.Name != "" && c.Crate.Name != "main" {
+			keyPath = c.Crate.Name + "__" + keyPath
+		}
 	}
 	dynName := "gr_dyn_" + sanitizeIdent(keyPath) + gsuffix.String()
 	if _, exists := l.dynMap[dynName]; !exists {
@@ -126,6 +131,12 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 		// Register early before resolving method signatures so recursive traits
 		// like `Error::source(&self) -> Option<&(dyn Error + 'static)>` terminate cleanly!
 		l.dynMap[dynName] = def
+		if tr != nil {
+			if l.dynTraitOf == nil {
+				l.dynTraitOf = map[string]*interp.TraitDef{}
+			}
+			l.dynTraitOf[dynName] = tr
+		}
 		l.prog.DynTraits = append(l.prog.DynTraits, def)
 		if tr != nil {
 			// Collect object-safe methods from trait + supertraits in deterministic order.
@@ -162,7 +173,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 							break
 						}
 					}
-					if hasTyParam {
+					if hasTyParam || selfSizedWhere(fn.Item.Sig.Generics) {
 						continue
 					}
 					seenM[sn] = true
@@ -189,6 +200,26 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 									sub["Self::"+a.AssocName] = l.resolveType(a.Type, cur.Mod, nil, sub)
 								}
 							}
+							// `trait Foo: PartialEq<i32>`: the supertrait's own
+							// parameters (Rhs) take the written arguments.
+							if st, ok := l.cp.ResolveType(b.Trait, cur.Mod).(*interp.TraitDef); ok && st.Item != nil {
+								var pos []syntax.Type
+								for _, a := range bLast.Args.Args {
+									if a.AssocName == "" && a.Type != nil {
+										pos = append(pos, a.Type)
+									}
+								}
+								i := 0
+								for _, gp := range st.Item.Generics.Params {
+									if gp.Kind != syntax.TypeParam {
+										continue
+									}
+									if i < len(pos) {
+										sub[gp.Name] = l.resolveType(pos[i], cur.Mod, nil, sub)
+									}
+									i++
+								}
+							}
 						}
 					}
 				}
@@ -197,6 +228,18 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 				}
 			}
 			collectTraitMethods(tr)
+			// std's io::Write is an empty marker in the prelude (its impls are
+			// native); its object-safe methods are listed here so `dyn
+			// io::Write` has slots.
+			if len(tr.Fns) == 0 && tr.Name == "Write" && tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate == l.cp.Std && tr.Mod.Name == "io" {
+				byteSl := &Type{Kind: TySlice, Elem: U8Ty}
+				res := func(ok *Type) *Type { return &Type{Kind: TyResult, Ok: ok, Err: StringTy} }
+				def.Methods = append(def.Methods,
+					DynMethodSig{Name: "flush", Ret: res(UnitTy)},
+					DynMethodSig{Name: "write", Params: []*Type{byteSl}, Ret: res(UsizeTy)},
+					DynMethodSig{Name: "write_all", Params: []*Type{byteSl}, Ret: res(UnitTy)},
+				)
+			}
 		}
 	}
 	return &Type{Kind: TyDynTrait, Name: dynName}
@@ -267,6 +310,12 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 			fn, st, sub = l.lookupTraitMethod(implTy, "Debug", "fmt")
 		case "fmt":
 			fn, st, sub = l.lookupTraitMethod(implTy, "Display", "fmt")
+		case "eq", "ne":
+			// A PartialEq supertrait (`trait Shape: PartialEq<u32>`): the
+			// impl whose Rhs is the slot's `&Rhs` parameter.
+			if len(m.Params) == 1 && m.Params[0] != nil && m.Params[0].Kind == TyRef && m.Params[0].Elem != nil {
+				fn, st, sub = l.lookupTraitMethodWithTraitArgs(implTy, "PartialEq", m.Name, []*Type{m.Params[0].Elem})
+			}
 		}
 		if fn == nil && m.Name != "fmt_debug" && len(def.TraitArgs) > 0 {
 			fn, st, sub = l.lookupTraitMethodWithTraitArgs(implTy, def.Trait, m.Name, def.TraitArgs)
@@ -299,10 +348,21 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 		// `&mut String` / `&mut Formatter` / `&mut Vec<u8>` as `&mut dyn
 		// fmt::Write` / `io::Write`: their trait impls are native, so the slot
 		// calls a shim lowering the method the way a direct call does. Other
-		// std types (iterator views, closures) keep their own dyn paths.
-		if fn == nil && !isFmt && isNativeWriter(implTy) && m.Ret != nil {
+		// std types (iterator views, closures) keep their own dyn paths. A
+		// builtin PartialEq (`trait Foo: PartialEq<i32>` on i32) is native too.
+		nativeEq := (m.Name == "eq" || m.Name == "ne") && len(m.Params) == 1 && implTy.Kind != TyStruct && implTy.Kind != TyEnum
+		if fn == nil && !isFmt && (isNativeWriter(implTy) || nativeEq) && m.Ret != nil {
 			if name := l.nativeMethodShim(implTy, m); name != "" {
 				vt.Methods[i] = name
+			}
+		}
+		// A user io::Write that defines only `write`: std's provided
+		// write_all loops over it.
+		if fn == nil && m.Name == "write_all" && (implTy.Kind == TyStruct || implTy.Kind == TyEnum) {
+			if wf, _, _ := l.lookupMethod(implTy, "write"); wf != nil {
+				if name := l.writeAllShim(implTy); name != "" {
+					vt.Methods[i] = name
+				}
 			}
 		}
 	}
@@ -312,7 +372,7 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 // isNativeWriter reports a std type whose Write impl is native.
 func isNativeWriter(t *Type) bool {
 	switch t.Kind {
-	case TyString, TyFormatter:
+	case TyString, TyFormatter, TyStdout, TyStderr:
 		return true
 	case TyVec:
 		return !t.IterView && t.Elem != nil && t.Elem.Kind == TyU8
@@ -324,7 +384,20 @@ func isNativeWriter(t *Type) bool {
 // whose body is the method call `self.m(args..)` on a std type T (lowered
 // natively), for a vtable slot; "" when the call does not lower.
 func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
-	name := "gr_shim_" + implTy.Mangle() + "__" + sanitizeIdent(m.Name)
+	call := &syntax.MethodCallExpr{Recv: shimPath("__shim_self"), Method: m.Name}
+	for i := range m.Params {
+		call.Args = append(call.Args, shimPath(fmt.Sprintf("__shim_a%d", i)))
+	}
+	return l.shimFn("gr_shim_"+implTy.Mangle()+"__"+sanitizeIdent(m.Name), implTy, m, call)
+}
+
+func shimPath(s string) syntax.Expr {
+	return &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: s}}}}
+}
+
+// shimFn lowers `fn name(__shim_self: &mut T, __shim_a0.., ) -> m.Ret { body }`
+// once; "" when the body does not lower.
+func (l *lowerer) shimFn(name string, implTy *Type, m DynMethodSig, body syntax.Expr) string {
 	if _, ok := l.fnMap[name]; ok {
 		return name
 	}
@@ -342,22 +415,17 @@ func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
 	}
 	fb.cur = fb.newBlock()
 	fb.pushScope()
-	path := func(s string) syntax.Expr {
-		return &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: s}}}}
-	}
 	selfID := fb.newLocal("__shim_self", selfT, false)
 	mfn.Params = append(mfn.Params, selfID)
 	fb.bindName("__shim_self", selfID)
-	call := &syntax.MethodCallExpr{Recv: path("__shim_self"), Method: m.Name}
 	for i, pt := range m.Params {
 		an := fmt.Sprintf("__shim_a%d", i)
 		id := fb.newLocal(an, pt, false)
 		mfn.Params = append(mfn.Params, id)
 		fb.bindName(an, id)
-		call.Args = append(call.Args, path(an))
 	}
 	l.fnMap[name] = mfn
-	v := fb.lowerExpr(call, m.Ret)
+	v := fb.lowerExpr(body, m.Ret)
 	if fb.err != nil {
 		delete(l.fnMap, name)
 		return ""
@@ -370,6 +438,40 @@ func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
 	return name
 }
 
+// writeAllShimSrc is std's io::Write::write_all, for a type that implements
+// only `write` (a short write advances, a zero-length one fails).
+const writeAllShimSrc = `fn f() -> () { {
+	let mut buf = __shim_a0;
+	while !buf.is_empty() {
+		match __shim_self.write(buf) {
+			Ok(0) => return Err(String::from("failed to write whole buffer")),
+			Ok(n) => buf = &buf[n..],
+			Err(e) => return Err(e),
+		}
+	}
+	Ok(())
+} }`
+
+// writeAllShim returns `fn(self: &mut T, buf: &[u8]) -> io::Result<()>`
+// looping over T's own `write`, as std's provided io::Write::write_all does.
+func (l *lowerer) writeAllShim(implTy *Type) string {
+	f, err := syntax.ParseFile("<write_all>", writeAllShimSrc, syntax.Edition2021)
+	if err != nil || len(f.Items) != 1 {
+		return ""
+	}
+	fi, ok := f.Items[0].(*syntax.FnItem)
+	if !ok || fi.Body == nil || len(fi.Body.Stmts) != 1 {
+		return ""
+	}
+	es, ok := fi.Body.Stmts[0].(*syntax.ExprStmt)
+	if !ok {
+		return ""
+	}
+	byteSl := &Type{Kind: TySlice, Elem: U8Ty}
+	m := DynMethodSig{Name: "write_all", Params: []*Type{byteSl}, Ret: &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}}
+	return l.shimFn("gr_shim_"+implTy.Mangle()+"__write_all", implTy, m, es.Expr)
+}
+
 // coerceToDynTrait converts `&T`, `&mut T`, `Box<T>`, or `Rc<T>` into a `TyDynTrait` fat pointer.
 func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 	got := op.Type()
@@ -380,8 +482,8 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 		return op
 	}
 	if got.Kind == TyDynTrait {
-		// Already a fat pointer; avoid wrapping dyn inside a bogus vtable for dyn!
-		return op
+		// Trait-object upcasting (`&dyn Sub` as `&dyn Super`).
+		return fb.dynUpcast(op, dynTy)
 	}
 	var dataOp Operand
 	var implTy *Type
@@ -396,6 +498,10 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 		implTy = got.Elem
 		p := fb.derefPlace(fb.toPlace(op))
 		dataOp = Operand{Kind: OpCopy, Place: fb.refOfPlace(p, false)}
+		if dynTy.DynRc {
+			// The Rc's count moves into the `Rc<dyn Trait>`.
+			fb.markMoved(op)
+		}
 	default:
 		// Owned value coerced directly to `dyn Trait` (e.g. `NoDrop::new(val)` inside `Box<NoDrop<dyn Trait>>`):
 		// heap-allocate via `box_new` so `dyn.data` outlives the current stack frame!
@@ -414,6 +520,10 @@ func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 		dp := fb.derefPlace(fb.toPlace(op))
 		dp.Type = dynTy
 		return Operand{Kind: OpCopy, Place: dp}
+	}
+	if implTy.Kind == TyDynTrait && (got.Kind == TyRef || got.Kind == TyBox) {
+		// `&*rc` of an `Rc<dyn Sub>` wanted as `&dyn Super`: upcast the object.
+		return fb.dynUpcast(Operand{Kind: OpCopy, Place: fb.derefPlace(fb.toPlace(op))}, dynTy)
 	}
 	vt := fb.l.ensureVTable(dynTy, implTy)
 	tmp := fb.newTemp(dynTy)
@@ -1041,7 +1151,7 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 	case TyResult:
 		return l.needsDropSeen(ty.Ok, seen) || l.needsDropSeen(ty.Err, seen)
 	case TyDynTrait:
-		return ty.DynOwned
+		return ty.DynOwned || ty.DynRc
 	case TyMutexGuard, TyRwGuard, TySender:
 		return true
 	}
@@ -1051,6 +1161,10 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 // ensureDropGlue synthesizes `gr_drop_<T.Mangle()>(T *self)` running Drop::drop + recursive field drops.
 func (l *lowerer) ensureDropGlue(ty *Type) string {
 	name := "gr_drop_" + ty.Mangle()
+	if ty.Kind == TyDynTrait && ty.DynRc {
+		// Same layout as `Box<dyn T>`, different drop.
+		name += "__rc"
+	}
 	if _, exists := l.fnMap[name]; exists {
 		return name
 	}
@@ -1287,7 +1401,11 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 			}
 		}
 	case TyDynTrait:
-		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "dyn_drop", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
+		intr := "dyn_drop"
+		if ty.DynRc {
+			intr = "dyn_rc_drop"
+		}
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
 	case TyMutexGuard:
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_guard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	case TyRwGuard:
@@ -1625,4 +1743,21 @@ func (l *lowerer) ensureCloneFn(ty *Type) string {
 	}
 	fb.terminate(Terminator{Kind: TermReturn})
 	return name
+}
+
+// selfSizedWhere reports a `where Self: Sized` clause: such a method is not
+// part of the trait object (aho-corasick's `Automaton::try_find_iter`).
+func selfSizedWhere(g syntax.Generics) bool {
+	for _, wp := range g.Where {
+		pt, ok := wp.Type.(*syntax.PathType)
+		if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 || pt.Path.Segments[0].Name != "Self" {
+			continue
+		}
+		for _, b := range wp.Bounds {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "Sized" && !b.Maybe {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -548,7 +548,15 @@ func resolveCrateGraph(root *manifest, rootDeps []depSpec, rootFeats map[string]
 			key := dm.Path
 			if rc, ok := visited[key]; ok {
 				added := false
-				for _, f := range resolved.Features {
+				want := resolved.Features
+				if resolved.DefaultFeatures {
+					// A second dependent that keeps default features turns
+					// them on for everyone (cargo's feature unification).
+					if _, hasDef := dm.Features["default"]; hasDef {
+						want = append([]string{"default"}, want...)
+					}
+				}
+				for _, f := range want {
 					if !rc.Features[f] {
 						rc.Features[f] = true
 						added = true

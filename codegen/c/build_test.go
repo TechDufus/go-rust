@@ -267,6 +267,36 @@ fn main() {
 	}
 }
 
+// `NumCast::from(1).unwrap()` / `let b: Option<u8> = NumCast::from(300)`:
+// a trait function without self takes Self from the expected type (through
+// unwrap's Option payload). Native only: the interpreter dispatches on the
+// whole expected type (`Option<u8>`), not the payload.
+func TestBuildTraitAssocSelfFromWant(t *testing.T) {
+	src := `
+pub trait NumCast: Sized {
+    fn from(i: i32) -> Option<Self>;
+}
+impl NumCast for f32 {
+    fn from(i: i32) -> Option<f32> { Some(i as f32) }
+}
+impl NumCast for u8 {
+    fn from(i: i32) -> Option<u8> { u8::try_from(i).ok() }
+}
+fn one<T: NumCast + PartialEq>(n: T) -> bool {
+    n == NumCast::from(1).unwrap()
+}
+fn main() {
+    let a: f32 = NumCast::from(2).unwrap();
+    let b: Option<u8> = NumCast::from(300);
+    println!("{} {:?} {} {}", a, b, one(1f32), one(2u8));
+}
+`
+	out, code := buildAndRun(t, "trait_assoc_self_want", src, false)
+	if want := "2 None true false\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
 func TestBuildWave1Features(t *testing.T) {
 	src := `
 use std::cell::{Cell, RefCell};
@@ -1815,5 +1845,66 @@ fn main() {
 		if code != 0 || got != want {
 			t.Fatalf("opt=%v mismatch (code=%d):\ngot:  %q\nwant: %q", opt, code, got, want)
 		}
+	}
+}
+
+// `let k = m.vec([..]); Mach::u32x4x4::from_lanes([k, k, k, k])` (rand_chacha
+// over ppv-lite86): k's type (the generic return V of `vec`) comes from the
+// later array argument of a call through an associated type of a bound param.
+// Native only: the interpreter does not infer a let from later uses.
+func TestBuildLetHintFromAssocTypeCallArray(t *testing.T) {
+	src := `
+trait MultiLane<Lanes> {
+    fn to_lanes(self) -> Lanes;
+    fn from_lanes(lanes: Lanes) -> Self;
+}
+
+#[derive(Clone, Copy, Debug)]
+struct U32x4([u32; 4]);
+#[derive(Clone, Copy, Debug)]
+struct X4<W>([W; 4]);
+
+impl MultiLane<[u32; 4]> for U32x4 {
+    fn to_lanes(self) -> [u32; 4] { self.0 }
+    fn from_lanes(l: [u32; 4]) -> Self { U32x4(l) }
+}
+impl<W: Copy> MultiLane<[W; 4]> for X4<W> {
+    fn to_lanes(self) -> [W; 4] { self.0 }
+    fn from_lanes(l: [W; 4]) -> Self { X4(l) }
+}
+
+trait Machine: Sized + Copy {
+    type u32x4: MultiLane<[u32; 4]> + Copy + std::fmt::Debug;
+    type u32x4x4: MultiLane<[Self::u32x4; 4]> + Copy + std::fmt::Debug;
+    fn vec<V, A>(self, a: A) -> V
+    where
+        V: MultiLane<A>,
+    {
+        V::from_lanes(a)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Gen;
+impl Machine for Gen {
+    type u32x4 = U32x4;
+    type u32x4x4 = X4<U32x4>;
+}
+
+fn refill<Mach: Machine>(m: Mach) -> Mach::u32x4x4 {
+    let k = m.vec([0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+    Mach::u32x4x4::from_lanes([k, k, k, k])
+}
+
+fn main() {
+    let x = refill(Gen);
+    println!("{:?}", x);
+    let l: [u32; 4] = x.to_lanes()[2].to_lanes();
+    println!("{:x?}", l);
+}
+`
+	out, code := buildAndRun(t, "let_hint_assoc_call_array", src, false)
+	if want := "X4([U32x4([1634760805, 857760878, 2036477234, 1797285236]), U32x4([1634760805, 857760878, 2036477234, 1797285236]), U32x4([1634760805, 857760878, 2036477234, 1797285236]), U32x4([1634760805, 857760878, 2036477234, 1797285236])])\n[61707865, 3320646e, 79622d32, 6b206574]\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }

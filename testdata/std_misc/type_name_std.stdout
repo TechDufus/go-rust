@@ -1,0 +1,10 @@
+alloc::string::String
+alloc::vec::Vec<u8>
+core::option::Option<core::result::Result<i32, alloc::string::String>>
+alloc::boxed::Box<[u8; 3]>
+alloc::rc::Rc<core::cell::RefCell<core::cell::Cell<u8>>>
+&str
+(u8, &mut i64)
+(f32,)
+()
+&[u16]

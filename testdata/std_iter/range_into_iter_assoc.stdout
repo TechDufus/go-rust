@@ -1,0 +1,7 @@
+Product { a: 1..4, b: 'a'..'c' }
+Some('a') 3
+[7, 8]
+'a'..'c'
+'a'..'c' 1..3
+[d7fe, d7ff, e000, e001]
+Some(e001) Some(e000) Some(d7ff)

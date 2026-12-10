@@ -1,0 +1,3 @@
+Ok(123)
+Err("ErrMode(\"no digits\")")
+2

@@ -1,0 +1,2 @@
+[Cfg { name: "a", val: Some(1) }, Cfg { name: "a", val: Some(2) }, Cfg { name: "b", val: None }]
+[(1, 'a'), (1, 'z'), (3, 'c')] 3

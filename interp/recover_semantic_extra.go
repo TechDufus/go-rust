@@ -51,7 +51,13 @@ func (ck *checker) rsCheckTupleStructPatArityE0023(f *syntax.File) {
 		"Err":  1,
 	}
 	ck.wcWalkModItems(ck.mod, f.Items, func(m *Module, it syntax.Item) {
-		ck.rsVisitLive(it, func(n any) bool {
+		ck.visitScoped(m, it, func(m *Module, n any) bool {
+			if it, ok := n.(syntax.Item); ok && !ck.in.cfgAttrs(itemAttrs(it)) {
+				return false
+			}
+			if ls, ok := n.(*syntax.LetStmt); ok && !ck.in.cfgAttrs(ls.Attrs) {
+				return false
+			}
 			tp, ok := n.(*syntax.TupleStructPat)
 			if !ok || tp.Path == nil || tp.Path.QSelf != nil || len(tp.Path.Segments) == 0 || tp.Path.Pos.Line == 0 {
 				return true

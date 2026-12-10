@@ -1604,7 +1604,13 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		args := in.evalArgs(argExprs, fr, nil)
 		return in.callValue(f, args, want, pos)
 	case native != nil:
-		args := in.evalArgs(argExprs, fr, nil)
+		var nwants []*Ty
+		if a.Name == "into_inner" && t.Def.Kind == TDNative && t.Def.Name == "ManuallyDrop" && want.known() {
+			// `ManuallyDrop::into_inner(u.dst)` wanted as T: the union field read
+			// is a ManuallyDrop<T> (zerocopy transmute_unchecked).
+			nwants = []*Ty{defTy(t.Def, want)}
+		}
+		args := in.evalArgs(argExprs, fr, nwants)
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -2226,7 +2232,12 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	in.callerFr = fr
 	savedDyn := in.dynArgs
 	in.dynArgs, _ = e.DynArgs.([]*Ty)
+	// `self.t.clone()` wanted as T = &isize (a bound `T: Clone` resolves to
+	// <&isize as Clone>): the reference is copied, not its pointee cloned.
+	savedKeep := in.cloneKeepsRef
+	in.cloneKeepsRef = want.known() && want.Def == refDef
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	in.cloneKeepsRef = savedKeep
 	in.dynArgs = savedDyn
 	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
@@ -2644,9 +2655,43 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 	}
 	// Methods available on every type (clone, to_string, into, ...).
 	if m := universalMethod(in, name, deref(*start)); m != nil {
+		// `r.clone()` with `r: &T`, T: Clone: rustc's probe meets T's
+		// `clone(&self)` at the by-value step, before `<&T as Clone>::clone`,
+		// so the pointee is cloned rather than the reference copied (and
+		// `rr.clone()` with `rr: &&T` copies the inner reference).
+		if (name == "clone" || name == "to_owned") && start.T == VRef && start.Ref() != nil && (start.Ref().T == VRef || !in.cloneKeepsRef && in.pointeeIsClone(*start.Ref())) {
+			return m, start.Ref()
+		}
 		return m, start
 	}
 	return nil, nil
+}
+
+// pointeeIsClone reports whether the value's type implements Clone (as far as
+// method lookup on a reference to it is concerned).
+func (in *Interp) pointeeIsClone(v Value) bool {
+	switch v.T {
+	case VStruct, VEnum:
+		def := typeDefOf(v)
+		if def == nil {
+			return false
+		}
+		if def.Derives["Clone"] || def.Derives["Copy"] {
+			return true
+		}
+		return in.userTraitMethod(def, "Clone", "clone") != nil
+	case VNative:
+		def := typeDefOf(v)
+		if def == nil {
+			return false
+		}
+		switch def.Name {
+		case "Mutex", "RwLock", "Condvar", "Barrier", "File", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "RefMut", "Ref":
+			return false
+		}
+		return !strings.HasPrefix(def.Name, "Atomic")
+	}
+	return true
 }
 
 func isRefTypeAST(t syntax.Type) bool {
@@ -3156,7 +3201,9 @@ func (in *Interp) rhsMatches(im *Impl, rhs Value) bool {
 	}
 	if want.Def == refDef {
 		if rhs.T != VRef {
-			return false
+			// `&str` / `&[T]` values are the str / slice value itself.
+			inner := want.arg(0)
+			return inner.known() && ((inner.Def == strDef && rhs.T == VStr) || (inner.Def == sliceDef && rhs.T == VSlice))
 		}
 		inner := want.arg(0)
 		return !inner.known() || typeDefOf(deref(rhs)) == inner.Def

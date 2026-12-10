@@ -92,6 +92,8 @@ const (
 	TyDebugBuilder // fmt::DebugStruct/DebugTuple/DebugList/DebugSet/DebugMap; Name is the runtime kind (GR_DBG_*)
 	TyHasher       // std::hash::DefaultHasher (SipHash-1-3)
 	TyRandomState  // std::hash::RandomState (zero-sized here: fixed keys)
+	TyStdout       // std::io::Stdout / StdoutLock (zero-sized handle)
+	TyStderr       // std::io::Stderr / StderrLock (zero-sized handle)
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -109,9 +111,13 @@ type Type struct {
 	Mut       bool    // for TyRef, TyPtr, TySlice
 	Inclusive bool    // for TyRange
 	DynOwned  bool    // for TyDynTrait: true only for owned Box<dyn Trait>
-	NoDrop    bool    // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
-	FnOnce    bool    // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
-	Deque     bool    // for TyVec: std::collections::VecDeque<T> (Vec's layout, a distinct type)
+	// DynRc marks a TyDynTrait that is an `Rc<dyn Trait>` / `Arc<dyn Trait>`:
+	// data points at the value inside an Rc box (strong count before it);
+	// clones count up, drops count down. Not part of identity.
+	DynRc  bool
+	NoDrop bool // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
+	FnOnce bool // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
+	Deque  bool // for TyVec: std::collections::VecDeque<T> (Vec's layout, a distinct type)
 	// FatPtr marks a TySlice that is a raw pointer to an unsized slice
 	// (`*const [T]`, `NonNull<[T]>`): same layout as `&[T]`, but its methods
 	// are the pointer's (`as_ptr` keeps the fat pointer). Not part of identity.
@@ -158,6 +164,8 @@ var (
 	ExitStatusTy  = &Type{Kind: TyExitStatus}
 	HasherTy      = &Type{Kind: TyHasher}
 	RandomStateTy = &Type{Kind: TyRandomState}
+	StdoutTy      = &Type{Kind: TyStdout}
+	StderrTy      = &Type{Kind: TyStderr}
 )
 
 func (t *Type) IsInt() bool {
@@ -282,6 +290,10 @@ type DynTraitDef struct {
 	Trait     string  // Rust trait name
 	TraitArgs []*Type // concrete trait type arguments (e.g. [isize] for `dyn Foo<isize>`)
 	Methods   []DynMethodSig
+	// Upcasts lists the trait objects (DynTraitDef names) this one is
+	// coerced to (`&dyn Sub` as `&dyn Super`): every vtable of this dyn
+	// carries a pointer to the target's vtable for the same type.
+	Upcasts []string
 }
 
 // DynMethodSig is one object-safe method slot in a trait-object vtable.
@@ -303,6 +315,7 @@ type VTableDef struct {
 	Methods  []string // mangled concrete fn name per DynTraitDef.Methods slot
 	ByVal    []bool   // whether concrete method takes `self` by value
 	IsFnPtr  bool     // true if concrete type is a bare TyFnPtr (closure with no env)
+	Upcasts  []string // vtable names per DynTraitDef.Upcasts entry
 }
 
 // StaticDef is a module-level static variable.

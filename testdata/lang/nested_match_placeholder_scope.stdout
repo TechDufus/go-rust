@@ -1,0 +1,5 @@
+ws true
+Ok(Concat { span: Span { end: 1 }, asts: [Group(Group { span: Span { end: 6 }, ast: Alternation(Alternation { span: Span { end: 5 }, asts: [Concat(Concat { span: Span { end: 5 }, asts: [] })] }) })] })
+ws false
+Ok(Concat { span: Span { end: 1 }, asts: [Group(Group { span: Span { end: 6 }, ast: Concat(Concat { span: Span { end: 5 }, asts: [] }) })] })
+Err("empty")

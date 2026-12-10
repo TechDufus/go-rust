@@ -270,6 +270,28 @@ type funcIter struct {
 
 func (f *funcIter) Next(in *Interp, want *Ty) (Value, bool) { return f.next(in, want) }
 
+// repeatIter is `iter::repeat(v)`: it yields clones of v and owns v, which
+// drops with the iterator.
+type repeatIter struct {
+	v       Value
+	dropped bool
+}
+
+func (r *repeatIter) Next(in *Interp, want *Ty) (Value, bool) {
+	return in.cloneValue(r.v, syntax.Pos{}), true
+}
+
+func (r *repeatIter) needsDrop(in *Interp, depth int) bool {
+	return !r.dropped && in.needsDrop(r.v, depth+1)
+}
+
+func (r *repeatIter) drop(in *Interp) {
+	if !r.dropped {
+		r.dropped = true
+		in.dropValue(r.v)
+	}
+}
+
 // intoIter converts a value to an iterator (IntoIterator).
 func (in *Interp) intoIter(v Value, pos syntax.Pos) Iter {
 	mode := iterValue
@@ -329,6 +351,13 @@ func (in *Interp) intoIter(v Value, pos syntax.Pos) Iter {
 			return it
 		}
 	case VEnum:
+		// `vec.extend(opt.take())` / `for x in &opt`: Option yields its payload.
+		if en := v.Enum(); en.Def == optionDef {
+			if en.V == 1 && len(en.F) > 0 {
+				return newSliceIter(en.F[:1], mode)
+			}
+			return newSliceIter(nil, mode)
+		}
 		if it := in.userIntoIter(orig, pos); it != nil {
 			return it
 		}
@@ -1111,6 +1140,14 @@ func init() {
 		"into_iter": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
 		"iter":      func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv },
 		"by_ref":    func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return refV(recv, true) },
+		// `slice::Iter::as_slice`: the items not yet yielded.
+		"as_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			s, ok := itOf(recv).(*sliceIter)
+			if !ok {
+				fail(c.pos, "no method named `as_slice` found for `Iter` in the current scope")
+			}
+			return sliceV(s.elems[s.i:s.j], false)
+		},
 		"map": adapt(func(in *Interp, src Iter, args []Value, c *callCtx) Iter {
 			return &mapIter{src: src, f: args[0]}
 		}),

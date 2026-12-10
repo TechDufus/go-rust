@@ -86,12 +86,18 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 	if err := l.lowerStaticInits(); err != nil {
 		return nil, err
 	}
-	// Drain any functions enqueued by static initializers.
-	for len(l.queue) > 0 {
-		item := l.queue[0]
-		l.queue = l.queue[1:]
-		if err := l.lowerFn(item); err != nil {
-			return nil, err
+	// Drain any functions enqueued by static initializers, and fill the
+	// upcast slots of vtables (which may enqueue more).
+	for {
+		for len(l.queue) > 0 {
+			item := l.queue[0]
+			l.queue = l.queue[1:]
+			if err := l.lowerFn(item); err != nil {
+				return nil, err
+			}
+		}
+		if !l.fillUpcasts() {
+			break
 		}
 	}
 	return l.prog, nil
@@ -131,17 +137,24 @@ type lowerer struct {
 	staticMap  map[string]*StaticDef
 	staticDefs []staticEntry
 	allTraits  []*interp.TraitDef
+	// blockTraitsSeen marks block modules whose traits are in allTraits.
+	blockTraitsSeen map[*interp.Module]bool
 	// traitNames / usedTraitNames give each trait a unique mangled name.
 	traitNames     map[*interp.TraitDef]string
 	usedTraitNames map[string]int
 	dynMap         map[string]*DynTraitDef
-	vtMap          map[string]*VTableDef
-	closureTypes   map[string]*ClosureInfo
-	mapEntryTypes  map[string]*mapEntryInfo
-	rangeMapFns    map[string]*rangeMapInfo
+	// canonDone marks blocks whose renamed-variant patterns are rewritten.
+	canonDone     map[*syntax.BlockExpr]bool
+	vtMap         map[string]*VTableDef
+	closureTypes  map[string]*ClosureInfo
+	mapEntryTypes map[string]*mapEntryInfo
+	rangeMapFns   map[string]*rangeMapInfo
 	// patMacros caches the expansion of each macro written in pattern
 	// position, so matching and binding see the same pattern.
 	patMacros map[*syntax.MacroCall]syntax.Pat
+	// dynTraitOf maps a DynTraitDef name to its trait (for provided
+	// `where Self: Sized` methods, which have no vtable slot).
+	dynTraitOf map[string]*interp.TraitDef
 	// boundGens are the generics whose bounds are in scope for projections
 	// `T::Assoc` resolved now (innermost last). Each context (fn, impl
 	// associated type, type definition) replaces the enclosing one: its types
@@ -241,12 +254,45 @@ func (l *lowerer) collectTraits(mod *interp.Module) {
 	}
 }
 
+// collectBlockTraits adds the traits declared in block module bm (`fn f() {
+// trait StaticAssert { const ASSERT: bool; } .. }`, zerocopy) to allTraits
+// the first time the block is lowered; block modules are built lazily.
+func (l *lowerer) collectBlockTraits(bm *interp.Module) {
+	if l.blockTraitsSeen[bm] {
+		return
+	}
+	if l.blockTraitsSeen == nil {
+		l.blockTraitsSeen = map[*interp.Module]bool{}
+	}
+	l.blockTraitsSeen[bm] = true
+	known := make(map[*interp.TraitDef]bool, len(l.allTraits))
+	for _, tr := range l.allTraits {
+		known[tr] = true
+	}
+	before := len(l.allTraits)
+	l.collectTraits(bm)
+	kept := l.allTraits[:before]
+	for _, tr := range l.allTraits[before:] {
+		if !known[tr] {
+			known[tr] = true
+			kept = append(kept, tr)
+		}
+	}
+	l.allTraits = kept
+}
+
 func (l *lowerer) collectModuleItems(mod *interp.Module) {
 	if mod == nil {
 		return
 	}
-	for _, v := range mod.Values {
-		switch d := v.(type) {
+	// Sorted, so statics and externs are numbered the same on every build.
+	names := make([]string, 0, len(mod.Values))
+	for n := range mod.Values {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		switch d := mod.Values[n].(type) {
 		case *interp.FnDef:
 			if d.Foreign && d.Item != nil {
 				l.ensureExtern(d)
@@ -444,35 +490,97 @@ func (l *lowerer) lowerStaticInits() error {
 		inStaticInit: true,
 	}
 	fb.cur = fb.newBlock()
-	for i := 0; i < len(l.staticDefs); i++ {
+	done := map[int]bool{}
+	var initOne func(i int) error
+	initOne = func(i int) error {
+		if done[i] {
+			return nil
+		}
+		done[i] = true
 		se := l.staticDefs[i]
 		if se.sd.HasConstInit || se.cd.Expr == nil {
-			continue
+			return nil
 		}
-		if init, isTLS := tlsInit(se.cd); isTLS {
-			// Each thread computes its own value on first access.
-			inner := *se.cd
-			inner.Expr = init
-			name, err := l.ensureConstFn(&inner, se.sd.Type)
-			if err != nil {
+		// rustc evaluates statics at compile time, so one may read another
+		// declared later: initialize what this one reads first.
+		for _, d := range l.staticDeps(se.cd) {
+			if err := initOne(d); err != nil {
 				return err
 			}
-			l.fnMap[name].Memo = false
-			se.sd.InitFn = name
-			continue
 		}
-		fb.mod = se.cd.Mod
-		val := fb.lowerExpr(se.cd.Expr, se.sd.Type)
-		if fb.err != nil {
-			return fb.err
+		return l.lowerStaticInit(fb, se)
+	}
+	for i := 0; i < len(l.staticDefs); i++ {
+		if err := initOne(i); err != nil {
+			return err
 		}
-		val = fb.coerce(val, se.sd.Type)
-		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "static_store", AggName: se.sd.Name, Elems: []Operand{val}, Type: UnitTy})
 	}
 	fb.terminate(Terminator{Kind: TermReturn})
 	l.fnMap[mfn.Name] = mfn
 	l.prog.Functions = append(l.prog.Functions, mfn)
 	l.prog.InitFn = mfn.Name
+	return nil
+}
+
+// staticDeps lists the l.staticDefs indices of the statics cd's initializer
+// reads, directly or through consts.
+func (l *lowerer) staticDeps(cd *interp.ConstDef) []int {
+	idx := map[*interp.ConstDef]int{}
+	for i, se := range l.staticDefs {
+		idx[se.cd] = i
+	}
+	var out []int
+	seen := map[*interp.ConstDef]bool{cd: true}
+	var scan func(c *interp.ConstDef)
+	scan = func(c *interp.ConstDef) {
+		if c.Expr == nil {
+			return
+		}
+		interp.VisitSyntax(c.Expr, func(n any) bool {
+			pe, ok := n.(*syntax.PathExpr)
+			if !ok || pe.Path == nil {
+				return true
+			}
+			dep, ok := l.cp.ResolveValue(pe.Path, c.Mod).(*interp.ConstDef)
+			if !ok || seen[dep] {
+				return true
+			}
+			seen[dep] = true
+			if dep.Static {
+				if i, ok := idx[dep]; ok {
+					out = append(out, i)
+				}
+				return true
+			}
+			scan(dep)
+			return true
+		})
+	}
+	scan(cd)
+	return out
+}
+
+// lowerStaticInit stores the value of one static's initializer.
+func (l *lowerer) lowerStaticInit(fb *fnBuilder, se staticEntry) error {
+	if init, isTLS := tlsInit(se.cd); isTLS {
+		// Each thread computes its own value on first access.
+		inner := *se.cd
+		inner.Expr = init
+		name, err := l.ensureConstFn(&inner, se.sd.Type)
+		if err != nil {
+			return err
+		}
+		l.fnMap[name].Memo = false
+		se.sd.InitFn = name
+		return nil
+	}
+	fb.mod = se.cd.Mod
+	val := fb.lowerExpr(se.cd.Expr, se.sd.Type)
+	if fb.err != nil {
+		return fb.err
+	}
+	val = fb.coerce(val, se.sd.Type)
+	fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "static_store", AggName: se.sd.Name, Elems: []Operand{val}, Type: UnitTy})
 	return nil
 }
 
@@ -1099,12 +1207,13 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 	// `Box<dyn Trait>`, `Rc<dyn Trait>`, `Arc<dyn Trait>` -> TyDynTrait fat pointer!
 	if (name == "Box" || name == "Rc" || name == "Arc") && dynArg != nil {
 		d := l.ensureDynTrait(dynArg, mod, selfTy, tyArgs)
+		cp := *d
 		if name == "Box" {
-			cp := *d
 			cp.DynOwned = true
-			return &cp
+		} else {
+			cp.DynRc = true
 		}
-		return d
+		return &cp
 	}
 	// `Box<[T]>`, `Rc<[T]>`, `Arc<[T]>` -> TySlice fat pointer `{ T *ptr; size_t len; }`!
 	if (name == "Box" || name == "Rc" || name == "Arc") && len(gargs) == 1 && gargs[0] != nil && gargs[0].Kind == TySlice {
@@ -1422,6 +1531,12 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			return &Type{Kind: TyVec, Elem: &Type{Kind: TySlice, Elem: gargs[0]}}
 		}
 		return &Type{Kind: TyVec, Elem: StrTy}
+	case "Chunks", "ChunksExact", "RChunks", "RChunksExact", "Windows", "ChunksMut", "ChunksExactMut", "RChunksMut", "RChunksExactMut":
+		// `slice::Chunks<'a, T>`: MIR materializes `.chunks(n)` as a Vec of
+		// subslices (regex-automata's dense StateIter field).
+		if len(gargs) > 0 && gargs[0] != nil {
+			return &Type{Kind: TyVec, Elem: &Type{Kind: TySlice, Elem: gargs[0], Mut: strings.HasSuffix(name, "Mut")}}
+		}
 	case "Iter":
 		elem := U8Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1769,6 +1884,10 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return HasherTy
 		case "RandomState":
 			return RandomStateTy
+		case "Stdout", "StdoutLock":
+			return StdoutTy
+		case "Stderr":
+			return StderrTy
 		case "Thread", "ThreadId", "TypeId":
 			return U64Ty
 		case "Discriminant":
@@ -2198,6 +2317,18 @@ afterFnName:
 			}
 		}
 	}
+	// A trait's provided method is instantiated per trait argument too
+	// (PartialEq<u32>::ne and PartialEq<Self>::ne on one type).
+	if fn.Impl == nil && fn.Trait != nil && fn.Trait.Item != nil && tyArgs != nil {
+		for _, gp := range fn.Trait.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam {
+				if t, ok := tyArgs[gp.Name]; ok && t != nil {
+					b.WriteString("__")
+					b.WriteString(t.Mangle())
+				}
+			}
+		}
+	}
 	if fn.Item != nil {
 		for _, gp := range fn.Item.Sig.Generics.Params {
 			if gp.Kind == syntax.TypeParam {
@@ -2554,6 +2685,12 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 	switch x := pat.(type) {
 	case *syntax.ParenType:
 		return l.matchTypePattern(x.Elem, mod, concrete, paramSet, sub)
+	case *syntax.MacroType:
+		// `impl<A> TupleCollect for ($(ignore_ident!($Y, A),)*)` (itertools).
+		if exp := l.cp.ExpandTypeMacro(x.Mac, mod); exp != nil {
+			return l.matchTypePattern(exp, mod, concrete, paramSet, sub)
+		}
+		return false
 	case *syntax.TupleType:
 		if len(x.Elems) == 0 {
 			return concrete.Kind == TyUnit
@@ -2766,6 +2903,14 @@ func (l *lowerer) resolveStdIterType(name string, gargs []*Type) *Type {
 			elem = gargs[0]
 		}
 		return &Type{Kind: TyVec, Elem: elem}
+	case "Fuse":
+		// `fuse()` keeps a materialized slice / Vec iterator or a std range as is.
+		if len(gargs) > 0 && gargs[0] != nil {
+			if g := gargs[0]; g.Kind == TySlice || g.Kind == TyVec || g.Kind == TyStruct && strings.HasPrefix(g.Name, "gr_ty_std__Range") {
+				return g
+			}
+			return &Type{Kind: TyVec, Elem: l.iterItemType(gargs[0])}
+		}
 	case "Filter", "Take", "Skip", "Rev", "Peekable", "Chain":
 		if len(gargs) > 0 && gargs[0] != nil {
 			return &Type{Kind: TyVec, Elem: l.iterItemType(gargs[0])}
@@ -2816,11 +2961,14 @@ func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type
 				return
 			}
 			var retTy *Type
+			var paramTys []*Type
 			if ct.Kind == TyFnPtr && ct.Ret != nil {
 				retTy = ct.Ret
+				paramTys = ct.Elems
 			} else if ct.Kind == TyStruct {
 				if ci := l.closureTypes[ct.Name]; ci != nil && ci.Ret != nil {
 					retTy = ci.Ret
+					paramTys = ci.Params
 				}
 			}
 			for _, b := range bounds {
@@ -2834,6 +2982,15 @@ func (l *lowerer) matchImplSelf(im *interp.Impl, target *Type) (map[string]*Type
 				if (last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce") && last.Args.Paren {
 					if retTy != nil && last.Args.Output != nil {
 						l.matchTypePattern(last.Args.Output, im.Mod, retTy, paramSet, sub)
+					}
+					// `impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E>
+					// for F` (winnow): I from the closure's parameter types.
+					if len(last.Args.Inputs) == len(paramTys) {
+						for i, in := range last.Args.Inputs {
+							if paramTys[i] != nil && mentionsUnboundParam(in, paramSet, sub) {
+								l.matchTypePattern(in, im.Mod, paramTys[i], paramSet, sub)
+							}
+						}
 					}
 					continue
 				}
@@ -2957,6 +3114,10 @@ func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
 	defer delete(l.checkingTrait, key)
 
 	if tr.Name == "Iterator" {
+		// `impl<I: Iterator> Iterator for &mut I`.
+		if ty.Kind == TyRef && ty.Mut && ty.Elem != nil && l.typeImplementsTrait(ty.Elem, tr) {
+			return true
+		}
 		// Std iterator adapters (Chars, Map, Filter, ...) are materialized as Vec in MIR.
 		if ty.Kind == TySlice || ty.Kind == TyRange || ty.Kind == TyVec {
 			return true
@@ -3041,6 +3202,14 @@ func isBlanketImpl(im *interp.Impl) bool {
 func (l *lowerer) resolveAssocTypeArgs(base *Type, traitName, assocName string, targs []*Type) *Type {
 	if base == nil {
 		return UnitTy
+	}
+	// `<I as SliceIndex<[T]>>::Output`: an integer index yields T, a range
+	// (or any other index) the slice itself.
+	if traitName == "SliceIndex" && assocName == "Output" && len(targs) == 1 && targs[0] != nil && (targs[0].Kind == TySlice || targs[0].Kind == TyStr) {
+		if base.IsInt() && targs[0].Kind == TySlice {
+			return targs[0].Elem
+		}
+		return targs[0]
 	}
 	try := func(im *interp.Impl) (*Type, bool) {
 		if im.Trait == nil || im.Trait.Name != traitName || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
@@ -3165,10 +3334,17 @@ func (l *lowerer) projTraitArgs(param, assoc string, selfTy *Type, tyArgs map[st
 				continue
 			}
 			tr, ok := l.cp.ResolveType(b.Trait, sc.mod).(*interp.TraitDef)
-			if !ok {
-				continue
-			}
-			if _, has := tr.Types[assoc]; !has {
+			trName := ""
+			if ok {
+				if _, has := tr.Types[assoc]; !has {
+					continue
+				}
+				trName = tr.Name
+			} else if seg.Name == "SliceIndex" && assoc == "Output" {
+				// std's `I: SliceIndex<[T]>` (not modelled as a trait):
+				// resolveAssocTypeArgs knows its Output.
+				trName = "SliceIndex"
+			} else {
 				continue
 			}
 			var targs []*Type
@@ -3178,7 +3354,7 @@ func (l *lowerer) projTraitArgs(param, assoc string, selfTy *Type, tyArgs map[st
 				}
 			}
 			if len(targs) > 0 {
-				return tr.Name, targs, true
+				return trName, targs, true
 			}
 		}
 		return "", nil, false
@@ -3273,6 +3449,12 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 			if info := l.rangeMapFns[base.Name]; info != nil {
 				return info.retTy
 			}
+			// `Range<Idx>` / `RangeInclusive<Idx>` / `RangeFrom<Idx>` yield Idx.
+			if strings.HasPrefix(base.Name, "gr_ty_std__Range") {
+				if st := l.structMap[base.Name]; st != nil && len(st.Fields) > 0 && st.Fields[0].Type != nil && (st.Fields[0].Type.IsInt() || st.Fields[0].Type.Kind == TyChar) {
+					return st.Fields[0].Type
+				}
+			}
 		}
 		switch base.Kind {
 		case TySlice:
@@ -3299,11 +3481,24 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 	case "IntoIter":
 		// MIR iterates collections as materialized Vecs / slices.
 		switch base.Kind {
-		case TyVec, TySlice:
+		case TyVec, TySlice, TyRange:
 			return base
+		case TyStruct, TyEnum:
+			// `impl<I: Iterator> IntoIterator for I`: an iterator (a std
+			// range, a user Iterator impl) is its own IntoIter.
+			if strings.HasPrefix(base.Name, "gr_ty_std__Range") || l.rangeMapFns[base.Name] != nil {
+				return base
+			}
+			if fn, _, _ := l.lookupTraitMethod(base, "Iterator", "next"); fn != nil {
+				return base
+			}
 		case TyArray, TyHashSet:
 			return &Type{Kind: TyVec, Elem: base.Elem}
 		case TyRef:
+			if el := base.Elem; el != nil && base.Mut && el.Kind == TySlice && !el.Mut {
+				// `&mut slice::Iter`: `impl IntoIterator for &mut I`.
+				return base
+			}
 			if el := base.Elem; el != nil && (el.Kind == TyVec || el.Kind == TyArray || el.Kind == TySlice) {
 				return &Type{Kind: TySlice, Elem: el.Elem, Mut: base.Mut}
 			}
@@ -3366,6 +3561,24 @@ func (l *lowerer) lookupTraitMethodWithTraitArgs(target *Type, traitName, method
 		}
 		if tr != nil {
 			if tf, ok2 := tr.Fns[methodName]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+				// A provided method of a generic trait sees the trait's own
+				// parameters as the impl wrote them (`ne` of PartialEq<u32>
+				// has Rhs = u32, not the default Self).
+				if tr.Item != nil && len(traitArgs) > 0 {
+					ti := 0
+					for _, gp := range tr.Item.Generics.Params {
+						if gp.Kind != syntax.TypeParam {
+							continue
+						}
+						if ti < len(traitArgs) && traitArgs[ti] != nil {
+							if sub == nil {
+								sub = map[string]*Type{}
+							}
+							sub[gp.Name] = traitArgs[ti]
+						}
+						ti++
+					}
+				}
 				return tf, selfCand, unshadowed(sub, tf)
 			}
 		}
@@ -3597,6 +3810,56 @@ func (l *lowerer) lookupTraitMethodMatching(target *Type, traitName, methodName 
 	return nil, nil, nil
 }
 
+// withTraitArgs binds a provided trait method's type parameters to the
+// impl's trait arguments (`trait A<T> { fn g(&self, x: T) -> T { x } }`
+// reached through `impl A<isize> for isize`: T = isize), beside the impl's
+// own bindings sub.
+func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type, sub map[string]*Type) map[string]*Type {
+	if tr == nil || tr.Item == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return sub
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return sub
+	}
+	var params []syntax.GenericParam
+	for _, gp := range tr.Item.Generics.Params {
+		if gp.Kind != syntax.LifetimeParam {
+			params = append(params, gp)
+		}
+	}
+	var out map[string]*Type
+	i := 0
+	for _, a := range ga.Args {
+		if a.AssocName != "" || (a.Type == nil && a.Const == nil) {
+			continue
+		}
+		if i >= len(params) {
+			break
+		}
+		gp := params[i]
+		i++
+		if gp.Kind != syntax.TypeParam || a.Type == nil || sub[gp.Name] != nil {
+			continue
+		}
+		t := l.resolveType(a.Type, im.Mod, self, sub)
+		if t == nil {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]*Type, len(sub)+1)
+			for k, v := range sub {
+				out[k] = v
+			}
+		}
+		out[gp.Name] = t
+	}
+	if out == nil {
+		return sub
+	}
+	return out
+}
+
 // unshadowed drops from an impl's parameter bindings the names fn's own
 // generic parameters reuse: a trait's provided method reached through
 // `impl<R: RngCore> Rng for R` has its own `R` (`gen_range<T, R>`), not
@@ -3630,6 +3893,7 @@ func (l *lowerer) lookupFromImplForArg(srcTy *Type) (*interp.FnDef, *Type, map[s
 	if srcTy == nil {
 		return nil, nil, nil
 	}
+	var generic []fromCand
 	for _, tr := range l.allTraits {
 		if tr.Name != "From" {
 			continue
@@ -3643,14 +3907,27 @@ func (l *lowerer) lookupFromImplForArg(srcTy *Type) (*interp.FnDef, *Type, map[s
 				continue
 			}
 			if im.Item != nil && len(im.Item.Generics.Params) > 0 {
-				hasTypeParam := false
+				params := map[string]bool{}
 				for _, gp := range im.Item.Generics.Params {
 					if gp.Kind == syntax.TypeParam {
-						hasTypeParam = true
-						break
+						params[gp.Name] = true
 					}
 				}
-				if hasTypeParam {
+				if len(params) > 0 {
+					// `impl<W> From<x4<W>> for vec512_storage` (ppv-lite86): Self is
+					// concrete, W binds from the argument type.
+					if mentionsUnboundParam(im.SelfAST, params, nil) {
+						continue
+					}
+					sub := map[string]*Type{}
+					if !l.matchTypePattern(fn.Item.Sig.Params[0].Type, fn.Mod, srcTy, params, sub) || len(sub) < len(params) {
+						continue
+					}
+					st := l.resolveType(im.SelfAST, im.Mod, nil, sub)
+					if st == nil || st.Kind == TyUnit {
+						continue
+					}
+					generic = append(generic, fromCand{fn, st, sub})
 					continue
 				}
 			}
@@ -3664,7 +3941,17 @@ func (l *lowerer) lookupFromImplForArg(srcTy *Type) (*interp.FnDef, *Type, map[s
 			}
 		}
 	}
+	// A generic impl is chosen only when it is the one candidate.
+	if len(generic) == 1 {
+		return generic[0].fn, generic[0].st, generic[0].sub
+	}
 	return nil, nil, nil
+}
+
+type fromCand struct {
+	fn  *interp.FnDef
+	st  *Type
+	sub map[string]*Type
 }
 
 // hasMultipleTraitImpls reports whether `target` has no inherent method `name` and has 2+ trait impls providing `name`
@@ -3818,7 +4105,7 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 								return fn, recvTy, sub
 							}
 							if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-								return tf, recvTy, unshadowed(sub, tf)
+								return tf, recvTy, l.withTraitArgs(im, tr, recvTy, unshadowed(sub, tf))
 							}
 						}
 					}
@@ -3841,7 +4128,7 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 					return fn, base, sub
 				}
 				if tf, ok := im.Trait.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
-					return tf, base, unshadowed(sub, tf)
+					return tf, base, l.withTraitArgs(im, im.Trait, base, unshadowed(sub, tf))
 				}
 			}
 		}
@@ -3861,7 +4148,7 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 					return fn, self, sub
 				}
 				if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
-					return tf, self, unshadowed(sub, tf)
+					return tf, self, l.withTraitArgs(im, tr, self, unshadowed(sub, tf))
 				}
 				return nil, nil, nil
 			}

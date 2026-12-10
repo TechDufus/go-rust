@@ -117,6 +117,10 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 			if in.ctl != ctlNone {
 				return unitV
 			}
+			if n.Int() == 0 {
+				// `vec![x; 0]` drops x (Vec::from_elem writes no slot).
+				in.dropValue(elem)
+			}
 			return vecV(in.repeatValue(elem, n.Int(), a.Pos))
 		default:
 			v := in.eval(a, fr, at)
@@ -403,6 +407,8 @@ func (in *Interp) initRanges() {
 		for name, m := range rangeMethods {
 			t[name] = m
 		}
+		// `impl<I: Iterator> IntoIterator for I`: a range is its own IntoIter.
+		t["into_iter"] = func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return *recv }
 		nativeMethods[d] = t
 	}
 	for _, n := range []string{"RangeTo", "RangeToInclusive", "RangeFull"} {
@@ -891,7 +897,14 @@ func (t *TypeID) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax
 // convertFrom implements From/Into conversion of v to type t.
 func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 	if !t.known() {
-		return v
+		// `x.into()` passed where the target is an unbound generic
+		// (ppv-lite86 `m.unpack(x.into())`): the one user `From` impl
+		// taking v's type decides.
+		if ut := in.uniqueFromTarget(v); ut != nil {
+			t = ut
+		} else {
+			return v
+		}
 	}
 	d := t.Def
 	vd := typeDefOf(v)
@@ -948,6 +961,10 @@ func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 		if v.T == VVec && inner.known() && inner.Def == sliceDef {
 			return boxV(Value{T: VSlice, R: v.R})
 		}
+		// `Box::<[T]>::from(&slice)`: the box owns a copy of the elements.
+		if dv := deref(v); dv.T == VSlice || (v.T == VRef && dv.T == VArray) {
+			return boxV(sliceV(append([]Value(nil), dv.List().E...), false))
+		}
 		return boxV(v)
 	case d == vecDef:
 		switch dv := deref(v); dv.T {
@@ -975,10 +992,55 @@ func (in *Interp) convertFrom(v Value, t *Ty, pos syntax.Pos) Value {
 	return v
 }
 
+// uniqueFromTarget returns the target of the single user `impl From<S> for T`
+// (T non-generic) whose S is v's user type, or nil.
+func (in *Interp) uniqueFromTarget(v Value) *Ty {
+	vd := typeDefOf(v)
+	if vd == nil || vd.Mod == nil || vd.Mod.Crate == in.g.std {
+		return nil
+	}
+	td, _ := in.stdModule("convert").Types["From"].(*TraitDef)
+	if td == nil {
+		return nil
+	}
+	var found *TypeDef
+	for _, im := range td.Impls {
+		if im.SelfDef == nil || len(im.SelfDef.Generics) > 0 || im.Fns["from"] == nil {
+			continue
+		}
+		segs := im.TraitPath.Segments
+		args := segs[len(segs)-1].Args
+		if args == nil || len(args.Args) == 0 || args.Args[0].Type == nil {
+			continue
+		}
+		env := map[string]*Ty{}
+		for _, p := range im.Params {
+			env[p] = &Ty{K: TyParam, Name: p}
+		}
+		src := in.resolveTyIn(args.Args[0].Type, im.Mod, env, nil)
+		if !src.known() || src.Def != vd {
+			continue
+		}
+		if found != nil && found != im.SelfDef {
+			return nil
+		}
+		found = im.SelfDef
+	}
+	if found == nil {
+		return nil
+	}
+	return defTy(found)
+}
+
 // findFromImpl selects the user `impl From<S> for T` matching v.
 func (in *Interp) findFromImpl(t *Ty, v Value) (*FnDef, *Impl) {
 	var fallback *Impl
-	for _, im := range t.Def.Impls {
+	impls := t.Def.Impls
+	if t.Def == refDef && t.arg(0).known() {
+		// `impl<'h> From<Match<'h>> for &'h str` (regex): kept with str's impls.
+		impls = append(append([]*Impl(nil), impls...), t.arg(0).Def.Impls...)
+	}
+	for _, im := range impls {
 		if im.Trait == nil || im.Trait.Name != "From" {
 			continue
 		}

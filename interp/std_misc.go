@@ -398,10 +398,7 @@ func init() {
 		return iterV(newSliceIter(nil, iterValue))
 	}
 	freeFns["std::iter::repeat"] = func(in *Interp, args []Value, want *Ty) Value {
-		v := args[0]
-		return iterV(&funcIter{next: func(in *Interp, want *Ty) (Value, bool) {
-			return in.cloneValue(v, syntax.Pos{}), true
-		}})
+		return iterV(&repeatIter{v: args[0]})
 	}
 	freeFns["std::iter::repeat_n"] = func(in *Interp, args []Value, want *Ty) Value {
 		v, n := args[0], args[1].Int()

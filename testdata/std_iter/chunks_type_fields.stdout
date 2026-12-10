@@ -1,0 +1,5 @@
+0 [StateID(0), StateID(1), StateID(2)]
+1 [StateID(3), StateID(4), StateID(5)]
+2 [StateID(6)]
+Some([1, 2]) Some([2, 3]) None
+[StateID(3), StateID(1), StateID(3)]

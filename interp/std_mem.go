@@ -1649,6 +1649,18 @@ func init() {
 	}
 	freeFns["std::slice::from_raw_parts"] = sliceFromRaw(false)
 	freeFns["std::slice::from_raw_parts_mut"] = sliceFromRaw(true)
+	// `slice::from_ref(r)`: a one-element slice of *r; with `&[T]` wanted and r a
+	// `&Box<T>`, r deref-coerces to the boxed value (regex-syntax HirKind::subs).
+	freeFns["std::slice::from_ref"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		x := deref(args[0])
+		if want.known() {
+			for x.T == VBox && !(want.arg(0).known() && want.arg(0).Def == boxDef) {
+				x = x.R.(*Box).V
+			}
+		}
+		return sliceV([]Value{x}, false)
+	}
 	rawSlice := func(in *Interp, args []Value, want *Ty) Value {
 		tt := in.takeTurbo()
 		cell := new(Value)

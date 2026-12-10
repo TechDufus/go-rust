@@ -153,6 +153,10 @@ func (t *Type) String() string {
 		return "DefaultHasher"
 	case TyRandomState:
 		return "RandomState"
+	case TyStdout:
+		return "Stdout"
+	case TyStderr:
+		return "Stderr"
 	default:
 		return "<unknown>"
 	}
@@ -309,6 +313,10 @@ func (t *Type) Mangle() string {
 		return "hasher"
 	case TyRandomState:
 		return "randomstate"
+	case TyStdout:
+		return "stdout"
+	case TyStderr:
+		return "stderr"
 	default:
 		return "unk"
 	}

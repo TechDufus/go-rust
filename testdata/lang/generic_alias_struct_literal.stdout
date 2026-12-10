@@ -1,0 +1,2 @@
+Co { iter: [1, 2], last: None, f: Wrap(Eq1), c: NoCount }
+Wrap(7) s

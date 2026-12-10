@@ -937,6 +937,16 @@ pub mod ops {
         fn start_bound(&self) -> Bound<&T> { Bound::Unbounded }
         fn end_bound(&self) -> Bound<&T> { Bound::Included(&self.end) }
     }
+    impl<Idx: PartialOrd<Idx>> Range<Idx> {
+        pub fn is_empty(&self) -> bool {
+            !(self.start < self.end)
+        }
+    }
+    impl<Idx: PartialOrd<Idx>> RangeInclusive<Idx> {
+        pub fn is_empty(&self) -> bool {
+            self.exhausted || !(self.start <= self.end)
+        }
+    }
     impl<T> RangeBounds<T> for (Bound<T>, Bound<T>) {
         fn start_bound(&self) -> Bound<&T> { self.0.as_ref() }
         fn end_bound(&self) -> Bound<&T> { self.1.as_ref() }
@@ -1143,7 +1153,11 @@ pub mod iter {
     pub trait DoubleEndedIterator: Iterator {
         fn next_back(&mut self) -> Option<Self::Item>;
     }
-    pub trait ExactSizeIterator: Iterator {}
+    pub trait ExactSizeIterator: Iterator {
+        fn len(&self) -> usize {
+            self.size_hint().0
+        }
+    }
     pub trait FusedIterator: Iterator {}
     pub trait FromIterator<A> {
         fn from_iter<T>(iter: T) -> Self;
@@ -1160,6 +1174,33 @@ pub mod iter {
     // A type to name (`Peekable<Chars<'a>>`); peekable() returns a native.
     pub struct Peekable<I> {
         iter: I,
+    }
+    // `iter::from_fn(f)` in native builds (the interpreter's from_fn is
+    // native): an Iterator calling f for each item.
+    pub struct FromFn<F> {
+        f: F,
+    }
+    impl<T, F: FnMut() -> Option<T>> Iterator for FromFn<F> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            (self.f)()
+        }
+    }
+    // `a.chain(&mut it)` in native builds, where `it` is a std iterator in a
+    // place: pulls from `it` lazily, so the items not taken stay in it
+    // (itertools TupleWindows). MIR materializes other chains.
+    pub struct ChainByRef<A, B> {
+        a: A,
+        b: B,
+    }
+    impl<A: Iterator, B: Iterator<Item = A::Item>> Iterator for ChainByRef<A, B> {
+        type Item = A::Item;
+        fn next(&mut self) -> Option<A::Item> {
+            match self.a.next() {
+                Some(x) => Some(x),
+                None => self.b.next(),
+            }
+        }
     }
 }
 
@@ -1277,6 +1318,77 @@ pub mod backtrace {
                 BacktraceStatus::Disabled => f.write_str("<disabled>"),
                 _ => f.write_str("<unsupported>"),
             }
+        }
+    }
+}
+
+pub mod ascii {
+    /// The escape of one byte, as `core::ascii::escape_default` yields it:
+    /// `\t` `\r` `\n` `\'` `\"` `\\`, printable ASCII as itself, else `\xNN`.
+    #[derive(Clone)]
+    pub struct EscapeDefault {
+        data: [u8; 4],
+        pos: usize,
+        len: usize,
+    }
+
+    pub fn escape_default(c: u8) -> EscapeDefault {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let (data, len) = match c {
+            b'\t' => ([b'\\', b't', 0, 0], 2),
+            b'\r' => ([b'\\', b'r', 0, 0], 2),
+            b'\n' => ([b'\\', b'n', 0, 0], 2),
+            b'\\' => ([b'\\', b'\\', 0, 0], 2),
+            b'\'' => ([b'\\', b'\'', 0, 0], 2),
+            b'"' => ([b'\\', b'"', 0, 0], 2),
+            0x20..=0x7e => ([c, 0, 0, 0], 1),
+            _ => ([b'\\', b'x', HEX[(c >> 4) as usize], HEX[(c & 0xf) as usize]], 4),
+        };
+        EscapeDefault { data, pos: 0, len }
+    }
+
+    impl Iterator for EscapeDefault {
+        type Item = u8;
+        fn next(&mut self) -> Option<u8> {
+            if self.pos < self.len {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                Some(b)
+            } else {
+                None
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let n = self.len - self.pos;
+            (n, Some(n))
+        }
+    }
+
+    impl DoubleEndedIterator for EscapeDefault {
+        fn next_back(&mut self) -> Option<u8> {
+            if self.pos < self.len {
+                self.len -= 1;
+                Some(self.data[self.len])
+            } else {
+                None
+            }
+        }
+    }
+
+    impl ExactSizeIterator for EscapeDefault {}
+
+    impl crate::fmt::Display for EscapeDefault {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            for i in self.pos..self.len {
+                f.write_char(self.data[i] as char)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::fmt::Debug for EscapeDefault {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("EscapeDefault { .. }")
         }
     }
 }

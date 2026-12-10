@@ -4,6 +4,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -1797,6 +1798,23 @@ func initCharMethods() {
 				}
 			}
 			return strV(enc)
+		},
+		// `c.encode_utf16(&mut buf)`: writes the code units and returns the
+		// written prefix of buf.
+		"encode_utf16": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			units := utf16.Encode([]rune{chArg(recv)})
+			buf := deref(args[0])
+			if buf.T != VArray && buf.T != VSlice && buf.T != VVec {
+				fail(c.pos, "encode_utf16 into a value of type `%s`", in.typeName(buf))
+			}
+			l := buf.List()
+			if len(l.E) < len(units) {
+				in.panicf(c.pos, "encode_utf16: need %d units to encode U+%X, but the buffer has %d", len(units), chArg(recv), len(l.E))
+			}
+			for i, u := range units {
+				l.E[i] = uintV(U16, uint64(u))
+			}
+			return Value{T: VSlice, K: 1, R: &List{E: l.E[:len(units):len(units)], Elem: l.Elem}}
 		},
 	}
 	methods("char", charMethods)

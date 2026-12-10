@@ -187,7 +187,7 @@ type Global struct {
 	// armAlts caches guarded match arms' or-pattern expansions.
 	armAlts map[*syntax.MatchArm][]syntax.Pat
 
-	pathCache  map[*syntax.Path]any
+	pathCache  map[resolveKey]any
 	identCache map[*syntax.IdentPat]any
 	// byteLits interns byte string literals: equal literals are one
 	// static allocation, as rustc promotes them.
@@ -274,6 +274,9 @@ type Interp struct {
 	// method call being looked up (MethodCallExpr.DynArgs), which pick among
 	// impls of Tr with different arguments.
 	dynArgs []*Ty
+	// cloneKeepsRef is set while looking up a `clone` wanted as a reference
+	// type: the receiver reference is copied (see findMethodPlace).
+	cloneKeepsRef bool
 	// Const-check evaluation state (active only during `gorust check` CTFE).
 	constCheck    bool
 	constInStatic bool
@@ -516,7 +519,7 @@ func newGlobal(file string, ed syntax.Edition, args []string, stdin io.Reader, s
 		Stderr:     stderr,
 		Stdin:      bufio.NewReader(stdin),
 		Args:       append([]string{file}, args...),
-		pathCache:  map[*syntax.Path]any{},
+		pathCache:  map[resolveKey]any{},
 		identCache: map[*syntax.IdentPat]any{},
 		blockMods:  map[*syntax.BlockExpr]*Module{},
 		macroCache: map[*syntax.MacroCall]any{},
@@ -2575,6 +2578,7 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 	vals := make([]Value, len(fields))
 	set := make([]bool, len(fields))
 	tyEnv := in.adtTyEnv(def, selfTy, want)
+	var done []Value
 	for _, f := range e.Fields {
 		i, ok := idx[f.Name]
 		if !ok {
@@ -2583,10 +2587,12 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 		ft := in.resolveTyIn(fields[i].Type, def.Mod, tyEnv, selfTy)
 		v := in.eval(f.Value, fr, ft)
 		if in.ctl != ctlNone {
+			in.dropPartial(done)
 			return unitV
 		}
 		vals[i] = in.coerce(v, ft)
 		set[i] = true
+		done = append(done, vals[i])
 	}
 	if e.Base != nil {
 		bt := want
@@ -2605,6 +2611,7 @@ func (in *Interp) evalStructLit(e *syntax.StructExpr, fr *Frame, want *Ty) Value
 			bp = in.tempCell(in.eval(e.Base, fr, bt), fr)
 		}
 		if in.ctl != ctlNone {
+			in.dropPartial(done)
 			return unitV
 		}
 		bs := deref(*bp)
