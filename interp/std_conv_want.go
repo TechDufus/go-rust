@@ -11,6 +11,10 @@ func (in *Interp) convResultWant(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 		return nil
 	}
 	if _, ok := e.Recv.(*syntax.MethodCallExpr); !ok {
+		switch e.Method {
+		case "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default":
+			return in.assocCallRetWant(e.Recv, want, fr)
+		}
 		return nil
 	}
 	switch e.Method {
@@ -42,6 +46,35 @@ func (in *Interp) convResultWant(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 			return defTy(optionDef, ft)
 		}
 		return defTy(resultDef, ft, want.arg(1))
+	}
+	return nil
+}
+
+// assocCallRetWant types the receiver of `X::f(..).unwrap()` wanted as
+// X<A..>: f's declared Option<Self> / Result<Self, E> with Self = X<A..>
+// (`let c: NonZero<u8> = NonZero::new(6).unwrap()`); nil otherwise.
+func (in *Interp) assocCallRetWant(recv syntax.Expr, want *Ty, fr *Frame) *Ty {
+	ce, ok := unwrapParen(recv).(*syntax.CallExpr)
+	if !ok || want.Def == nil || len(want.Def.Generics) == 0 {
+		return nil
+	}
+	pe, ok := unwrapParen(ce.Fn).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || pe.Path.QSelf != nil || len(pe.Path.Segments) != 2 || pe.Path.Segments[0].Args != nil {
+		return nil
+	}
+	if d, ok := in.resolvePath(&syntax.Path{Global: pe.Path.Global, Segments: pe.Path.Segments[:1]}, nsType, fr).(*TypeDef); !ok || d != want.Def {
+		return nil
+	}
+	fn, im, _, _ := in.findAssoc(want, pe.Path.Segments[1].Name, nil)
+	if fn == nil || fn.Item == nil || fn.Item.Sig.Ret == nil {
+		return nil
+	}
+	env := map[string]*Ty{}
+	if im != nil {
+		env = in.implEnvFor(im, want)
+	}
+	if rt := in.resolveTyIn(fn.Item.Sig.Ret, fn.Mod, env, want); fullyTyped(rt) && (rt.Def == optionDef || rt.Def == resultDef) {
+		return rt
 	}
 	return nil
 }

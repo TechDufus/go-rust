@@ -1,7 +1,6 @@
 package interp
 
 import (
-	"hash/fnv"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -22,7 +21,10 @@ type Hasher struct {
 	buf []byte
 }
 
-func newHasher() *Hasher { return &Hasher{h: fnv.New64a()} }
+// newHasher is DefaultHasher::new(): SipHash-1-3 keyed (0, 0). RandomState
+// hashers use the same keys, so their (unspecified) values stay
+// deterministic.
+func newHasher() *Hasher { return &Hasher{h: newSip13(0, 0)} }
 
 func (*Hasher) TypeName() string { return "DefaultHasher" }
 
@@ -33,8 +35,18 @@ func (h *Hasher) put(b []byte) {
 	}
 }
 
+// writeValue hashes v the way std's Hash impls do. A recording hasher (one
+// keying a HashMap through a user Hash impl) records v's canonical encoding,
+// not the std byte stream, so `Cow<str>` keys and their `str` lookups agree.
 func (h *Hasher) writeValue(in *Interp, v Value) {
-	h.put([]byte(in.hashKey(v)))
+	if !h.rec {
+		in.stdHash(h, v, syntax.Pos{})
+		return
+	}
+	h.buf = append(h.buf, in.hashKey(v)...)
+	h.rec = false
+	in.stdHash(h, v, syntax.Pos{})
+	h.rec = true
 }
 
 // hashKey returns a canonical encoding of a value; equal values (per derived
@@ -183,11 +195,17 @@ func init() {
 			}
 			return unitV
 		},
-		"write_u8": hashWriteNum, "write_u16": hashWriteNum, "write_u32": hashWriteNum,
-		"write_u64": hashWriteNum, "write_usize": hashWriteNum, "write_i32": hashWriteNum,
-		"write_i64": hashWriteNum, "write_isize": hashWriteNum,
+		"write_u8": hashWriteInt(1), "write_i8": hashWriteInt(1),
+		"write_u16": hashWriteInt(2), "write_i16": hashWriteInt(2),
+		"write_u32": hashWriteInt(4), "write_i32": hashWriteInt(4),
+		"write_u64": hashWriteInt(8), "write_i64": hashWriteInt(8),
+		"write_usize": hashWriteInt(8), "write_isize": hashWriteInt(8),
+		"write_length_prefix": hashWriteInt(8),
+		"write_u128":          hashWriteInt(16), "write_i128": hashWriteInt(16),
 		"write_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			recv.R.(*Hasher).put([]byte(args[0].Str()))
+			h := recv.R.(*Hasher)
+			h.put([]byte(args[0].Str()))
+			h.put([]byte{0xff})
 			return unitV
 		},
 	})
@@ -204,9 +222,12 @@ func init() {
 	})
 }
 
-func hashWriteNum(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-	recv.R.(*Hasher).writeValue(in, args[0])
-	return unitV
+// hashWriteInt is Hasher::write_<int>: the integer's n native bytes.
+func hashWriteInt(n int) NativeMethod {
+	return func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		recv.R.(*Hasher).putInt(deref(args[0]), n)
+		return unitV
+	}
 }
 
 // RandomState is std::hash::RandomState.

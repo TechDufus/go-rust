@@ -189,6 +189,19 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 					innerWant = &Type{Kind: TyArray, Elem: want.Elem}
 				case TyRef, TyPtr:
 					innerWant = want.Elem
+				case TyDynTrait:
+					// `&|a, b| ..` passed as `&dyn Fn(A, B) -> R` (MIR's
+					// `&dyn` is the fat pointer itself): the closure takes
+					// its parameter types from the trait's signature; a call
+					// returning `impl Fn(..)` infers its generics from it.
+					switch unwrapParens(x.X).(type) {
+					case *syntax.ClosureExpr:
+						innerWant = want
+					case *syntax.CallExpr:
+						if def := fb.l.dynMap[want.Name]; def != nil && (def.Trait == "Fn" || def.Trait == "FnMut" || def.Trait == "FnOnce") {
+							innerWant = want
+						}
+					}
 				}
 			}
 			v := fb.lowerExpr(x.X, innerWant)
@@ -1613,6 +1626,11 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 					rp := fb.toPlace(res)
 					if rp.Type != nil && (rp.Type.Kind == TyRef || rp.Type.Kind == TyBox || rp.Type.Kind == TyRc) {
 						base = fb.derefPlace(rp)
+						// The target may itself be a reference (`ScopeGuard<&mut T>`
+						// derefs to `&&mut T`): keep dereferencing to the struct.
+						for base.Type != nil && (base.Type.Kind == TyRef || base.Type.Kind == TyBox || base.Type.Kind == TyRc) {
+							base = fb.derefPlace(base)
+						}
 						continue
 					}
 				}
@@ -2718,6 +2736,11 @@ func refineMergedType(a, b *Type) *Type {
 		}
 		return &Type{Kind: TyResult, Ok: okT, Err: errT}
 	}
+	// `if c { ptr::without_provenance_mut(n) } else { base.as_ptr() }`: the
+	// unhinted branch's `*mut ()` takes the other branch's pointee.
+	if a.Kind == TyPtr && b.Kind == TyPtr && (a.Elem == nil || a.Elem.Kind == TyUnit) && b.Elem != nil && b.Elem.Kind != TyUnit {
+		return &Type{Kind: TyPtr, Elem: b.Elem, Mut: a.Mut || b.Mut}
+	}
 	if a.Kind == TyTuple && b.Kind == TyTuple && len(a.Elems) == len(b.Elems) {
 		out := make([]*Type, len(a.Elems))
 		changed := false
@@ -2890,8 +2913,13 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 					resPlace.Type = resTy
 					fb.fn.Locals[resPlace.Local].Type = resTy
 					if thenAssignIdx >= 0 && thenAssignIdx < len(fb.fn.Blocks[thenAssignBB].Stmts) {
-						fb.fn.Blocks[thenAssignBB].Stmts[thenAssignIdx].Place.Type = resTy
-						fb.fn.Blocks[thenAssignBB].Stmts[thenAssignIdx].Rvalue.Type = resTy
+						st := &fb.fn.Blocks[thenAssignBB].Stmts[thenAssignIdx]
+						st.Place.Type = resTy
+						st.Rvalue.Type = resTy
+						if resTy.Kind == TyPtr && st.Rvalue.Kind == RvUse {
+							// The then-branch's placeholder pointer is cast to the pointee.
+							st.Rvalue = Rvalue{Kind: RvCast, Left: st.Rvalue.Left, CastTy: resTy, Type: resTy}
+						}
 					}
 					if thenVal.Kind != OpConst && len(thenVal.Place.Projs) == 0 && (isDefaultGenericTy(thenVal.Type()) || (thenVal.Type() != nil && thenVal.Type().Kind == TyResult && resTy.Kind == TyResult)) {
 						fb.refineLocalType(thenVal.Place.Local, resTy)
@@ -4129,6 +4157,11 @@ type zipLeaf struct {
 	elem *Type
 	skip *Place
 	take *Place
+	// rangeLo is set for an integer range leaf (`lo..hi`, `lo..=hi`, `lo..`):
+	// item i is lo + i; rangeHi is nil for an unbounded range.
+	rangeLo   *Place
+	rangeHi   *Place
+	inclusive bool
 }
 
 type zipTree struct {
@@ -4162,14 +4195,83 @@ func (fb *fnBuilder) parseZipTree(e syntax.Expr) *zipTree {
 		}
 		break
 	}
+	if re, ok := e.(*syntax.RangeExpr); ok && re.Lo != nil {
+		if leaf := fb.zipRangeLeaf(re); leaf != nil {
+			leaf.skip, leaf.take = skipP, takeP
+			return &zipTree{leaf: leaf}
+		}
+	}
 	b, r, m := fb.resolveIterableCollection(e)
 	return &zipTree{leaf: &zipLeaf{base: b, ref: r, mut: m, elem: fb.iterElemType(b), skip: skipP, take: takeP}}
 }
 
+// zipRangeLeaf lowers the bounds of an integer range zipped in a `for`
+// (`(start..end).zip(xs)`, `(10..).zip(xs)`); nil for other ranges.
+func (fb *fnBuilder) zipRangeLeaf(re *syntax.RangeExpr) *zipLeaf {
+	var lo, hi Operand
+	if lit, isLit := unwrapParens(re.Lo).(*syntax.LitExpr); re.Hi != nil && isLit && lit.Kind == syntax.LitInt && lit.Suffix == "" {
+		// `0..n`: the literal takes the bound's type (literals have no effects).
+		hi = fb.lowerExpr(re.Hi, nil)
+		lo = fb.lowerExpr(re.Lo, hi.Type())
+	} else {
+		lo = fb.lowerExpr(re.Lo, nil)
+		if re.Hi != nil {
+			hi = fb.lowerExpr(re.Hi, lo.Type())
+		}
+	}
+	et := lo.Type()
+	if et == nil || !et.IsInt() {
+		return nil
+	}
+	loP := fb.toPlace(fb.coerce(lo, et))
+	leaf := &zipLeaf{rangeLo: &loP, inclusive: re.Inclusive, elem: et}
+	if re.Hi != nil {
+		hiP := fb.toPlace(fb.coerce(hi, et))
+		leaf.rangeHi = &hiP
+	}
+	return leaf
+}
+
+// zipRangeLen is the item count of a range leaf: 0 when empty, else
+// hi - lo (+1 inclusive), computed on the bits as usize; unbounded ranges
+// count usize::MAX.
+func (fb *fnBuilder) zipRangeLen(lf *zipLeaf) Place {
+	lp := fb.newTemp(UsizeTy)
+	if lf.rangeHi == nil {
+		fb.emitAssign(lp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUint, Type: UsizeTy, Uint: math.MaxUint64}}, Type: UsizeTy})
+		return lp
+	}
+	op := ">"
+	if lf.inclusive {
+		op = ">="
+	}
+	nonEmpty := fb.newTemp(BoolTy)
+	fb.emitAssign(nonEmpty, Rvalue{Kind: RvBinary, Op: op, Left: Operand{Kind: OpCopy, Place: *lf.rangeHi}, Right: Operand{Kind: OpCopy, Place: *lf.rangeLo}, Type: BoolTy})
+	hu, lu := fb.newTemp(UsizeTy), fb.newTemp(UsizeTy)
+	fb.emitAssign(hu, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: *lf.rangeHi}, CastTy: UsizeTy, Type: UsizeTy})
+	fb.emitAssign(lu, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: *lf.rangeLo}, CastTy: UsizeTy, Type: UsizeTy})
+	diff := fb.newTemp(UsizeTy)
+	fb.emitAssign(diff, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_wrapping_sub", Elems: []Operand{{Kind: OpCopy, Place: hu}, {Kind: OpCopy, Place: lu}}, Type: UsizeTy})
+	if lf.inclusive {
+		inc := fb.newTemp(UsizeTy)
+		fb.emitAssign(inc, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_wrapping_add", Elems: []Operand{{Kind: OpCopy, Place: diff}, fb.intOp(1, UsizeTy)}, Type: UsizeTy})
+		diff = inc
+	}
+	ne := fb.newTemp(UsizeTy)
+	fb.emitAssign(ne, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: nonEmpty}, CastTy: UsizeTy, Type: UsizeTy})
+	fb.emitAssign(lp, Rvalue{Kind: RvBinary, Op: "*", Left: Operand{Kind: OpCopy, Place: ne}, Right: Operand{Kind: OpCopy, Place: diff}, Type: UsizeTy})
+	return lp
+}
+
 func (fb *fnBuilder) zipMinLen(t *zipTree) Place {
 	if t.leaf != nil {
-		lp := fb.newTemp(UsizeTy)
-		fb.emitAssign(lp, Rvalue{Kind: RvLen, Place: t.leaf.base, Type: UsizeTy})
+		var lp Place
+		if t.leaf.rangeLo != nil {
+			lp = fb.zipRangeLen(t.leaf)
+		} else {
+			lp = fb.newTemp(UsizeTy)
+			fb.emitAssign(lp, Rvalue{Kind: RvLen, Place: t.leaf.base, Type: UsizeTy})
+		}
 		if t.leaf.skip != nil {
 			sub := fb.newTemp(UsizeTy)
 			fb.emitAssign(sub, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_saturating_sub", Elems: []Operand{{Kind: OpCopy, Place: lp}, {Kind: OpCopy, Place: *t.leaf.skip}}, Type: UsizeTy})
@@ -4197,6 +4299,15 @@ func (fb *fnBuilder) zipIndexItem(t *zipTree, idx LocalID) Place {
 			adj := fb.newTemp(UsizeTy)
 			fb.emitAssign(adj, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: Place{Local: idx, Type: UsizeTy}}, Right: Operand{Kind: OpCopy, Place: *t.leaf.skip}, Type: UsizeTy})
 			useIdx = adj.Local
+		}
+		if t.leaf.rangeLo != nil {
+			// lo + i in the range's type (wrapping on the bits, as the count is).
+			et := t.leaf.elem
+			off := fb.newTemp(et)
+			fb.emitAssign(off, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: Place{Local: useIdx, Type: UsizeTy}}, CastTy: et, Type: et})
+			v := fb.newTemp(et)
+			fb.emitAssign(v, Rvalue{Kind: RvIntrinsic, Intrinsic: "int_wrapping_add", Elems: []Operand{{Kind: OpCopy, Place: *t.leaf.rangeLo}, {Kind: OpCopy, Place: off}}, Type: et})
+			return v
 		}
 		p := Place{Local: b.Local, Projs: append(append([]Projection{}, b.Projs...), Projection{Kind: ProjIndex, IndexLocal: useIdx, Type: t.leaf.elem}), Type: t.leaf.elem}
 		if t.leaf.ref {

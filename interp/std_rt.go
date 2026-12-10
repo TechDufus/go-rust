@@ -230,6 +230,19 @@ func init() {
 
 	freeFns["std::mem::swap"] = func(in *Interp, args []Value, want *Ty) Value {
 		a, b := args[0].Ref(), args[1].Ref()
+		// `mem::swap(self, &mut guard)`: the second `&mut` deref-coerces to the
+		// first's type through the guard's DerefMut.
+		if da, db := typeDefOf(*a), typeDefOf(*b); da != nil && db != nil && da != db {
+			saved := in.mutPlace
+			in.mutPlace = true
+			for i := 0; i < 8 && b != nil && typeDefOf(*b) != da; i++ {
+				b = in.userDeref(b, syntax.Pos{})
+			}
+			in.mutPlace = saved
+			if b == nil {
+				b = args[1].Ref()
+			}
+		}
 		*a, *b = *b, *a
 		return unitV
 	}
@@ -809,6 +822,13 @@ func init() {
 			return refV(recv, true)
 		},
 		"as_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			// `s.as_ref()` wanted as `&[u8]` (`Q: AsRef<[u8]>` with Q = String
+			// or str): the bytes impl, not the receiver itself.
+			if v := unwrapRefs(*recv); (v.T == VStr || v.T == VString) && c != nil && c.want.known() && c.want.Def == refDef {
+				if t := c.want.arg(0); t.known() && t.Def == sliceDef && t.arg(0).known() && t.arg(0).Def == intDefs[U8] {
+					return sliceV(strBytesList(v.Str()), false)
+				}
+			}
 			return refV(recv, false)
 		},
 		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
@@ -1195,14 +1215,28 @@ func (in *Interp) hashUser(state, v Value, pos syntax.Pos) {
 		write("write_u32", uintV(U32, uint64(v.N)))
 	case VStr, VString:
 		write("write_str", strV(v.Str()))
-	case VTuple, VArray:
+	case VTuple:
 		for _, x := range v.List().E {
 			in.hashUser(state, x, pos)
 		}
-	case VVec, VSlice:
-		e := v.List().E
-		write("write_length_prefix", usizeV(len(e)))
-		for _, x := range e {
+	case VArray, VVec, VSlice:
+		// `[T; N]`, `Vec<T>` and `[T]` hash as the slice: a length prefix,
+		// then `hash_slice`, which for integers is one `write` of the
+		// elements' native bytes (bool and char go element by element).
+		xs := in.elemsOf(v, pos)
+		write("write_length_prefix", usizeV(len(xs)))
+		if k, ok := seqIntKind(v.List(), xs); ok {
+			n := intWidth(k)
+			bs := make([]Value, 0, n*len(xs))
+			for _, x := range xs {
+				for _, b := range intBytes(x, n) {
+					bs = append(bs, uintV(U8, uint64(b)))
+				}
+			}
+			write("write", sliceV(bs, false))
+			return
+		}
+		for _, x := range xs {
 			in.hashUser(state, x, pos)
 		}
 	case VBox:
@@ -1237,4 +1271,30 @@ func (in *Interp) hashUser(state, v Value, pos syntax.Pos) {
 			in.hashUser(state, *d.derefPlace(), pos)
 		}
 	}
+}
+
+// seqIntKind reports the integer kind of a sequence's elements (from the
+// values, else the list's declared element type), if they are integers.
+func seqIntKind(l *List, xs []Value) (IntKind, bool) {
+	if len(xs) > 0 {
+		for _, x := range xs {
+			if x.T != VInt {
+				return 0, false
+			}
+		}
+		if k := IntKind(xs[0].K); k != IUnk {
+			return k, true
+		}
+	}
+	if l != nil && l.Elem.known() {
+		for k := I8; k <= Usize; k++ {
+			if intDefs[k] != nil && l.Elem.Def == intDefs[k] {
+				return k, true
+			}
+		}
+	}
+	if len(xs) > 0 {
+		return I32, true
+	}
+	return 0, false
 }

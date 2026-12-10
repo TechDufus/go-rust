@@ -346,6 +346,10 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_file"
 	case mir.TyInstant:
 		return "gr_instant"
+	case mir.TyHasher:
+		return "gr_sip"
+	case mir.TyRandomState:
+		return "gr_unit"
 	case mir.TyFormatter:
 		return "gr_fmt"
 	case mir.TyTcpListener:
@@ -1888,6 +1892,25 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		} else {
 			fmt.Fprintf(out, "    %s = !(%s).is_ok;\n", dst, op)
 		}
+	case "hasher_new":
+		fmt.Fprintf(out, "    %s = gr_sip_new();\n", dst)
+	case "hasher_finish":
+		fmt.Fprintf(out, "    %s = gr_sip_finish(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "hasher_write_val":
+		// An integer, bool or char: its native (little-endian) bytes.
+		tv := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; gr_sip_write(%s, &%s, sizeof(%s)); }\n",
+			e.cType(rv.Elems[1].Type()), tv, e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[0]), tv, tv)
+	case "hasher_write_str":
+		ts := e.nextTmp()
+		h := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    { gr_str %s = %s; gr_sip_write(%s, %s.ptr, %s.len); gr_sip_write(%s, \"\\xff\", 1); }\n",
+			ts, e.emitOp(fn, rv.Elems[1]), h, ts, ts, h)
+	case "hasher_write_raw":
+		// A slice of integers / bools / chars: all element bytes at once.
+		ts := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; gr_sip_write(%s, %s.ptr, %s.len * sizeof(%s.ptr[0])); }\n",
+			e.cType(rv.Elems[1].Type()), ts, e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[0]), ts, ts, ts)
 	case "result_unwrap":
 		op := e.emitOp(fn, rv.Elems[0])
 		if len(rv.Elems) >= 2 {
@@ -2281,6 +2304,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		ts, ti := e.nextTmp(), e.nextTmp()
 		fmt.Fprintf(out, "    { gr_str %s = %s; %s = gr_string_from_str(%s); for (size_t %s = 0; %s < %s.len; %s++) { unsigned char _c = (unsigned char)%s.ptr[%s]; if (_c >= 'a' && _c <= 'z') %s.ptr[%s] = (char)(_c - 32); } }\n",
 			ts, e.emitOp(fn, rv.Elems[0]), dst, ts, ti, ti, dst, ti, dst, ti, dst, ti)
+	case "capacity_ok":
+		// len + add elements of size bytes fit RawVec: no usize overflow and at
+		// most isize::MAX bytes (zero-sized elements always fit).
+		l, a, sz := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2])
+		fmt.Fprintf(out, "    %s = (%s <= SIZE_MAX - %s) && (%s == 0 || %s + %s <= (size_t)INTPTR_MAX / %s);\n", dst, a, l, sz, l, a, sz)
 	case "mem_size_of":
 		if rv.TyArgs[0].IsZeroSized() {
 			fmt.Fprintf(out, "    %s = 0;\n", dst)
@@ -2321,14 +2349,31 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			cfn += "f"
 		}
 		fmt.Fprintf(out, "    %s = %s(%s);\n", dst, cfn, e.emitOp(fn, rv.Elems[0]))
-	case "int_count_ones":
-		fmt.Fprintf(out, "    %s = (uint32_t)__builtin_popcountll((uint64_t)(%s));\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "int_leading_zeros":
+	case "int_count_ones", "int_leading_zeros", "int_trailing_zeros":
+		// The operand is unsigned (MIR reinterprets signed values), so widening
+		// to 64 bits zero-extends; 128-bit values are counted by halves.
 		a := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)(__builtin_clzll((uint64_t)(%s)) - (64 - (int)(sizeof(%s)*8)));\n", dst, a, a, a, a)
-	case "int_trailing_zeros":
-		a := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)__builtin_ctzll((uint64_t)(%s));\n", dst, a, a, a)
+		if t := rv.Elems[0].Type(); t != nil && (t.Kind == mir.TyU128 || t.Kind == mir.TyI128) {
+			lo, hi := e.nextTmp(), e.nextTmp()
+			fmt.Fprintf(out, "    { uint64_t %s = (uint64_t)(%s), %s = (uint64_t)((unsigned __int128)(%s) >> 64); ", lo, a, hi, a)
+			switch rv.Intrinsic {
+			case "int_count_ones":
+				fmt.Fprintf(out, "%s = (uint32_t)(__builtin_popcountll(%s) + __builtin_popcountll(%s)); }\n", dst, lo, hi)
+			case "int_leading_zeros":
+				fmt.Fprintf(out, "%s = %s != 0 ? (uint32_t)__builtin_clzll(%s) : %s != 0 ? (uint32_t)(64 + __builtin_clzll(%s)) : 128u; }\n", dst, hi, hi, lo, lo)
+			default:
+				fmt.Fprintf(out, "%s = %s != 0 ? (uint32_t)__builtin_ctzll(%s) : %s != 0 ? (uint32_t)(64 + __builtin_ctzll(%s)) : 128u; }\n", dst, lo, lo, hi, hi)
+			}
+			break
+		}
+		switch rv.Intrinsic {
+		case "int_count_ones":
+			fmt.Fprintf(out, "    %s = (uint32_t)__builtin_popcountll((uint64_t)(%s));\n", dst, a)
+		case "int_leading_zeros":
+			fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)(__builtin_clzll((uint64_t)(%s)) - (64 - (int)(sizeof(%s)*8)));\n", dst, a, a, a, a)
+		default:
+			fmt.Fprintf(out, "    %s = (%s) == 0 ? (uint32_t)(sizeof(%s)*8) : (uint32_t)__builtin_ctzll((uint64_t)(%s));\n", dst, a, a, a)
+		}
 	case "int_reverse_bits":
 		ct := e.cType(rv.Type)
 		bits := 32
@@ -2860,6 +2905,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    memcpy(&(%s), %s, sizeof(%s));\n", dst, e.emitOp(fn, rv.Elems[0]), dst)
 	case "ptr_copy_nonoverlapping":
 		fmt.Fprintf(out, "    memcpy(%s, %s, (size_t)(%s) * sizeof(*(%s)));\n", e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[2]), e.emitOp(fn, rv.Elems[0]))
+	case "ptr_swap_nonoverlapping":
+		pa, pb := e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1])
+		ta, tb, tn, ti := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
+		fmt.Fprintf(out, "    { unsigned char *%s = (unsigned char *)(%s), *%s = (unsigned char *)(%s); size_t %s = (size_t)(%s) * sizeof(*(%s)); for (size_t %s = 0; %s < %s; %s++) { unsigned char _t = %s[%s]; %s[%s] = %s[%s]; %s[%s] = _t; } }\n",
+			ta, pa, tb, pb, tn, e.emitOp(fn, rv.Elems[2]), pa, ti, ti, tn, ti, ta, ti, ta, ti, tb, ti, tb, ti)
 	case "ptr_copy":
 		fmt.Fprintf(out, "    memmove(%s, %s, (size_t)(%s) * sizeof(*(%s)));\n", e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[2]), e.emitOp(fn, rv.Elems[0]))
 	case "ptr_null":

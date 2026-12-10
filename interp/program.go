@@ -295,6 +295,23 @@ func (m *Module) ImportPath(name string) []string {
 	return nil
 }
 
+// TypeImportPath is ImportPath for the type namespace (`use
+// core::slice::Iter as SliceIter;` gives ["core", "slice", "Iter"]).
+func (m *Module) TypeImportPath(name string) []string {
+	for cur := m; cur != nil; cur = cur.Parent {
+		if v, ok := cur.Types[name]; ok {
+			if ir, isImport := v.(*importRef); isImport {
+				return ir.Path
+			}
+			return nil
+		}
+		if !cur.isBlock {
+			return nil
+		}
+	}
+	return nil
+}
+
 // isPrivate reports whether name, as seen in namespace ns of m, is private
 // (ns < 0: in every namespace where m defines it).
 func (m *Module) isPrivate(name string, ns int) bool {

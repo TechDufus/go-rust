@@ -1062,6 +1062,19 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		if pt := primTypeByName(name); pt != nil {
 			return pt
 		}
+		// A renamed import (`use core::slice::Iter as SliceIter;`) that does
+		// not resolve to a definition is matched by its original path, as
+		// the std types modelled by name are.
+		if mod != nil && l.cp.ResolveType(p, mod) == nil {
+			if ip := mod.TypeImportPath(name); len(ip) > 0 && ip[len(ip)-1] != name {
+				full := &syntax.Path{Pos: p.Pos, Segments: make([]syntax.PathSegment, len(ip))}
+				for i, s := range ip {
+					full.Segments[i] = syntax.PathSegment{Name: s, Pos: last.Pos}
+				}
+				full.Segments[len(ip)-1].Args = last.Args
+				return l.resolvePathType(full, mod, selfTy, tyArgs)
+			}
+		}
 	}
 
 	// Collect generic type arguments on the final segment.
@@ -1255,6 +1268,20 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 	}
 
+	// `core::iter::Chain<A, B>` (or imported by name): std iterator adapters
+	// the prelude does not define are materialized like the ones it does.
+	if l.cp.ResolveType(p, mod) == nil {
+		fromIter := len(p.Segments) >= 2 && p.Segments[len(p.Segments)-2].Name == "iter"
+		if !fromIter && len(p.Segments) == 1 && mod != nil {
+			ip := mod.TypeImportPath(name)
+			fromIter = len(ip) >= 2 && ip[len(ip)-2] == "iter" && (ip[0] == "std" || ip[0] == "core")
+		}
+		if fromIter {
+			if itTy := l.resolveStdIterType(name, gargs); itTy != nil {
+				return itTy
+			}
+		}
+	}
 	// Fallback for well-known std types by name.
 	switch name {
 	case "String", "CString":
@@ -1365,6 +1392,10 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyBufReader, Elem: inner}
 	case "Instant", "SystemTime":
 		return InstantTy
+	case "DefaultHasher":
+		return HasherTy
+	case "RandomState":
+		return RandomStateTy
 	case "Thread", "ThreadId", "TypeId":
 		return U64Ty
 	case "Discriminant":
@@ -1373,7 +1404,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return FormatterTy
 	case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
 		return debugBuilderTy(name)
-	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error":
+	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error", "TryReserveError":
 		return l.stdErrorType(name)
 	case "Error":
 		return StringTy
@@ -1731,6 +1762,10 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return &Type{Kind: TyBufReader, Elem: inner}
 		case "Instant", "SystemTime":
 			return InstantTy
+		case "DefaultHasher":
+			return HasherTy
+		case "RandomState":
+			return RandomStateTy
 		case "Thread", "ThreadId", "TypeId":
 			return U64Ty
 		case "Discriminant":
@@ -1746,7 +1781,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return FormatterTy
 		case "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap":
 			return debugBuilderTy(d.Name)
-		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error":
+		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error", "TryReserveError":
 			return l.stdErrorType(d.Name)
 		case "Error", "TryFromSliceError":
 			return StringTy
@@ -2220,6 +2255,14 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	mangled := l.mangleFn(fn, selfTy, tyArgs)
 	if _, exists := l.fnMap[mangled]; exists {
 		return mangled, nil
+	}
+	// rustc stops polymorphic recursion (`f::<T>` instantiating `f::<&mut
+	// T>`, ..) at its recursion limit; a runaway instantiation here is the
+	// same error, reported instead of lowering forever.
+	for _, t := range tyArgs {
+		if t.Depth(instantiationLimit+1) > instantiationLimit {
+			return "", fmt.Errorf("reached the recursion limit while instantiating `%s` (type argument nested over %d levels: %.200s)", fn.Name, instantiationLimit, t.String())
+		}
 	}
 	defer l.pushFnBounds(fn)()
 	// Create function skeleton so recursive calls see its signature immediately.
@@ -2812,9 +2855,12 @@ func (l *lowerer) implBoundsMatch(im *interp.Impl, sub map[string]*Type) bool {
 			}
 			last := b.Trait.Segments[len(b.Trait.Segments)-1]
 			if last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce" {
-				isFn := ct.Kind == TyFnPtr
+				isFn := ct.Kind == TyFnPtr || l.isDynFnType(ct)
 				if !isFn && ct.Kind == TyStruct {
 					isFn = l.closureTypes[ct.Name] != nil
+				}
+				if !isFn && ct.Kind == TyBox {
+					isFn = l.isDynFnType(ct.Elem)
 				}
 				if !isFn {
 					return false
@@ -2859,6 +2905,16 @@ func (l *lowerer) implBoundsMatch(im *interp.Impl, sub map[string]*Type) bool {
 		}
 	}
 	return true
+}
+
+// isDynFnType reports whether t is a `dyn Fn* (..)` trait object (also how
+// MIR models a returned `impl FnMut(..)`).
+func (l *lowerer) isDynFnType(t *Type) bool {
+	if t == nil || t.Kind != TyDynTrait {
+		return false
+	}
+	def := l.dynMap[t.Name]
+	return def != nil && (def.Trait == "Fn" || def.Trait == "FnMut" || def.Trait == "FnOnce")
 }
 
 func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {

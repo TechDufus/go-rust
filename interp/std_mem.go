@@ -696,9 +696,11 @@ func (n *NonNullObj) hashKey(in *Interp, sb *strings.Builder) {
 	sb.WriteString("p" + itoa(int(ptrAddr(n.p))))
 }
 func (n *NonNullObj) valueTy(in *Interp) *Ty {
+	// The raw pointer's typing also covers element pointers past the last
+	// item (`as_mut_ptr().add(len)`), typed by their list's element type.
 	t := inferTy
-	if p := n.p.Ref0(); p != nil && !n.p.Ref0Nil() {
-		t = in.valueTy(*p)
+	if pt := in.valueTy(n.p); pt.known() && pt.Def == ptrDef && len(pt.Args) > 0 && pt.Args[0] != nil {
+		t = pt.Args[0]
 	}
 	return defTy(nativeDefs["NonNull"], t)
 }
@@ -1515,7 +1517,11 @@ func init() {
 	freeFns["std::ptr::read_volatile"] = freeFns["std::ptr::read"]
 	freeFns["std::ptr::read_unaligned"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
-		return copyVal(*in.ptrPlaceMode(unwrapNonNull(args[0]), syntax.Pos{}, false, false))
+		p := unwrapNonNull(args[0])
+		if bp, ok := p.R.(*BytePtr); ok {
+			return in.readBytePtr(bp, syntax.Pos{})
+		}
+		return copyVal(*in.ptrPlaceMode(p, syntax.Pos{}, false, false))
 	}
 	freeFns["std::ptr::write"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
@@ -1563,6 +1569,16 @@ func init() {
 	}
 	freeFns["std::ptr::copy"] = copyFn
 	freeFns["std::ptr::copy_nonoverlapping"] = copyFn
+	freeFns["std::ptr::swap_nonoverlapping"] = func(in *Interp, args []Value, want *Ty) Value {
+		in.takeTurbo()
+		n := args[2].Int()
+		a := in.ptrSliceMode(unwrapNonNull(args[0]), n, syntax.Pos{}, true)
+		b := in.ptrSliceMode(unwrapNonNull(args[1]), n, syntax.Pos{}, true)
+		for i := range min(len(a), len(b)) {
+			a[i], b[i] = b[i], a[i]
+		}
+		return unitV
+	}
 	freeFns["std::ptr::write_bytes"] = func(in *Interp, args []Value, want *Ty) Value {
 		in.takeTurbo()
 		in.writeBytes(unwrapNonNull(args[0]), byte(args[1].N), args[2].Int())
@@ -1595,6 +1611,19 @@ func init() {
 		return Value{T: VPtr, R: new(Value)}
 	}
 	freeFns["std::ptr::dangling_mut"] = freeFns["std::ptr::dangling"]
+	// A pointer standing for an integer address (no provenance).
+	withoutProvenance := func(in *Interp, args []Value, want *Ty) Value {
+		var elem *Ty
+		if ts := in.takeTurbo(); len(ts) > 0 {
+			elem = ts[0]
+		} else if want.known() {
+			elem = want.arg(0)
+		}
+		return in.danglingPtr(args[0].N, elem)
+	}
+	for _, n := range []string{"without_provenance", "without_provenance_mut", "with_exposed_provenance", "with_exposed_provenance_mut"} {
+		freeFns["std::ptr::"+n] = withoutProvenance
+	}
 	freeFns["std::ptr::addr_eq"] = func(in *Interp, args []Value, want *Ty) Value {
 		return boolV(ptrKey(unwrapNonNull(args[0])) == ptrKey(unwrapNonNull(args[1])))
 	}
@@ -1777,7 +1806,9 @@ func init() {
 					}}
 				}
 			}
-			if c != nil && c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil && target.known() {
+			// The target comes from the turbofish or, as rustc infers it, the
+			// expected pointer type (`ptr::read_unaligned(p.cast())` as u64).
+			if target.known() && fullyTyped(target) {
 				return in.castPtr(*recv, defTy(ptrDef, target))
 			}
 			return *recv
@@ -1889,7 +1920,13 @@ func init() {
 		}
 		return Value{T: VPtr, R: recv}
 	}
-	methods("slice", map[string]NativeMethod{"as_ptr": asPtr, "as_mut_ptr": asPtr})
+	// `as_ptr_range`: `as_ptr()..as_ptr().add(len)` as a `Range`.
+	asPtrRange := func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		start := asPtr(in, recv, args, c)
+		end := ptrAdd(in, start, int64(len(in.elemsOf(*recv, c.pos))), c.pos)
+		return Value{T: VStruct, R: &Struct{Def: rangeDefs["Range"], F: []Value{start, end}}}
+	}
+	methods("slice", map[string]NativeMethod{"as_ptr": asPtr, "as_mut_ptr": asPtr, "as_ptr_range": asPtrRange, "as_mut_ptr_range": asPtrRange})
 	methods("str", map[string]NativeMethod{"as_ptr": asPtr, "as_mut_ptr": asPtr})
 	assocFns("Vec", map[string]NativeFn{
 		"from_raw_parts": func(in *Interp, args []Value, want *Ty) Value {

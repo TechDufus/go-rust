@@ -1929,6 +1929,10 @@ pub mod alloc {
             f.write_str("invalid parameters to Layout::from_size_align")
         }
     }
+    pub fn handle_alloc_error(layout: Layout) -> ! {
+        crate::eprintln!("memory allocation of {} bytes failed", layout.size());
+        crate::process::abort()
+    }
 }
 pub mod num {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1970,6 +1974,26 @@ pub mod num {
             crate::fmt::Display::fmt(&self.0, f)
         }
     }
+    macro_rules! nonzero_bits_impl {
+        ($($t:ty)*) => { $(
+            impl NonZero<$t> {
+                pub const fn leading_zeros(self) -> u32 { self.0.leading_zeros() }
+                pub const fn trailing_zeros(self) -> u32 { self.0.trailing_zeros() }
+            }
+        )* };
+    }
+    nonzero_bits_impl! { u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize }
+    macro_rules! nonzero_unsigned_impl {
+        ($($t:ty)*) => { $(
+            impl NonZero<$t> {
+                pub const fn count_ones(self) -> NonZero<u32> { NonZero(self.0.count_ones()) }
+                pub const fn is_power_of_two(self) -> bool { self.0.is_power_of_two() }
+                pub const fn ilog2(self) -> u32 { self.0.ilog2() }
+                pub const fn ilog10(self) -> u32 { self.0.ilog10() }
+            }
+        )* };
+    }
+    nonzero_unsigned_impl! { u8 u16 u32 u64 u128 usize }
     pub type NonZeroU8 = NonZero<u8>;
     pub type NonZeroU16 = NonZero<u16>;
     pub type NonZeroU32 = NonZero<u32>;
@@ -2046,6 +2070,23 @@ pub mod collections {
     pub mod vec_deque { pub use super::VecDeque; }
     pub mod linked_list { pub use super::LinkedList; }
     pub mod binary_heap { pub use super::BinaryHeap; }
+
+    /// The error `try_reserve` returns. Allocation itself never fails here:
+    /// the only kind produced is a capacity beyond `isize::MAX` bytes.
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub struct TryReserveError {
+        kind: TryReserveErrorKind,
+    }
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub enum TryReserveErrorKind {
+        CapacityOverflow,
+    }
+    impl crate::fmt::Display for TryReserveError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("memory allocation failed because the computed capacity exceeded the collection's maximum")
+        }
+    }
+    impl crate::error::Error for TryReserveError {}
 }
 pub mod sync {
     pub mod atomic {

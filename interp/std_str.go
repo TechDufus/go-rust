@@ -1357,6 +1357,22 @@ func init() {
 			strGrow(strMut(recv), args[0].Int(), true)
 			return unitV
 		},
+		"try_reserve": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			sb := strMut(recv)
+			if !capacityFits(uint64(len(sb.B)), uint64(args[0].Int()), 1) {
+				return in.tryReserveErr()
+			}
+			strGrow(sb, args[0].Int(), false)
+			return okV(unitV)
+		},
+		"try_reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			sb := strMut(recv)
+			if !capacityFits(uint64(len(sb.B)), uint64(args[0].Int()), 1) {
+				return in.tryReserveErr()
+			}
+			strGrow(sb, args[0].Int(), true)
+			return okV(unitV)
+		},
 		"shrink_to_fit": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			sb := strMut(recv)
 			sb.B = append(make([]byte, 0, len(sb.B)), sb.B...)

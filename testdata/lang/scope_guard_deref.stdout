@@ -1,0 +1,5 @@
+dropping 3
+[7, 9, 0]
+guard 2
+Ok(()) [4, 5, 0]
+Err("zero")

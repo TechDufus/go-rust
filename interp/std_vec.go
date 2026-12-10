@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"math"
 	"sort"
 	"strings"
 
@@ -509,10 +510,13 @@ func init() {
 			}
 			return unitV
 		},
-		// Allocation never fails in the interpreter.
-		"try_reserve":       func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
-		"try_reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return okV(unitV) },
-		"shrink_to":         func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
+		"try_reserve": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.vecTryReserve(listOf(recv), uint64(args[0].Int()), false)
+		},
+		"try_reserve_exact": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return in.vecTryReserve(listOf(recv), uint64(args[0].Int()), true)
+		},
+		"shrink_to": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return unitV },
 		"into_boxed_slice": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return boxV(Value{T: VSlice, R: recv.R})
 		},
@@ -1318,6 +1322,38 @@ func intoIterMode(c *callCtx, recv *Value) iterMode {
 		return iterRef
 	}
 	return iterValue
+}
+
+// capacityFits reports whether len+add elements of elemSize bytes stay within
+// what std's RawVec allows: no usize overflow and at most isize::MAX bytes
+// (zero-sized elements never overflow).
+func capacityFits(length, add, elemSize uint64) bool {
+	need := length + add
+	if need < add {
+		return false
+	}
+	return elemSize == 0 || need <= math.MaxInt64/elemSize
+}
+
+// tryReserveErr is `Err(TryReserveError { kind: CapacityOverflow })`.
+func (in *Interp) tryReserveErr() Value {
+	kind := Value{T: VEnum, R: &Enum{Def: in.stdType("collections", "TryReserveErrorKind")}}
+	return errV2(Value{T: VStruct, R: &Struct{Def: in.stdType("collections", "TryReserveError"), F: []Value{kind}}})
+}
+
+// vecTryReserve is Vec::try_reserve(_exact): grow, or CapacityOverflow.
+func (in *Interp) vecTryReserve(l *List, add uint64, exact bool) Value {
+	var size uint64 = 1
+	if l.Elem != nil {
+		size = in.layoutOf(l.Elem).size
+	} else if len(l.E) > 0 {
+		size = in.layoutOfValue(l.E[0]).size
+	}
+	if !capacityFits(uint64(len(l.E)), add, size) {
+		return in.tryReserveErr()
+	}
+	in.vecGrow(l, len(l.E)+int(add), exact)
+	return okV(unitV)
 }
 
 // vecGrow gives l room for need elements the way std's RawVec grows: exactly

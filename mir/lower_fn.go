@@ -490,6 +490,12 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 	}
+	// `&str` / `&[T]` (fat values) wanted as `&Self` with Self = str / [T]
+	// (`Q::equivalent(key, ..)` for Q = str): MIR's `&str` already is the
+	// reference, so the parameter's extra level points at a copy of it.
+	if want.Kind == TyRef && !want.Mut && want.Elem != nil && (want.Elem.Kind == TyStr || want.Elem.Kind == TySlice) && TypeEq(got, want.Elem) {
+		return Operand{Kind: OpCopy, Place: fb.refOfPlace(fb.toPlace(op), false)}
+	}
 	// &mut [T] <-> &[T] slice reborrow coercion
 	if want.Kind == TySlice && got.Kind == TySlice && TypeEq(got.Elem, want.Elem) {
 		tmp := fb.newTemp(want)

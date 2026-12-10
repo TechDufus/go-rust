@@ -29,6 +29,8 @@ type traitItemRef struct {
 // nativeFnEntity is a runtime-provided free function.
 type nativeFnEntity struct {
 	Name string
+	// Path is the full std path (`std::ptr::read`).
+	Path string
 	Fn   NativeFn
 }
 
@@ -1291,6 +1293,10 @@ func (in *Interp) valueTyDepth(v Value, depth int) *Ty {
 				pt = r.L.Elem
 			} else if r.I >= 0 && r.I < len(full) {
 				pt = in.valueTyDepth(full[r.I], depth+1)
+			} else if len(full) > 0 {
+				// One past the end (`as_mut_ptr().add(len)`): the list's items
+				// share the pointee type.
+				pt = in.valueTyDepth(full[0], depth+1)
 			}
 		}
 		return defTy(ptrDef, pt)

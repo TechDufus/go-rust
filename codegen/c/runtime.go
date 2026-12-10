@@ -80,6 +80,41 @@ typedef struct { const char *ptr; size_t len; } gr_str;
 typedef struct { char *ptr; size_t len; size_t cap; } gr_string;
 typedef struct { FILE *fp; } gr_file;
 typedef struct { struct timespec ts; } gr_instant;
+// std's DefaultHasher: SipHash-1-3 over the bytes written (keys 0, 0).
+typedef struct { uint64_t v0, v1, v2, v3, tail, length; unsigned ntail; } gr_sip;
+static inline gr_sip gr_sip_new(void) {
+    gr_sip s;
+    s.v0 = 0x736f6d6570736575ULL; s.v1 = 0x646f72616e646f6dULL;
+    s.v2 = 0x6c7967656e657261ULL; s.v3 = 0x7465646279746573ULL;
+    s.tail = 0; s.length = 0; s.ntail = 0;
+    return s;
+}
+#define GR_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
+static inline void gr_sip_round(gr_sip *s) {
+    s->v0 += s->v1; s->v1 = GR_ROTL(s->v1, 13); s->v1 ^= s->v0; s->v0 = GR_ROTL(s->v0, 32);
+    s->v2 += s->v3; s->v3 = GR_ROTL(s->v3, 16); s->v3 ^= s->v2;
+    s->v0 += s->v3; s->v3 = GR_ROTL(s->v3, 21); s->v3 ^= s->v0;
+    s->v2 += s->v1; s->v1 = GR_ROTL(s->v1, 17); s->v1 ^= s->v2; s->v2 = GR_ROTL(s->v2, 32);
+}
+static void gr_sip_write(gr_sip *s, const void *data, size_t n) {
+    const uint8_t *p = (const uint8_t *)data;
+    s->length += n;
+    for (size_t i = 0; i < n; i++) {
+        s->tail |= (uint64_t)p[i] << (8 * s->ntail);
+        if (++s->ntail == 8) {
+            s->v3 ^= s->tail; gr_sip_round(s); s->v0 ^= s->tail;
+            s->tail = 0; s->ntail = 0;
+        }
+    }
+}
+static inline uint64_t gr_sip_finish(const gr_sip *in) {
+    gr_sip s = *in;
+    uint64_t b = ((s.length & 0xff) << 56) | s.tail;
+    s.v3 ^= b; gr_sip_round(&s); s.v0 ^= b;
+    s.v2 ^= 0xff;
+    gr_sip_round(&s); gr_sip_round(&s); gr_sip_round(&s);
+    return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
+}
 typedef struct { gr_string *buf; int alt; } gr_fmt;
 typedef struct { int fd; } gr_tcplistener;
 typedef struct { int fd; } gr_tcpstream;

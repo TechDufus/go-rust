@@ -434,7 +434,7 @@ func (in *Interp) loadStd() error {
 	for path, fn := range freeFns {
 		i := strings.LastIndex(path, "::")
 		m := in.stdModule(strings.TrimPrefix(path[:i], "std::"))
-		m.Values[path[i+2:]] = &nativeFnEntity{Name: path[i+2:], Fn: fn}
+		m.Values[path[i+2:]] = &nativeFnEntity{Name: path[i+2:], Path: path, Fn: fn}
 	}
 	for path, mk := range freeConsts {
 		i := strings.LastIndex(path, "::")

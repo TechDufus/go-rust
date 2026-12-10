@@ -90,6 +90,8 @@ const (
 	TyOutput       // std::process::Output
 	TyExitStatus   // std::process::ExitStatus
 	TyDebugBuilder // fmt::DebugStruct/DebugTuple/DebugList/DebugSet/DebugMap; Name is the runtime kind (GR_DBG_*)
+	TyHasher       // std::hash::DefaultHasher (SipHash-1-3)
+	TyRandomState  // std::hash::RandomState (zero-sized here: fixed keys)
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -154,6 +156,8 @@ var (
 	CommandTy     = &Type{Kind: TyCommand}
 	OutputTy      = &Type{Kind: TyOutput}
 	ExitStatusTy  = &Type{Kind: TyExitStatus}
+	HasherTy      = &Type{Kind: TyHasher}
+	RandomStateTy = &Type{Kind: TyRandomState}
 )
 
 func (t *Type) IsInt() bool {
@@ -186,6 +190,35 @@ func (t *Type) IsFloat() bool {
 
 func (t *Type) IsNumeric() bool {
 	return t.IsInt() || t.IsFloat()
+}
+
+// instantiationLimit is rustc's default recursion limit, applied to the
+// nesting depth of a monomorphized function's type arguments.
+const instantiationLimit = 128
+
+// Depth is t's nesting depth (a scalar is 1), counted up to max.
+func (t *Type) Depth(max int) int {
+	if t == nil || max <= 0 {
+		return 0
+	}
+	d := 0
+	sub := func(c *Type) {
+		if c != nil && d < max {
+			if cd := c.Depth(max - 1); cd > d {
+				d = cd
+			}
+		}
+	}
+	sub(t.Elem)
+	sub(t.Key)
+	sub(t.Val)
+	sub(t.Ok)
+	sub(t.Err)
+	sub(t.Ret)
+	for _, e := range t.Elems {
+		sub(e)
+	}
+	return d + 1
 }
 
 func (t *Type) IsZeroSized() bool {

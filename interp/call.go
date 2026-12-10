@@ -217,6 +217,11 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 		if len(fn.Impl.SelfDef.Generics) > 0 {
 			fr.selfTy = in.implSelfTy(fn.Impl, fr)
 		}
+	} else if fn.Impl != nil && fn.Impl.SelfDef != nil && len(fn.Impl.SelfDef.Generics) > 0 && fr.selfTy.known() && fr.selfTy.Def == fn.Impl.SelfDef && !fullyTyped(fr.selfTy) {
+		// Self named without its arguments (`Bucket::f(base)`): bind them.
+		if st := in.implSelfTy(fn.Impl, fr); fullyTyped(st) {
+			fr.selfTy = st
+		}
 	}
 	if sig.SelfParam == nil && fn.Impl != nil && fn.Impl.Item != nil && fr.want.known() && !fullyTyped(fr.selfTy) {
 		// `GenericArray::clone_from_slice(..)` / `Tiny::make(..)` without
@@ -628,9 +633,30 @@ func (in *Interp) implSelfTy(im *Impl, fr *Frame) *Ty {
 			return vt
 		}
 	}
+	// A static fn named without the type's arguments (`Bucket::from_base_index
+	// (base, i)` with `base: NonNull<T>`): bind the impl's parameters from the
+	// arguments and expected type, as uses of T in the body are.
+	if fr != nil && fr.fn != nil && im.SelfAST != nil && len(im.Params) > 0 {
+		env := make(map[string]*Ty, len(im.Params))
+		for _, p := range im.Params {
+			v := fr.tyEnv[p]
+			if !v.known() {
+				v = in.bindLazy(fr, p)
+			}
+			if !v.known() {
+				env = nil
+				break
+			}
+			env[p] = v
+		}
+		if env != nil {
+			if st := in.resolveTyIn(im.SelfAST, im.Mod, env, nil); st.known() && st.Def == im.SelfDef && fullyTyped(st) {
+				return st
+			}
+		}
+	}
 	t := defTy(im.SelfDef)
-	for _, g := range im.SelfDef.Generics {
-		_ = g
+	for range im.SelfDef.Generics {
 		t.Args = append(t.Args, inferTy)
 	}
 	return t
@@ -1113,7 +1139,15 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 				}
 			}
 		}
-		args := in.evalArgs(argExprs, fr, nil)
+		var argWants []*Ty
+		switch d.Path {
+		case "std::ptr::read", "std::ptr::read_unaligned", "std::ptr::read_volatile":
+			// `ptr::read(p.cast())` wanted as W reads a W through a `*const W`.
+			if want.known() && len(argExprs) == 1 {
+				argWants = []*Ty{defTy(ptrDef, want)}
+			}
+		}
+		args := in.evalArgs(argExprs, fr, argWants)
 		if in.ctl != ctlNone {
 			return unitV
 		}
@@ -2157,8 +2191,9 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
 	var recvPlace *Value
 	if w := in.convResultWant(e, fr, want); w != nil {
-		// `let x: u8 = s.parse().unwrap()`: type the receiver call.
-		v := in.evalMethodCall(e.Recv.(*syntax.MethodCallExpr), fr, w)
+		// `let x: u8 = s.parse().unwrap()` / `let c: NonZero<u8> =
+		// NonZero::new(6).unwrap()`: type the receiver call.
+		v := in.eval(e.Recv, fr, w)
 		recvPlace = new(Value)
 		*recvPlace = v
 	} else {

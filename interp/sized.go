@@ -52,6 +52,13 @@ func (ck *checker) stdMissingMethod(d *TypeDef, name string) bool {
 	case stringDef:
 		chain = append(chain, strDef)
 	}
+	// Arrays and Vec have every slice method, String every str method
+	// (unsizing / Deref in method probing).
+	for _, c := range chain[1:] {
+		if realStdMethods[stdMethodKey(c)][name] {
+			return false
+		}
+	}
 	if ck.userMayProvide(chain, name) {
 		return false
 	}

@@ -2596,6 +2596,9 @@ func (ck *checker) fieldTy(def *TypeDef, f *FieldDef, args []*Ty) (t *Ty) {
 
 func (ck *checker) call(e *syntax.CallExpr) *Ty {
 	pe, isPath := e.Fn.(*syntax.PathExpr)
+	if isPath {
+		ck.stdDeprecatedPath(pe)
+	}
 	if !isPath {
 		ft := ck.expr(e.Fn)
 		ck.checkUnsafeCallExtra(e)
@@ -3964,6 +3967,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	ck.elemBounds(e, recv)
 	ck.stdClosureArgs(e, recv)
 	ck.stdUnsafeMethod(e, recv)
+	ck.stdDeprecatedMethod(e, recv)
 	ck.checkUnsafeMethodExtra(e, recv, derefBase(recv))
 	if rb := derefBase(recv); rb.known() {
 		recvMut := ck.needsMutSelf(rb, e.Method)

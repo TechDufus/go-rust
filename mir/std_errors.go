@@ -13,6 +13,9 @@ var stdErrorKinds = map[string][]string{
 	"IntErrorKind":   {"Empty", "InvalidDigit", "PosOverflow", "NegOverflow", "Zero"},
 	"FloatErrorKind": {"Empty", "Invalid"},
 	"CharErrorKind":  {"EmptyString", "TooManyChars"},
+	// TryReserveErrorKind: allocation never fails natively, so only the
+	// capacity overflow kind is produced.
+	"TryReserveErrorKind": {"CapacityOverflow"},
 }
 
 // stdErrorStruct describes an error struct: its single field (named, tuple
@@ -48,6 +51,9 @@ var stdErrorStructs = map[string]stdErrorStruct{
 	}},
 	"ParseBoolError":   {msgs: []string{"provided string was not `true` or `false`"}},
 	"CharTryFromError": {field: "0", msgs: []string{"converted integer out of range for `char`"}},
+	"TryReserveError": {field: "kind", kind: "TryReserveErrorKind", msgs: []string{
+		"memory allocation failed because the computed capacity exceeded the collection's maximum",
+	}},
 }
 
 func stdErrorCName(name string) string { return "gr_ty_std__" + name }

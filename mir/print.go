@@ -149,6 +149,10 @@ func (t *Type) String() string {
 		return "ExitStatus"
 	case TyDebugBuilder:
 		return "DebugBuilder"
+	case TyHasher:
+		return "DefaultHasher"
+	case TyRandomState:
+		return "RandomState"
 	default:
 		return "<unknown>"
 	}
@@ -301,6 +305,10 @@ func (t *Type) Mangle() string {
 		return "exitstatus"
 	case TyDebugBuilder:
 		return "dbgb"
+	case TyHasher:
+		return "hasher"
+	case TyRandomState:
+		return "randomstate"
 	default:
 		return "unk"
 	}

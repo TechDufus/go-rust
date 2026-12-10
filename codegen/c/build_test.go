@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	cgen "github.com/TechDufus/go-rust/codegen/c"
 	"github.com/TechDufus/go-rust/interp"
@@ -182,6 +183,64 @@ func TestEmitMIRAndC(t *testing.T) {
 	}
 	if !strings.Contains(cBuf.String(), "int main(int argc, char **argv)") {
 		t.Fatalf("unexpected C output:\n%s", cBuf.String())
+	}
+}
+
+// Polymorphic recursion (`walk::<T>` instantiating `walk::<&T>`) is
+// rejected at rustc's recursion limit instead of lowering forever.
+func TestBuildPolymorphicRecursionLimit(t *testing.T) {
+	src := `
+fn walk<T: std::fmt::Debug>(x: T, n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    1 + walk(&x, n - 1)
+}
+fn main() { println!("{}", walk(1u8, 3)); }
+`
+	var out, errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- cgen.Build("t.rs", src, cgen.BuildOptions{Emit: "mir"}, &out, &errBuf) }()
+	select {
+	case code := <-done:
+		if code == 0 || !strings.Contains(errBuf.String(), "reached the recursion limit while instantiating `walk`") {
+			t.Fatalf("code %d, stderr %q", code, errBuf.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("lowering did not stop at the recursion limit")
+	}
+}
+
+// `slice::from_raw_parts_mut(p.cast(), n)` returned as `&mut [MaybeUninit<Tag>]`
+// (hashbrown's ctrl_slice): `cast` takes the slice's element type, and
+// writes through the slice reach the bytes. Native only: the interpreter
+// does not reinterpret a list's values through a cast pointer.
+func TestBuildRawSliceCastFromWant(t *testing.T) {
+	src := `
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+use std::slice;
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+struct Tag(u8);
+struct Inner { ctrl: NonNull<u8>, n: usize }
+impl Inner {
+    fn ctrl_slice(&mut self) -> &mut [MaybeUninit<Tag>] {
+        unsafe { slice::from_raw_parts_mut(self.ctrl.as_ptr().cast(), self.n) }
+    }
+}
+fn main() {
+    let mut bytes = [1u8, 2, 3];
+    let mut t = Inner { ctrl: NonNull::new(bytes.as_mut_ptr()).unwrap(), n: 3 };
+    let s = t.ctrl_slice();
+    s[1] = MaybeUninit::new(Tag(9));
+    println!("{:?} {}", unsafe { s[0].assume_init() }, s.len());
+    println!("{:?}", bytes);
+}
+`
+	out, code := buildAndRun(t, "raw_slice_cast", src, false)
+	if want := "Tag(1) 3\n[1, 9, 3]\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
 
