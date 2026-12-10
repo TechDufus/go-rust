@@ -5550,6 +5550,14 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			return fb.lowerDefaultValue(HasherTy, pos), true
 		}
 
+	case "SipHasher":
+		// The deprecated std::hash::SipHasher: SipHash-2-4, same interface.
+		if (last == "new" || last == "default") && len(args) == 0 {
+			tmp := fb.newTemp(HasherTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "hasher_new24", Type: HasherTy})
+			return Operand{Kind: OpCopy, Place: tmp}, true
+		}
+
 	case "RandomState":
 		if (last == "new" || last == "default") && len(args) == 0 {
 			return fb.lowerDefaultValue(RandomStateTy, pos), true
@@ -6095,21 +6103,23 @@ func (fb *fnBuilder) literalRecvType(e *syntax.MethodCallExpr) *Type {
 		r = unwrapParens(u.X)
 	}
 	lit, ok := r.(*syntax.LitExpr)
-	if !ok || lit.Suffix != "" {
+	if !ok || lit.Suffix != "" || lit.Kind != syntax.LitInt && lit.Kind != syntax.LitFloat {
 		return nil
 	}
-	var cands []*Type
-	switch lit.Kind {
-	case syntax.LitInt:
-		cands = []*Type{I32Ty, I8Ty, I16Ty, I64Ty, I128Ty, IsizeTy, U8Ty, U16Ty, U32Ty, U64Ty, U128Ty, UsizeTy}
-	case syntax.LitFloat:
+	return fb.uniqueNumericImplType(e.Method, lit.Kind == syntax.LitFloat)
+}
+
+// uniqueNumericImplType is the one numeric type (integer, or float when
+// float) whose user impls provide method, when that is not the literal
+// default (i32 / f64). Else nil.
+func (fb *fnBuilder) uniqueNumericImplType(method string, float bool) *Type {
+	cands := []*Type{I32Ty, I8Ty, I16Ty, I64Ty, I128Ty, IsizeTy, U8Ty, U16Ty, U32Ty, U64Ty, U128Ty, UsizeTy}
+	if float {
 		cands = []*Type{F64Ty, F32Ty}
-	default:
-		return nil
 	}
 	var found *Type
 	for i, t := range cands {
-		fn, _, _ := fb.l.lookupMethodIn(t, e.Method, fb.mod)
+		fn, _, _ := fb.l.lookupMethodIn(t, method, fb.mod)
 		if fn == nil || fn.Item == nil {
 			continue
 		}
@@ -6119,6 +6129,198 @@ func (fb *fnBuilder) literalRecvType(e *syntax.MethodCallExpr) *Type {
 		found = t
 	}
 	return found
+}
+
+// litMethodLetHint types `let x = Box::new(3)` (any `Box::new` / `Rc::new`
+// nesting around an unsuffixed literal) from a later `x.m()`: the literal
+// takes the one numeric type whose user impls provide m, as rustc's method
+// probe through the boxes does. Else nil.
+func (fb *fnBuilder) litMethodLetHint(name string, init syntax.Expr, rest []syntax.Stmt) *Type {
+	var shape func(e syntax.Expr) (wrap []TypeKind, lit *syntax.LitExpr)
+	shape = func(e syntax.Expr) ([]TypeKind, *syntax.LitExpr) {
+		switch x := unwrapParens(e).(type) {
+		case *syntax.LitExpr:
+			if x.Suffix == "" && (x.Kind == syntax.LitInt || x.Kind == syntax.LitFloat) {
+				return nil, x
+			}
+		case *syntax.CallExpr:
+			pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+			if !ok || len(x.Args) != 1 || len(pe.Path.Segments) != 2 || pe.Path.Segments[1].Name != "new" {
+				return nil, nil
+			}
+			k := TyBox
+			switch pe.Path.Segments[0].Name {
+			case "Box":
+			case "Rc":
+				k = TyRc
+			default:
+				return nil, nil
+			}
+			w, l := shape(x.Args[0])
+			return append(w, k), l
+		}
+		return nil, nil
+	}
+	wrap, lit := shape(init)
+	if lit == nil {
+		return nil
+	}
+	var method string
+	var visit func(node any)
+	visit = func(node any) {
+		interp.VisitSyntax(node, func(n any) bool {
+			if method != "" {
+				return false
+			}
+			switch m := n.(type) {
+			case *syntax.MacroStmt:
+				// `assert_eq!(x.double(), 6)`: look into the expansion.
+				if m.Mac != nil {
+					e, ss := fb.l.cp.ExpandStmtMacro(m.Mac, fb.mod)
+					if e != nil {
+						visit(e)
+					}
+					for _, s := range ss {
+						visit(s)
+					}
+				}
+				return false
+			case *syntax.MacroExpr:
+				if m.Mac != nil {
+					if e := fb.l.cp.ExpandExprMacro(m.Mac, fb.mod); e != nil {
+						visit(e)
+					}
+				}
+				return false
+			case *syntax.MethodCallExpr:
+				if pe, ok := unwrapParens(m.Recv).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == name {
+					method = m.Method
+				}
+			}
+			return method == ""
+		})
+	}
+	for _, st := range rest {
+		if visit(st); method != "" {
+			break
+		}
+	}
+	if method == "" {
+		return nil
+	}
+	// K qualifies when K, or K under some of the receiver's boxes (`impl
+	// double for Box<usize>`), has a user method of that name.
+	cands := []*Type{I32Ty, I8Ty, I16Ty, I64Ty, I128Ty, IsizeTy, U8Ty, U16Ty, U32Ty, U64Ty, U128Ty, UsizeTy}
+	if lit.Kind == syntax.LitFloat {
+		cands = []*Type{F64Ty, F32Ty}
+	}
+	var found *Type
+	for i, c := range cands {
+		t, ok := c, false
+		for d := 0; d <= len(wrap) && !ok; d++ {
+			if fn, _, _ := fb.l.lookupMethodIn(t, method, fb.mod); fn != nil && fn.Item != nil {
+				ok = true
+			}
+			if d < len(wrap) {
+				t = &Type{Kind: wrap[d], Elem: t}
+			}
+		}
+		if !ok {
+			continue
+		}
+		if i == 0 || found != nil {
+			return nil
+		}
+		found = c
+	}
+	if found == nil {
+		return nil
+	}
+	t := found
+	for _, k := range wrap {
+		t = &Type{Kind: k, Elem: t}
+	}
+	return t
+}
+
+// boxRecvProbe finds the trait method `name` for a Box receiver the way
+// rustc's probe does: for each autoderef step U (recv, *recv, ..), first a
+// by-value receiver (`self` with Self = U, `self: Box<Self>` with U =
+// Box<Self>), then `&self` / `&mut self` with Self = U. It returns the
+// method, its Self, the impl substitution and the number of derefs to U.
+// Only traits in scope at the call (mod) are candidates.
+func (l *lowerer) boxRecvProbe(recv *Type, name string, mod *interp.Module) (*interp.FnDef, *Type, map[string]*Type, int) {
+	find := func(self *Type, want func(sp *syntax.SelfParam) bool) (*interp.FnDef, map[string]*Type) {
+		for _, tr := range l.allTraits {
+			if !l.traitInScope(tr, mod) {
+				continue
+			}
+			tf := tr.Fns[name]
+			for _, im := range tr.Impls {
+				fn := im.Fns[name]
+				if fn == nil {
+					fn = tf
+				}
+				if fn == nil || fn.Item == nil || fn.Item.Sig.SelfParam == nil || !want(fn.Item.Sig.SelfParam) {
+					continue
+				}
+				if sub, ok := l.matchImplSelf(im, self); ok {
+					return fn, sub
+				}
+			}
+		}
+		return nil, nil
+	}
+	isBoxSelf := func(t syntax.Type) bool {
+		pt, ok := t.(*syntax.PathType)
+		if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 {
+			return false
+		}
+		last := pt.Path.Segments[len(pt.Path.Segments)-1]
+		if last.Name != "Box" || last.Args == nil || len(last.Args.Args) != 1 {
+			return false
+		}
+		in, ok := last.Args.Args[0].Type.(*syntax.PathType)
+		return ok && in.Path != nil && len(in.Path.Segments) == 1 && in.Path.Segments[0].Name == "Self"
+	}
+	u := recv
+	for steps := 0; u != nil && steps < 8; steps++ {
+		if fn, sub := find(u, func(sp *syntax.SelfParam) bool { return sp.Type == nil && !sp.Ref }); fn != nil {
+			return fn, u, sub, steps
+		}
+		if u.Kind == TyBox && u.Elem != nil {
+			if fn, sub := find(u.Elem, func(sp *syntax.SelfParam) bool { return sp.Type != nil && isBoxSelf(sp.Type) }); fn != nil {
+				return fn, u.Elem, sub, steps
+			}
+		}
+		// Other typed receivers (`self: Box<Box<usize>>` in `impl T for
+		// Box<usize>`): for a non-generic impl, the declared type with Self
+		// = the impl's type must be U.
+		for _, tr := range l.allTraits {
+			if !l.traitInScope(tr, mod) {
+				continue
+			}
+			for _, im := range tr.Impls {
+				fn := im.Fns[name]
+				if fn == nil || fn.Item == nil || fn.Item.Sig.SelfParam == nil || fn.Item.Sig.SelfParam.Type == nil || isBoxSelf(fn.Item.Sig.SelfParam.Type) ||
+					im.Item == nil || len(im.Item.Generics.Params) > 0 || im.SelfAST == nil {
+					continue
+				}
+				st := l.resolveType(im.SelfAST, im.Mod, nil, nil)
+				if st != nil && TypeEq(l.resolveType(fn.Item.Sig.SelfParam.Type, fn.Mod, st, nil), u) {
+					return fn, st, map[string]*Type{}, steps
+				}
+			}
+		}
+		if fn, sub := find(u, func(sp *syntax.SelfParam) bool { return sp.Type == nil && sp.Ref }); fn != nil {
+			return fn, u, sub, steps
+		}
+		if u.Kind != TyBox {
+			break
+		}
+		u = u.Elem
+	}
+	return nil, nil, nil, 0
 }
 
 func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Operand {
@@ -6338,6 +6540,19 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	}
 	if !skipUserClone && foundFn == nil && !(isPrimRecv(recvTy) && isInherentPrimMethod(e.Method) && !fb.boundParamOffers(recvTy, e.Method)) {
 		foundFn, foundSelf, foundSub = fb.l.lookupMethodIn(recvTy, e.Method, fb.mod)
+		// A boxed receiver probes like rustc: at each autoderef step U the
+		// trait method whose declared receiver is U wins (`impl T for
+		// Box<usize>` over `impl T for usize`; `self: Box<Self>` reached
+		// through `Box<Box<usize>>`). Inherent methods keep priority.
+		if recvTy != nil && recvTy.Kind == TyBox && (foundFn == nil || foundFn.Impl != nil && foundFn.Impl.Trait != nil || foundFn.Trait != nil) {
+			if fn, st, sub, steps := fb.l.boxRecvProbe(recvTy, e.Method, fb.mod); fn != nil {
+				for range steps {
+					recvPlace = fb.derefPlace(recvPlace)
+				}
+				recvTy = recvPlace.Type
+				foundFn, foundSelf, foundSub = fn, st, sub
+			}
+		}
 		// Several impls of one generic trait define the method
 		// (`Distribution<u32>` / `Distribution<f64>` / `Distribution<[T; N]>`
 		// for `Standard`): the wanted result type picks the impl.
@@ -13000,6 +13215,22 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		if bty.Kind == TyPtr && len(e.Args) == 0 {
 			tmp := fb.newTemp(BoolTy)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "ptr_is_null", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: BoolTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "align_offset", "is_aligned":
+		// Raw-pointer alignment queries, in units of the pointee (`T`).
+		if bty.Kind == TyPtr && bty.Elem != nil && len(e.Args) == map[string]int{"align_offset": 1, "is_aligned": 0}[e.Method] {
+			elems := []Operand{{Kind: OpCopy, Place: base}}
+			if len(e.Args) == 1 {
+				elems = append(elems, fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy))
+			}
+			rt := BoolTy
+			if e.Method == "align_offset" {
+				rt = UsizeTy
+			}
+			tmp := fb.newTemp(rt)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "ptr_" + e.Method, Elems: elems, TyArgs: []*Type{bty.Elem}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 

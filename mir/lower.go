@@ -122,20 +122,23 @@ type rangeMapInfo struct {
 }
 
 type lowerer struct {
-	cp            *interp.CheckedProgram
-	prog          *Program
-	structMap     map[string]*StructDef
-	enumMap       map[string]*EnumDef
-	fnMap         map[string]*Function
-	externMap     map[string]*ExternFn
-	staticMap     map[string]*StaticDef
-	staticDefs    []staticEntry
-	allTraits     []*interp.TraitDef
-	dynMap        map[string]*DynTraitDef
-	vtMap         map[string]*VTableDef
-	closureTypes  map[string]*ClosureInfo
-	mapEntryTypes map[string]*mapEntryInfo
-	rangeMapFns   map[string]*rangeMapInfo
+	cp         *interp.CheckedProgram
+	prog       *Program
+	structMap  map[string]*StructDef
+	enumMap    map[string]*EnumDef
+	fnMap      map[string]*Function
+	externMap  map[string]*ExternFn
+	staticMap  map[string]*StaticDef
+	staticDefs []staticEntry
+	allTraits  []*interp.TraitDef
+	// traitNames / usedTraitNames give each trait a unique mangled name.
+	traitNames     map[*interp.TraitDef]string
+	usedTraitNames map[string]int
+	dynMap         map[string]*DynTraitDef
+	vtMap          map[string]*VTableDef
+	closureTypes   map[string]*ClosureInfo
+	mapEntryTypes  map[string]*mapEntryInfo
+	rangeMapFns    map[string]*rangeMapInfo
 	// patMacros caches the expansion of each macro written in pattern
 	// position, so matching and binding see the same pattern.
 	patMacros map[*syntax.MacroCall]syntax.Pat
@@ -1392,7 +1395,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return &Type{Kind: TyBufReader, Elem: inner}
 	case "Instant", "SystemTime":
 		return InstantTy
-	case "DefaultHasher":
+	case "DefaultHasher", "SipHasher":
 		return HasherTy
 	case "RandomState":
 		return RandomStateTy
@@ -1762,7 +1765,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return &Type{Kind: TyBufReader, Elem: inner}
 		case "Instant", "SystemTime":
 			return InstantTy
-		case "DefaultHasher":
+		case "DefaultHasher", "SipHasher":
 			return HasherTy
 		case "RandomState":
 			return RandomStateTy
@@ -2144,7 +2147,7 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 		b.WriteString(selfTy.Mangle())
 		b.WriteString("__")
 		if fn.Impl != nil && fn.Impl.Trait != nil {
-			b.WriteString(sanitizeIdent(fn.Impl.Trait.Name))
+			b.WriteString(l.traitMangle(fn.Impl.Trait))
 			if fn.Impl.TraitPath != nil && len(fn.Impl.TraitPath.Segments) > 0 {
 				tseg := fn.Impl.TraitPath.Segments[len(fn.Impl.TraitPath.Segments)-1]
 				if tseg.Args != nil {
@@ -2217,6 +2220,28 @@ afterFnName:
 		}
 	}
 	return b.String()
+}
+
+// traitMangle names a trait in mangled method names: its own name, with a
+// numeric suffix for a later, distinct trait of the same name (two modules
+// each declaring `trait double` with `impl double for Box<usize>`).
+func (l *lowerer) traitMangle(tr *interp.TraitDef) string {
+	if n, ok := l.traitNames[tr]; ok {
+		return n
+	}
+	if l.traitNames == nil {
+		l.traitNames = map[*interp.TraitDef]string{}
+		l.usedTraitNames = map[string]int{}
+	}
+	n := sanitizeIdent(tr.Name)
+	if k := l.usedTraitNames[n]; k > 0 {
+		l.usedTraitNames[n] = k + 1
+		n = fmt.Sprintf("%s_t%d", n, k)
+	} else {
+		l.usedTraitNames[n] = 1
+	}
+	l.traitNames[tr] = n
+	return n
 }
 
 // isAPITParam reports whether a parameter's type is argument-position

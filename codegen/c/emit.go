@@ -1894,6 +1894,8 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		}
 	case "hasher_new":
 		fmt.Fprintf(out, "    %s = gr_sip_new();\n", dst)
+	case "hasher_new24":
+		fmt.Fprintf(out, "    %s = gr_sip_new24();\n", dst)
 	case "hasher_finish":
 		fmt.Fprintf(out, "    %s = gr_sip_finish(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "hasher_write_val":
@@ -2928,6 +2930,18 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = (%s)((const uint8_t *)(%s) %s (%s));\n", dst, e.cType(rv.Type), e.emitOp(fn, rv.Elems[0]), rv.Op, e.emitOp(fn, rv.Elems[1]))
 	case "ptr_is_null":
 		fmt.Fprintf(out, "    %s = ((%s) == NULL);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "ptr_align_offset", "ptr_is_aligned":
+		et := rv.TyArgs[0]
+		size, align := "0", "1"
+		if !et.IsZeroSized() {
+			size, align = fmt.Sprintf("sizeof(%s)", e.cType(et)), fmt.Sprintf("_Alignof(%s)", e.cType(et))
+		}
+		p := e.emitOp(fn, rv.Elems[0])
+		if rv.Intrinsic == "ptr_align_offset" {
+			fmt.Fprintf(out, "    %s = gr_ptr_align_offset((uintptr_t)(%s), %s, %s);\n", dst, p, size, e.emitOp(fn, rv.Elems[1]))
+		} else {
+			fmt.Fprintf(out, "    %s = ((uintptr_t)(%s) %% %s) == 0;\n", dst, p, align)
+		}
 	case "ptr_eq", "ptr_addr_eq":
 		at := rv.Elems[0].Type()
 		a := e.emitOp(fn, rv.Elems[0])

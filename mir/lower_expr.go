@@ -552,6 +552,13 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 			}
 			fb.terminate(Terminator{Kind: TermPanic, PanicMsg: msg})
 			return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
+		case "assert", "assert_cmp":
+			if ds := desugarAssert(x); ds != nil {
+				if x.Name == "assert_cmp" {
+					return fb.lowerAssertCmp(x, ds.(*syntax.BlockExpr))
+				}
+				return fb.lowerExpr(ds, UnitTy)
+			}
 		}
 		return fb.unitOp()
 
@@ -1851,6 +1858,13 @@ func (fb *fnBuilder) lowerBinary(x *syntax.BinaryExpr, want *Type) Operand {
 	var opWant *Type
 	if !isCmp {
 		opWant = want
+	} else if isVecInit(x.L) || isArrayLit(x.L) {
+		// `vec![17] == v` with v: Vec<u8>: the literal takes the other
+		// side's element type (read syntactically, so the right operand is
+		// still evaluated second).
+		if rt := fb.syntacticExprType(x.R); rt != nil && !isDefaultGenericTy(rt) {
+			opWant = seqLitHint(x.L, rt)
+		}
 	}
 	lhs := fb.lowerExpr(x.L, opWant)
 	// Auto-deref references / Box / Rc on numeric / cmp ops (e.g. `r * r`, `Box::new(100) < Box::new(101)`)
@@ -4996,4 +5010,203 @@ func (fb *fnBuilder) lowerCondExpr(c syntax.Expr) Operand {
 		fb.markMoved(Operand{Kind: OpCopy, Place: Place{Local: LocalID(id), Type: loc.Type}})
 	}
 	return v
+}
+
+// desugarAssert rewrites the builtin `assert` / `assert_cmp` expansions as
+// plain syntax: `if !(c) { panic }`, and for assert_eq! / assert_ne!
+// `{ let l = &L; let r = &R; if !(*l OP *r) { panic!(..) } }` with rustc's
+// message (`assertion `left == right` failed[: msg]\n  left: ..\n right: ..`).
+func desugarAssert(x *syntax.BuiltinExpr) syntax.Expr {
+	pos := x.Pos
+	base := syntax.ExprBase{Pos: pos}
+	name := func(s string) syntax.Expr {
+		return &syntax.PathExpr{ExprBase: base, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: s, Pos: pos}}}}
+	}
+	not := func(e syntax.Expr) syntax.Expr {
+		return &syntax.UnaryExpr{ExprBase: base, Op: "!", X: &syntax.ParenExpr{ExprBase: base, X: e}}
+	}
+	block := func(stmts ...syntax.Stmt) *syntax.BlockExpr {
+		return &syntax.BlockExpr{ExprBase: base, Stmts: stmts}
+	}
+	switch x.Name {
+	case "assert":
+		if len(x.Args) != 1 {
+			return nil
+		}
+		p := &syntax.BuiltinExpr{ExprBase: base, Name: "panic", Text: x.Text, Fmt: x.Fmt}
+		return &syntax.IfExpr{ExprBase: base, Cond: not(x.Args[0]), Then: block(&syntax.ExprStmt{Expr: p, Semi: true})}
+	case "assert_cmp":
+		if len(x.Args) != 2 {
+			return nil
+		}
+		const ln, rn = "__gr_assert_left", "__gr_assert_right"
+		deref := func(s string) syntax.Expr { return &syntax.UnaryExpr{ExprBase: base, Op: "*", X: name(s)} }
+		ref := func(e syntax.Expr) syntax.Expr { return &syntax.RefExpr{ExprBase: base, X: e} }
+		f := &syntax.FormatArgsExpr{ExprBase: base}
+		f.Pieces = append(f.Pieces, syntax.FmtPiece{Lit: "assertion `left " + x.Text + " right` failed"})
+		if x.Fmt != nil {
+			f.Pieces = append(f.Pieces, syntax.FmtPiece{Lit: ": "})
+			f.Pieces = append(f.Pieces, x.Fmt.Pieces...)
+			f.Args = append(f.Args, x.Fmt.Args...)
+		}
+		n := len(f.Args)
+		f.Args = append(f.Args, deref(ln), deref(rn))
+		f.Pieces = append(f.Pieces,
+			syntax.FmtPiece{Lit: "\n  left: "}, syntax.FmtPiece{IsArg: true, Arg: n, Spec: syntax.FmtSpec{Trait: "?"}},
+			syntax.FmtPiece{Lit: "\n right: "}, syntax.FmtPiece{IsArg: true, Arg: n + 1, Spec: syntax.FmtSpec{Trait: "?"}})
+		p := &syntax.BuiltinExpr{ExprBase: base, Name: "panic", Fmt: f}
+		cmp := &syntax.BinaryExpr{ExprBase: base, Op: x.Text, L: deref(ln), R: deref(rn)}
+		return block(
+			&syntax.LetStmt{Pos: pos, Pat: &syntax.IdentPat{Name: ln, Pos: pos}, Init: ref(x.Args[0])},
+			&syntax.LetStmt{Pos: pos, Pat: &syntax.IdentPat{Name: rn, Pos: pos}, Init: ref(x.Args[1])},
+			&syntax.ExprStmt{Expr: &syntax.IfExpr{ExprBase: base, Cond: not(cmp), Then: block(&syntax.ExprStmt{Expr: p, Semi: true})}},
+		)
+	}
+	return nil
+}
+
+// lowerAssertCmp lowers assert_eq! / assert_ne! (desugared as ds): the
+// operands are evaluated left to right, each typed by the other as rustc
+// unifies them (`assert_eq!((b.f)(), 0xca7f000d)` makes the literal an
+// isize; an unsuffixed literal on the left takes the right's type), then
+// bound by reference to the names ds's comparison and message use.
+func (fb *fnBuilder) lowerAssertCmp(x *syntax.BuiltinExpr, ds *syntax.BlockExpr) Operand {
+	lE, rE := x.Args[0], x.Args[1]
+	var l, r Operand
+	if isLitLike(lE) && !isLitLike(rE) {
+		r = fb.lowerExpr(rE, nil)
+		l = fb.lowerExpr(lE, seqLitHint(lE, r.Type()))
+	} else {
+		l = fb.lowerExpr(lE, nil)
+		r = fb.lowerExpr(rE, seqLitHint(rE, l.Type()))
+	}
+	if fb.termSet(fb.cur) {
+		return fb.unitOp()
+	}
+	if lt, rt := l.Type(), r.Type(); lt != nil && rt != nil && !TypeEq(lt, rt) && lt.IsNumeric() && rt.IsNumeric() {
+		if r.Kind == OpConst {
+			r = fb.coerce(r, lt)
+		} else if l.Kind == OpConst {
+			l = fb.coerce(l, rt)
+		}
+	}
+	fb.pushScope()
+	for i, op := range []Operand{l, r} {
+		name := []string{"__gr_assert_left", "__gr_assert_right"}[i]
+		p := fb.toPlace(op)
+		rt := &Type{Kind: TyRef, Elem: p.Type}
+		id := fb.newLocal(name, rt, false)
+		fb.emitAssign(Place{Local: id, Type: rt}, Rvalue{Kind: RvRef, Place: p, Type: rt})
+		fb.bindNameMarked(name, 0, id)
+	}
+	if es, ok := ds.Stmts[len(ds.Stmts)-1].(*syntax.ExprStmt); ok {
+		fb.lowerExpr(es.Expr, UnitTy)
+	}
+	fb.popScope()
+	return fb.unitOp()
+}
+
+// isUnsuffixedNumLit reports an unsuffixed (possibly negated) numeric literal.
+func isUnsuffixedNumLit(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.LitExpr:
+		return (x.Kind == syntax.LitInt || x.Kind == syntax.LitFloat) && x.Suffix == ""
+	case *syntax.UnaryExpr:
+		return x.Op == "-" && isUnsuffixedNumLit(x.X)
+	}
+	return false
+}
+
+// isLitLike reports an expression whose type comes from what it is
+// compared with: an unsuffixed numeric literal, an array literal, or
+// `Some` / `Ok` / `Err` / `None` around such (`assert_eq!(Ok(1), r)`).
+// It has no side effects, so it may be lowered after the other side.
+func isLitLike(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.CallExpr:
+		pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+		if !ok || len(pe.Path.Segments) != 1 || len(x.Args) != 1 {
+			return false
+		}
+		switch pe.Path.Segments[0].Name {
+		case "Some", "Ok", "Err":
+			a := unwrapParens(x.Args[0])
+			if l, isLit := a.(*syntax.LitExpr); isLit {
+				return l.Suffix == "" || l.Kind == syntax.LitStr
+			}
+			return isLitLike(a)
+		}
+		return false
+	case *syntax.PathExpr:
+		return len(x.Path.Segments) == 1 && x.Path.Segments[0].Name == "None"
+	case *syntax.MacroExpr:
+		// `vec![17, 2]` / `vec![0; 3]` of unsuffixed integer literals.
+		if x.Mac == nil || x.Mac.Path == nil || len(x.Mac.Path.Segments) == 0 || x.Mac.Path.Segments[len(x.Mac.Path.Segments)-1].Name != "vec" || len(x.Mac.Tokens) == 0 {
+			return false
+		}
+		for _, t := range x.Mac.Tokens {
+			switch {
+			case t.Kind == syntax.Int && !strings.ContainsAny(t.Text, "iu"):
+			case t.Kind == syntax.Punct && (t.Text == "," || t.Text == ";"):
+			default:
+				return false
+			}
+		}
+		return true
+	}
+	return isUnsuffixedNumLit(e) || isArrayLit(e)
+}
+
+// isArrayLit reports an array literal, possibly borrowed (`[1, 2]`, `&[0; 3]`).
+func isArrayLit(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.ArrayExpr, *syntax.ArrayRepeatExpr:
+		return true
+	case *syntax.RefExpr:
+		return isArrayLit(x.X)
+	}
+	return false
+}
+
+// seqLitHint is the expected type for e compared against a value of type
+// other: an array literal compared with a Vec / slice / array takes its
+// element type (`assert_eq!(v, [0, 1, 2])` with v: Vec<usize>); otherwise
+// other itself.
+func seqLitHint(e syntax.Expr, other *Type) *Type {
+	if other == nil || !isArrayLit(e) {
+		return other
+	}
+	o := other
+	for o != nil && o.Kind == TyRef {
+		o = o.Elem
+	}
+	if o == nil || (o.Kind != TyVec && o.Kind != TySlice && o.Kind != TyArray) || o.Elem == nil {
+		return other
+	}
+	var arr *syntax.ArrayExpr
+	inner := unwrapParens(e)
+	refs := 0
+	for {
+		re, ok := inner.(*syntax.RefExpr)
+		if !ok {
+			break
+		}
+		refs++
+		inner = unwrapParens(re.X)
+	}
+	n := int64(-1)
+	if a, ok := inner.(*syntax.ArrayExpr); ok {
+		arr = a
+		n = int64(len(arr.Elems))
+	} else if o.Kind == TyArray {
+		n = o.Len
+	}
+	if n < 0 {
+		return nil
+	}
+	h := &Type{Kind: TyArray, Elem: o.Elem, Len: n}
+	for ; refs > 0; refs-- {
+		h = &Type{Kind: TyRef, Elem: h}
+	}
+	return h
 }

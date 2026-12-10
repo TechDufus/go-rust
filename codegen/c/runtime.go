@@ -80,15 +80,19 @@ typedef struct { const char *ptr; size_t len; } gr_str;
 typedef struct { char *ptr; size_t len; size_t cap; } gr_string;
 typedef struct { FILE *fp; } gr_file;
 typedef struct { struct timespec ts; } gr_instant;
-// std's DefaultHasher: SipHash-1-3 over the bytes written (keys 0, 0).
-typedef struct { uint64_t v0, v1, v2, v3, tail, length; unsigned ntail; } gr_sip;
-static inline gr_sip gr_sip_new(void) {
+// std's DefaultHasher: SipHash-1-3 over the bytes written (keys 0, 0); the
+// deprecated std::hash::SipHasher is SipHash-2-4 (cr/dr: rounds per word /
+// at finish).
+typedef struct { uint64_t v0, v1, v2, v3, tail, length; unsigned ntail, cr, dr; } gr_sip;
+static inline gr_sip gr_sip_new_rounds(unsigned cr, unsigned dr) {
     gr_sip s;
     s.v0 = 0x736f6d6570736575ULL; s.v1 = 0x646f72616e646f6dULL;
     s.v2 = 0x6c7967656e657261ULL; s.v3 = 0x7465646279746573ULL;
-    s.tail = 0; s.length = 0; s.ntail = 0;
+    s.tail = 0; s.length = 0; s.ntail = 0; s.cr = cr; s.dr = dr;
     return s;
 }
+static inline gr_sip gr_sip_new(void) { return gr_sip_new_rounds(1, 3); }
+static inline gr_sip gr_sip_new24(void) { return gr_sip_new_rounds(2, 4); }
 #define GR_ROTL(x, b) (((x) << (b)) | ((x) >> (64 - (b))))
 static inline void gr_sip_round(gr_sip *s) {
     s->v0 += s->v1; s->v1 = GR_ROTL(s->v1, 13); s->v1 ^= s->v0; s->v0 = GR_ROTL(s->v0, 32);
@@ -102,7 +106,9 @@ static void gr_sip_write(gr_sip *s, const void *data, size_t n) {
     for (size_t i = 0; i < n; i++) {
         s->tail |= (uint64_t)p[i] << (8 * s->ntail);
         if (++s->ntail == 8) {
-            s->v3 ^= s->tail; gr_sip_round(s); s->v0 ^= s->tail;
+            s->v3 ^= s->tail;
+            for (unsigned r = 0; r < s->cr; r++) gr_sip_round(s);
+            s->v0 ^= s->tail;
             s->tail = 0; s->ntail = 0;
         }
     }
@@ -110,9 +116,11 @@ static void gr_sip_write(gr_sip *s, const void *data, size_t n) {
 static inline uint64_t gr_sip_finish(const gr_sip *in) {
     gr_sip s = *in;
     uint64_t b = ((s.length & 0xff) << 56) | s.tail;
-    s.v3 ^= b; gr_sip_round(&s); s.v0 ^= b;
+    s.v3 ^= b;
+    for (unsigned r = 0; r < s.cr; r++) gr_sip_round(&s);
+    s.v0 ^= b;
     s.v2 ^= 0xff;
-    gr_sip_round(&s); gr_sip_round(&s); gr_sip_round(&s);
+    for (unsigned r = 0; r < s.dr; r++) gr_sip_round(&s);
     return s.v0 ^ s.v1 ^ s.v2 ^ s.v3;
 }
 typedef struct { gr_string *buf; int alt; } gr_fmt;
@@ -148,6 +156,18 @@ static _Noreturn void gr_panic_str(gr_str msg) {
 static inline gr_str gr_str_lit(const char *s, size_t n) {
     gr_str r = { s, n };
     return r;
+}
+
+// ptr::align_offset: the elements of size s to add to address p so it is
+// a-aligned (usize::MAX when no count works); a must be a power of two.
+static inline size_t gr_ptr_align_offset(uintptr_t p, size_t s, size_t a) {
+    if (a == 0 || (a & (a - 1)) != 0) gr_panic_str(gr_str_lit("align_offset: align is not a power-of-two", 41));
+    if (p % a == 0) return 0;
+    if (s == 0) return SIZE_MAX;
+    for (size_t k = 1; k < a; k++) {
+        if ((p + k * s) % a == 0) return k;
+    }
+    return SIZE_MAX;
 }
 
 static inline bool gr_str_eq(gr_str a, gr_str b) {

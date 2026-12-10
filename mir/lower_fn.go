@@ -1013,6 +1013,9 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				if lit, isLit := unwrapParens(x.Init).(*syntax.LitExpr); initHint == nil && isLit && lit.Suffix == "" && (lit.Kind == syntax.LitInt || lit.Kind == syntax.LitFloat) {
 					initHint = fb.litLetBoundHint(pat.Name, rest, lit.Kind == syntax.LitFloat)
 				}
+				if initHint == nil && annTy == nil {
+					initHint = fb.litMethodLetHint(pat.Name, x.Init, rest)
+				}
 			case *syntax.TuplePat:
 				// Partial hints (unknown elements nil) still drive tuple literals,
 				// if/match arms and generic return inference (`Kind::split_blocks(x)`).

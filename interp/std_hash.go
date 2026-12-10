@@ -8,21 +8,31 @@ import (
 )
 
 // sip13 is std's SipHasher13 (core::hash::sip), the algorithm behind
-// DefaultHasher: a byte stream hasher, so any split of the same bytes
-// across write calls gives the same result.
+// DefaultHasher, or with 2-4 rounds the deprecated SipHasher (SipHash-2-4):
+// a byte stream hasher, so any split of the same bytes across write calls
+// gives the same result.
 type sip13 struct {
 	v0, v1, v2, v3 uint64
 	tail           uint64 // unprocessed bytes, little endian
 	ntail          uint   // how many bytes tail holds
 	length         uint64
+	cRounds        int // rounds per compressed word
+	dRounds        int // finalization rounds
 }
 
-func newSip13(k0, k1 uint64) *sip13 {
+func newSip13(k0, k1 uint64) *sip13 { return newSip(k0, k1, 1, 3) }
+
+// newSip24 is std::hash::SipHasher's SipHash-2-4.
+func newSip24(k0, k1 uint64) *sip13 { return newSip(k0, k1, 2, 4) }
+
+func newSip(k0, k1 uint64, c, d int) *sip13 {
 	return &sip13{
-		v0: k0 ^ 0x736f6d6570736575,
-		v1: k1 ^ 0x646f72616e646f6d,
-		v2: k0 ^ 0x6c7967656e657261,
-		v3: k1 ^ 0x7465646279746573,
+		v0:      k0 ^ 0x736f6d6570736575,
+		v1:      k1 ^ 0x646f72616e646f6d,
+		v2:      k0 ^ 0x6c7967656e657261,
+		v3:      k1 ^ 0x7465646279746573,
+		cRounds: c,
+		dRounds: d,
 	}
 }
 
@@ -45,7 +55,9 @@ func (s *sip13) round() {
 
 func (s *sip13) compress(m uint64) {
 	s.v3 ^= m
-	s.round()
+	for range s.cRounds {
+		s.round()
+	}
 	s.v0 ^= m
 }
 
@@ -81,12 +93,14 @@ func (s *sip13) Sum64() uint64 {
 	t := *s
 	b := (t.length&0xff)<<56 | t.tail
 	t.v3 ^= b
-	t.round()
+	for range t.cRounds {
+		t.round()
+	}
 	t.v0 ^= b
 	t.v2 ^= 0xff
-	t.round()
-	t.round()
-	t.round()
+	for range t.dRounds {
+		t.round()
+	}
 	return t.v0 ^ t.v1 ^ t.v2 ^ t.v3
 }
 

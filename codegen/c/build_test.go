@@ -211,6 +211,29 @@ fn main() { println!("{}", walk(1u8, 3)); }
 	}
 }
 
+// Two modules each declare `trait double` and implement it for the same
+// type: the methods need distinct C names, and each call resolves to the
+// trait in scope (native only: the interpreter's method lookup does not
+// filter traits by scope yet).
+func TestBuildSameNameTraitsAcrossModules(t *testing.T) {
+	src := `mod a {
+    pub trait double { fn double(self) -> usize; }
+    impl double for Box<usize> { fn double(self) -> usize { *self * 2 } }
+    pub fn run() -> usize { let x: Box<_> = Box::new(3); x.double() }
+}
+mod b {
+    pub trait double { fn double(self: Box<Self>) -> usize; }
+    impl double for Box<usize> { fn double(self: Box<Box<usize>>) -> usize { **self * 10 } }
+    pub fn run() -> usize { let x: Box<Box<_>> = Box::new(Box::new(4)); x.double() }
+}
+fn main() { println!("{} {}", a::run(), b::run()); }
+`
+	out, code := buildAndRun(t, "same_name_traits", src, false)
+	if want := "6 40\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
 // `slice::from_raw_parts_mut(p.cast(), n)` returned as `&mut [MaybeUninit<Tag>]`
 // (hashbrown's ctrl_slice): `cast` takes the slice's element type, and
 // writes through the slice reach the bytes. Native only: the interpreter

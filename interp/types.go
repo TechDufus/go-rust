@@ -170,6 +170,7 @@ var nativeTypeSpecs = []struct {
 	{"time", "SystemTime", nil},
 	{"iter", "Iter", []string{"T"}},
 	{"hash", "DefaultHasher", nil},
+	{"hash", "SipHasher", nil},
 	{"collections::hash_map", "DefaultHasher", nil},
 	{"hash", "RandomState", nil},
 	{"collections::hash_map", "RandomState", nil},
@@ -441,7 +442,6 @@ func (in *Interp) loadStd() error {
 		m := in.stdModule(strings.TrimPrefix(path[:i], "std::"))
 		m.Values[path[i+2:]] = &nativeConst{V: mk()}
 	}
-	in.stdModule("hash").Types["SipHasher"] = nativeDefs["DefaultHasher"]
 	optionDef = in.stdType("option", "Option")
 	resultDef = in.stdType("result", "Result")
 	orderingDef = in.stdType("cmp", "Ordering")

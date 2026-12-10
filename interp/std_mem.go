@@ -1681,6 +1681,31 @@ func init() {
 
 	// --- raw pointer methods ---
 	methods("ptr", map[string]NativeMethod{
+		// Alignment queries, in units of the pointee T (`align_offset` is
+		// usize::MAX when no element count aligns the address).
+		"align_offset": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			a := args[0].Int64()
+			if a <= 0 || a&(a-1) != 0 {
+				panic(&RustPanic{Msg: "align_offset: align is not a power-of-two", Pos: c.pos})
+			}
+			p, s := in.regAddr(*recv), int64(in.ptrElemLayout(*recv).size)
+			if int64(p)%a == 0 {
+				return usizeV(0)
+			}
+			for k := int64(1); s > 0 && k < a; k++ {
+				if (int64(p)+k*s)%a == 0 {
+					return usizeV(int(k))
+				}
+			}
+			return Value{T: VInt, K: uint8(Usize), N: ^uint64(0)}
+		},
+		"is_aligned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			al := in.ptrElemLayout(*recv).align
+			if al == 0 {
+				al = 1
+			}
+			return boolV(in.regAddr(*recv)%al == 0)
+		},
 		"is_null": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			if recv.Ref0Nil() {
 				return boolV(true)
@@ -1818,7 +1843,6 @@ func init() {
 		"addr": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return usizeV(int(in.regAddr(*recv)))
 		},
-		"is_aligned": func(in *Interp, recv *Value, args []Value, c *callCtx) Value { return boolV(true) },
 		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			if p := recv.Ref0(); p != nil && !recv.Ref0Nil() {
 				switch p.T {
@@ -2335,4 +2359,13 @@ func (rs *rawSliceObj) index(in *Interp, idx Value, pos syntax.Pos) *Value {
 	}
 	in.constUB(pos, "memory access failed: out of bounds of allocation")
 	return nil
+}
+
+// ptrElemLayout is the layout of a raw pointer's pointee type (u8's when
+// unknown).
+func (in *Interp) ptrElemLayout(p Value) *layout {
+	if t := in.valueTy(p); t.known() && len(t.Args) > 0 && t.arg(0).known() {
+		return in.layoutOf(t.arg(0))
+	}
+	return in.layoutOf(defTy(intDefs[U8]))
 }

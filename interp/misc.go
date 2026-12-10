@@ -9,7 +9,8 @@ import (
 // ---------------------------------------------------------------------------
 // Hashing
 
-// Hasher is std::collections::hash_map::DefaultHasher.
+// Hasher is std::collections::hash_map::DefaultHasher, or (sip24) the
+// deprecated std::hash::SipHasher.
 type Hasher struct {
 	h interface {
 		Write([]byte) (int, error)
@@ -17,8 +18,9 @@ type Hasher struct {
 	}
 	// rec makes the hasher also record the canonical byte stream written
 	// to it (used to key HashMaps by user Hash impls without collisions).
-	rec bool
-	buf []byte
+	rec   bool
+	buf   []byte
+	sip24 bool
 }
 
 // newHasher is DefaultHasher::new(): SipHash-1-3 keyed (0, 0). RandomState
@@ -26,7 +28,12 @@ type Hasher struct {
 // deterministic.
 func newHasher() *Hasher { return &Hasher{h: newSip13(0, 0)} }
 
-func (*Hasher) TypeName() string { return "DefaultHasher" }
+func (h *Hasher) TypeName() string {
+	if h.sip24 {
+		return "SipHasher"
+	}
+	return "DefaultHasher"
+}
 
 func (h *Hasher) put(b []byte) {
 	h.h.Write(b)
@@ -180,11 +187,15 @@ func (in *Interp) writeUserHash(sb *strings.Builder, def *TypeDef, v Value) bool
 }
 
 func init() {
+	newSipHasher := func(in *Interp, args []Value, want *Ty) Value {
+		return nativeV(&Hasher{h: newSip24(0, 0), sip24: true})
+	}
+	assocFns("SipHasher", map[string]NativeFn{"new": newSipHasher, "default": newSipHasher})
 	assocFns("DefaultHasher", map[string]NativeFn{
 		"new":     func(in *Interp, args []Value, want *Ty) Value { return nativeV(newHasher()) },
 		"default": func(in *Interp, args []Value, want *Ty) Value { return nativeV(newHasher()) },
 	})
-	methods("DefaultHasher", map[string]NativeMethod{
+	hasherMethods := map[string]NativeMethod{
 		"finish": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return uintV(U64, recv.R.(*Hasher).h.Sum64())
 		},
@@ -208,7 +219,9 @@ func init() {
 			h.put([]byte{0xff})
 			return unitV
 		},
-	})
+	}
+	methods("DefaultHasher", hasherMethods)
+	methods("SipHasher", hasherMethods)
 	assocFns("RandomState", map[string]NativeFn{
 		"new": func(in *Interp, args []Value, want *Ty) Value { return nativeV(&RandomState{}) },
 	})
