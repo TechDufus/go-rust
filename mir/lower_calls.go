@@ -1472,6 +1472,26 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			for _, gp := range d.Def.Generics {
 				gset[gp] = true
 			}
+			// `Left::<i32, u8>(1)` (an imported variant) / `Either::<i32, u8>::Left(1)`:
+			// explicit arguments on the variant or the enum segment.
+			var turbo *syntax.GenericArgs
+			if n := len(p.Segments); n > 0 && p.Segments[n-1].Args != nil {
+				turbo = p.Segments[n-1].Args
+			} else if n > 1 && p.Segments[n-2].Args != nil {
+				turbo = p.Segments[n-2].Args
+			}
+			if turbo != nil {
+				gi := 0
+				for _, a := range turbo.Args {
+					if a.Type == nil || a.AssocName != "" || a.Lifetime != "" {
+						continue
+					}
+					if gi < len(d.Def.Generics) && !containsInfer(a.Type) {
+						inferred[d.Def.Generics[gi]] = fb.l.resolveType(a.Type, fb.mod, fb.selfTy, fb.tyArgs)
+					}
+					gi++
+				}
+			}
 			if want != nil && want.Kind == TyEnum {
 				if sub, ok2 := fb.l.enumSubs[want.Name]; ok2 && fb.l.enumDefs[want.Name] == d.Def {
 					for _, gp := range d.Def.Generics {
@@ -1547,6 +1567,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			if preOps != nil {
 				elems[i] = fb.coerce(preOps[i], fw)
 			} else {
+				fb.refineIntPathArg(a, fw)
 				arg := fb.lowerExpr(a, fw)
 				if fb.termSet(fb.cur) || (arg.Type() != nil && arg.Type().Kind == TyNever) {
 					return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
@@ -2940,6 +2961,36 @@ func (fb *fnBuilder) maybeRefineRefArg(ae syntax.Expr, pw *Type) {
 	}
 }
 
+// refineIntPathArg gives a local passed by name where the parameter type is
+// known (`E::Thing::<&isize>(23, e)` with `let e = &17;`) that type, when the
+// local is it with the default i32 in place of the integer (rustc infers the
+// literal from this use).
+func (fb *fnBuilder) refineIntPathArg(ae syntax.Expr, pw *Type) {
+	pe, ok := unwrapParens(ae).(*syntax.PathExpr)
+	if !ok || pw == nil || pe.Path == nil || len(pe.Path.Segments) != 1 {
+		return
+	}
+	lid, found := fb.lookupLocal(pe.Path.Segments[0].Name)
+	if !found {
+		return
+	}
+	if lt := fb.fn.Locals[lid].Type; !TypeEq(lt, pw) && intPlaceholderOf(lt, pw) {
+		fb.retypeArmValue(fb.cur, lid, pw, 0)
+	}
+}
+
+// intPlaceholderOf reports whether from is to with i32 where to has another
+// integer type, through references, boxes and options.
+func intPlaceholderOf(from, to *Type) bool {
+	for from != nil && to != nil && from.Kind == to.Kind && (from.Kind == TyRef || from.Kind == TyBox || from.Kind == TyOption) {
+		if from.Kind == TyRef && from.Mut != to.Mut {
+			return false
+		}
+		from, to = from.Elem, to.Elem
+	}
+	return from != nil && to != nil && from.Kind == TyI32 && to.IsInt() && to.Kind != TyI32
+}
+
 // refineIntArrayArg gives a borrowed local array built from untyped integer
 // literals (`[0; N]`, typed [i32; N] so far) the element type elemT.
 func (fb *fnBuilder) refineIntArrayArg(ae syntax.Expr, elemT *Type) {
@@ -4302,6 +4353,15 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			if _, isRef := unwrapParens(args[0]).(*syntax.RefExpr); isRef {
 				return fb.lowerMethodCall(&syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Recv: args[0], Method: last, Args: args[1:]}, want), true
 			}
+		}
+
+	case "CStr":
+		// `CStr::from_ptr(p)`: MIR models CStr as str, the bytes up to the NUL.
+		if last == "from_ptr" && len(args) == 1 {
+			p := fb.coerce(fb.lowerExpr(args[0], nil), &Type{Kind: TyPtr, Elem: I8Ty})
+			tmp := fb.newTemp(StrTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "cstr_from_ptr", Elems: []Operand{p}, Type: StrTy})
+			return Operand{Kind: OpCopy, Place: tmp}, true
 		}
 
 	case "CString":

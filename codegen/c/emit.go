@@ -218,13 +218,25 @@ func (e *emitter) emitProgram() (string, error) {
 	// Extern "C" declarations (use __asm__ symbol alias so declarations never clash
 	// with standard C headers like <string.h> or <math.h> regardless of signedness).
 	for _, ex := range e.prog.Externs {
-		retC := e.cType(ex.Ret)
+		// Thin raw pointers cross the C boundary as `void *`: C converts any
+		// object pointer to and from it, so a pointee type resolved differently
+		// at the declaration and the call (`*mut libc::c_void`) still links.
+		externC := func(t *mir.Type) string {
+			if t != nil && t.Kind == mir.TyPtr && t.Elem != nil && t.Elem.Kind != mir.TySlice && t.Elem.Kind != mir.TyStr && t.Elem.Kind != mir.TyDynTrait {
+				return "void *"
+			}
+			return e.cType(t)
+		}
+		retC := externC(ex.Ret)
 		if ex.Ret == nil || ex.Ret.Kind == mir.TyUnit {
 			retC = "void"
 		}
 		var ps []string
 		for _, pt := range ex.Params {
-			ps = append(ps, e.cType(pt))
+			ps = append(ps, externC(pt))
+		}
+		if ex.Variadic {
+			ps = append(ps, "...")
 		}
 		if len(ps) == 0 {
 			ps = []string{"void"}
@@ -300,6 +312,9 @@ func (e *emitter) emitProgram() (string, error) {
 		out.WriteString("int main(int argc, char **argv) {\n")
 		out.WriteString("    gr_argc = argc;\n")
 		out.WriteString("    gr_argv = argv;\n")
+		// Rust's stdout is a LineWriter even into a pipe or file: lines go
+		// out as they complete, ordered with raw fd writes (`libc::write`).
+		out.WriteString("    setvbuf(stdout, NULL, _IOLBF, BUFSIZ);\n")
 		if e.prog.InitFn != "" {
 			fmt.Fprintf(&out, "    %s();\n", e.prog.InitFn)
 		}
@@ -2630,6 +2645,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = %s_with_cap((size_t)gr_argc);\n", dst, cname)
 		fmt.Fprintf(out, "    for (int %s = 0; %s < gr_argc; %s++) %s_push(&%s, gr_string_from_str(gr_str_lit(gr_argv[%s], strlen(gr_argv[%s]))));\n",
 			ti, ti, ti, cname, dst, ti, ti)
+	case "cstr_from_ptr":
+		tp := e.nextTmp()
+		fmt.Fprintf(out, "    { const char *%s = (const char *)(%s); %s = gr_str_lit(%s, strlen(%s)); }\n", tp, e.emitOp(fn, rv.Elems[0]), dst, tp, tp)
 	case "env_var":
 		tk, tv := e.nextTmp(), e.nextTmp()
 		// Err: std::env::VarError::NotPresent (tag 0), or a message string.

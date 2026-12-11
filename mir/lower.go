@@ -323,7 +323,7 @@ func (l *lowerer) ensureExtern(fn *interp.FnDef) *ExternFn {
 	if ex, ok := l.externMap[fn.Name]; ok {
 		return ex
 	}
-	ex := &ExternFn{Name: fn.Name, Ret: UnitTy}
+	ex := &ExternFn{Name: fn.Name, Ret: UnitTy, Variadic: fn.Item.Sig.Variadic}
 	for _, p := range fn.Item.Sig.Params {
 		if p.Type != nil {
 			ex.Params = append(ex.Params, l.resolveType(p.Type, fn.Mod, nil, nil))

@@ -1976,3 +1976,37 @@ fn main() {
 		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
+
+// FFI (interpreter has no foreign calls): a C-variadic extern takes extra
+// arguments, CStr::from_ptr reads up to the NUL, and stdout is line-buffered
+// like Rust's LineWriter, so println! lines precede a later raw
+// `write(1, ..)` into the test's stdout pipe.
+func TestBuildFFIVariadicCStrLineBuffered(t *testing.T) {
+	src := `use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int, c_void};
+
+extern "C" {
+    fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, ...) -> c_int;
+    fn strlen(s: *const c_char) -> usize;
+    fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+}
+
+fn main() {
+    let mut buf = [0 as c_char; 64];
+    let fmt = CString::new("%d-%s-%ld").unwrap();
+    let word = CString::new("mid").unwrap();
+    let n = unsafe { snprintf(buf.as_mut_ptr(), buf.len(), fmt.as_ptr(), 7 as c_int, word.as_ptr(), 1_000_000_000_000i64) };
+    let s = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    println!("{} {:?} {}", n, s.to_str().unwrap(), unsafe { strlen(buf.as_ptr()) });
+
+    println!("before raw write");
+    let w = b"raw write\n";
+    let r = unsafe { write(1, w.as_ptr() as *const c_void, w.len()) };
+    println!("after raw write {}", r);
+}
+`
+	out, code := buildAndRun(t, "ffi_variadic_cstr_order", src, false)
+	if want := "19 \"7-mid-1000000000000\" 19\nbefore raw write\nraw write\nafter raw write 10\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}

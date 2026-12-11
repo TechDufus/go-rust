@@ -3356,6 +3356,88 @@ func loosenPlaceholderElems(t *Type) *Type {
 	return &Type{Kind: TyTuple, Elems: out}
 }
 
+// retypeIterItem is t with its default i32 replaced by the integer Item an
+// `impl Iterator<Item = X>` result binds, when t's own Iterator Item is that
+// placeholder i32; nil otherwise.
+func (l *lowerer) retypeIterItem(t, dyn *Type) *Type {
+	def := l.dynMap[dyn.Name]
+	if def == nil {
+		return nil
+	}
+	var item *Type
+	for _, m := range def.Methods {
+		if m.Name == "next" && m.Ret != nil && m.Ret.Kind == TyOption {
+			item = m.Ret.Elem
+		}
+	}
+	if item == nil || !item.IsInt() || item.Kind == TyI32 {
+		return nil
+	}
+	if cur := l.resolveAssocType(t, "Iterator", "Item"); cur == nil || cur.Kind != TyI32 {
+		return nil
+	}
+	nt := l.substIntTy(t, item, 0)
+	if TypeEq(nt, t) {
+		return nil
+	}
+	return nt
+}
+
+// substIntTy replaces i32 by to throughout t (generic ADT arguments
+// included, re-instantiating the ADT).
+func (l *lowerer) substIntTy(t, to *Type, depth int) *Type {
+	if t == nil || depth > 8 {
+		return t
+	}
+	switch t.Kind {
+	case TyI32:
+		return to
+	case TyVec, TyOption, TyRef, TyBox, TySlice, TyArray:
+		cp := *t
+		cp.Elem = l.substIntTy(t.Elem, to, depth+1)
+		return &cp
+	case TyTuple:
+		cp := *t
+		cp.Elems = make([]*Type, len(t.Elems))
+		for i, el := range t.Elems {
+			cp.Elems[i] = l.substIntTy(el, to, depth+1)
+		}
+		return &cp
+	case TyStruct, TyEnum:
+		td, sub := l.structDefs[t.Name], l.structSubs[t.Name]
+		if t.Kind == TyEnum {
+			td, sub = l.enumDefs[t.Name], l.enumSubs[t.Name]
+		}
+		if td == nil || len(td.Generics) == 0 {
+			return t
+		}
+		gargs := make([]*Type, len(td.Generics))
+		for i, g := range td.Generics {
+			gargs[i] = l.substIntTy(sub[g], to, depth+1)
+		}
+		return l.instantiateTypeDef(td, gargs)
+	}
+	return t
+}
+
+// loosenArmWant is loosenPlaceholderElems for the expected type of a later
+// if / match arm, also dropping a generic enum instance whose arguments the
+// earlier arm left unknown (`if c { E::A(filter) } else { E::B(0..4) }`:
+// E<_, ()> must not force B's payload to `()`; the arms merge afterwards).
+func (fb *fnBuilder) loosenArmWant(t *Type) *Type {
+	if t != nil && t.Kind == TyEnum {
+		if td := fb.l.enumDefs[t.Name]; td != nil {
+			sub := fb.l.enumSubs[t.Name]
+			for _, g := range td.Generics {
+				if a := sub[g]; a == nil || a.Kind == TyUnit || a.Kind == TyNever {
+					return nil
+				}
+			}
+		}
+	}
+	return loosenPlaceholderElems(t)
+}
+
 // retypeLocalEverywhere is retypeArmValue over every block assigning local.
 func (fb *fnBuilder) retypeLocalEverywhere(local LocalID, ty *Type) {
 	for bi := range fb.fn.Blocks {
@@ -3392,9 +3474,45 @@ func (fb *fnBuilder) retypeArmValue(bb BlockID, local LocalID, ty *Type, depth i
 				continue
 			}
 			if src := &s2.Rvalue.Left; s2.Rvalue.Kind == RvUse && src.Kind == OpCopy && len(src.Place.Projs) == 0 && src.Place.Local != local &&
-				fb.fn.Locals[src.Place.Local].Name == "" && src.Place.Type != nil && !TypeEq(src.Place.Type, ty) && sameShapeLooser(src.Place.Type, ty) {
+				fb.fn.Locals[src.Place.Local].Name == "" && src.Place.Type != nil && !TypeEq(src.Place.Type, ty) && (sameShapeLooser(src.Place.Type, ty) || fb.l.sameGenericADT(src.Place.Type, ty) || intPlaceholderOf(src.Place.Type, ty)) {
 				src.Place.Type = ty
 				fb.retypeArmValue(BlockID(bi), src.Place.Local, ty, depth+1)
+				continue
+			}
+			// `_33 = &_32` / `_32 = const 17_i32` retyped to &isize / isize.
+			if s2.Rvalue.Kind == RvUse && s2.Rvalue.Left.Kind == OpConst {
+				retypeIntConst(&s2.Rvalue.Left.Const, ty)
+				continue
+			}
+			if rp := &s2.Rvalue.Place; s2.Rvalue.Kind == RvRef && ty.Kind == TyRef && len(rp.Projs) == 0 && rp.Local != local &&
+				fb.fn.Locals[rp.Local].Name == "" && rp.Type != nil && intPlaceholderOf(rp.Type, ty.Elem) {
+				rp.Type = ty.Elem
+				fb.retypeArmValue(BlockID(bi), rp.Local, ty.Elem, depth+1)
+				continue
+			}
+			// An enum / struct built here (`E::B(0..4)` retyped from E<(), Range<i32>>
+			// to E<Vec<u32>, Range<u32>>): its payload temporaries and integer
+			// constants take the new field types.
+			if s2.Rvalue.Kind == RvAggregate && (s2.Rvalue.AggKind == AggEnum && ty.Kind == TyEnum || s2.Rvalue.AggKind == AggStruct && ty.Kind == TyStruct) {
+				s2.Rvalue.AggName = ty.Name
+				fields := fb.l.aggFieldTypes(ty, s2.Rvalue.VariantIdx)
+				for i := range s2.Rvalue.Elems {
+					if i >= len(fields) || fields[i] == nil {
+						break
+					}
+					el, ft := &s2.Rvalue.Elems[i], fields[i]
+					if el.Kind == OpConst {
+						retypeIntConst(&el.Const, ft)
+						continue
+					}
+					if len(el.Place.Projs) != 0 || el.Place.Type == nil || TypeEq(el.Place.Type, ft) || fb.fn.Locals[el.Place.Local].Name != "" {
+						continue
+					}
+					if sameShapeLooser(el.Place.Type, ft) || fb.l.sameGenericADT(el.Place.Type, ft) {
+						el.Place.Type = ft
+						fb.retypeArmValue(BlockID(bi), el.Place.Local, ft, depth+1)
+					}
+				}
 				continue
 			}
 			if s2.Rvalue.Kind != RvAggregate || s2.Rvalue.AggKind != AggTuple || ty.Kind != TyTuple || len(ty.Elems) != len(s2.Rvalue.Elems) {
@@ -3411,6 +3529,68 @@ func (fb *fnBuilder) retypeArmValue(bb BlockID, local LocalID, ty *Type, depth i
 			}
 		}
 	}
+}
+
+// retypeArmToMerged gives an arm's value, a temporary built as another
+// instance of the merged generic enum / struct (`Right(n)` as Either<(),
+// usize> merged into Either<u8, usize>), the merged type.
+func (fb *fnBuilder) retypeArmToMerged(v Operand, resTy *Type) Operand {
+	t := v.Type()
+	if v.Kind == OpConst || len(v.Place.Projs) != 0 || TypeEq(t, resTy) || !fb.l.sameGenericADT(t, resTy) || fb.fn.Locals[v.Place.Local].Name != "" {
+		return v
+	}
+	fb.retypeArmValue(fb.cur, v.Place.Local, resTy, 0)
+	return Operand{Kind: v.Kind, Place: Place{Local: v.Place.Local, Type: resTy}}
+}
+
+// sameGenericADT reports whether a and b are instances of one generic
+// struct or enum definition.
+func (l *lowerer) sameGenericADT(a, b *Type) bool {
+	if a == nil || b == nil || a.Kind != b.Kind {
+		return false
+	}
+	switch a.Kind {
+	case TyEnum:
+		d := l.enumDefs[a.Name]
+		return d != nil && d == l.enumDefs[b.Name] && len(d.Generics) > 0
+	case TyStruct:
+		d := l.structDefs[a.Name]
+		return d != nil && d == l.structDefs[b.Name] && len(d.Generics) > 0
+	}
+	return false
+}
+
+// aggFieldTypes is the field types of struct t, or of enum t's variant vi.
+func (l *lowerer) aggFieldTypes(t *Type, vi int) []*Type {
+	var fs []Field
+	switch t.Kind {
+	case TyStruct:
+		if sd := l.structMap[t.Name]; sd != nil {
+			fs = sd.Fields
+		}
+	case TyEnum:
+		if ed := l.enumMap[t.Name]; ed != nil && vi >= 0 && vi < len(ed.Variants) {
+			fs = ed.Variants[vi].Fields
+		}
+	}
+	out := make([]*Type, len(fs))
+	for i, f := range fs {
+		out[i] = f.Type
+	}
+	return out
+}
+
+// retypeIntConst gives an integer constant the integer type to.
+func retypeIntConst(c *ConstVal, to *Type) {
+	if c.Type == nil || !c.Type.IsInt() || to == nil || !to.IsInt() || TypeEq(c.Type, to) {
+		return
+	}
+	if to.IsUnsignedInt() && c.Kind == ConstInt {
+		c.Kind, c.Uint = ConstUint, uint64(c.Int)
+	} else if !to.IsUnsignedInt() && c.Kind == ConstUint {
+		c.Kind, c.Int = ConstInt, int64(c.Uint)
+	}
+	c.Type = to
 }
 
 // sameShapeLooser reports whether from is ty with some placeholder parts
@@ -3553,6 +3733,23 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		}
 		return fb.lowerIf(&syntax.IfExpr{ExprBase: x.ExprBase, Cond: conds[0], Then: inner, Else: x.Else}, want)
 	}
+	// An `impl Trait` result (MIR: an owned trait object): Rust gives both
+	// arms one concrete type, so infer it across the arms (`if c {
+	// Left(filter) } else { Right(0..4) }` is Either<Filter, Range>), then
+	// make the trait object once.
+	if want != nil && want.Kind == TyDynTrait && want.DynOwned && x.Else != nil {
+		v := fb.lowerIf(x, nil)
+		t := v.Type()
+		if t == nil || t.Kind == TyNever || t.Kind == TyDynTrait {
+			return v
+		}
+		// The opaque type's `Item = u32` reaches the arms' default i32s.
+		if nt := fb.l.retypeIterItem(t, want); nt != nil && v.Kind != OpConst && len(v.Place.Projs) == 0 {
+			fb.retypeLocalEverywhere(v.Place.Local, nt)
+			v = Operand{Kind: OpCopy, Place: Place{Local: v.Place.Local, Type: nt}}
+		}
+		return fb.coerce(v, want)
+	}
 	// `if let A(v) | B(v) = e { .. } else { .. }`: each alternative binds its
 	// own places, so lower it as the equivalent match.
 	if le, ok := x.Cond.(*syntax.LetExpr); ok && orBinds(le.Pat, false) {
@@ -3682,7 +3879,7 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		if elseWant == nil || (want == nil && isDefaultGenericTy(elseWant)) {
 			elseWant = want
 		} else if want == nil {
-			elseWant = loosenPlaceholderElems(elseWant)
+			elseWant = fb.loosenArmWant(elseWant)
 		}
 		elseVal := fb.lowerExpr(x.Else, elseWant)
 		elseAlive = !fb.termSet(fb.cur)
@@ -3718,6 +3915,7 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 			}
 			if hasRes {
 				fb.markMoved(elseVal)
+				elseVal = fb.retypeArmToMerged(elseVal, resTy)
 				fb.emitAssign(resPlace, Rvalue{Kind: RvUse, Left: fb.coerce(elseVal, resTy), Type: resTy})
 			}
 			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
@@ -3988,7 +4186,7 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 		if armWant == nil {
 			armWant = want
 		} else if resFromArm {
-			armWant = loosenPlaceholderElems(armWant)
+			armWant = fb.loosenArmWant(armWant)
 		}
 		val := fb.lowerExpr(arm.Body, armWant)
 		fb.markMoved(val)
@@ -4025,6 +4223,7 @@ func (fb *fnBuilder) lowerMatch(x *syntax.MatchExpr, want *Type) Operand {
 					}
 				}
 				stmtIdx := len(fb.block().Stmts)
+				val = fb.retypeArmToMerged(val, resTy)
 				fb.emitAssign(resPlace, Rvalue{Kind: RvUse, Left: fb.coerce(val, resTy), Type: resTy})
 				pendingArms = append(pendingArms, armAssign{bb: fb.cur, stmt: stmtIdx, val: val})
 			}
