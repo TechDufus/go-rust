@@ -133,6 +133,21 @@ func (p *CheckedProgram) NativeFnPath(path *syntax.Path, mod *Module) string {
 	return ""
 }
 
+// MarkMacroItem returns the block-local macro_rules! item whose expansion
+// created hygiene mark, or nil.
+func (p *CheckedProgram) MarkMacroItem(mark uint32) *syntax.MacroRulesItem {
+	if md := p.in.g.markMacro[mark]; md != nil {
+		return md.item
+	}
+	return nil
+}
+
+// MarkParent returns the mark a composed hygiene mark resolves through next
+// (0 when it has none).
+func (p *CheckedProgram) MarkParent(mark uint32) uint32 {
+	return p.in.g.markParent[mark]
+}
+
 // ResolveType resolves a path in the type namespace from module mod.
 func (p *CheckedProgram) ResolveType(path *syntax.Path, mod *Module) (ent any) {
 	p.quiet(func() {

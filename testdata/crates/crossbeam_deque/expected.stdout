@@ -1,0 +1,10 @@
+Some(0) Success(..) 3
+true
+Some(4) Success(..)
+false
+10 Success(..)
+Success(..) dest_len=4 inj_len=4
+[12, 13, 14, 15]
+16 17 18 19 
+true 9
+5050

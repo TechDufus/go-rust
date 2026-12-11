@@ -1,0 +1,33 @@
+U+0061 LowercaseLetter
+U+0041 UppercaseLetter
+U+0035 DecimalNumber
+U+0024 CurrencySymbol
+U+20AC CurrencySymbol
+U+0301 NonspacingMark
+U+1F600 OtherSymbol
+U+200B Format
+U+E000 PrivateUse
+true
+false
+U+0061 Script(25)
+U+0416 Script(8)
+U+05D0 Script(19)
+U+4E2D Script(17)
+U+0905 Script(10)
+U+3042 Script(20)
+U+30A2 Script(22)
+U+0031 Script(0)
+EastAsianWidth(4) EastAsianWidth(5) EastAsianWidth(3)
+LineBreak(26) LineBreak(17) LineBreak(13)
+NumericType(1) NumericType(3) NumericType(0)
+'a' up=false lo=true al=true em=false xid=true
+'Q' up=true lo=false al=true em=false xid=true
+'9' up=false lo=false al=false em=true xid=false
+'😀' up=false lo=false al=false em=true xid=false
+'ß' up=false lo=true al=true em=false xid=true
+'_' up=false lo=false al=false em=false xid=false
+41-5A,C0-D6,D8-DE
+true
+Some("Latin") Some("Latn") Some("Han")
+Some("Uppercase_Letter")
+Some(Script(25)) Some(Script(8)) None

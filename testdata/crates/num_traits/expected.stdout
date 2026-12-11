@@ -1,0 +1,25 @@
+6 4
+24 1
+0 1 true
+Ok(-255) true
+-128 65535
+None Some(250)
+None Some(2147483648)
+3486784401 1024
+10 -1
+Some(255) None None
+Some(77) Some(3)
+Some(12) None
+None
+7 -1 true
+false 0
+4
+0 127
+ones=3 lz=0 tz=4 rev_ok=true
+ones=1 lz=23 tz=40 rev_ok=true
+2 3 15.625 4
+inf true true
+2.0 7
+(11010048, -20, 1)
+true
+218

@@ -1,0 +1,17 @@
+4..10 "answer"
+answer
+43 13..15
+2
+Spanned { span: 0..3, value: "abcdef" }
+6
+"abcdef"
+true
+true
+Equal
+[(2, 4..5), (5, 0..1)]
+0..3 let
+4..10 answer
+11..12 =
+13..16 42;
+17..19 //
+20..25 spans

@@ -1,0 +1,13 @@
+5 5
+Ok(7) Err(9)
+9 10
+true
+(3, 4)
+42 true
+CachePadded { value: 42 }
+false
+true
+21 1
+4
+parked
+[1, 2, 3]

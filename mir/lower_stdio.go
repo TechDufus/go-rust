@@ -21,7 +21,7 @@ func (fb *fnBuilder) lowerStdioMethod(base Place, bty *Type, e *syntax.MethodCal
 	self := Operand{Kind: OpCopy, Place: base}
 	byteSl := &Type{Kind: TySlice, Elem: U8Ty}
 	result := func(ok *Type, v Operand) Operand {
-		rt := &Type{Kind: TyResult, Ok: ok, Err: StringTy}
+		rt := &Type{Kind: TyResult, Ok: ok, Err: fb.l.ioErrTy()}
 		tmp := fb.newTemp(rt)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{v}, Type: rt})
 		return Operand{Kind: OpCopy, Place: tmp}
@@ -78,7 +78,7 @@ func (fb *fnBuilder) userWriteAll(base Place, bty *Type, buf Operand) (Operand, 
 	if name == "" {
 		return Operand{}, false
 	}
-	rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+	rt := &Type{Kind: TyResult, Ok: UnitTy, Err: fb.l.ioErrTy()}
 	dest := fb.newTemp(rt)
 	next := fb.newBlock()
 	fb.terminate(Terminator{

@@ -1,0 +1,46 @@
+kitten / sitting
+  lev 3 norm 0.5714
+  osa 3 dl 3 ndl 0.5714
+  jaro 0.7460 jw 0.7460
+  dice 0.3636
+martha / marhta
+  lev 2 norm 0.6667
+  osa 1 dl 1 ndl 0.8333
+  jaro 0.9444 jw 0.9611
+  dice 0.4000
+dixon / dicksonx
+  lev 4 norm 0.5000
+  osa 4 dl 4 ndl 0.5000
+  jaro 0.7667 jw 0.8133
+  dice 0.3636
+ab / ba
+  lev 2 norm 0.0000
+  osa 1 dl 1 ndl 0.5000
+  jaro 0.0000 jw 0.0000
+  dice 0.0000
+ / abc
+  lev 3 norm 0.0000
+  osa 3 dl 3 ndl 0.0000
+  jaro 0.0000 jw 0.0000
+  dice 0.0000
+same / same
+  lev 0 norm 1.0000
+  osa 0 dl 0 ndl 1.0000
+  jaro 1.0000 jw 1.0000
+  dice 1.0000
+Saturday / Sunday
+  lev 3 norm 0.6250
+  osa 3 dl 3 ndl 0.6250
+  jaro 0.7528 jw 0.7775
+  dice 0.3333
+français / francais
+  lev 1 norm 0.8750
+  osa 1 dl 1 ndl 0.8750
+  jaro 0.9167 jw 0.9500
+  dice 0.6667
+Ok(3)
+Err(DifferentLengthArgs)
+true
+Ok(2)
+2
+Differing length arguments provided

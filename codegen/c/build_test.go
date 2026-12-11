@@ -1908,3 +1908,71 @@ fn main() {
 		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
+
+// A buffer sized by `Layout::new::<T>()` / `Layout::array::<T>(n)` holds n
+// elements addressed with `ptr.add(i)`, also when T has a zero-sized field
+// whose C storage pads the element (hashbrown's RawTable<(i32, ())> behind
+// HashSet<i32> corrupted the heap when Layout used rustc's 4-byte size).
+func TestBuildLayoutCoversPointerStride(t *testing.T) {
+	src := `
+use std::alloc::{alloc, dealloc, Layout};
+
+fn fill(n: usize) -> (bool, i64) {
+    let one = Layout::new::<(i32, ())>();
+    let arr = Layout::array::<(i32, ())>(n).unwrap();
+    unsafe {
+        let p = alloc(arr) as *mut (i32, ());
+        let stride = p.add(1) as usize - p as usize;
+        for i in 0..n {
+            p.add(i).write((i as i32 * 3, ()));
+        }
+        let mut sum = 0i64;
+        for i in 0..n {
+            sum += (*p.add(i)).0 as i64;
+        }
+        dealloc(p as *mut u8, arr);
+        (stride <= one.size() && stride * n <= arr.size(), sum)
+    }
+}
+
+fn main() {
+    for n in [1, 7, 1000] {
+        println!("{:?}", fill(n));
+    }
+}
+`
+	out, code := buildAndRun(t, "layout_pointer_stride", src, false)
+	if want := "(true, 0)\n(true, 63)\n(true, 1498500)\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// std::alloc::System through the GlobalAlloc trait (allocator-api2's
+// stable System allocator): alloc, realloc keeping the old bytes,
+// alloc_zeroed and dealloc.
+func TestBuildGlobalAllocSystem(t *testing.T) {
+	src := `
+use std::alloc::{GlobalAlloc, Layout, System};
+
+fn main() {
+    let lay = Layout::array::<u32>(4).unwrap();
+    unsafe {
+        let p = System.alloc(lay) as *mut u32;
+        for i in 0..4 {
+            p.add(i).write(i as u32 * 10);
+        }
+        let p = System.realloc(p as *mut u8, lay, 32) as *mut u32;
+        p.add(7).write(70);
+        println!("{} {} {}", *p.add(1), *p.add(3), *p.add(7));
+        System.dealloc(p as *mut u8, Layout::array::<u32>(8).unwrap());
+        let z = System.alloc_zeroed(Layout::new::<u64>()) as *mut u64;
+        println!("{}", *z);
+        System.dealloc(z as *mut u8, Layout::new::<u64>());
+    }
+}
+`
+	out, code := buildAndRun(t, "global_alloc_system", src, false)
+	if want := "10 30 70\n0\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}

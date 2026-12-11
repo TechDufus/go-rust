@@ -1,0 +1,8 @@
+"error: ok done"
+"error: ok done"
+"\u{1b}[1;31merror\u{1b}[0m: \u{1b}[32mok\u{1b}[0m done"
+"under line\n"
+"abc"
+2
+Never
+reverse plain

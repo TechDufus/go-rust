@@ -2,7 +2,6 @@ package interp
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
@@ -496,30 +495,39 @@ func init() {
 			return unitV
 		},
 		"file_name": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			s := strings.TrimRight(recv.R.(*PathObj).S, "/")
-			if s == "" || strings.HasSuffix(s, "..") {
-				return noneV()
-			}
-			return someV(strV(filepath.Base(s)))
+			return pathNamePart(recv.R.(*PathObj).S, 0)
+		},
+		"file_stem": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return pathNamePart(recv.R.(*PathObj).S, 1)
 		},
 		"extension": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			base := filepath.Base(recv.R.(*PathObj).S)
-			i := strings.LastIndexByte(base, '.')
-			if i <= 0 {
-				return noneV()
-			}
-			return someV(strV(base[i+1:]))
+			return pathNamePart(recv.R.(*PathObj).S, 2)
 		},
 		"parent": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			s := recv.R.(*PathObj).S
-			if s == "" || s == "/" {
+			p := recv.R.(*PathObj).S
+			s, _, kind := pathLast(p)
+			if kind == 0 {
 				return noneV()
 			}
-			d := filepath.Dir(strings.TrimRight(s, "/"))
-			if d == "." && !strings.HasPrefix(s, ".") {
-				d = ""
+			m := s
+			for {
+				for m > 0 && p[m-1] == '/' {
+					m--
+				}
+				if m == 0 {
+					break
+				}
+				st := strings.LastIndexByte(p[:m], '/') + 1
+				if m-st == 1 && p[st] == '.' && st > 0 {
+					m = st
+					continue
+				}
+				break
 			}
-			return someV(nativeV(&PathObj{S: d}))
+			if m == 0 && strings.HasPrefix(p, "/") {
+				m = 1
+			}
+			return someV(nativeV(&PathObj{S: p[:m]}))
 		},
 		"is_absolute": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return boolV(strings.HasPrefix(recv.R.(*PathObj).S, "/"))
@@ -681,4 +689,54 @@ func (p *PathObj) hashKey(in *Interp, sb *strings.Builder) {
 
 func (p *PathObj) clone(in *Interp, pos syntax.Pos) Value {
 	return nativeV(&PathObj{S: p.S, owned: p.owned})
+}
+
+// pathLast finds the last component of the Unix path p as p[s:e], after
+// dropping trailing separators and "." components (a leading "." is
+// CurDir). kind: 0 empty or root, 1 Normal, 2 CurDir, 3 ParentDir.
+func pathLast(p string) (s, e, kind int) {
+	n := len(p)
+	for {
+		for n > 0 && p[n-1] == '/' {
+			n--
+		}
+		if n == 0 {
+			return 0, 0, 0
+		}
+		st := strings.LastIndexByte(p[:n], '/') + 1
+		switch p[st:n] {
+		case ".":
+			if st == 0 {
+				return st, n, 2
+			}
+			n = st
+			continue
+		case "..":
+			return st, n, 3
+		}
+		return st, n, 1
+	}
+}
+
+// pathNamePart is Path::file_name / file_stem / extension (which 0, 1, 2).
+func pathNamePart(p string, which int) Value {
+	s, e, kind := pathLast(p)
+	if kind != 1 {
+		return noneV()
+	}
+	name := p[s:e]
+	if which == 0 {
+		return someV(strV(name))
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot <= 0 {
+		if which == 1 {
+			return someV(strV(name))
+		}
+		return noneV()
+	}
+	if which == 1 {
+		return someV(strV(name[:dot]))
+	}
+	return someV(strV(name[dot+1:]))
 }

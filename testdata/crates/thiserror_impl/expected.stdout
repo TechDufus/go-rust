@@ -1,0 +1,15 @@
+Ok(12)
+bad number "12x"
+Some("invalid digit found in string")
+io: entity not found | true
+true
+positioned
+Some("parse failure at 3:9")
+an error occurred when formatting an argument
+limit    10 exceeded by 0xff; 265
+unit variant / tuple -4 3.14
+unit struct
+unit variant true
+wrapped: unit variant
+bad number "zz"
+["bad number \"zz\"", "invalid digit found in string"]

@@ -1,0 +1,22 @@
+handling e1
+drop e1
+got fallback
+is_ok true
+drop tmp
+drop m
+Ok(1)
+drop q
+Ok(1)
+true
+drop q
+ok kept
+drop kept
+drop dropped-by-ok
+ok() true
+drop dropped-by-err
+err() true
+ok() some true
+end true
+drop whole
+drop kept-by-ok
+drop fallback

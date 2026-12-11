@@ -1,0 +1,12 @@
+Words { first: "alpha", rest: ["beta", "gamma", "delta"], count: 4 }
+alpha 3
+Words { first: "beta", rest: [], count: 0 }
+alpha beta gamma delta
+Owned { label: "hello", bytes: [119, 111, 114, 108, 100] }
+true
+Owned { label: "HELLO", bytes: [119, 111, 114, 108, 100] }
+Word("word")
+Num(17)
+Eof
+wrapped 9
+static

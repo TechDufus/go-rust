@@ -1,0 +1,26 @@
+(?:(?:a+b)|[0-9]{2,3})
+false
+2
+Concat([Repetition(Repetition { min: 1, max: None, greedy: true, sub: Literal("a") }), Literal("b")])
+Repetition(Repetition { min: 2, max: Some(3), greedy: true, sub: Class({'0'..='9'}) })
+Some(2) None true
+false false
+true true Some(0)
+true
+(?P<n>x)y*[a-c]
+a\.b\*c\(d\)\[e\]
+true false
+true false
+Ok(true)
+regex parse error:
+    a(b
+     ^
+error: unclosed group
+regex parse error:
+    [z-a]
+     ^^^
+error: invalid character class range, the start must be <= the end
+Class({K..=K, k..=k})
+(?:(?:abc)(?-u:[0-9])) (?:abc)
+(?:ab){2,5}? Some(4)
+true Some(["foobaz", "foobarbaz"])

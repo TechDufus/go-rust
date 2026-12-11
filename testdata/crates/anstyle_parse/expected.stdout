@@ -1,0 +1,13 @@
+print 'A'
+csi [[1], [31]] [] false 'm'
+print 'r'
+print 'e'
+print 'd'
+csi [[0]] [] false 'm'
+execute 0x0a
+osc ["0", "title"] true
+esc [] false '7'
+print 'é'
+csi [[38, 2, 1, 2, 3]] [] false 'm'
+print '!'
+12

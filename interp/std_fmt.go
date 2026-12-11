@@ -10,6 +10,14 @@ import (
 // type itself (and the machinery that invokes user fmt impls) is in fmt.go.
 
 func init() {
+	// `fmt::write(&mut out, args)` is `out.write_fmt(args)`.
+	freeFns["std::fmt::write"] = func(in *Interp, args []Value, want *Ty) Value {
+		m := in.tryLookupMethod(args[0], "write_fmt")
+		if m == nil {
+			fail(syntax.Pos{}, "no method named `write_fmt` found for `%s`", in.typeName(args[0]))
+		}
+		return in.invokeMethod(m, args[0], args[1:], want, syntax.Pos{})
+	}
 	methods("Formatter", map[string]NativeMethod{
 		"write_str": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			recv.R.(*Formatter).buf.WriteString(deref(args[0]).Str())

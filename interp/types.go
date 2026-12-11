@@ -11,6 +11,12 @@ import (
 //go:embed prelude.rs
 var preludeSrc string
 
+//go:embed prelude_native.rs
+var preludeNativeSrc string
+
+//go:embed prelude_io.rs
+var preludeIoSrc string
+
 // Primitive and runtime-native type definitions. They are recreated for
 // every program run (runs are serialized by runMu).
 var (
@@ -397,7 +403,7 @@ func builtinImplements(t *Ty, trait string) bool {
 // loadStd parses the Rust-source prelude and installs runtime natives.
 func (in *Interp) loadStd() error {
 	initDefs()
-	f, err := syntax.ParseFile("<std>", preludeSrc, syntax.Edition2021)
+	f, err := syntax.ParseFile("<std>", preludeSrc+"\n"+preludeNativeSrc+"\n"+preludeIoSrc, syntax.Edition2021)
 	if err != nil {
 		return err
 	}

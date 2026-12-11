@@ -1,0 +1,20 @@
+1979-05-27T07:32:00Z -> 1979-05-27T07:32:00Z date=Some(Date { year: 1979, month: 5, day: 27 }) time=Some(Time { hour: 7, minute: 32, second: 0, nanosecond: 0 }) offset=Some(Z)
+1979-05-27T00:32:00.999999-07:00 -> 1979-05-27T00:32:00.999999-07:00 date=Some(Date { year: 1979, month: 5, day: 27 }) time=Some(Time { hour: 0, minute: 32, second: 0, nanosecond: 999999000 }) offset=Some(Custom { minutes: -420 })
+1979-05-27 07:32:00 -> 1979-05-27T07:32:00 date=Some(Date { year: 1979, month: 5, day: 27 }) time=Some(Time { hour: 7, minute: 32, second: 0, nanosecond: 0 }) offset=None
+1979-05-27 -> 1979-05-27 date=Some(Date { year: 1979, month: 5, day: 27 }) time=None offset=None
+07:32:00 -> 07:32:00 date=None time=Some(Time { hour: 7, minute: 32, second: 0, nanosecond: 0 }) offset=None
+07:32:00.5 -> 07:32:00.5 date=None time=Some(Time { hour: 7, minute: 32, second: 0, nanosecond: 500000000 }) offset=None
+2024-02-29T23:59:59+05:30 -> 2024-02-29T23:59:59+05:30 date=Some(Date { year: 2024, month: 2, day: 29 }) time=Some(Time { hour: 23, minute: 59, second: 59, nanosecond: 0 }) offset=Some(Custom { minutes: 330 })
+Err("invalid date, expected month between 01 and 12")
+Err("invalid date, expected day between 01 and 28")
+Err("invalid time, expected hour between 00 and 23")
+Err("invalid datetime, expected year or hour")
+Err("invalid offset, expected hours between 00 and 23")
+Err("invalid date, expected day between 01 and 28")
+2000-01-02T03:04:05.6-01:30
+
+Z
+0005-06-07
+01:02:03
+true false
+Ok(Some(Date { year: 2000, month: 1, day: 1 }))

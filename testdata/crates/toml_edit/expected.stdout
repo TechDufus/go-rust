@@ -1,0 +1,43 @@
+demo
+2
+Some("derive")
+true
+# top comment
+[package]
+name = "demo"   # inline comment
+version = "0.2.0"
+authors = ["a", "b", "c"]
+edition = 2021
+
+[dependencies]
+rand = "0.9"
+log = "0.4"
+x = { path = "../x", optional = true }
+
+[[bin]]
+name = "one"
+
+[[bin]]
+name = "two"
+
+[[bin]]
+name = "three"
+
+[features]
+default = ["std", "alloc",]
+
+true
+5
+rand => "0.9" (string)
+log => "0.4" (string)
+x => { path = "../x", optional = true } (inline table)
+"name" Some(Some("name"))
+Some(Some("   # inline comment"))
+Err("TOML parse error at line 1, column 5\n  |\n1 | a = = 1\n  |     ^\ninvalid string\nexpected `\"`, `'`\n")
+true
+integer
+float
+string
+boolean
+datetime
+inline table

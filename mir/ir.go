@@ -94,6 +94,7 @@ const (
 	TyRandomState  // std::hash::RandomState (zero-sized here: fixed keys)
 	TyStdout       // std::io::Stdout / StdoutLock (zero-sized handle)
 	TyStderr       // std::io::Stderr / StderrLock (zero-sized handle)
+	TyWeak         // std::rc::Weak<T> / std::sync::Weak<T>: a counted pointer to an Rc box (NULL when dangling)
 )
 
 // Type is a concrete, monomorphized MIR type.
@@ -118,6 +119,7 @@ type Type struct {
 	NoDrop bool // for ManuallyDrop<T> / MaybeUninit<T>: suppress automatic drop glue
 	FnOnce bool // for TyDynTrait `dyn FnOnce(..)`: a call consumes the value (not part of type identity)
 	Deque  bool // for TyVec: std::collections::VecDeque<T> (Vec's layout, a distinct type)
+	Heap   bool // for TyVec: std::collections::BinaryHeap<T> (Vec's layout, kept in max-heap order)
 	// FatPtr marks a TySlice that is a raw pointer to an unsized slice
 	// (`*const [T]`, `NonNull<[T]>`): same layout as `&[T]`, but its methods
 	// are the pointer's (`as_ptr` keeps the fat pointer). Not part of identity.
@@ -130,6 +132,23 @@ type Type struct {
 	// methods (`dedup`, `push`) are not its methods, so trait methods such
 	// as Itertools::dedup apply. Not part of identity.
 	IterView bool
+	// Guard marks a TyRef that is a RefCell borrow guard (`Ref<T>` /
+	// `RefMut<T>`, Mut for the latter): the reference points into the cell
+	// and dropping it releases the borrow. Not part of identity.
+	Guard bool
+	// ClosureID is the 1-based sequence number of the closure literal a
+	// non-capturing closure's fn-pointer type came from (0 otherwise): its
+	// TypeId is its own. Not part of identity.
+	ClosureID int
+	// LtSig is the lifetime structure of a fn-pointer / trait-object type
+	// written with explicit lifetimes (TypeId distinguishes `fn(&'static T)`
+	// from `for<'a> fn(&'a T)`); empty when all its lifetimes are elided.
+	// Not part of identity.
+	LtSig string
+	// RawPtr marks a TyPtr written as a raw pointer (`*const T` / `*mut T`),
+	// as opposed to NonNull<T> (also a TyPtr): `as_ref` yields an Option.
+	// Not part of identity.
+	RawPtr bool
 }
 
 // Common singleton primitive types.
@@ -246,6 +265,8 @@ func (t *Type) IsZeroSized() bool {
 
 // StructDef is a concrete monomorphized struct or union type.
 type StructDef struct {
+	// Pack is `#[repr(packed(N))]`'s N (1 for bare `packed`; 0: not packed).
+	Pack    int
 	Name    string // mangled C-safe identifier
 	Rust    string // display name (for Debug)
 	ReprC   bool
@@ -316,6 +337,13 @@ type VTableDef struct {
 	ByVal    []bool   // whether concrete method takes `self` by value
 	IsFnPtr  bool     // true if concrete type is a bare TyFnPtr (closure with no env)
 	Upcasts  []string // vtable names per DynTraitDef.Upcasts entry
+	// RustSize / RustAlign are rustc's size and alignment of ImplType when
+	// modelled (HasRustLayout), else codegen uses the C sizeof / _Alignof;
+	// TypeID is the value `TypeId::of::<ImplType>()` yields.
+	RustSize      uint64
+	RustAlign     uint64
+	HasRustLayout bool
+	TypeID        uint64
 }
 
 // StaticDef is a module-level static variable.
@@ -365,6 +393,9 @@ type Function struct {
 	// Memo marks a zero-argument function whose result is computed once
 	// and then returned from a cache (a const item's value).
 	Memo bool
+	// Tracked marks a #[track_caller] function: it reads its caller's
+	// location (set by each call site) on entry.
+	Tracked bool
 }
 
 // BasicBlock is a straight-line sequence of statements ending in a Terminator.
@@ -559,5 +590,6 @@ type Terminator struct {
 	Dest      *Place
 	Next      BlockID
 	// TermPanic fields
-	PanicMsg Operand
+	PanicMsg    Operand
+	PanicStatic bool // the payload is a `&'static str` (a literal message), not a `String`
 }

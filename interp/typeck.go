@@ -2785,6 +2785,9 @@ func (ck *checker) call(e *syntax.CallExpr) *Ty {
 		if d.Kind != TDStruct || d.SKind != syntax.TupleFields {
 			return nil
 		}
+		if ck.stdPrivateCtor(e, d) {
+			return nil
+		}
 		ck.ctorArgs(e, d, d.Fields, args)
 		if len(d.Generics) > 0 && len(p.Segments) > 0 {
 			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && !ga.Paren {
@@ -2979,7 +2982,7 @@ func (ck *checker) stdCtor(p *syntax.Path, args []*Ty) *Ty {
 			if (name == "create" || name == "open") && len(args) == 1 {
 				return defTy(resultDef, defTy(d), nil)
 			}
-		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap":
+		case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque", "BinaryHeap", "DefaultHasher":
 			if name == "new" && len(args) == 0 || name == "with_capacity" && len(args) == 1 {
 				return defTy(d)
 			}
@@ -3931,6 +3934,7 @@ func (ck *checker) method(e *syntax.MethodCallExpr) *Ty {
 	if fnTraitCalls[e.Method] && ck.fnBoundParam(stripRefs(recv)) && !ck.in.g.userMethods[e.Method] && !ck.blanketProvides(e.Method) && !ck.anyFeature() {
 		ck.errorf(e.Pos, "E0658", "use of unstable library feature `fn_traits`")
 	}
+	ck.checkHasherUnstableCall(e, recv)
 	if ck.consumesSelf(recv, e.Method) || ck.consumesSelfExtra(recv, e.Method) {
 		ck.noteMove(e.Recv) // `self` by value: the receiver is moved
 	} else {

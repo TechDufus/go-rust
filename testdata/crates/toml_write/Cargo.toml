@@ -1,0 +1,7 @@
+[package]
+name = "probe_toml_write"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+toml_write = "=0.1.2"

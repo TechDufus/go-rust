@@ -627,7 +627,10 @@ func (ck *checker) checkCastStaticDyn(e *syntax.CastExpr) {}
 //   - `<QSelf as Trait>::Assoc` normalizing to `&'static ...` or `&'a ...`
 //   - `let f3: &'a Fat<[isize]> = f2;` where `f2` is a local holding `&f1`
 //   - `let _: &'static _ = &unpromotable_extra;`
-//   - `let _: Box<dyn Trait> = Box::new(r);`
+//
+// `let x: Box<dyn Trait> = Box::new(&local);` is accepted: the box's object
+// lifetime is inferred in a fn body, so only an escape (a `'static` param,
+// an outer binding) rejects it, and those rules live elsewhere.
 func (ck *checker) checkLetStaticExtra(t syntax.Type, init syntax.Expr) {
 	if t == nil || init == nil {
 		return
@@ -656,12 +659,6 @@ func (ck *checker) checkLetStaticExtra(t syntax.Type, init syntax.Expr) {
 			}
 		}
 		ck.checkVarBorrowForOuter(init)
-		return
-	}
-	if isStaticDynBox(t) {
-		if inner := ck.boxNewArg(init); inner != nil {
-			ck.checkOuterLifetimeValue(inner, false)
-		}
 	}
 }
 

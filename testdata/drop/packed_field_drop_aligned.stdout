@@ -1,0 +1,9 @@
+partial
+drop HasDrop(1)
+drop U16(10) aligned=true
+whole
+drop U16(20) aligned=true
+drop HasDrop(2)
+drop U16(30) aligned=true
+drop HasDrop(3)
+end

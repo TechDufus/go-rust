@@ -35,6 +35,15 @@ func (m *Module) within(mod *Module) bool {
 	return false
 }
 
+// VisibleFrom reports whether an item private to module def (declared without
+// `pub`) is visible from module from: from is def or one of its descendants.
+func VisibleFrom(def, from *Module) bool {
+	if def == nil || from == nil {
+		return true
+	}
+	return realModule(from).within(realModule(def))
+}
+
 // VariantDef describes one enum variant.
 type VariantDef struct {
 	Def      *TypeDef
@@ -178,6 +187,35 @@ func (f *FnDef) traitDeclTracked() bool {
 	}
 	tf, ok := f.Impl.Trait.Fns[f.Name]
 	return ok && hasTrackCaller(tf.Item.Attrs)
+}
+
+// TrackCallerUser reports whether a user (non-std) fn is #[track_caller],
+// by its own attribute or the attribute of the user trait method it
+// implements.
+func (f *FnDef) TrackCallerUser() bool {
+	if f.Item == nil || f.Mod != nil && f.Mod.Crate != nil && f.Mod.Crate.Name == "std" {
+		return false
+	}
+	return hasTrackCaller(f.Item.Attrs) || f.TraitDeclTrackedUser()
+}
+
+// TraitDeclTrackedUser reports whether the user trait method declaration f
+// implements is #[track_caller].
+func (f *FnDef) TraitDeclTrackedUser() bool {
+	if f.Impl == nil || f.Impl.Trait == nil {
+		return false
+	}
+	tf, ok := f.Impl.Trait.Fns[f.Name]
+	if !ok || tf.Mod != nil && tf.Mod.Crate != nil && tf.Mod.Crate.Name == "std" {
+		return false
+	}
+	return hasTrackCaller(tf.Item.Attrs)
+}
+
+// TrackCallerImplOnly reports whether f carries #[track_caller] on the impl
+// method alone: through a vtable it reports its own declaration.
+func (f *FnDef) TrackCallerImplOnly() bool {
+	return f.Item != nil && f.Impl != nil && f.Impl.Trait != nil && hasTrackCaller(f.Item.Attrs) && !f.traitDeclTracked()
 }
 
 func hasTrackCaller(attrs []syntax.Attr) bool {

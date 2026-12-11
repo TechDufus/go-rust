@@ -1,0 +1,39 @@
+[server]
+host = "localhost"
+greeting = """
+hi "there"
+"""
+path = 'C:\dir'
+empty = ""
+port = 8080
+42
+-7
+true
+1.5
+inf
+nan
+-0.0
+"plain"
+"tab\there"
+"é ü"
+bare_key-1
+"needs quote"
+""
+"dot.ted"
+'quo"te'
+"""
+line1
+line2 'quoted'"""
+"line1\nline2 'quoted'"
+"""
+line1
+line2 'quoted'"""
+None
+Some("'''\nline1\nline2 'quoted''''")
+Some("'C:\\temp'")
+"key with space" None
+"key with space"
+Some("'key with space'")
+[0, 1, 2]
+{ a = "x" }
+[[bin]]

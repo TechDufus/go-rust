@@ -1,0 +1,60 @@
+Cli {
+    inputs: [
+        "a.rs",
+        "b.rs",
+    ],
+    level: VeryLoud,
+    jobs: 8,
+    dry_run: true,
+    color: Some(
+        "auto",
+    ),
+    net: Net {
+        host: "localhost",
+        port: 8080,
+    },
+    cmd: Some(
+        Build {
+            release: true,
+            targets: [
+                "x",
+                "y",
+            ],
+        },
+    ),
+}
+Some(Remove { name: "thing" }) Net { host: "localhost", port: 1 } 4
+Some(Config(Set { key: "k", value: "v" }))
+MissingRequiredArgument
+ValueValidation
+InvalidValue
+DisplayHelpOnMissingArgumentOrSubcommand
+UnknownArgument
+[Quiet, Info, VeryLoud]
+Some("very-loud")
+Ok(VeryLoud) true
+tool
+["build", "remove", "config"]
+7
+["z"]
+derive probe
+
+Usage: tool [OPTIONS] --input <INPUTS> [COMMAND]
+
+Commands:
+  build   Build things
+  remove  
+  config  
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -i, --input <INPUTS>   Input files
+  -l, --level <LEVEL>    Output level [default: info] [possible values: quiet, info, very-loud]
+  -j, --jobs <N>         [default: 4]
+      --dry-run          
+      --color [<COLOR>]  
+      --host <HOST>      [default: localhost]
+      --port <PORT>      [default: 8080]
+  -h, --help             Print help
+  -V, --version          Print version
+

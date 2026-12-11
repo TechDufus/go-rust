@@ -1739,24 +1739,51 @@ pub mod io {
     }
     pub type Result<T, E = Error> = crate::result::Result<T, E>;
 
-    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+    #[non_exhaustive]
     pub enum ErrorKind {
         NotFound,
         PermissionDenied,
         ConnectionRefused,
         ConnectionReset,
+        HostUnreachable,
+        NetworkUnreachable,
+        ConnectionAborted,
+        NotConnected,
+        AddrInUse,
+        AddrNotAvailable,
+        NetworkDown,
         BrokenPipe,
         AlreadyExists,
         WouldBlock,
+        NotADirectory,
+        IsADirectory,
+        DirectoryNotEmpty,
+        ReadOnlyFilesystem,
+        FilesystemLoop,
+        StaleNetworkFileHandle,
         InvalidInput,
         InvalidData,
         TimedOut,
         WriteZero,
+        StorageFull,
+        NotSeekable,
+        QuotaExceeded,
+        FileTooLarge,
+        ResourceBusy,
+        ExecutableFileBusy,
+        Deadlock,
+        CrossesDevices,
+        TooManyLinks,
+        InvalidFilename,
+        ArgumentListTooLong,
         Interrupted,
         Unsupported,
         UnexpectedEof,
         OutOfMemory,
+        InProgress,
         Other,
+        Uncategorized,
     }
 }
 // std::io::Cursor for the native backend (the interpreter has a native
@@ -1986,6 +2013,538 @@ pub mod __gorust_mir {
         ['a] &'a mut [u8], v, p, b => slice_write(v, p, b);
         [const N: usize] [u8; N], v, p, b => slice_write(&mut v[..], p, b);
     }
+    // BinaryHeap<T> in the native backend is a Vec<T> kept in std's max-heap
+    // order (MIR types it as a Vec flagged `Heap`; the interpreter has a
+    // native heap and never calls these). These are the standard library's
+    // sift algorithms: a hole moving through the heap is a sequence of
+    // swaps here, so iter / Debug / into_vec orders match rustc's exactly.
+    pub fn heap_sift_up<T: Ord>(h: &mut crate::vec::Vec<T>, start: usize, mut pos: usize) -> usize {
+        while pos > start {
+            let parent = (pos - 1) / 2;
+            if h[pos] <= h[parent] {
+                break;
+            }
+            h.swap(pos, parent);
+            pos = parent;
+        }
+        pos
+    }
+    pub fn heap_sift_down_range<T: Ord>(h: &mut crate::vec::Vec<T>, mut pos: usize, end: usize) {
+        let mut child = 2 * pos + 1;
+        while end >= 2 && child <= end - 2 {
+            if h[child] <= h[child + 1] {
+                child += 1;
+            }
+            if h[pos] >= h[child] {
+                return;
+            }
+            h.swap(pos, child);
+            pos = child;
+            child = 2 * pos + 1;
+        }
+        if end >= 1 && child == end - 1 && h[pos] < h[child] {
+            h.swap(pos, child);
+        }
+    }
+    pub fn heap_sift_down_to_bottom<T: Ord>(h: &mut crate::vec::Vec<T>, mut pos: usize) {
+        let end = h.len();
+        let start = pos;
+        let mut child = 2 * pos + 1;
+        while end >= 2 && child <= end - 2 {
+            if h[child] <= h[child + 1] {
+                child += 1;
+            }
+            h.swap(pos, child);
+            pos = child;
+            child = 2 * pos + 1;
+        }
+        if end >= 1 && child == end - 1 {
+            h.swap(pos, child);
+            pos = child;
+        }
+        heap_sift_up(h, start, pos);
+    }
+    pub fn heap_rebuild<T: Ord>(h: &mut crate::vec::Vec<T>) {
+        let mut n = h.len() / 2;
+        while n > 0 {
+            n -= 1;
+            let end = h.len();
+            heap_sift_down_range(h, n, end);
+        }
+    }
+    // Rebuild assuming h[0..start] is still a proper heap.
+    pub fn heap_rebuild_tail<T: Ord>(h: &mut crate::vec::Vec<T>, start: usize) {
+        let len = h.len();
+        if start == len {
+            return;
+        }
+        let tail_len = len - start;
+        let mut log2 = 0usize;
+        let mut x = start;
+        while x > 1 {
+            x >>= 1;
+            log2 += 1;
+        }
+        let better_to_rebuild = if start < tail_len {
+            true
+        } else if len <= 2048 {
+            2 * len < tail_len * log2
+        } else {
+            2 * len < tail_len * 11
+        };
+        if better_to_rebuild {
+            heap_rebuild(h);
+        } else {
+            let mut i = start;
+            while i < len {
+                heap_sift_up(h, 0, i);
+                i += 1;
+            }
+        }
+    }
+    pub fn heap_push<T: Ord>(h: &mut crate::vec::Vec<T>, item: T) {
+        let old_len = h.len();
+        h.push(item);
+        heap_sift_up(h, 0, old_len);
+    }
+    pub fn heap_pop<T: Ord>(h: &mut crate::vec::Vec<T>) -> Option<T> {
+        let n = h.len();
+        if n == 0 {
+            return None;
+        }
+        h.swap(0, n - 1);
+        let item = h.pop();
+        if h.len() > 0 {
+            heap_sift_down_to_bottom(h, 0);
+        }
+        item
+    }
+    // Sorts the heap's backing vec ascending in place (into_sorted_vec).
+    pub fn heap_into_sorted<T: Ord>(h: &mut crate::vec::Vec<T>) {
+        let mut end = h.len();
+        while end > 1 {
+            end -= 1;
+            h.swap(0, end);
+            heap_sift_down_range(h, 0, end);
+        }
+    }
+    pub fn heap_append<T: Ord>(a: &mut crate::vec::Vec<T>, b: &mut crate::vec::Vec<T>) {
+        if a.len() < b.len() {
+            crate::mem::swap(a, b);
+        }
+        let start = a.len();
+        a.append(b);
+        heap_rebuild_tail(a, start);
+    }
+    // The guard of BinaryHeap::peek_mut: the root is sifted down again on
+    // drop when it was handed out mutably.
+    pub struct PeekMut<'a, T: Ord> {
+        heap: &'a mut crate::vec::Vec<T>,
+        dirty: bool,
+    }
+    impl<'a, T: Ord> crate::ops::Deref for PeekMut<'a, T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.heap[0]
+        }
+    }
+    impl<'a, T: Ord> crate::ops::DerefMut for PeekMut<'a, T> {
+        fn deref_mut(&mut self) -> &mut T {
+            self.dirty = true;
+            &mut self.heap[0]
+        }
+    }
+    impl<'a, T: Ord> crate::ops::Drop for PeekMut<'a, T> {
+        fn drop(&mut self) {
+            if self.dirty {
+                let end = self.heap.len();
+                heap_sift_down_range(&mut *self.heap, 0, end);
+            }
+        }
+    }
+    pub fn heap_peek_pop<'a, T: Ord>(mut this: PeekMut<'a, T>) -> T {
+        this.dirty = false;
+        heap_pop(&mut *this.heap).unwrap()
+    }
+
+    // std::cell::OnceCell for the native backend.
+    pub struct OnceCell<T> {
+        inner: crate::cell::UnsafeCell<Option<T>>,
+    }
+    struct OnceCellUninit;
+    impl crate::fmt::Debug for OnceCellUninit {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.write_str("<uninit>")
+        }
+    }
+    impl<T> OnceCell<T> {
+        pub const fn new() -> OnceCell<T> {
+            OnceCell { inner: crate::cell::UnsafeCell::new(None) }
+        }
+        pub fn get(&self) -> Option<&T> {
+            unsafe { (*self.inner.get()).as_ref() }
+        }
+        pub fn get_mut(&mut self) -> Option<&mut T> {
+            self.inner.get_mut().as_mut()
+        }
+        pub fn set(&self, value: T) -> Result<(), T> {
+            if self.get().is_some() {
+                return Err(value);
+            }
+            unsafe {
+                *self.inner.get() = Some(value);
+            }
+            Ok(())
+        }
+        pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+            if let Some(v) = self.get() {
+                return v;
+            }
+            let v = f();
+            unsafe {
+                *self.inner.get() = Some(v);
+            }
+            self.get().unwrap()
+        }
+        pub fn take(&mut self) -> Option<T> {
+            unsafe { (*self.inner.get()).take() }
+        }
+        pub fn into_inner(self) -> Option<T> {
+            self.inner.into_inner()
+        }
+    }
+    impl<T> Default for OnceCell<T> {
+        fn default() -> OnceCell<T> {
+            OnceCell::new()
+        }
+    }
+    impl<T: Clone> Clone for OnceCell<T> {
+        fn clone(&self) -> OnceCell<T> {
+            let c = OnceCell::new();
+            if let Some(v) = self.get() {
+                let _ = c.set(v.clone());
+            }
+            c
+        }
+    }
+    impl<T: PartialEq> PartialEq for OnceCell<T> {
+        fn eq(&self, other: &OnceCell<T>) -> bool {
+            self.get() == other.get()
+        }
+    }
+    impl<T: crate::fmt::Debug> crate::fmt::Debug for OnceCell<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            let mut d = f.debug_tuple("OnceCell");
+            match self.get() {
+                Some(v) => d.field(v),
+                None => d.field(&OnceCellUninit),
+            };
+            d.finish()
+        }
+    }
+
+    // ---- std::thread for the native backend ----
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+    pub struct ThreadId(u64);
+    #[derive(Clone)]
+    pub struct Thread {
+        tid: u64,
+        id: u64,
+        name: Option<&'static str>,
+    }
+    impl Thread {
+        pub fn id(&self) -> ThreadId {
+            ThreadId(self.id)
+        }
+        pub fn name(&self) -> Option<&str> {
+            self.name
+        }
+        pub fn unpark(&self) {
+            crate::thread::__gr_unpark(self.tid)
+        }
+    }
+    impl crate::fmt::Debug for Thread {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.debug_struct("Thread").field("id", &ThreadId(self.id)).field("name", &self.name).finish_non_exhaustive()
+        }
+    }
+    pub struct Builder {
+        name: Option<String>,
+    }
+    impl Builder {
+        pub fn new() -> Builder {
+            Builder { name: None }
+        }
+        pub fn name(mut self, name: String) -> Builder {
+            self.name = Some(name);
+            self
+        }
+        pub fn stack_size(self, _size: usize) -> Builder {
+            self
+        }
+        pub fn spawn<F: FnOnce() -> T + Send + 'static, T: Send + 'static>(self, f: F) -> Result<crate::thread::JoinHandle<T>, crate::io::Error> {
+            if let Some(n) = &self.name {
+                crate::thread::__gr_set_name(n.as_str());
+            }
+            Ok(crate::thread::spawn(f))
+        }
+    }
+    pub struct Scope {
+        reg: usize,
+    }
+    impl Scope {
+        pub fn spawn<F: FnOnce() -> T + Send, T: Send>(&self, f: F) -> crate::thread::JoinHandle<T> {
+            let h = crate::thread::spawn(f);
+            crate::thread::__gr_scope_register(self.reg, &h);
+            h
+        }
+    }
+    pub fn thread_scope<F: FnOnce(&Scope) -> T, T>(f: F) -> T {
+        let s = Scope { reg: crate::thread::__gr_scope_new() };
+        let r = f(&s);
+        crate::thread::__gr_scope_finish(s.reg);
+        r
+    }
+
+    // ---- std::sync primitives for the native backend ----
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct WaitTimeoutResult(bool);
+    impl WaitTimeoutResult {
+        pub fn timed_out(&self) -> bool {
+            self.0
+        }
+    }
+    pub struct Condvar {
+        seq: crate::sync::atomic::AtomicU32,
+    }
+    impl Condvar {
+        pub const fn new() -> Condvar {
+            Condvar { seq: crate::sync::atomic::AtomicU32::new(0) }
+        }
+        pub fn notify_one(&self) {
+            self.notify_all()
+        }
+        pub fn notify_all(&self) {
+            self.seq.fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+            crate::thread::__gr_park_wake(&self.seq);
+        }
+        pub fn wait<'a, T>(&self, mut guard: crate::sync::MutexGuard<'a, T>) -> Result<crate::sync::MutexGuard<'a, T>, crate::sync::PoisonError<crate::sync::MutexGuard<'a, T>>> {
+            let s = self.seq.load(crate::sync::atomic::Ordering::SeqCst);
+            crate::thread::__gr_guard_unlock(&mut guard);
+            crate::thread::__gr_park_wait(&self.seq, s, -1.0);
+            crate::thread::__gr_guard_relock(&mut guard);
+            Ok(guard)
+        }
+        pub fn wait_while<'a, T, F: FnMut(&mut T) -> bool>(&self, mut guard: crate::sync::MutexGuard<'a, T>, mut condition: F) -> Result<crate::sync::MutexGuard<'a, T>, crate::sync::PoisonError<crate::sync::MutexGuard<'a, T>>> {
+            while condition(&mut *guard) {
+                guard = self.wait(guard).unwrap();
+            }
+            Ok(guard)
+        }
+        pub fn wait_timeout<'a, T>(&self, mut guard: crate::sync::MutexGuard<'a, T>, dur: crate::time::Duration) -> Result<(crate::sync::MutexGuard<'a, T>, WaitTimeoutResult), crate::sync::PoisonError<(crate::sync::MutexGuard<'a, T>, WaitTimeoutResult)>> {
+            let s = self.seq.load(crate::sync::atomic::Ordering::SeqCst);
+            crate::thread::__gr_guard_unlock(&mut guard);
+            let timed_out = crate::thread::__gr_park_wait(&self.seq, s, dur.as_secs_f64());
+            crate::thread::__gr_guard_relock(&mut guard);
+            Ok((guard, WaitTimeoutResult(timed_out)))
+        }
+        pub fn wait_timeout_while<'a, T, F: FnMut(&mut T) -> bool>(&self, mut guard: crate::sync::MutexGuard<'a, T>, dur: crate::time::Duration, mut condition: F) -> Result<(crate::sync::MutexGuard<'a, T>, WaitTimeoutResult), crate::sync::PoisonError<(crate::sync::MutexGuard<'a, T>, WaitTimeoutResult)>> {
+            let start = crate::time::Instant::now();
+            loop {
+                if !condition(&mut *guard) {
+                    return Ok((guard, WaitTimeoutResult(false)));
+                }
+                let left = dur.as_secs_f64() - start.elapsed().as_secs_f64();
+                if left <= 0.0 {
+                    return Ok((guard, WaitTimeoutResult(true)));
+                }
+                let s = self.seq.load(crate::sync::atomic::Ordering::SeqCst);
+                crate::thread::__gr_guard_unlock(&mut guard);
+                crate::thread::__gr_park_wait(&self.seq, s, left);
+                crate::thread::__gr_guard_relock(&mut guard);
+            }
+        }
+    }
+    impl crate::fmt::Debug for Condvar {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.debug_struct("Condvar").finish_non_exhaustive()
+        }
+    }
+    #[derive(Debug)]
+    pub struct BarrierWaitResult {
+        is_leader: bool,
+    }
+    impl BarrierWaitResult {
+        pub fn is_leader(&self) -> bool {
+            self.is_leader
+        }
+    }
+    pub struct Barrier {
+        state: crate::sync::Mutex<(usize, usize)>,
+        cvar: Condvar,
+        n: usize,
+    }
+    impl Barrier {
+        pub fn new(n: usize) -> Barrier {
+            Barrier { state: crate::sync::Mutex::new((0, 0)), cvar: Condvar::new(), n }
+        }
+        pub fn wait(&self) -> BarrierWaitResult {
+            let mut g = self.state.lock().unwrap();
+            let generation = g.1;
+            g.0 += 1;
+            if g.0 < self.n {
+                while generation == g.1 {
+                    g = self.cvar.wait(g).unwrap();
+                }
+                BarrierWaitResult { is_leader: false }
+            } else {
+                g.0 = 0;
+                g.1 = g.1.wrapping_add(1);
+                self.cvar.notify_all();
+                BarrierWaitResult { is_leader: true }
+            }
+        }
+    }
+    impl crate::fmt::Debug for Barrier {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.debug_struct("Barrier").finish_non_exhaustive()
+        }
+    }
+    pub struct Once {
+        state: crate::sync::atomic::AtomicU32,
+    }
+    impl Once {
+        pub const fn new() -> Once {
+            Once { state: crate::sync::atomic::AtomicU32::new(0) }
+        }
+        pub fn is_completed(&self) -> bool {
+            self.state.load(crate::sync::atomic::Ordering::SeqCst) == 2
+        }
+        pub fn call_once<F: FnOnce()>(&self, f: F) {
+            if self.state.compare_exchange(0, 1, crate::sync::atomic::Ordering::SeqCst, crate::sync::atomic::Ordering::SeqCst).is_ok() {
+                f();
+                self.state.store(2, crate::sync::atomic::Ordering::SeqCst);
+                crate::thread::__gr_park_wake(&self.state);
+            } else {
+                while self.state.load(crate::sync::atomic::Ordering::SeqCst) != 2 {
+                    crate::thread::__gr_park_wait(&self.state, 1, 0.001);
+                }
+            }
+        }
+    }
+    impl crate::fmt::Debug for Once {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.debug_struct("Once").finish_non_exhaustive()
+        }
+    }
+    pub struct OnceLock<T> {
+        once: Once,
+        value: crate::cell::UnsafeCell<Option<T>>,
+    }
+    impl<T> OnceLock<T> {
+        pub const fn new() -> OnceLock<T> {
+            OnceLock { once: Once::new(), value: crate::cell::UnsafeCell::new(None) }
+        }
+        pub fn get(&self) -> Option<&T> {
+            if self.once.is_completed() {
+                unsafe { (*self.value.get()).as_ref() }
+            } else {
+                None
+            }
+        }
+        pub fn get_mut(&mut self) -> Option<&mut T> {
+            self.value.get_mut().as_mut()
+        }
+        pub fn set(&self, value: T) -> Result<(), T> {
+            let mut value = Some(value);
+            self.once.call_once(|| unsafe {
+                *self.value.get() = value.take();
+            });
+            match value {
+                None => Ok(()),
+                Some(v) => Err(v),
+            }
+        }
+        pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+            self.once.call_once(|| unsafe {
+                *self.value.get() = Some(f());
+            });
+            self.get().unwrap()
+        }
+        pub fn take(&mut self) -> Option<T> {
+            self.once = Once::new();
+            self.value.get_mut().take()
+        }
+        pub fn into_inner(self) -> Option<T> {
+            self.value.into_inner()
+        }
+    }
+    impl<T> Default for OnceLock<T> {
+        fn default() -> OnceLock<T> {
+            OnceLock::new()
+        }
+    }
+    impl<T: crate::fmt::Debug> crate::fmt::Debug for OnceLock<T> {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            let mut d = f.debug_tuple("OnceLock");
+            match self.get() {
+                Some(v) => d.field(v),
+                None => d.field(&OnceCellUninit),
+            };
+            d.finish()
+        }
+    }
+
+    // ---- std::sync::mpsc receiver iterators ----
+    pub struct RecvIter<'a, T> {
+        rx: &'a crate::sync::mpsc::Receiver<T>,
+    }
+    impl<'a, T> Iterator for RecvIter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.recv().ok()
+        }
+    }
+    pub struct RecvTryIter<'a, T> {
+        rx: &'a crate::sync::mpsc::Receiver<T>,
+    }
+    impl<'a, T> Iterator for RecvTryIter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.try_recv().ok()
+        }
+    }
+    pub struct RecvIntoIter<T> {
+        rx: crate::sync::mpsc::Receiver<T>,
+    }
+    impl<T> Iterator for RecvIntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.recv().ok()
+        }
+    }
+    impl<T> crate::sync::mpsc::Receiver<T> {
+        pub fn iter(&self) -> RecvIter<'_, T> {
+            RecvIter { rx: self }
+        }
+        pub fn try_iter(&self) -> RecvTryIter<'_, T> {
+            RecvTryIter { rx: self }
+        }
+    }
+    impl<T> IntoIterator for crate::sync::mpsc::Receiver<T> {
+        type Item = T;
+        type IntoIter = RecvIntoIter<T>;
+        fn into_iter(self) -> RecvIntoIter<T> {
+            RecvIntoIter { rx: self }
+        }
+    }
+    impl<'a, T> IntoIterator for &'a crate::sync::mpsc::Receiver<T> {
+        type Item = T;
+        type IntoIter = RecvIter<'a, T>;
+        fn into_iter(self) -> RecvIter<'a, T> {
+            RecvIter { rx: self }
+        }
+    }
 }
 pub mod alloc {
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2044,6 +2603,46 @@ pub mod alloc {
     pub fn handle_alloc_error(layout: Layout) -> ! {
         crate::eprintln!("memory allocation of {} bytes failed", layout.size());
         crate::process::abort()
+    }
+    pub unsafe trait GlobalAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8;
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let size = layout.size();
+            let ptr = unsafe { self.alloc(layout) };
+            if !ptr.is_null() {
+                unsafe { crate::ptr::write_bytes(ptr, 0, size) };
+            }
+            ptr
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+            let new_ptr = unsafe { self.alloc(new_layout) };
+            if !new_ptr.is_null() {
+                let n = if layout.size() < new_size { layout.size() } else { new_size };
+                unsafe {
+                    crate::ptr::copy_nonoverlapping(ptr, new_ptr, n);
+                    self.dealloc(ptr, layout);
+                }
+            }
+            new_ptr
+        }
+    }
+    #[derive(Clone, Copy, Default, Debug)]
+    pub struct System;
+    unsafe impl GlobalAlloc for System {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { crate::alloc::alloc(layout) }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            unsafe { crate::alloc::alloc_zeroed(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { crate::alloc::dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            unsafe { crate::alloc::realloc(ptr, layout, new_size) }
+        }
     }
 }
 pub mod num {

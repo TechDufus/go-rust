@@ -510,6 +510,11 @@ func (ck *checker) checkMethodPrivacy(e *syntax.MethodCallExpr, recv *Ty) {
 				return
 			}
 		}
+		// A Deref receiver autoderefs past the inaccessible method (rustc
+		// probes the target's methods next); don't judge that chain.
+		if ck.hasDeref(d) {
+			return
+		}
 		ck.errorf(e.Pos, "E0624", "method `%s` is private", e.Method)
 	}
 }

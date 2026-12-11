@@ -1,0 +1,6 @@
+# Registry crates under ~/.cargo/registry/src that have no probe in this directory, one `name  # reason` per line.
+# Each is platform-only (no meaningful behavior on Linux), so a probe could only print nothing useful.
+windows-sys  # raw FFI bindings for the Win32 API; only compiles to anything on cfg(windows)
+windows-link  # emits Windows import-library link directives (raw-dylib); an empty crate on Linux
+wasi  # WebAssembly System Interface bindings; only usable when target_os = "wasi"
+anstyle-wincon  # converts anstyle styles to Windows console attributes; needs the Windows console API

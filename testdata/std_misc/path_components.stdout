@@ -1,0 +1,14 @@
+"/usr/bin/cargo": Some("cargo") Some("cargo") None Some("/usr/bin")
+"a/b.tar.gz": Some("b.tar.gz") Some("b.tar") Some("gz") Some("a")
+"a/b/": Some("b") Some("b") None Some("a")
+"a/./": Some("a") Some("a") None Some("")
+"foo": Some("foo") Some("foo") None Some("")
+"/": None None None None
+"": None None None None
+".bashrc": Some(".bashrc") Some(".bashrc") None Some("")
+"x/..": None None None Some("x")
+".": None None None Some("")
+"/a": Some("a") Some("a") None Some("/")
+"./x.rs": Some("x.rs") Some("x") Some("rs") Some(".")
+"a//b.c": Some("b.c") Some("b") Some("c") Some("a")
+Some("out")

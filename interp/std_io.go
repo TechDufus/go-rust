@@ -876,6 +876,14 @@ func initEnv() {
 		}
 		return noneV()
 	}
+	freeFns["std::env::set_var"] = func(in *Interp, args []Value, want *Ty) Value {
+		os.Setenv(deref(args[0]).Str(), deref(args[1]).Str())
+		return unitV
+	}
+	freeFns["std::env::remove_var"] = func(in *Interp, args []Value, want *Ty) Value {
+		os.Unsetenv(deref(args[0]).Str())
+		return unitV
+	}
 	freeFns["std::env::vars"] = func(in *Interp, args []Value, want *Ty) Value {
 		var vals []Value
 		for _, kv := range os.Environ() {

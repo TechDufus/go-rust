@@ -1,0 +1,13 @@
+1 13..18 maple
+3 28..31 app
+3 45..48 app
+overlapping:
+3 0..3
+0 0..5
+3 5..8
+patterns_len=4 is_match=true false
+Nobody likes M in their ale flavored Snale.
+0 0..3
+1 0..7
+[0, 3, 6]
+an 4le, a 2

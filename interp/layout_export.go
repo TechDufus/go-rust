@@ -72,6 +72,8 @@ func specTy(s *LayoutSpec) *Ty {
 		return &Ty{K: TyNever}
 	case "dyn":
 		return &Ty{K: TyDyn}
+	case "fnptr":
+		return defTy(fnPtrDef)
 	case "ref", "ptr":
 		if len(args) != 1 {
 			return nil

@@ -1,0 +1,16 @@
+1 + 2 * 3 = 7
+(1 + 2) * 3 = 9
+10 - 4 - 3 = 3
+2 * (3 + 4) * 5 - -6 = 76
+1 + -> error at 2
+abc -> error at 0
+Ok([1, 2, 3, 40])
+Ok([])
+true
+Ok(("name", "value.1")) left=" rest"
+Ok("   \t\n ") "tail"
+Ok(-42) "abc"
+Ok(None)
+Ok("abc")
+Some(Ok(31))
+Ok(("cd", "ab"))

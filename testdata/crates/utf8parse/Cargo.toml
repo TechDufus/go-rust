@@ -1,0 +1,7 @@
+[package]
+name = "probe_utf8parse"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+utf8parse = "=0.2.2"

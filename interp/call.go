@@ -1630,8 +1630,28 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		if in.ctl != ctlNone {
 			return unitV
 		}
-		if m := in.tryLookupMethod(args[0], a.Name); m != nil {
-			return in.invokeMethod(m, args[0], args[1:], want, pos)
+		// `Vec::clone(&rc)` / `String::len(&boxed)`: rustc derefs the argument
+		// through references and smart pointers to the named type, so the
+		// receiver is a reference to that level (not the Rc's own `clone`).
+		recv := args[0]
+		if t.Def != nil {
+			cur := args[0]
+			for i := 0; i < 8 && typeDefOf(cur) != t.Def; i++ {
+				if _, isDeref := cur.R.(derefer); cur.T != VRef && cur.T != VBox && !(cur.T == VNative && isDeref) {
+					break
+				}
+				inner := in.derefPlace(cur, pos)
+				if typeDefOf(*inner) == t.Def {
+					if !(args[0].T == VRef && args[0].Ref() == inner) {
+						recv = refV(inner, args[0].T == VRef && args[0].K == 1)
+					}
+					break
+				}
+				cur = *inner
+			}
+		}
+		if m := in.tryLookupMethod(recv, a.Name); m != nil {
+			return in.invokeMethod(m, recv, args[1:], want, pos)
 		}
 		// Blanket `impl<T> From<T> for T` and `impl<T, U: Into<T>> TryFrom<U> for T`.
 		if len(args) == 1 && (a.Trait == nil || a.Trait.Name == "From" || a.Trait.Name == "TryFrom") {
@@ -1644,6 +1664,11 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		}
 	}
 	if a.Name == "default" && len(argExprs) == 0 {
+		// `Elem::default()` wanted as Elem<RowId>: the wanted instance has the
+		// generic arguments the bare path leaves open.
+		if t.known() && want.known() && want.Def == t.Def && len(want.Args) > len(t.Args) {
+			t = want
+		}
 		return in.defaultFor(t, pos)
 	}
 	fail(pos, "no function or associated item named `%s` found for `%s`", a.Name, t)
@@ -3198,6 +3223,22 @@ func (in *Interp) rhsMatches(im *Impl, rhs Value) bool {
 	want := in.resolveTyIn(args.Args[0].Type, im.Mod, env, nil)
 	if !want.known() {
 		return true
+	}
+	// `Extend<A>`: the operand is an IntoIterator of A (proc-macro2's
+	// TokenStream has both Extend<TokenTree> and Extend<TokenStream>); judge
+	// by an element when the collection shows one.
+	if im.Trait != nil && im.Trait.Name == "Extend" {
+		c := deref(rhs)
+		switch c.T {
+		case VVec, VArray, VSlice:
+			if l := c.List(); len(l.E) > 0 {
+				rhs = l.E[0]
+				break
+			}
+			return true
+		default:
+			return true
+		}
 	}
 	if want.Def == refDef {
 		if rhs.T != VRef {

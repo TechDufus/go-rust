@@ -1,0 +1,7 @@
+[package]
+name = "probe_is_terminal_polyfill"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+is_terminal_polyfill = "=1.70.2"

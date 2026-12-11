@@ -1,0 +1,11 @@
+Person { name: "Ada", tags: ["x", "y"], age: 36 }
+true
+["x", "y"]
+Borrowed { s: "text", b: [1, 2, 3] }
+Text("own")
+Pair("p", 2)
+Named { value: [1, 2] }
+Nothing
+abc
+"lit"
+Some("o")

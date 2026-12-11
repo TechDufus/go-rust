@@ -50,6 +50,8 @@ var stdErrorStructs = map[string]stdErrorStruct{
 		"too many characters in string",
 	}},
 	"ParseBoolError":   {msgs: []string{"provided string was not `true` or `false`"}},
+	"BorrowError":      {msgs: []string{"RefCell already mutably borrowed"}},
+	"BorrowMutError":   {msgs: []string{"RefCell already borrowed"}},
 	"CharTryFromError": {field: "0", msgs: []string{"converted integer out of range for `char`"}},
 	"TryReserveError": {field: "kind", kind: "TryReserveErrorKind", msgs: []string{
 		"memory allocation failed because the computed capacity exceeded the collection's maximum",

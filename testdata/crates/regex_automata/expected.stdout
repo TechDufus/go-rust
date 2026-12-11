@@ -1,0 +1,19 @@
+7..17 2024-01-15
+19..29 1999-12-31
+34..44 2000-02-29
+Some("01")
+true false
+4 1
+0 Some(7..11) Some(Match { pattern: PatternID(0), span: 7..17 })
+1 Some(19..23) Some(Match { pattern: PatternID(0), span: 19..29 })
+2 Some(34..38) Some(Match { pattern: PatternID(0), span: 34..44 })
+[(0, "abc"), (2, " "), (1, "123"), (2, " "), (0, "de")]
+Some(Match { pattern: PatternID(0), span: 2..8 })
+Some(Match { pattern: PatternID(0), span: 2..8 })
+Some(5..8) Some(9..16)
+[Match { pattern: PatternID(0), span: 0..7 }, Match { pattern: PatternID(0), span: 12..19 }]
+Some(Match { pattern: PatternID(0), span: 4..17 })
+false
+Some(Match { pattern: PatternID(0), span: 0..7 }) None
+Some(Match { pattern: PatternID(1), span: 0..2 })
+3

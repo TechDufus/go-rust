@@ -1,0 +1,18 @@
+variants=1 
+  P ["__binding_0:x", "__binding_1:y"]
+P { x : ref __binding_0 , y : ref __binding_1 , } => { { drop (__binding_0) } { drop (__binding_1) } }
+P { x : ref __binding_0 , y : ref __binding_1 , } => { 0usize + :: core :: mem :: size_of_val (__binding_0) + :: core :: mem :: size_of_val (__binding_1) }
+variants=1 
+  T ["__binding_0:_", "__binding_1:_"]
+T (ref __binding_0 , ref __binding_1 ,) => { { drop (__binding_0) } { drop (__binding_1) } }
+T (ref __binding_0 , ref __binding_1 ,) => { 0usize + :: core :: mem :: size_of_val (__binding_0) + :: core :: mem :: size_of_val (__binding_1) }
+variants=3 
+  A []
+  B ["__binding_0:_"]
+  C ["__binding_0:v", "__binding_1:w"]
+E :: A => { } E :: B (ref __binding_0 ,) => { { drop (__binding_0) } } E :: C { v : ref __binding_0 , w : ref __binding_1 , } => { { drop (__binding_0) } { drop (__binding_1) } }
+E :: A => { 0usize } E :: B (ref __binding_0 ,) => { 0usize + :: core :: mem :: size_of_val (__binding_0) } E :: C { v : ref __binding_0 , w : ref __binding_1 , } => { 0usize + :: core :: mem :: size_of_val (__binding_0) + :: core :: mem :: size_of_val (__binding_1) }
+const _ : () = { impl < T : Clone , U > :: mymod :: Tr for W < T , U > where T : :: mymod :: Tr , U : :: mymod :: Tr { fn f (& self) -> usize { 3 } } } ;
+W { a : ref __binding_0 , b : ref __binding_1 , .. } => { { __binding_0 . clone () } { __binding_1 . clone () } }
+1
+Q :: A (ref __binding_0 ,) => { { * __binding_0 } } _ => { }

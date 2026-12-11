@@ -1,0 +1,18 @@
+"\u{1b}[1m\u{1b}[33mwarn\u{1b}[0m"
+"\u{1b}[3m\u{1b}[4m\u{1b}[38;2;255;128;0m\u{1b}[48;5;17m"
+Effects(ITALIC | UNDERLINE)
+true
+true
+""
+"\u{1b}[94m"
+"\u{1b}[42m"
+"\u{1b}[38;5;200m"
+"\u{1b}[38;2;1;2;3m"
+Some(BrightRed)
+None
+BrightRed
+10
+Some(Ansi(Red))
+2
+"\u{1b}[1m\u{1b}[9m"
+true

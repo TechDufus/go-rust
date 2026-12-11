@@ -1,0 +1,9 @@
+has_std_hashmap=true
+has_nonexistent=false
+rustc_1_0=true
+rustc_99_0=false
+has_debug_trait=true
+has_u128_ty=true
+has_expr=true
+has_const=true
+has_std=true

@@ -41,6 +41,9 @@ func (fb *fnBuilder) lowerFmtBuilderMethod(base Place, bty *Type, e *syntax.Meth
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
 	if bty.Kind == TyFormatter {
+		if op, ok := fb.lowerFormatterSpecMethod(base, e); ok {
+			return op, true
+		}
 		if e.Method == "alternate" && len(e.Args) == 0 {
 			tmp := fb.newTemp(BoolTy)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fmt_alternate", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: BoolTy})

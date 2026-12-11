@@ -1,0 +1,10 @@
+[package]
+name = "probe_synstructure"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+synstructure = "=0.14.0"
+syn = { version = "3", features = ["derive", "parsing", "printing", "extra-traits"] }
+quote = "1"
+proc-macro2 = "1"

@@ -12,7 +12,7 @@ import (
 func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value {
 	switch e.Name {
 	case "print", "eprint":
-		s, ok := in.renderFormat(e.Fmt, fr)
+		s, temps, ok := in.renderFormatKeep(e.Fmt, fr)
 		if !ok {
 			return unitV
 		}
@@ -21,6 +21,9 @@ func (in *Interp) evalBuiltin(e *syntax.BuiltinExpr, fr *Frame, want *Ty) Value 
 		} else {
 			in.writeErr(s)
 		}
+		// `println!("{:?}", make())`: the argument temporaries drop at the end
+		// of the statement, after the line is written.
+		in.dropFmtTemps(temps)
 		return unitV
 	case "format":
 		s, ok := in.renderFormat(e.Fmt, fr)

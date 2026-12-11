@@ -96,7 +96,11 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 				return nil, err
 			}
 		}
-		if !l.fillUpcasts() {
+		progress := l.fillUpcasts()
+		if l.fillKeyFns() {
+			progress = true
+		}
+		if !progress {
 			break
 		}
 	}
@@ -177,6 +181,8 @@ type lowerer struct {
 	// promoted maps a promoted constant rvalue (`&(42,).0`) to the lazily
 	// initialised static holding it.
 	promoted map[promoKey]*StaticDef
+	// promoLits canonicalizes equal scalar literals so they promote to one static.
+	promoLits map[string]syntax.Expr
 	// adtSrc maps a mangled struct / enum name to its definition and the
 	// generic arguments it was instantiated with (for rustc layouts).
 	adtSrc         map[string]adtSource
@@ -902,7 +908,7 @@ func containsInfer(t syntax.Type) bool {
 }
 
 // resolveType converts a syntax.Type to a concrete monomorphized mir.Type.
-func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, tyArgs map[string]*Type) *Type {
+func (l *lowerer) resolveTypeInner(t syntax.Type, mod *interp.Module, selfTy *Type, tyArgs map[string]*Type) *Type {
 	if t == nil {
 		return UnitTy
 	}
@@ -1028,7 +1034,7 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 			cp.NoDrop = false
 			return &cp
 		}
-		return &Type{Kind: TyPtr, Elem: elem, Mut: x.Mut}
+		return &Type{Kind: TyPtr, Elem: elem, Mut: x.Mut, RawPtr: true}
 	case *syntax.SliceType:
 		return &Type{Kind: TySlice, Elem: l.resolveType(x.Elem, mod, selfTy, tyArgs)}
 	case *syntax.ArrayType:
@@ -1047,7 +1053,15 @@ func (l *lowerer) resolveType(t syntax.Type, mod *interp.Module, selfTy *Type, t
 	case *syntax.DynTraitType:
 		return l.ensureDynTrait(x, mod, selfTy, tyArgs)
 	case *syntax.ImplTraitType:
-		return l.ensureDynTrait(&syntax.DynTraitType{Pos: x.Pos, Bounds: x.Bounds}, mod, selfTy, tyArgs)
+		d := l.ensureDynTrait(&syntax.DynTraitType{Pos: x.Pos, Bounds: x.Bounds}, mod, selfTy, tyArgs)
+		if d != nil && d.Kind == TyDynTrait && !d.DynOwned {
+			// An `impl Trait` value is owned by its holder (`-> impl Fn()`
+			// captures drop with it), unlike a `&dyn Trait`.
+			cp := *d
+			cp.DynOwned = true
+			return &cp
+		}
+		return d
 	case *syntax.PathType:
 		return l.resolvePathType(x.Path, mod, selfTy, tyArgs)
 	}
@@ -1400,12 +1414,12 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return StringTy
 	case "CStr":
 		return StrTy
-	case "Vec", "VecDeque":
+	case "Vec", "VecDeque", "LinkedList", "BinaryHeap":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
 			elem = gargs[0]
 		}
-		return &Type{Kind: TyVec, Elem: elem, Deque: name == "VecDeque"}
+		return &Type{Kind: TyVec, Elem: elem, Deque: name == "VecDeque" || name == "LinkedList", Heap: name == "BinaryHeap"}
 	case "Box":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1462,6 +1476,18 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			elem = gargs[0]
 		}
 		return &Type{Kind: TyRc, Elem: elem}
+	case "Ref", "RefMut":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyRef, Elem: elem, Mut: name == "RefMut", Guard: true}
+	case "Weak":
+		elem := I32Ty
+		if len(gargs) > 0 && gargs[0] != nil {
+			elem = gargs[0]
+		}
+		return &Type{Kind: TyWeak, Elem: elem}
 	case "RefCell":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1496,14 +1522,6 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return ExitStatusTy
 	case "File":
 		return FileTy
-	case "BufReader":
-		inner := FileTy
-		if len(gargs) > 0 && gargs[0] != nil {
-			inner = gargs[0]
-		}
-		return &Type{Kind: TyBufReader, Elem: inner}
-	case "Instant", "SystemTime":
-		return InstantTy
 	case "DefaultHasher", "SipHasher":
 		return HasherTy
 	case "RandomState":
@@ -1563,8 +1581,6 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			elem = gargs[0]
 		}
 		return nonNullTy(elem)
-	case "Layout":
-		return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
 	case "Wrapping":
 		elem := I32Ty
 		if len(gargs) > 0 && gargs[0] != nil {
@@ -1623,8 +1639,10 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return TcpListenerTy
 	case "TcpStream":
 		return TcpStreamTy
-	case "Duration":
-		return F64Ty
+	case "Duration", "Instant", "SystemTime", "BufReader", "BufWriter", "LineWriter", "Stdin", "StdinLock":
+		if t := l.shimType(name, gargs); t != nil {
+			return t
+		}
 	case "Ordering":
 		return I32Ty
 	case "AtomicPtr":
@@ -1761,7 +1779,10 @@ func (l *lowerer) instantiateTypeDef(d *interp.TypeDef, gargs []*Type) *Type {
 
 func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type, cargs map[string]int64) *Type {
 	// Well-known std types map directly to MIR builtin types.
-	if d.Mod != nil && d.Mod.Crate != nil && d.Mod.Crate.Name == "std" {
+	if d.Mod != nil && d.Mod.Crate != nil && d.Mod.Crate.Name == "std" && !strings.HasPrefix(d.Mod.Name, "__gorust") {
+		if t := l.stdShimType(d, gargs); t != nil {
+			return t
+		}
 		switch d.Name {
 		case "String", "CString":
 			return StringTy
@@ -1777,12 +1798,40 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 					}
 				}
 			}
-		case "Vec", "VecDeque":
+		case "Condvar", "Barrier", "BarrierWaitResult", "WaitTimeoutResult", "OnceLock", "Thread", "ThreadId", "Scope", "Builder":
+			// Native in the interpreter; native code uses the Rust
+			// definitions in the prelude's __gorust_mir module.
+			if d.Kind == interp.TDNative && (d.Name != "Builder" || stdModIs(d.Mod, "thread")) {
+				if td := l.stdTypeDef("__gorust_mir", d.Name); td != nil {
+					return l.instantiateTypeDefWithConsts(td, gargs, cargs)
+				}
+			}
+		case "OnceCell":
+			// Native code uses the prelude's Rust OnceCell (interior
+			// mutability through an UnsafeCell<Option<T>>).
+			if d.Kind == interp.TDNative {
+				if m, ok := l.cp.Std.Root.Types["__gorust_mir"].(*interp.Module); ok {
+					if cd, ok := m.Types["OnceCell"].(*interp.TypeDef); ok {
+						return l.instantiateTypeDefWithConsts(cd, gargs, cargs)
+					}
+				}
+			}
+		case "PeekMut":
+			// The interpreter's PeekMut is native; native code uses the Rust
+			// guard in the prelude's __gorust_mir module.
+			if d.Kind == interp.TDNative {
+				if m, ok := l.cp.Std.Root.Types["__gorust_mir"].(*interp.Module); ok {
+					if pd, ok := m.Types["PeekMut"].(*interp.TypeDef); ok {
+						return l.instantiateTypeDefWithConsts(pd, gargs, cargs)
+					}
+				}
+			}
+		case "Vec", "VecDeque", "LinkedList", "BinaryHeap":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
 			}
-			return &Type{Kind: TyVec, Elem: elem, Deque: d.Name == "VecDeque"}
+			return &Type{Kind: TyVec, Elem: elem, Deque: d.Name == "VecDeque" || d.Name == "LinkedList", Heap: d.Name == "BinaryHeap"}
 		case "Box":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1842,6 +1891,18 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				elem = gargs[0]
 			}
 			return &Type{Kind: TyRc, Elem: elem}
+		case "Ref", "RefMut":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyRef, Elem: elem, Mut: d.Name == "RefMut", Guard: true}
+		case "Weak":
+			elem := I32Ty
+			if len(gargs) > 0 && gargs[0] != nil {
+				elem = gargs[0]
+			}
+			return &Type{Kind: TyWeak, Elem: elem}
 		case "RefCell":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1872,14 +1933,6 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return ExitStatusTy
 		case "File":
 			return FileTy
-		case "BufReader":
-			inner := FileTy
-			if len(gargs) > 0 && gargs[0] != nil {
-				inner = gargs[0]
-			}
-			return &Type{Kind: TyBufReader, Elem: inner}
-		case "Instant", "SystemTime":
-			return InstantTy
 		case "DefaultHasher", "SipHasher":
 			return HasherTy
 		case "RandomState":
@@ -1888,7 +1941,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return StdoutTy
 		case "Stderr":
 			return StderrTy
-		case "Thread", "ThreadId", "TypeId":
+		case "TypeId":
 			return U64Ty
 		case "Discriminant":
 			return I32Ty
@@ -1944,6 +1997,11 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 					return itTy
 				}
 			}
+			if d.Name == "Once" && d.Kind == interp.TDNative && stdModIs(d.Mod, "sync") {
+				if td := l.stdTypeDef("__gorust_mir", "Once"); td != nil {
+					return l.instantiateTypeDefWithConsts(td, gargs, cargs)
+				}
+			}
 		case "MaybeUninit", "ManuallyDrop":
 			if len(gargs) > 0 && gargs[0] != nil {
 				cp := *gargs[0]
@@ -1958,8 +2016,6 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				elem = gargs[0]
 			}
 			return nonNullTy(elem)
-		case "Layout":
-			return &Type{Kind: TyTuple, Elems: []*Type{UsizeTy, UsizeTy}}
 		case "Wrapping":
 			elem := I32Ty
 			if len(gargs) > 0 && gargs[0] != nil {
@@ -1996,7 +2052,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				elem = gargs[0]
 			}
 			return &Type{Kind: TyRwGuard, Elem: elem, Mut: true}
-		case "JoinHandle":
+		case "JoinHandle", "ScopedJoinHandle":
 			elem := UnitTy
 			if len(gargs) > 0 && gargs[0] != nil {
 				elem = gargs[0]
@@ -2018,8 +2074,6 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return TcpListenerTy
 		case "TcpStream":
 			return TcpStreamTy
-		case "Duration":
-			return F64Ty
 		case "Ordering":
 			if d.Mod != nil && strings.Contains(d.Mod.Path, "atomic") {
 				return I32Ty
@@ -2154,6 +2208,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				Name:    mangled,
 				Rust:    d.Name,
 				ReprC:   hasReprC(d.Item),
+				Pack:    reprPack(d.Item),
 				Tuple:   d.SKind == syntax.TupleFields,
 				IsUnion: d.Kind == interp.TDUnion,
 			}
@@ -2176,6 +2231,11 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 					Name: fname,
 					Type: l.resolveType(f.Type, d.Mod, ty, sub),
 				})
+			}
+			if l.hasDynTail(ty) {
+				// The concrete value's size and alignment, recorded when a
+				// sized instance is unsized to this trait-object tail.
+				st.Fields = append(st.Fields, Field{Name: "__size", Type: UsizeTy}, Field{Name: "__align", Type: UsizeTy})
 			}
 			l.curConstArgs = savedC
 			l.prog.Structs = append(l.prog.Structs, st)
@@ -2335,6 +2395,11 @@ afterFnName:
 				if t, ok := tyArgs[gp.Name]; ok && t != nil {
 					b.WriteString("__")
 					b.WriteString(t.Mangle())
+					if paramBoundedByAny(&fn.Item.Sig.Generics, gp) {
+						if k := closureIDKey(t); k != "" {
+							b.WriteString("_tid_" + sanitizeIdent(k))
+						}
+					}
 				}
 			} else if gp.Kind == syntax.ConstParam && l.curConstArgs != nil {
 				if cv, ok := l.curConstArgs[gp.Name]; ok {
@@ -2541,6 +2606,7 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 		}
 	}
 
+	mfn.Tracked = fn.TrackCallerUser()
 	l.fnMap[mangled] = mfn
 	l.prog.Functions = append(l.prog.Functions, mfn)
 	l.queue = append(l.queue, monoWork{
@@ -2739,6 +2805,9 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 		}
 		return l.matchTypePattern(x.Elem, mod, concrete.Elem, paramSet, sub)
 	case *syntax.PtrType:
+		if st, ok := x.Elem.(*syntax.SliceType); ok && concrete.Kind == TySlice && concrete.FatPtr {
+			return l.matchTypePattern(st.Elem, mod, concrete.Elem, paramSet, sub)
+		}
 		if concrete.Kind != TyPtr {
 			return false
 		}
@@ -2790,8 +2859,8 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			stdName = ""
 		}
 		switch stdName {
-		case "Vec", "VecDeque":
-			return concrete.Kind == TyVec && concrete.Deque == (last.Name == "VecDeque") && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Vec", "VecDeque", "LinkedList", "BinaryHeap":
+			return concrete.Kind == TyVec && concrete.Deque == (last.Name == "VecDeque" || last.Name == "LinkedList") && concrete.Heap == (last.Name == "BinaryHeap") && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Box":
 			return concrete.Kind == TyBox && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Option":
@@ -2809,6 +2878,8 @@ func (l *lowerer) matchTypePattern(pat syntax.Type, mod *interp.Module, concrete
 			return true
 		case "Rc", "Arc":
 			return concrete.Kind == TyRc && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
+		case "Weak":
+			return concrete.Kind == TyWeak && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "RefCell":
 			return concrete.Kind == TyRefCell && len(argASTs) == 1 && l.matchTypePattern(argASTs[0], mod, concrete.Elem, paramSet, sub)
 		case "Cell":
@@ -3469,6 +3540,13 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 		case TyStr, TyString:
 			return CharTy
 		}
+	case "Err":
+		// `<T as FromStr>::Err` on a primitive.
+		if traitName == "" || traitName == "FromStr" {
+			if t := l.parseErrType(base); t != nil {
+				return t
+			}
+		}
 	case "Target":
 		switch base.Kind {
 		case TyRef, TyBox, TyRc:
@@ -3506,6 +3584,14 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 	case "Output":
 		if base.Kind == TyFnPtr && base.Ret != nil {
 			return base.Ret
+		}
+		// `<T as Add>::Output` / `<i32 as Add<T>>::Output` on a primitive:
+		// the built-in operator impls return the operand type.
+		switch traitName {
+		case "", "Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Neg", "Not":
+			if base.IsNumeric() || base.Kind == TyBool && (traitName == "BitAnd" || traitName == "BitOr" || traitName == "BitXor" || traitName == "Not") {
+				return base
+			}
 		}
 	}
 	return UnitTy
@@ -4047,10 +4133,15 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 		td = l.enumDefs[base.Name]
 	}
 	if td != nil {
+		// A private inherent method outside its module is not a candidate:
+		// rustc autoderefs past it (`bar.f()` reaching Deref's target).
+		visible := func(im *interp.Impl, fn *interp.FnDef) bool {
+			return callerMod == nil || fn.Item == nil || fn.Item.Vis.Pub || interp.VisibleFrom(im.Mod, callerMod)
+		}
 		// Prefer inherent impls first (matching SelfAST so specialized impls pick the right one!).
 		for _, im := range td.Impls {
 			if im.Trait == nil {
-				if fn, ok := im.Fns[name]; ok {
+				if fn, ok := im.Fns[name]; ok && visible(im, fn) {
 					if sub, mok := l.matchImplSelf(im, base); mok {
 						return fn, base, sub
 					}
@@ -4066,7 +4157,7 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 		}
 		for _, im := range td.Impls {
 			if im.Trait == nil {
-				if fn, ok := im.Fns[name]; ok {
+				if fn, ok := im.Fns[name]; ok && visible(im, fn) {
 					return fn, base, copyTyMap(fallbackSub)
 				}
 			}

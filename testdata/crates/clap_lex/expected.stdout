@@ -1,0 +1,14 @@
+bin=Some("prog")
+long Ok("long") value=Some("val")
+long Ok("flag") value=None
+shorts [Ok('a'), Ok('b'), Ok('c')] rest=None
+shorts [Ok('n')] rest=Some("5")
+value Ok("pos")
+stdio
+escape; rest=["-x", "tail"]
+"-12" true false
+"-1.5" true false
+"-a" false false
+true
+true
+Some("é")

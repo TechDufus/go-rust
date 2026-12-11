@@ -1,0 +1,17 @@
+[1, 2, 3, 4, 5] 5
+Ok((9, [8, 7, 6], 5))
+true
+0 -> Ok(Idle)
+1 -> Ok(Run)
+2 -> Err(Validity(ValidityError))
+7 -> Ok(Stop)
+[7]
+Slots { ids: [0, 0, 0, 0], flag: 0 } 12
+[0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0]
+3 [10, 20, 30] 3
+1 [5, 6]
+Ok(Record { kind: Run, on: true, pad: [0, 0] })
+true
+true
+[100, 0, 0, 0] Ok(Meters(257))
+4 12

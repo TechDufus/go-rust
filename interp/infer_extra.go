@@ -1301,6 +1301,27 @@ func paramHasIsolatedTraitBound(sig *syntax.FnSig, idx int) bool {
 	if !bounded {
 		return false
 	}
+	// `where T: Convert<U>`: another param's bound mentions U, so U can be
+	// selected through T's impl.
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind == syntax.TypeParam && gp.Name != name {
+			for _, b := range gp.Bounds {
+				if b.Trait != nil && exprMentionsIdent(b.Trait, name) {
+					return false
+				}
+			}
+		}
+	}
+	for _, w := range sig.Generics.Where {
+		if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == name {
+			continue
+		}
+		for _, b := range w.Bounds {
+			if b.Trait != nil && exprMentionsIdent(b.Trait, name) {
+				return false
+			}
+		}
+	}
 	if sig.Ret != nil && exprMentionsIdent(sig.Ret, name) {
 		return false
 	}

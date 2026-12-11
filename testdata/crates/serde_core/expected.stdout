@@ -1,0 +1,16 @@
+Ok([1, 2, 3])
+Ok("text")
+invalid value: integer `300`, expected u8
+Ok(200)
+Err(Error("invalid type: integer `9`, expected option"))
+Ok({"a": 1, "b": 2})
+invalid length 1, expected a tuple of size 2
+Ok(Celsius(21.5))
+Ok(Celsius(30.0))
+invalid float literal
+invalid type: boolean `true`, expected a temperature
+missing field `id`
+unknown variant `x`, expected `a` or `b`
+invalid length 3, expected a pair
+1,2,3
+u64

@@ -43,6 +43,21 @@ func (in *Interp) evalFormatArgs(e *syntax.FormatArgsExpr, fr *Frame) Value {
 // renderFormat evaluates a format_args expression into a string. ok is
 // false when evaluation diverged (e.g. `?` or return inside an argument).
 func (in *Interp) renderFormat(e *syntax.FormatArgsExpr, fr *Frame) (string, bool) {
+	s, temps, ok := in.renderFormatKeep(e, fr)
+	in.dropFmtTemps(temps)
+	return s, ok
+}
+
+// dropFmtTemps drops format-argument temporaries returned by renderFormatKeep.
+func (in *Interp) dropFmtTemps(temps []Value) {
+	for _, v := range temps {
+		in.dropTemp(v)
+	}
+}
+
+// renderFormatKeep is renderFormat leaving the argument temporaries (values
+// that are not places) for the caller to drop once the text is used.
+func (in *Interp) renderFormatKeep(e *syntax.FormatArgsExpr, fr *Frame) (string, []Value, bool) {
 	args := make([]Value, len(e.Args))
 	for i, a := range e.Args {
 		if isPlaceExpr(a) {
@@ -51,7 +66,7 @@ func (in *Interp) renderFormat(e *syntax.FormatArgsExpr, fr *Frame) (string, boo
 			args[i] = in.eval(a, fr, nil)
 		}
 		if in.ctl != ctlNone {
-			return "", false
+			return "", nil, false
 		}
 	}
 	var sb strings.Builder
@@ -79,14 +94,15 @@ func (in *Interp) renderFormat(e *syntax.FormatArgsExpr, fr *Frame) (string, boo
 		}
 		in.fmtValue(&sb, args[pc.Arg], pc.Spec.Trait, &st, e.Pos)
 	}
+	var temps []Value
 	if in.g.anyDrop {
 		for i, a := range e.Args {
 			if !isPlaceExpr(a) {
-				in.dropTemp(args[i])
+				temps = append(temps, args[i])
 			}
 		}
 	}
-	return sb.String(), true
+	return sb.String(), temps, true
 }
 
 // fmtValue formats v with the given trait ("" Display, "?" Debug, "x", ...).

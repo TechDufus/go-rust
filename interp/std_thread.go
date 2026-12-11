@@ -922,21 +922,24 @@ func (in *Interp) moveCaptures(c *Closure, e *syntax.ClosureExpr, fr *Frame) {
 		visible := !seen[b.name]
 		seen[b.name] = true
 		cp := c.captured[i].cell
+		if !visible || !used[b.name] {
+			// Not mentioned: not the closure's. Marked even when it needs no
+			// drop yet, since the copy may share a collection that later
+			// holds the closure itself (`fns.push(Box::new(move |x| x * k))`).
+			*cp = movedV
+			continue
+		}
 		if !in.needsDrop(*cp, 0) {
 			continue
 		}
-		if visible && used[b.name] {
-			if copyFieldsOnly(*cp, fieldUses[b.name]) {
-				if c.unowned == nil {
-					c.unowned = map[*Value]bool{}
-				}
-				c.unowned[cp] = true
-				continue
+		if copyFieldsOnly(*cp, fieldUses[b.name]) {
+			if c.unowned == nil {
+				c.unowned = map[*Value]bool{}
 			}
-			*b.cell = movedV
-		} else {
-			*cp = movedV
+			c.unowned[cp] = true
+			continue
 		}
+		*b.cell = movedV
 	}
 }
 

@@ -2687,13 +2687,20 @@ func (ck *checker) ltResolveStructOrVariant(p *syntax.Path, ctx *ltFnCtx) (name 
 		if seg == "Self" && ctx.selfTypeName != "" {
 			seg = ctx.selfTypeName
 		}
-		if st := ctx.scope.lookupStruct(seg); st != nil && !attrMacroOn(st.Attrs) {
-			return st.Name, st.Kind, st.Fields, st.Union, hasAttr(st.Attrs, "non_exhaustive"), true
-		}
-		if vr, ok := ctx.scope.resolvedVariants[seg]; ok && vr != nil {
-			en := ctx.scope.lookupEnum(vr.enumName)
-			nonEx := hasAttr(vr.variant.Attrs, "non_exhaustive") || (en != nil && hasAttr(en.Attrs, "non_exhaustive"))
-			return vr.enumName + "::" + vr.variant.Name, vr.variant.Kind, vr.variant.Fields, false, nonEx, true
+		// Innermost scope first: a fn-body `use St::*` variant `Group` shadows
+		// a module-level `struct Group` (regex-syntax pop_group).
+		for sc := ctx.scope; sc != nil; sc = sc.parent {
+			if st, ok := sc.structs[seg]; ok && st != nil {
+				if attrMacroOn(st.Attrs) {
+					break
+				}
+				return st.Name, st.Kind, st.Fields, st.Union, hasAttr(st.Attrs, "non_exhaustive"), true
+			}
+			if vr, ok := sc.resolvedVariants[seg]; ok && vr != nil {
+				en := sc.lookupEnum(vr.enumName)
+				nonEx := hasAttr(vr.variant.Attrs, "non_exhaustive") || (en != nil && hasAttr(en.Attrs, "non_exhaustive"))
+				return vr.enumName + "::" + vr.variant.Name, vr.variant.Kind, vr.variant.Fields, false, nonEx, true
+			}
 		}
 		return "", 0, nil, false, false, false
 	}

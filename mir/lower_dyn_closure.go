@@ -233,7 +233,7 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 			// io::Write` has slots.
 			if len(tr.Fns) == 0 && tr.Name == "Write" && tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate == l.cp.Std && tr.Mod.Name == "io" {
 				byteSl := &Type{Kind: TySlice, Elem: U8Ty}
-				res := func(ok *Type) *Type { return &Type{Kind: TyResult, Ok: ok, Err: StringTy} }
+				res := func(ok *Type) *Type { return &Type{Kind: TyResult, Ok: ok, Err: l.ioErrTy()} }
 				def.Methods = append(def.Methods,
 					DynMethodSig{Name: "flush", Ret: res(UnitTy)},
 					DynMethodSig{Name: "write", Params: []*Type{byteSl}, Ret: res(UsizeTy)},
@@ -273,6 +273,10 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 		ImplType: implTy,
 		Methods:  make([]string, len(def.Methods)),
 		ByVal:    make([]bool, len(def.Methods)),
+	}
+	vt.TypeID = typeIDOf(implTy)
+	if sz, al, ok := l.rustSizeAlign(implTy); ok {
+		vt.RustSize, vt.RustAlign, vt.HasRustLayout = sz, al, true
 	}
 	if l.needsDrop(implTy) {
 		vt.DropFn = l.ensureDropGlue(implTy)
@@ -336,6 +340,9 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 			mangled, err := l.enqueueFn(fn, st, sub)
 			if err == nil {
 				vt.Methods[i] = mangled
+				if fn.TrackCallerImplOnly() {
+					vt.Methods[i] = l.locationShim(mangled, fn)
+				}
 				// `self` / `self: Self` move the value out of the box; `self:
 				// Box<Self>` (Rc, Pin, ..) takes the data pointer itself.
 				if fn.Item != nil {
@@ -369,13 +376,16 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 	return vt
 }
 
-// isNativeWriter reports a std type whose Write impl is native.
+// isNativeWriter reports a std type whose Write impl is native, also
+// through `impl<W: Write> Write for &mut W` (`&mut Vec<u8>` as `dyn Write`).
 func isNativeWriter(t *Type) bool {
 	switch t.Kind {
 	case TyString, TyFormatter, TyStdout, TyStderr:
 		return true
 	case TyVec:
 		return !t.IterView && t.Elem != nil && t.Elem.Kind == TyU8
+	case TyRef:
+		return t.Mut && t.Elem != nil && isNativeWriter(t.Elem)
 	}
 	return false
 }
@@ -384,7 +394,13 @@ func isNativeWriter(t *Type) bool {
 // whose body is the method call `self.m(args..)` on a std type T (lowered
 // natively), for a vtable slot; "" when the call does not lower.
 func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
-	call := &syntax.MethodCallExpr{Recv: shimPath("__shim_self"), Method: m.Name}
+	// `&mut Vec<u8>` as `dyn Write` (impl<W: Write> Write for &mut W): the
+	// call goes to the writer itself, `(**__shim_self).m(..)`.
+	recv := syntax.Expr(&syntax.UnaryExpr{Op: "*", X: shimPath("__shim_self")})
+	for t := implTy; t.Kind == TyRef; t = t.Elem {
+		recv = &syntax.UnaryExpr{Op: "*", X: recv}
+	}
+	call := &syntax.MethodCallExpr{Recv: recv, Method: m.Name}
 	for i := range m.Params {
 		call.Args = append(call.Args, shimPath(fmt.Sprintf("__shim_a%d", i)))
 	}
@@ -444,7 +460,7 @@ const writeAllShimSrc = `fn f() -> () { {
 	let mut buf = __shim_a0;
 	while !buf.is_empty() {
 		match __shim_self.write(buf) {
-			Ok(0) => return Err(String::from("failed to write whole buffer")),
+			Ok(0) => return Err(::std::__gorust_io::IoError::msg(::std::io::ErrorKind::WriteZero, "failed to write whole buffer")),
 			Ok(n) => buf = &buf[n..],
 			Err(e) => return Err(e),
 		}
@@ -468,7 +484,7 @@ func (l *lowerer) writeAllShim(implTy *Type) string {
 		return ""
 	}
 	byteSl := &Type{Kind: TySlice, Elem: U8Ty}
-	m := DynMethodSig{Name: "write_all", Params: []*Type{byteSl}, Ret: &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}}
+	m := DynMethodSig{Name: "write_all", Params: []*Type{byteSl}, Ret: &Type{Kind: TyResult, Ok: UnitTy, Err: l.ioErrTy()}}
 	return l.shimFn("gr_shim_"+implTy.Mangle()+"__write_all", implTy, m, es.Expr)
 }
 
@@ -1146,14 +1162,22 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 			}
 		}
 		return false
-	case TyArray, TyVec, TyBox, TyOption:
+	case TyArray, TyVec, TyBox, TyOption, TyHashSet:
 		return l.needsDropSeen(ty.Elem, seen)
+	case TyHashMap:
+		return l.needsDropSeen(ty.Key, seen) || l.needsDropSeen(ty.Val, seen)
 	case TyResult:
 		return l.needsDropSeen(ty.Ok, seen) || l.needsDropSeen(ty.Err, seen)
 	case TyDynTrait:
 		return ty.DynOwned || ty.DynRc
+	case TyRc, TyWeak:
+		return true
+	case TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock:
+		return l.needsDropSeen(ty.Elem, seen)
 	case TyMutexGuard, TyRwGuard, TySender:
 		return true
+	case TyRef:
+		return ty.Guard
 	}
 	return false
 }
@@ -1212,6 +1236,7 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 		if !l.needsDrop(fp.Type) {
 			return
 		}
+		fp = fb.alignedForDrop(fp)
 		dg := l.ensureDropGlue(fp.Type)
 		rp := fb.refOfPlace(fp, true)
 		nextBB := fb.newBlock()
@@ -1259,6 +1284,45 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 				emitFieldDrop(fp)
 			}
 		}
+	case TyRc:
+		isLast := fb.newTemp(BoolTy)
+		fb.emitAssign(isLast, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_release", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: BoolTy})
+		dropBB, exitBB := fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: isLast}, Targets: []SwitchTarget{{Value: 1, Target: dropBB}}, Otherwise: exitBB})
+		fb.cur = dropBB
+		if l.needsDrop(ty.Elem) {
+			emitFieldDrop(Place{
+				Local: 1,
+				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjDeref, Type: ty.Elem}},
+				Type:  ty.Elem,
+			})
+		}
+		fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+		fb.cur = exitBB
+	case TyWeak:
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "weak_release", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
+	case TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock:
+		if l.needsDrop(ty.Elem) {
+			vt := &Type{Kind: TyRef, Elem: ty.Elem, Mut: true}
+			vp := fb.newTemp(vt)
+			fb.emitAssign(vp, Rvalue{Kind: RvIntrinsic, Intrinsic: "cell_val_ptr", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: vt})
+			emitFieldDrop(fb.derefPlace(vp))
+		}
+	case TyHashMap:
+		kd, vd := "", ""
+		if l.needsDrop(ty.Key) {
+			kd = l.ensureDropGlue(ty.Key)
+		}
+		if l.needsDrop(ty.Val) {
+			vd = l.ensureDropGlue(ty.Val)
+		}
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "hashmap_drop_elems", AggName: kd + "|" + vd, Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
+	case TyHashSet:
+		ed := ""
+		if l.needsDrop(ty.Elem) {
+			ed = l.ensureDropGlue(ty.Elem)
+		}
+		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "hashset_drop_elems", AggName: ed, Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	case TyBox:
 		if l.needsDrop(ty.Elem) {
 			fp := Place{
@@ -1333,19 +1397,30 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 			fb.cur = exitBB
 		}
 	case TyResult:
-		// Only lock guards are released here: other Result payloads are
-		// still moved out by lowerings that do not mark the Result moved.
-		if isGuardTy(ty.Ok) {
+		// The live payload drops: Ok (tag 1) or Err (tag 0).
+		dropOk, dropErr := l.needsDrop(ty.Ok), ty.Err != nil && l.needsDrop(ty.Err)
+		if dropOk || dropErr {
 			disc := fb.newTemp(I32Ty)
 			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: selfVal, Type: I32Ty})
-			okBB, exitBB := fb.newBlock(), fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: exitBB})
+			okBB, errBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: errBB})
 			fb.cur = okBB
-			emitFieldDrop(Place{
-				Local: 1,
-				Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: ty.Ok}},
-				Type:  ty.Ok,
-			})
+			if dropOk {
+				emitFieldDrop(Place{
+					Local: 1,
+					Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "ok", Type: ty.Ok}},
+					Type:  ty.Ok,
+				})
+			}
+			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+			fb.cur = errBB
+			if dropErr {
+				emitFieldDrop(Place{
+					Local: 1,
+					Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjField, FieldIdx: 0, FieldName: "err", Type: ty.Err}},
+					Type:  ty.Err,
+				})
+			}
 			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
 			fb.cur = exitBB
 		}
@@ -1406,6 +1481,10 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 			intr = "dyn_rc_drop"
 		}
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: UnitTy})
+	case TyRef:
+		if ty.Guard {
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "refcell_guard_release", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
+		}
 	case TyMutexGuard:
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_guard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	case TyRwGuard:
@@ -1431,7 +1510,7 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 		return false
 	}
 	switch ty.Kind {
-	case TyVec, TyString, TyBox, TyRc, TySender:
+	case TyVec, TyString, TyBox, TyRc, TyWeak, TySender, TyHashMap, TyHashSet:
 		return true
 	case TyStruct:
 		if seen[ty.Name] {
@@ -1584,12 +1663,22 @@ func (l *lowerer) ensureCloneFn(ty *Type) string {
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_clone", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty})
 	case TyRc:
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
+	case TyWeak:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "weak_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
 	case TySender:
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
 	case TyBox:
 		inner := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjDeref, Type: ty.Elem}}, Type: ty.Elem}
 		cv := clonePlace(inner)
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "box_new", Elems: []Operand{cv}, Type: ty})
+	case TyHashMap, TyHashSet:
+		src := `{ for __x in __m.iter() { __n.insert(__x.clone()); } __n }`
+		if ty.Kind == TyHashMap {
+			src = `{ for (__k, __v) in __m.iter() { __n.insert(__k.clone(), __v.clone()); } __n }`
+		}
+		fresh := fb.newMapSetLike(ty)
+		res := fb.lowerTemplate(src, []tmplBind{{"__m", Operand{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, {"__n", fresh}}, nil, ty, syntax.Pos{})
+		fb.emitAssign(retPlace, Rvalue{Kind: RvUse, Left: res, Type: ty})
 	case TyVec:
 		if !l.needsDeepClone(ty.Elem) {
 			fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_clone", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty})

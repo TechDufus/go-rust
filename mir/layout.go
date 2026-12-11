@@ -32,6 +32,8 @@ func (l *lowerer) layoutSpec(t *Type, depth int) *interp.LayoutSpec {
 		return &interp.LayoutSpec{Kind: "bool"}
 	case TyChar:
 		return &interp.LayoutSpec{Kind: "char"}
+	case TyFnPtr:
+		return &interp.LayoutSpec{Kind: "fnptr"}
 	case TyUnit:
 		return &interp.LayoutSpec{Kind: "unit"}
 	case TyNever:
@@ -72,7 +74,7 @@ func (l *lowerer) layoutSpec(t *Type, depth int) *interp.LayoutSpec {
 		}
 		return out
 	case TyVec:
-		if t.Deque {
+		if t.Deque || t.Heap {
 			return nil
 		}
 		return one("vec", t.Elem, false)
@@ -122,9 +124,13 @@ func (l *lowerer) rustSizeAlign(t *Type) (uint64, uint64, bool) {
 // "mem_size_of" / "mem_align_of") to rustc's value for T when its layout
 // is modelled, else to the C backend's sizeof / _Alignof. Only these
 // user-visible queries use rustc's numbers: allocations keep the C sizes
-// of the values they hold.
+// of the values they hold. The prelude's own queries (`Layout::new::<T>()`,
+// `Layout::array`) size allocations whose elements are then addressed with
+// C pointer arithmetic (hashbrown's RawTable over `(i32, ())`, where the C
+// tuple is padded past rustc's 4 bytes), so they use the C storage size.
 func (fb *fnBuilder) userSizeAlign(intr string, t *Type) Operand {
-	if size, align, ok := fb.l.rustSizeAlign(t); ok {
+	inStd := fb.mod != nil && fb.mod.Crate == fb.l.cp.Std
+	if size, align, ok := fb.l.rustSizeAlign(t); ok && !inStd {
 		v := size
 		if intr == "mem_align_of" {
 			v = align

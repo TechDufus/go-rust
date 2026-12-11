@@ -1,0 +1,9 @@
+[package]
+name = "probe_autocfg"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+
+[build-dependencies]
+autocfg = "=1.5.1"

@@ -1,0 +1,21 @@
+[190, 186, 254, 202, 12, 0, 5, 0]
+Ok(Header { magic: 3405691582, len: 12, flags: 5 })
+true
+0xcafebabe 12
+Ok((Header { magic: 1, len: 2, flags: 3 }, 4))
+Ok((4, 3))
+true
+258 4660 7
+[1, 2, 3, 4, 6, 5, 9]
+Header { magic: 0, len: 0, flags: 0 } true
+[0, 0, 0, 0, 0, 0, 0, 0]
+Ok(1)
+[2, 1]
+[1, 2, 3]
+true
+Ok(true) true
+Ok('A') true
+[1, 2, 3, 4]
+1
+Err(Size(SizeError))
+8

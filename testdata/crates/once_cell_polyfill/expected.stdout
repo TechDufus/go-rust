@@ -1,0 +1,16 @@
+None
+initialized
+initialized
+calls=1
+Err("again")
+Some("initialized")
+None
+None
+Ok(())
+Err(6)
+Some(15)
+Some(15) None
+99
+Some(99)
+Some("preset")
+[1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]

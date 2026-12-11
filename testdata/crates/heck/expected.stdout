@@ -1,0 +1,127 @@
+[CamelCase]
+  snake  camel_case
+  snek   camel_case
+  kebab  camel-case
+  SHOUTY CAMEL_CASE
+  SHKEB  CAMEL-CASE
+  Upper  CamelCase
+  lower  camelCase
+  Title  Camel Case
+  Train  Camel-Case
+[This is Human case.]
+  snake  this_is_human_case
+  snek   this_is_human_case
+  kebab  this-is-human-case
+  SHOUTY THIS_IS_HUMAN_CASE
+  SHKEB  THIS-IS-HUMAN-CASE
+  Upper  ThisIsHumanCase
+  lower  thisIsHumanCase
+  Title  This Is Human Case
+  Train  This-Is-Human-Case
+[MixedUP CamelCase, with some Spaces]
+  snake  mixed_up_camel_case_with_some_spaces
+  snek   mixed_up_camel_case_with_some_spaces
+  kebab  mixed-up-camel-case-with-some-spaces
+  SHOUTY MIXED_UP_CAMEL_CASE_WITH_SOME_SPACES
+  SHKEB  MIXED-UP-CAMEL-CASE-WITH-SOME-SPACES
+  Upper  MixedUpCamelCaseWithSomeSpaces
+  lower  mixedUpCamelCaseWithSomeSpaces
+  Title  Mixed Up Camel Case With Some Spaces
+  Train  Mixed-Up-Camel-Case-With-Some-Spaces
+[mixed_up_ snake_case with some _spaces]
+  snake  mixed_up_snake_case_with_some_spaces
+  snek   mixed_up_snake_case_with_some_spaces
+  kebab  mixed-up-snake-case-with-some-spaces
+  SHOUTY MIXED_UP_SNAKE_CASE_WITH_SOME_SPACES
+  SHKEB  MIXED-UP-SNAKE-CASE-WITH-SOME-SPACES
+  Upper  MixedUpSnakeCaseWithSomeSpaces
+  lower  mixedUpSnakeCaseWithSomeSpaces
+  Title  Mixed Up Snake Case With Some Spaces
+  Train  Mixed-Up-Snake-Case-With-Some-Spaces
+[kebab-case]
+  snake  kebab_case
+  snek   kebab_case
+  kebab  kebab-case
+  SHOUTY KEBAB_CASE
+  SHKEB  KEBAB-CASE
+  Upper  KebabCase
+  lower  kebabCase
+  Title  Kebab Case
+  Train  Kebab-Case
+[SHOUTY_SNAKE_CASE]
+  snake  shouty_snake_case
+  snek   shouty_snake_case
+  kebab  shouty-snake-case
+  SHOUTY SHOUTY_SNAKE_CASE
+  SHKEB  SHOUTY-SNAKE-CASE
+  Upper  ShoutySnakeCase
+  lower  shoutySnakeCase
+  Title  Shouty Snake Case
+  Train  Shouty-Snake-Case
+[snake_case]
+  snake  snake_case
+  snek   snake_case
+  kebab  snake-case
+  SHOUTY SNAKE_CASE
+  SHKEB  SNAKE-CASE
+  Upper  SnakeCase
+  lower  snakeCase
+  Title  Snake Case
+  Train  Snake-Case
+[XMLHttpRequest]
+  snake  xml_http_request
+  snek   xml_http_request
+  kebab  xml-http-request
+  SHOUTY XML_HTTP_REQUEST
+  SHKEB  XML-HTTP-REQUEST
+  Upper  XmlHttpRequest
+  lower  xmlHttpRequest
+  Title  Xml Http Request
+  Train  Xml-Http-Request
+[ABC123def]
+  snake  abc123def
+  snek   abc123def
+  kebab  abc123def
+  SHOUTY ABC123DEF
+  SHKEB  ABC123DEF
+  Upper  Abc123def
+  lower  abc123def
+  Title  Abc123def
+  Train  Abc123def
+[  leading and trailing  ]
+  snake  leading_and_trailing
+  snek   leading_and_trailing
+  kebab  leading-and-trailing
+  SHOUTY LEADING_AND_TRAILING
+  SHKEB  LEADING-AND-TRAILING
+  Upper  LeadingAndTrailing
+  lower  leadingAndTrailing
+  Title  Leading And Trailing
+  Train  Leading-And-Trailing
+[ünïcödé Straße]
+  snake  ünïcödé_straße
+  snek   ünïcödé_straße
+  kebab  ünïcödé-straße
+  SHOUTY ÜNÏCÖDÉ_STRASSE
+  SHKEB  ÜNÏCÖDÉ-STRASSE
+  Upper  ÜnïcödéStraße
+  lower  ünïcödéStraße
+  Title  Ünïcödé Straße
+  Train  Ünïcödé-Straße
+[]
+  snake  
+  snek   
+  kebab  
+  SHOUTY 
+  SHKEB  
+  Upper  
+  lower  
+  Title  
+  Train  
+hello_world
+hello-world
+HELLO_WORLD
+HelloWorld
+helloWorld
+Hello World
+        padded_value|

@@ -23,6 +23,12 @@ type CheckError struct {
 }
 
 func (e CheckError) String() string {
+	if e.Pos.Line == 0 { // rustc reports a few errors without a span
+		if e.Code == "" {
+			return "error: " + e.Msg
+		}
+		return fmt.Sprintf("error[%s]: %s", e.Code, e.Msg)
+	}
 	if e.Code == "" { // rustc reports some errors (lints, region errors) without a code
 		return fmt.Sprintf("error: %s (at %d:%d)", e.Msg, e.Pos.Line, e.Pos.Col)
 	}
@@ -235,9 +241,12 @@ type outerVar struct {
 }
 
 type checker struct {
-	in   *Interp
-	mod  *Module
-	vars []checkVar
+	in *Interp
+	// privCtorCalls are calls of std tuple-struct constructors with private
+	// fields (E0423), for the resolver-cycle rule (cycle_ice_extra.go).
+	privCtorCalls []*syntax.CallExpr
+	mod           *Module
+	vars          []checkVar
 	// outerVars are local variables of enclosing functions/blocks not usable
 	// inside nested fn items (E0434) or const contexts (E0435).
 	outerVars     []outerVar
@@ -695,6 +704,11 @@ func (in *Interp) checkCrate(c *Crate, f *syntax.File) []CheckError {
 	ck.checkFinalAcceptExtra(c, f)
 	ck.checkSemanticWCodeExtra(c, f)
 	ck.checkRecoverSemanticExtra(f)
+	ck.checkHasherUnstableImpls(f)
+	if ck.resolverCycle(f) {
+		// rustc aborts with only the cycle (rust#151358).
+		return []CheckError{{Code: "E0391", Msg: "cycle detected when getting the resolver for lowering"}}
+	}
 	sort.SliceStable(ck.errs, func(i, j int) bool {
 		a, b := ck.errs[i].Pos, ck.errs[j].Pos
 		return a.Line < b.Line || a.Line == b.Line && a.Col < b.Col

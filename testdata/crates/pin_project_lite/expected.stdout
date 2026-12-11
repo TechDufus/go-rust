@@ -1,0 +1,12 @@
+(42, 2)
+("len=5", 1)
+polling #1 -> Pending
+polls=1
+polling #2 -> Ready(7)
+polls=2
+polling #3 -> Ready(7)
+polls=3
+now done
+Guard { inner: 3, name: "g" }
+dropping g 3
+end

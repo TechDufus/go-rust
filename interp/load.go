@@ -1058,7 +1058,11 @@ func (in *Interp) registerImpl(im *Impl) {
 		in.g.blanketImpls = append(in.g.blanketImpls, im)
 	}
 	if im.Trait != nil && im.Trait.Name == "Drop" && im.Trait.Mod.Crate == in.g.std {
-		in.g.anyDrop = true
+		// The prelude's own Drop impls (native-backend shims such as the
+		// BinaryHeap PeekMut guard) do not make every program track drops.
+		if im.Mod == nil || im.Mod.Crate != in.g.std {
+			in.g.anyDrop = true
+		}
 		if im.SelfDef != nil {
 			im.SelfDef.hasDrop = 1
 		}

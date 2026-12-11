@@ -1,0 +1,16 @@
+3 Some(Date { y: 1999, m: 12, d: 31 })
+30
+[2024, 1999, 1]
+false
+true
+true
+true
+[Blue, Red, Green] [4, 1, 2]
+true
+true
+2
+Person { age: 30, name: "Alice" }
+Person { age: 25, name: "Bob" }
+30 Alice
+[1, 200] Ok(2)
+Some(Date { y: 2, m: 2, d: 2 }) None

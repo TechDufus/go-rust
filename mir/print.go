@@ -58,6 +58,12 @@ func (t *Type) String() string {
 	case TyFormatter:
 		return "&mut Formatter"
 	case TyRef:
+		if t.Guard {
+			if t.Mut {
+				return "RefMut<" + t.Elem.String() + ">"
+			}
+			return "Ref<" + t.Elem.String() + ">"
+		}
 		if t.Mut {
 			return "&mut " + t.Elem.String()
 		}
@@ -86,6 +92,9 @@ func (t *Type) String() string {
 	case TyStruct, TyEnum, TyDynTrait:
 		return t.Name
 	case TyVec:
+		if t.Heap {
+			return "BinaryHeap<" + t.Elem.String() + ">"
+		}
 		if t.Deque {
 			return "VecDeque<" + t.Elem.String() + ">"
 		}
@@ -102,6 +111,8 @@ func (t *Type) String() string {
 		return "HashSet<" + t.Elem.String() + ">"
 	case TyRc:
 		return "Rc<" + t.Elem.String() + ">"
+	case TyWeak:
+		return "Weak<" + t.Elem.String() + ">"
 	case TyRefCell:
 		return "RefCell<" + t.Elem.String() + ">"
 	case TyCell:
@@ -215,6 +226,12 @@ func (t *Type) Mangle() string {
 	case TyFormatter:
 		return "Fmt"
 	case TyRef:
+		if t.Guard {
+			if t.Mut {
+				return "rgm_" + t.Elem.Mangle()
+			}
+			return "rg_" + t.Elem.Mangle()
+		}
 		if t.Mut {
 			return "rm_" + t.Elem.Mangle()
 		}
@@ -243,6 +260,9 @@ func (t *Type) Mangle() string {
 	case TyStruct, TyEnum, TyDynTrait:
 		return sanitizeIdent(t.Name)
 	case TyVec:
+		if t.Heap {
+			return "binheap_" + t.Elem.Mangle()
+		}
 		if t.Deque {
 			return "vecdeque_" + t.Elem.Mangle()
 		}
@@ -259,6 +279,8 @@ func (t *Type) Mangle() string {
 		return "set_" + t.Elem.Mangle()
 	case TyRc:
 		return "rc_" + t.Elem.Mangle()
+	case TyWeak:
+		return "weak_" + t.Elem.Mangle()
 	case TyRefCell:
 		return "refcell_" + t.Elem.Mangle()
 	case TyCell:
@@ -338,8 +360,8 @@ func TypeEq(a, b *Type) bool {
 	case TyArray:
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
 	case TyVec:
-		return a.Deque == b.Deque && TypeEq(a.Elem, b.Elem)
-	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
+		return a.Deque == b.Deque && a.Heap == b.Heap && TypeEq(a.Elem, b.Elem)
+	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyWeak, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
 		return TypeEq(a.Elem, b.Elem)
 	case TyRwGuard:
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)

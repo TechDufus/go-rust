@@ -3011,6 +3011,7 @@ func (ck *checker) checkLetAmbigAfterR3(ls *syntax.LetStmt, rest []syntax.Stmt, 
 	if ls.Init == nil {
 		return
 	}
+	ck.checkLitLocalMethodE0689(ls, rest)
 	// Check `let (tx, rx) = channel(); spawn(move || { tx.send(Foo { foo: PhantomData }); });`
 	ck.checkChannelPhantomSendE0282(ls, rest)
 	ip, ok := ls.Pat.(*syntax.IdentPat)
