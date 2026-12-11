@@ -72,25 +72,43 @@ func (fb *fnBuilder) fieldPath(p Place) ([]Projection, bool) {
 		return nil, false
 	}
 	ty := fb.fn.Locals[p.Local].Type
-	for _, pr := range p.Projs {
-		if pr.Kind != ProjField || ty == nil {
+	out := make([]Projection, len(p.Projs))
+	for i, pr := range p.Projs {
+		if ty == nil {
 			return nil, false
 		}
-		switch ty.Kind {
-		case TyStruct:
+		out[i] = pr
+		switch {
+		case pr.Kind == ProjField && ty.Kind == TyStruct:
 			if fb.l.structMap[ty.Name] == nil {
 				return nil, false
 			}
 			if fn, _, _ := fb.l.lookupTraitMethod(ty, "Drop", "drop"); fn != nil {
 				return nil, false
 			}
-		case TyTuple:
+		case pr.Kind == ProjField && ty.Kind == TyTuple:
+		case pr.Kind == ProjIndex && ty.Kind == TyArray:
+			// `arr[i]` with i a pattern's constant: element i, keyed by
+			// FieldIdx like a field.
+			c, ok := fb.constIndex[pr.IndexLocal]
+			if !ok || c < 0 || c >= ty.Len {
+				return nil, false
+			}
+			out[i].FieldIdx = int(c)
 		default:
 			return nil, false
 		}
 		ty = pr.Type
 	}
-	return p.Projs, true
+	return out, true
+}
+
+// noteConstIndex records that index temp id holds the constant c.
+func (fb *fnBuilder) noteConstIndex(id LocalID, c int64) {
+	if fb.constIndex == nil {
+		fb.constIndex = map[LocalID]int64{}
+	}
+	fb.constIndex[id] = c
 }
 
 // notePartialMove records that the field place p is moved out of its local.
@@ -234,6 +252,10 @@ func (fb *fnBuilder) emitDropExcept(p Place, moved [][]Projection) {
 		for _, et := range p.Type.Elems {
 			parts = append(parts, part{"", et})
 		}
+	case TyArray:
+		for i := int64(0); i < p.Type.Len; i++ {
+			parts = append(parts, part{"", p.Type.Elem})
+		}
 	case TyEnum:
 		if en := fb.l.enumMap[p.Type.Name]; en != nil && moved[0][0].Kind == ProjDowncast {
 			vi := moved[0][0].VariantIdx
@@ -255,8 +277,15 @@ func (fb *fnBuilder) emitDropExcept(p Place, moved [][]Projection) {
 				sub = append(sub, m[1:])
 			}
 		}
-		projs := append(append(append([]Projection(nil), p.Projs...), lead...), Projection{Kind: ProjField, FieldIdx: fi, FieldName: pt.name, Type: pt.ty})
-		fp := Place{Local: p.Local, Projs: projs, Type: pt.ty}
+		var fp Place
+		if p.Type.Kind == TyArray {
+			idxT := fb.newTemp(UsizeTy)
+			fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(fi), UsizeTy), Type: UsizeTy})
+			fp = Place{Local: p.Local, Projs: append(append([]Projection(nil), p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: pt.ty}), Type: pt.ty}
+		} else {
+			projs := append(append(append([]Projection(nil), p.Projs...), lead...), Projection{Kind: ProjField, FieldIdx: fi, FieldName: pt.name, Type: pt.ty})
+			fp = Place{Local: p.Local, Projs: projs, Type: pt.ty}
+		}
 		if len(sub) == 0 {
 			fb.emitDropPlace(fp)
 		} else {

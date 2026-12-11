@@ -16402,7 +16402,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				fnVal := fb.lowerExpr(e.Args[0], nil)
 				pred = fb.coerce(fb.lowerIndirectCallOps(fnVal, []Operand{elRef}, BoolTy, e.Pos), BoolTy)
 			}
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			rejectBB := stepBB
+			if fb.l.needsDrop(bty.Elem) {
+				// A rejected element is dropped in place; the compaction
+				// moves the kept ones over it (vec_truncate drops nothing).
+				rejectBB = fb.newBlock()
+			}
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: rejectBB})
+			if rejectBB != stepBB {
+				fb.cur = rejectBB
+				fb.emitDropPlace(elP)
+				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+			}
 			fb.cur = keepBB
 			needMove := fb.newTemp(BoolTy)
 			fb.emitAssign(needMove, Rvalue{Kind: RvBinary, Op: "!=", Left: Operand{Kind: OpCopy, Place: wIdx}, Right: Operand{Kind: OpCopy, Place: rIdx}, Type: BoolTy})

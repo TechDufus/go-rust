@@ -1,0 +1,16 @@
+x a0 z a2
+drop a2
+drop a0
+drop a1
+--
+b1 b0
+drop b1
+drop b0
+--
+m 2 [1, 2, 3]
+drop r1
+drop r3
+kept 2
+drop r0
+drop r2
+end

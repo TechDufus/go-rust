@@ -102,7 +102,10 @@ type fnBuilder struct {
 	bindDepth map[LocalID]int
 	dropFlags map[LocalID]*dropFlag
 	partMoved map[LocalID][][]Projection
-	condExtra int
+	// constIndex holds the constant of an index temp a pattern made
+	// (`let [x, _, z] = arr;`), so a move out of `arr[i]` is a partial move.
+	constIndex map[LocalID]int64
+	condExtra  int
 	// promotedRoot stands for the expression promotedRootExpr (a const
 	// item's path) while promoteConstPlace lowers a borrowed place on it.
 	promotedRoot     *Place
@@ -396,7 +399,7 @@ func (fb *fnBuilder) markMoved(op Operand) {
 			return
 		}
 	}
-	if op.Place.Projs[0].Kind == ProjField || op.Place.Projs[0].Kind == ProjDowncast {
+	if op.Place.Projs[0].Kind == ProjField || op.Place.Projs[0].Kind == ProjDowncast || fb.isConstIndexProj(op.Place.Projs[0]) {
 		if fb.l.needsDrop(op.Place.Type) {
 			if fb.notePartialMove(op.Place) || fb.noteCondPartial(op.Place) {
 				return
@@ -404,6 +407,16 @@ func (fb *fnBuilder) markMoved(op Operand) {
 			fb.noteMovedWhole(op.Place.Local)
 		}
 	}
+}
+
+// isConstIndexProj reports whether pr indexes with a pattern's constant
+// (`let [x, _, z] = arr;`).
+func (fb *fnBuilder) isConstIndexProj(pr Projection) bool {
+	if pr.Kind != ProjIndex {
+		return false
+	}
+	_, ok := fb.constIndex[pr.IndexLocal]
+	return ok
 }
 
 // holdTemp keeps an evaluated aggregate element (a temporary owning a
@@ -1719,9 +1732,13 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 		// extended temporary and drops with its scope.
 		partialDestructure := false
 		if x.Else == nil && val.Kind == OpCopy {
-			switch x.Pat.(type) {
+			switch sp := x.Pat.(type) {
 			case *syntax.TuplePat, *syntax.StructPat, *syntax.TupleStructPat:
 				partialDestructure = true
+			case *syntax.SlicePat:
+				// `let [x, _, z] = arr;`: constant elements move out one by
+				// one; the others stay with `arr`.
+				partialDestructure = val.Type() != nil && val.Type().Kind == TyArray && !slicePatHasRest(sp)
 			}
 		}
 		if partialDestructure {
@@ -2415,6 +2432,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			for i, ep := range x.Elems {
 				idxT := fb.newTemp(UsizeTy)
 				fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+				fb.noteConstIndex(idxT.Local, int64(i))
 				fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
 				bindElem(ep, fp)
 			}
@@ -2423,6 +2441,7 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 		for i := 0; i < restIdx; i++ {
 			idxT := fb.newTemp(UsizeTy)
 			fb.emitAssign(idxT, Rvalue{Kind: RvUse, Left: fb.intOp(int64(i), UsizeTy), Type: UsizeTy})
+			fb.noteConstIndex(idxT.Local, int64(i))
 			fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjIndex, IndexLocal: idxT.Local, Type: elemTy}), Type: elemTy}
 			bindElem(x.Elems[i], fp)
 		}
@@ -5532,4 +5551,19 @@ func (fb *fnBuilder) genericCtorClosure(init syntax.Expr) *syntax.ClosureExpr {
 	}
 	cl.Body = call
 	return cl
+}
+
+// slicePatHasRest reports whether a slice pattern has a `..` element.
+func slicePatHasRest(sp *syntax.SlicePat) bool {
+	for _, ep := range sp.Elems {
+		if _, ok := ep.(*syntax.RestPat); ok {
+			return true
+		}
+		if ip, ok := ep.(*syntax.IdentPat); ok {
+			if _, ok2 := ip.Sub.(*syntax.RestPat); ok2 {
+				return true
+			}
+		}
+	}
+	return false
 }
