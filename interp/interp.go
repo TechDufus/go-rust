@@ -2465,6 +2465,14 @@ func (in *Interp) derefPlace(v Value, pos syntax.Pos) *Value {
 		*cell = v
 		return cell
 	case VString:
+		if in.mutPlace {
+			// `&mut **s` / `as_deref_mut()` on a String: a `&mut str` is a
+			// view of the String's own bytes (`make_ascii_uppercase` through
+			// it changes the String).
+			cell := new(Value)
+			*cell = v
+			return cell
+		}
 		cell := new(Value)
 		*cell = strV(v.Str())
 		return cell

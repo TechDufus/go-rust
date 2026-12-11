@@ -188,6 +188,14 @@ func (in *Interp) sliceIndex(e *syntax.IndexExpr, fr *Frame, mut bool) Value {
 	if in.ctl != ctlNone {
 		return unitV
 	}
+	if mut {
+		// `&mut s[a..b]` of a String: a `&mut str` view sharing its bytes.
+		if sp := in.autoderefPlace(base, e.Pos); sp.T == VString {
+			sb := sp.StrBuf()
+			lo, hi := strRange(in, string(sb.B), r, e.Pos)
+			return Value{T: VString, R: &StrBuf{B: sb.B[lo:hi:hi]}}
+		}
+	}
 	p := in.indexAt(base, r, e.Pos)
 	v := *p
 	if v.T == VSlice {
@@ -201,6 +209,18 @@ func (in *Interp) sliceIndex(e *syntax.IndexExpr, fr *Frame, mut bool) Value {
 
 // ---------------------------------------------------------------------------
 // Vec / slice / array methods
+
+// sliceASCIICase converts the ASCII letters of a [u8] in place.
+func sliceASCIICase(e []Value, upper bool) {
+	for i := range e {
+		b := e[i].N
+		if upper && b >= 'a' && b <= 'z' {
+			e[i].N = b - 32
+		} else if !upper && b >= 'A' && b <= 'Z' {
+			e[i].N = b + 32
+		}
+	}
+}
 
 func listOf(recv *Value) *List {
 	if recv.T == VBox { // Box<[T]> receiver of a slice method
@@ -763,6 +783,14 @@ func init() {
 				}
 			}
 			return boolV(false)
+		},
+		"make_ascii_uppercase": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			sliceASCIICase(listOf(recv).E, true)
+			return unitV
+		},
+		"make_ascii_lowercase": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			sliceASCIICase(listOf(recv).E, false)
+			return unitV
 		},
 		"eq_ignore_ascii_case": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			// [u8]: equal lengths and bytes equal after ASCII lowercasing.

@@ -2481,6 +2481,15 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			cond = "_c < 32u || _c == 127u"
 		}
 		fmt.Fprintf(out, "    { uint32_t _c = (uint32_t)(%s); %s = (%s); }\n", e.emitOp(fn, rv.Elems[0]), dst, cond)
+	case "str_make_ascii_uppercase", "str_make_ascii_lowercase":
+		// `make_ascii_*case` on a `&mut str` / `&mut [u8]` view: in place.
+		lo, hi, delta := "'a'", "'z'", "-"
+		if rv.Intrinsic == "str_make_ascii_lowercase" {
+			lo, hi, delta = "'A'", "'Z'", "+"
+		}
+		s := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s = %s; uint8_t *_p = (uint8_t *)%s.ptr; for (size_t _i = 0; _i < %s.len; _i++) if (_p[_i] >= %s && _p[_i] <= %s) _p[_i] %s= 32; }\n",
+			e.cType(rv.Elems[0].Type()), s, e.emitOp(fn, rv.Elems[0]), s, s, lo, hi, delta)
 	case "char_to_uppercase", "char_to_lowercase":
 		e.ensureUnicode()
 		vname := e.cType(rv.Type)

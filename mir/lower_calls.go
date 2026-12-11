@@ -830,6 +830,13 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 					sub = fb.collectTurboArgs(fn, last.Args, sub)
 					return fb.emitUserCallWithConsts(fn, st, sub, consts, nil, e.Args, want, e.Pos)
 				}
+				// `<S2 as Bar<bool>>::bar(&s2)`: type trait arguments pick the
+				// impl and bind a provided method's trait parameters.
+				if tys := fb.traitTypeArgs(ta); tys != nil {
+					if fn, st, sub := fb.l.lookupTraitMethodWithTraitArgs(qSelf, traitName, last.Name, tys); fn != nil {
+						return callQSelf(fn, st, sub)
+					}
+				}
 			}
 		}
 		if fn, st, sub := fb.l.lookupTraitMethod(qSelf, traitName, last.Name); fn != nil {
@@ -891,6 +898,12 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			if tr, isTr := ent.(*interp.TraitDef); isTr {
 				isStdTr := tr.Mod != nil && tr.Mod.Crate == fb.l.cp.Std
 				tf, hasTf := tr.Fns[last.Name]
+				if isStdTr && tr.Name == "FromStr" && last.Name == "from_str" && len(e.Args) == 1 {
+					// std implements FromStr natively: `FromStr::from_str(s)`
+					// (also an eta-expanded `FromStr::from_str` value) is
+					// `s.parse()` with the same expected result.
+					return fb.lowerMethodCall(&syntax.MethodCallExpr{ExprBase: e.ExprBase, Recv: e.Args[0], Method: "parse"}, want)
+				}
 				if isStdTr && !hasTf && len(e.Args) >= 1 {
 					// A std trait's provided method the prelude does not
 					// declare (`Iterator::cmp(a, b)`): the method call form.
@@ -898,6 +911,13 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				}
 				if hasTf && tf.Item != nil && tf.Item.Sig.SelfParam != nil && len(e.Args) >= 1 {
 					selfOp := fb.lowerExpr(e.Args[0], nil)
+					// `Bar::<bool>::bar(&s2)`: the trait's arguments pick the impl.
+					if tys := fb.traitTypeArgs(typePath.Segments[len(typePath.Segments)-1].Args); tys != nil {
+						if fn, st, sub := fb.l.lookupTraitMethodWithTraitArgs(selfOp.Type(), tr.Name, last.Name, tys); fn != nil {
+							sub = fb.collectTurboArgs(fn, last.Args, sub)
+							return fb.emitUserCall(fn, st, sub, &selfOp, e.Args[1:], want, e.Pos)
+						}
+					}
 					if fn, st, sub := fb.l.lookupTraitMethod(selfOp.Type(), tr.Name, last.Name); fn != nil {
 						sub = fb.collectTurboArgs(fn, last.Args, sub)
 						return fb.emitUserCall(fn, st, sub, &selfOp, e.Args[1:], want, e.Pos)
@@ -7742,6 +7762,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			}
 		}
 	}
+	if fb.dynOwnTraitImpl(recvTy, foundFn) {
+		foundFn, foundSelf, foundSub = nil, nil, nil
+	}
 	skipUserClone := false
 	if e.Method == "clone" && len(e.Args) == 0 && recvTy != nil {
 		baseRT := recvTy
@@ -7754,6 +7777,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	}
 	if !skipUserClone && foundFn == nil && !(isPrimRecv(recvTy) && isInherentPrimMethod(recvTy, e.Method) && !fb.boundParamOffers(recvTy, e.Method)) {
 		foundFn, foundSelf, foundSub = fb.l.lookupMethodIn(recvTy, e.Method, fb.mod)
+		if fb.dynOwnTraitImpl(recvTy, foundFn) {
+			foundFn, foundSelf, foundSub = nil, nil, nil
+		}
 		// A boxed receiver probes like rustc: at each autoderef step U the
 		// trait method whose declared receiver is U wins (`impl T for
 		// Box<usize>` over `impl T for usize`; `self: Box<Self>` reached
@@ -11623,6 +11649,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
+	case "as_mut_str":
+		// MIR's `&mut str` is the str view over the String's own buffer.
+		if bty.Kind == TyString && len(e.Args) == 0 {
+			tmp := fb.newTemp(StrTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_as_str", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: StrTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
 	case "as_str":
 		if bty.Kind == TyString {
 			tmp := fb.newTemp(StrTy)
@@ -14401,6 +14435,16 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "make_ascii_lowercase", "make_ascii_uppercase":
+		if len(e.Args) == 0 && (bty.Kind == TyStr || (bty.Kind == TySlice && bty.Elem != nil && bty.Elem.Kind == TyU8)) {
+			// A `&mut str` / `&mut [u8]` view (`o.as_deref_mut()`, `&mut s[1..]`):
+			// its bytes change in place.
+			intr := "str_make_ascii_lowercase"
+			if e.Method == "make_ascii_uppercase" {
+				intr = "str_make_ascii_uppercase"
+			}
+			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: UnitTy})
+			return fb.unitOp()
+		}
 		if len(e.Args) == 0 && (bty.Kind == TyString || bty.Kind == TyU8 || bty.Kind == TyChar) {
 			up := e.Method == "make_ascii_uppercase"
 			if bty.Kind == TyString {
@@ -18923,4 +18967,46 @@ func (fb *fnBuilder) isPreludeCtor(p *syntax.Path) bool {
 		return true
 	}
 	return false
+}
+
+// traitTypeArgs resolves the type arguments written on a trait path
+// (`Bar<bool>`), or nil when there are none or any is a const / binding.
+func (fb *fnBuilder) traitTypeArgs(ta *syntax.GenericArgs) []*Type {
+	if ta == nil || ta.Paren {
+		return nil
+	}
+	var out []*Type
+	for _, a := range ta.Args {
+		if a.Lifetime != "" {
+			continue
+		}
+		if a.Type == nil || a.AssocName != "" || containsInfer(a.Type) {
+			return nil
+		}
+		t := fb.l.resolveType(a.Type, fb.mod, fb.selfTy, fb.tyArgs)
+		if t == nil {
+			return nil
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// dynOwnTraitImpl reports whether fn is an impl of trait Tr reached on a
+// `dyn Tr` receiver: the object's own trait methods dispatch through its
+// vtable, and an impl of the trait for the object type (only writable as a
+// projection, `impl Q for <dyn Q as Mirror>::Assoc`) is never selected.
+func (fb *fnBuilder) dynOwnTraitImpl(recvTy *Type, fn *interp.FnDef) bool {
+	if fn == nil || fn.Impl == nil || fn.Impl.Trait == nil {
+		return false
+	}
+	dt := recvTy
+	for dt != nil && (dt.Kind == TyRef || dt.Kind == TyBox) && dt.Elem != nil {
+		dt = dt.Elem
+	}
+	if dt == nil || dt.Kind != TyDynTrait {
+		return false
+	}
+	def := fb.l.dynMap[dt.Name]
+	return def != nil && def.Trait == fn.Impl.Trait.Name
 }
