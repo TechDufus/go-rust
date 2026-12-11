@@ -1553,6 +1553,12 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				if initHint == nil && annTy == nil {
 					initHint = fb.litMethodLetHint(pat.Name, x.Init, rest)
 				}
+				// Typed only by a later use the scans above miss (`let s =
+				// Owned::new(Node { data: MaybeUninit::uninit(), .. });
+				// q.head.store(s)`): the checker's inference.
+				if initHint == nil && annTy == nil {
+					initHint = fb.l.inferredLocal(fb.def, pat, fb.tyArgs)
+				}
 			case *syntax.TuplePat:
 				// Partial hints (unknown elements nil) still drive tuple literals,
 				// if/match arms and generic return inference (`Kind::split_blocks(x)`).

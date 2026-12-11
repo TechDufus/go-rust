@@ -7543,7 +7543,12 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 
 	// Propagate expected type into `x.parse().unwrap()`, `x.parse_args().expect(...)`, `x.base10_parse().ok()`, `x.parse().map(Some)`, `x.try_into().unwrap()`, etc.
 	var recvPlace Place
-	if (e.Method == "unwrap" || e.Method == "expect" || e.Method == "unwrap_or" || e.Method == "unwrap_or_default" || e.Method == "unwrap_or_else") && want != nil {
+	if isBareNonePath(e.Recv) && (e.Method == "unwrap_or" || e.Method == "or" || e.Method == "xor") && len(e.Args) == 1 && fb.noneRecvHint(e) != nil {
+		// `None.unwrap_or(N(..))`, with or without an expected type: the
+		// argument types the Option (its payload for unwrap_or, the Option
+		// itself for or).
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, fb.noneRecvHint(e)))
+	} else if (e.Method == "unwrap" || e.Method == "expect" || e.Method == "unwrap_or" || e.Method == "unwrap_or_default" || e.Method == "unwrap_or_else") && want != nil {
 		if pmc, ok := unwrapParens(e.Recv).(*syntax.MethodCallExpr); ok && (pmc.Method == "parse" || pmc.Method == "parse_args" || pmc.Method == "parse_body" || pmc.Method == "try_into" || pmc.Method == "base10_parse") {
 			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: want, Err: StringTy}))
 		} else if fb.isTraitAssocCall(e.Recv) {
@@ -7557,10 +7562,6 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		} else {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
-	} else if isBareNonePath(e.Recv) && (e.Method == "unwrap_or" || e.Method == "or" || e.Method == "xor") && len(e.Args) == 1 && fb.noneRecvHint(e) != nil {
-		// `None.unwrap_or(N(..))` with no expected type: the argument types
-		// the Option (its payload for unwrap_or, the Option itself for or).
-		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, fb.noneRecvHint(e)))
 	} else if h := fb.intoRecvHintFor(e, want); h != nil {
 		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, h))
 	} else if e.Method == "ok" && len(e.Args) == 0 && want != nil && want.Kind == TyOption && want.Elem != nil {

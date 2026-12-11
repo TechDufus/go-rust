@@ -132,7 +132,10 @@ type rangeMapInfo struct {
 }
 
 type lowerer struct {
-	cp         *interp.CheckedProgram
+	cp *interp.CheckedProgram
+	// inferCache holds the checker-inferred binding types per fn body
+	// (see lower_infer.go).
+	inferCache map[*interp.FnDef]map[*syntax.IdentPat]*interp.Ty
 	prog       *Program
 	structMap  map[string]*StructDef
 	enumMap    map[string]*EnumDef
