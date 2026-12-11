@@ -177,7 +177,9 @@ func (in *inferer) stdInstance(s stdSig) (self *term, params []*term, ret *term)
 // user crate defines anywhere may come from a user trait, so it is left
 // alone.
 func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
-	if e.Turbo != nil || in.ck.in.g.userMethods[e.Method] {
+	// An inherent method of some user type with the same name (`fn insert` on
+	// a syn type) never applies to a std receiver; a user trait might.
+	if e.Turbo != nil || in.ck.userTraitDefinesMethodR3(e.Method) {
 		return nil
 	}
 	sigs := stdSigs()

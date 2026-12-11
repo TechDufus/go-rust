@@ -31,6 +31,12 @@ func (l *lowerer) inferredLocal(fd *interp.FnDef, p *syntax.IdentPat, tyArgs map
 		l.inferCache[fd] = locals
 	}
 	t := locals[p]
+	if fd.Name == "add_trait_bounds" {
+		println("DBG atb", p.Name, len(locals), t == nil)
+		for k, v := range locals {
+			println("DBG   ", k.Name, v.String())
+		}
+	}
 	if t == nil {
 		return nil, false
 	}

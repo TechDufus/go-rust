@@ -6114,7 +6114,13 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			return Operand{Kind: OpCopy, Place: fb.refOfPlace(bp, last == "as_mut")}, true
 		}
 		if (last == "into_raw" || last == "leak") && len(args) == 1 {
-			bOp := fb.lowerExpr(args[0], nil)
+			// `let s: &'static OnceLock<usize> = Box::leak(Box::new(OnceLock::new()))`:
+			// the wanted pointee is the box's element.
+			var bWant *Type
+			if want != nil && (want.Kind == TyRef || want.Kind == TyPtr) && want.Elem != nil {
+				bWant = boxOfType(want.Elem)
+			}
+			bOp := fb.lowerExpr(args[0], bWant)
 			fb.markMoved(bOp)
 			elem := UnitTy
 			if bOp.Type() != nil && bOp.Type().Elem != nil {
@@ -9670,6 +9676,20 @@ func (fb *fnBuilder) lowerFileWrite(base Place, intr string, arg syntax.Expr, ok
 	tmp := fb.newTemp(rt)
 	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: refP}, buf}, Type: rt})
 	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// boxOfType is MIR's Box<t>: the fat slice / str itself for Box<[T]> /
+// Box<str>, an owned trait object for Box<dyn Trait>, else TyBox.
+func boxOfType(t *Type) *Type {
+	switch t.Kind {
+	case TySlice, TyStr:
+		return t
+	case TyDynTrait:
+		cp := *t
+		cp.DynOwned = true
+		return &cp
+	}
+	return &Type{Kind: TyBox, Elem: t}
 }
 
 // implFmtTrait is the format spec trait ("?", "x", ..) of the std fmt trait

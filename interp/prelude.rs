@@ -2498,6 +2498,28 @@ pub mod __gorust_mir {
             OnceLock::new()
         }
     }
+    impl<T> crate::convert::From<T> for OnceLock<T> {
+        fn from(value: T) -> OnceLock<T> {
+            let cell = OnceLock::new();
+            let _ = cell.set(value);
+            cell
+        }
+    }
+    impl<T: Clone> Clone for OnceLock<T> {
+        fn clone(&self) -> OnceLock<T> {
+            let cell = OnceLock::new();
+            if let Some(v) = self.get() {
+                let _ = cell.set(v.clone());
+            }
+            cell
+        }
+    }
+    impl<T: PartialEq> PartialEq for OnceLock<T> {
+        fn eq(&self, other: &OnceLock<T>) -> bool {
+            self.get() == other.get()
+        }
+    }
+    impl<T: Eq> Eq for OnceLock<T> {}
     impl<T: crate::fmt::Debug> crate::fmt::Debug for OnceLock<T> {
         fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
             let mut d = f.debug_tuple("OnceLock");

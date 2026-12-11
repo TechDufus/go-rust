@@ -304,6 +304,10 @@ func init() {
 			"default": func(in *Interp, args []Value, want *Ty) Value {
 				return nativeV(&OnceObj{name: name})
 			},
+			// `impl<T> From<T> for OnceLock<T>`: an initialized cell.
+			"from": func(in *Interp, args []Value, want *Ty) Value {
+				return nativeV(&OnceObj{name: name, val: args[0], set: true})
+			},
 		})
 		methods(name, map[string]NativeMethod{
 			"get": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
@@ -883,6 +887,24 @@ func (o *OnceObj) drop(in *Interp) {
 	if o.set {
 		in.dropValue(o.val)
 	}
+}
+
+func (o *OnceObj) clone(in *Interp, pos syntax.Pos) Value {
+	if !o.set {
+		return nativeV(&OnceObj{name: o.name})
+	}
+	return nativeV(&OnceObj{name: o.name, val: in.cloneValue(o.val, pos), set: true})
+}
+
+func (o *OnceObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	p, ok := unwrapRefs(other).R.(*OnceObj)
+	if !ok {
+		return false, false
+	}
+	if !o.set || !p.set {
+		return o.set == p.set, true
+	}
+	return in.valEq(o.val, p.val, pos), true
 }
 
 // LazyObj is LazyCell<T> / LazyLock<T>: initialised on first access.

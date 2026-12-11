@@ -55,6 +55,9 @@ func certainlyClone(t *term, depth int) bool {
 			default:
 				return false
 			}
+		case d.Derives["Clone"] && (d.Kind == TDStruct || d.Kind == TDEnum):
+			// `#[derive(Clone)] struct Ty(..)`: Clone when its arguments are
+			// (derive adds `T: Clone` bounds).
 		default:
 			return false
 		}
