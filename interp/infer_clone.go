@@ -48,8 +48,8 @@ func certainlyClone(t *term, depth int) bool {
 		case d == vecDef || d == optionDef || d == resultDef || d == boxDef:
 		case d.Kind == TDNative:
 			switch d.Name {
-			case "Rc", "Arc", "Weak":
-				// Clone for any T (a refcount bump): `Arc<SegQueue<T>>`.
+			case "Rc", "Arc", "Weak", "Sender", "SyncSender":
+				// Clone for any T (a refcount bump): `Arc<SegQueue<T>>`, `tx.clone()`.
 				return true
 			case "HashMap", "HashSet", "BTreeMap", "BTreeSet", "VecDeque":
 			default:

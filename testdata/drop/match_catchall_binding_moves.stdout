@@ -1,0 +1,1 @@
+Concat([Hir { kind: Capture(Capture { index: 1, sub: Hir { kind: Alternation([Hir { kind: Literal([97, 98]), props: 1 }, Hir { kind: Literal([99, 100]), props: 1 }]), props: 3 } }), props: 4 }, Hir { kind: Literal([101]), props: 1 }])

@@ -1626,18 +1626,8 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 			elem = gargs[0]
 		}
 		return &Type{Kind: TyJoinHandle, Elem: elem}
-	case "Sender", "SyncSender":
-		elem := I32Ty
-		if len(gargs) > 0 && gargs[0] != nil {
-			elem = gargs[0]
-		}
-		return &Type{Kind: TySender, Elem: elem}
-	case "Receiver":
-		elem := I32Ty
-		if len(gargs) > 0 && gargs[0] != nil {
-			elem = gargs[0]
-		}
-		return &Type{Kind: TyReceiver, Elem: elem}
+	case "Sender", "SyncSender", "Receiver":
+		return l.mpscShimType(name, gargs)
 	case "TcpListener":
 		return TcpListenerTy
 	case "TcpStream":
@@ -2061,18 +2051,8 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				elem = gargs[0]
 			}
 			return &Type{Kind: TyJoinHandle, Elem: elem}
-		case "Sender", "SyncSender":
-			elem := I32Ty
-			if len(gargs) > 0 && gargs[0] != nil {
-				elem = gargs[0]
-			}
-			return &Type{Kind: TySender, Elem: elem}
-		case "Receiver":
-			elem := I32Ty
-			if len(gargs) > 0 && gargs[0] != nil {
-				elem = gargs[0]
-			}
-			return &Type{Kind: TyReceiver, Elem: elem}
+		case "Sender", "SyncSender", "Receiver":
+			return l.mpscShimType(d.Name, gargs)
 		case "TcpListener":
 			return TcpListenerTy
 		case "TcpStream":
@@ -2347,7 +2327,20 @@ func (l *lowerer) mangleFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Ty
 				tseg := fn.Impl.TraitPath.Segments[len(fn.Impl.TraitPath.Segments)-1]
 				if tseg.Args != nil {
 					for _, a := range tseg.Args.Args {
-						if a.Type != nil {
+						switch {
+						case a.Const != nil:
+							// `impl T<1> for W` beside `impl T<2> for W`.
+							if v, ok := l.evalConstInt(a.Const, fn.Impl.Mod, selfTy, tyArgs); ok {
+								fmt.Fprintf(&b, "_c%x", uint64(v))
+							}
+						case a.Type != nil:
+							if pt, ok := a.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && l.curConstArgs != nil {
+								// `impl<const N: usize> T<N> for S`, per N.
+								if cv, isConst := l.curConstArgs[pt.Path.Segments[0].Name]; isConst && implHasConstParam(fn.Impl, pt.Path.Segments[0].Name) {
+									fmt.Fprintf(&b, "_c%x", uint64(cv))
+									continue
+								}
+							}
 							at := l.resolveType(a.Type, fn.Impl.Mod, selfTy, tyArgs)
 							b.WriteString("_")
 							b.WriteString(at.Mangle())

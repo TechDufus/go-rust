@@ -627,4 +627,232 @@ pub mod __gorust_std {
             f.debug_struct("SystemTime").field("tv_sec", &(self.t.secs as i64)).field("tv_nsec", &self.t.nanos).finish()
         }
     }
+
+    // ---- std::sync::mpsc for the native backend: a Mutex-guarded queue with
+    // a Condvar; senders are counted, the receiver's liveness is a flag.
+    use crate::sync::mpsc::{RecvError, RecvTimeoutError, SendError, TryRecvError, TrySendError};
+
+    pub struct MpscInner<T> {
+        q: crate::collections::VecDeque<T>,
+        senders: usize,
+        alive: bool,
+        // usize::MAX for an unbounded channel; 0 is a rendezvous channel.
+        cap: usize,
+    }
+    pub struct MpscShared<T> {
+        m: crate::sync::Mutex<MpscInner<T>>,
+        cv: crate::sync::Condvar,
+    }
+    pub struct MpscSender<T> {
+        s: crate::sync::Arc<MpscShared<T>>,
+    }
+    pub struct MpscSyncSender<T> {
+        s: crate::sync::Arc<MpscShared<T>>,
+    }
+    pub struct MpscReceiver<T> {
+        s: crate::sync::Arc<MpscShared<T>>,
+    }
+
+    fn mpsc_new<T>(cap: usize) -> crate::sync::Arc<MpscShared<T>> {
+        crate::sync::Arc::new(MpscShared {
+            m: crate::sync::Mutex::new(MpscInner { q: crate::collections::VecDeque::new(), senders: 1, alive: true, cap }),
+            cv: crate::sync::Condvar::new(),
+        })
+    }
+    pub fn mpsc_channel<T>() -> (MpscSender<T>, MpscReceiver<T>) {
+        let s = mpsc_new(usize::MAX);
+        (MpscSender { s: s.clone() }, MpscReceiver { s })
+    }
+    pub fn mpsc_sync_channel<T>(bound: usize) -> (MpscSyncSender<T>, MpscReceiver<T>) {
+        let s = mpsc_new(bound);
+        (MpscSyncSender { s: s.clone() }, MpscReceiver { s })
+    }
+
+    fn mpsc_send<T>(s: &MpscShared<T>, t: T) -> Result<(), SendError<T>> {
+        let mut g = s.m.lock().unwrap();
+        let room = if g.cap == 0 { 1 } else { g.cap };
+        while g.alive && g.q.len() >= room {
+            g = s.cv.wait(g).unwrap();
+        }
+        if !g.alive {
+            return Err(SendError(t));
+        }
+        g.q.push_back(t);
+        s.cv.notify_all();
+        if g.cap == 0 {
+            while g.alive && !g.q.is_empty() {
+                g = s.cv.wait(g).unwrap();
+            }
+        }
+        Ok(())
+    }
+    fn mpsc_drop_sender<T>(s: &MpscShared<T>) {
+        let mut g = s.m.lock().unwrap();
+        g.senders -= 1;
+        s.cv.notify_all();
+    }
+    fn mpsc_clone_sender<T>(s: &crate::sync::Arc<MpscShared<T>>) -> crate::sync::Arc<MpscShared<T>> {
+        s.m.lock().unwrap().senders += 1;
+        s.clone()
+    }
+
+    impl<T> MpscSender<T> {
+        pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+            mpsc_send(&self.s, t)
+        }
+    }
+    impl<T> Clone for MpscSender<T> {
+        fn clone(&self) -> MpscSender<T> {
+            MpscSender { s: mpsc_clone_sender(&self.s) }
+        }
+    }
+    impl<T> Drop for MpscSender<T> {
+        fn drop(&mut self) {
+            mpsc_drop_sender(&self.s);
+        }
+    }
+    impl<T> fmt::Debug for MpscSender<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Sender").finish_non_exhaustive()
+        }
+    }
+
+    impl<T> MpscSyncSender<T> {
+        pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+            mpsc_send(&self.s, t)
+        }
+        pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
+            let mut g = self.s.m.lock().unwrap();
+            if !g.alive {
+                return Err(TrySendError::Disconnected(t));
+            }
+            if g.q.len() >= g.cap {
+                return Err(TrySendError::Full(t));
+            }
+            g.q.push_back(t);
+            self.s.cv.notify_all();
+            Ok(())
+        }
+    }
+    impl<T> Clone for MpscSyncSender<T> {
+        fn clone(&self) -> MpscSyncSender<T> {
+            MpscSyncSender { s: mpsc_clone_sender(&self.s) }
+        }
+    }
+    impl<T> Drop for MpscSyncSender<T> {
+        fn drop(&mut self) {
+            mpsc_drop_sender(&self.s);
+        }
+    }
+    impl<T> fmt::Debug for MpscSyncSender<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SyncSender").finish_non_exhaustive()
+        }
+    }
+
+    impl<T> MpscReceiver<T> {
+        pub fn recv(&self) -> Result<T, RecvError> {
+            let mut g = self.s.m.lock().unwrap();
+            loop {
+                if let Some(t) = g.q.pop_front() {
+                    self.s.cv.notify_all();
+                    return Ok(t);
+                }
+                if g.senders == 0 {
+                    return Err(RecvError);
+                }
+                g = self.s.cv.wait(g).unwrap();
+            }
+        }
+        pub fn try_recv(&self) -> Result<T, TryRecvError> {
+            let mut g = self.s.m.lock().unwrap();
+            if let Some(t) = g.q.pop_front() {
+                self.s.cv.notify_all();
+                return Ok(t);
+            }
+            if g.senders == 0 {
+                Err(TryRecvError::Disconnected)
+            } else {
+                Err(TryRecvError::Empty)
+            }
+        }
+        pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+            let start = Instant::now();
+            let mut g = self.s.m.lock().unwrap();
+            loop {
+                if let Some(t) = g.q.pop_front() {
+                    self.s.cv.notify_all();
+                    return Ok(t);
+                }
+                if g.senders == 0 {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                let spent = start.elapsed();
+                if spent >= timeout {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                g = self.s.cv.wait_timeout(g, timeout - spent).unwrap().0;
+            }
+        }
+        pub fn iter(&self) -> MpscIter<'_, T> {
+            MpscIter { rx: self }
+        }
+        pub fn try_iter(&self) -> MpscTryIter<'_, T> {
+            MpscTryIter { rx: self }
+        }
+    }
+    impl<T> Drop for MpscReceiver<T> {
+        fn drop(&mut self) {
+            let mut g = self.s.m.lock().unwrap();
+            g.alive = false;
+            self.s.cv.notify_all();
+        }
+    }
+    impl<T> fmt::Debug for MpscReceiver<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Receiver").finish_non_exhaustive()
+        }
+    }
+
+    pub struct MpscIter<'a, T> {
+        rx: &'a MpscReceiver<T>,
+    }
+    impl<'a, T> Iterator for MpscIter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.recv().ok()
+        }
+    }
+    pub struct MpscTryIter<'a, T> {
+        rx: &'a MpscReceiver<T>,
+    }
+    impl<'a, T> Iterator for MpscTryIter<'a, T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.try_recv().ok()
+        }
+    }
+    pub struct MpscIntoIter<T> {
+        rx: MpscReceiver<T>,
+    }
+    impl<T> Iterator for MpscIntoIter<T> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            self.rx.recv().ok()
+        }
+    }
+    impl<T> IntoIterator for MpscReceiver<T> {
+        type Item = T;
+        type IntoIter = MpscIntoIter<T>;
+        fn into_iter(self) -> MpscIntoIter<T> {
+            MpscIntoIter { rx: self }
+        }
+    }
+    impl<'a, T> IntoIterator for &'a MpscReceiver<T> {
+        type Item = T;
+        type IntoIter = MpscIter<'a, T>;
+        fn into_iter(self) -> MpscIter<'a, T> {
+            self.iter()
+        }
+    }
 }

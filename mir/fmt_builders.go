@@ -74,6 +74,9 @@ func (fb *fnBuilder) lowerFmtBuilderMethod(base Place, bty *Type, e *syntax.Meth
 	self := Operand{Kind: OpCopy, Place: refP}
 	entry := func(intr string, label Operand, val syntax.Expr) {
 		v := fb.lowerExpr(val, nil)
+		// The value's (and its fields') user Debug impls must exist
+		// (regex-syntax's `Byte(r.start)..=Byte(r.end)` set entries).
+		fb.l.enqueueDebugImpls(v.Type(), map[string]bool{})
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{self, label, v}, Type: UnitTy})
 	}
 	switch e.Method {

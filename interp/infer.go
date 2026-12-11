@@ -520,6 +520,13 @@ func (in *inferer) coerce(found, expected *term, pos syntax.Pos) {
 			in.mismatch(pos, e, f)
 			return
 		}
+		// `&Vec<X>` / `&[X; N]` to `&[Y]`: the deref / unsizing target is
+		// certain, so X is Y (`vec![(1, "a")]` passed as `&[(u32, V)]`).
+		if ea.k == tSlice && len(ea.args) == 1 && len(fa.args) == 1 && (fa.k == tArray || fa.k == tCon && fa.def == vecDef) {
+			if in.try(fa.args[0], ea.args[0]) {
+				return
+			}
+		}
 		if !in.try(f.args[0], e.args[0]) && !in.derefTo(f.args[0]) && !in.unsizes(f.args[0], e.args[0], 0) {
 			if rigid(find(e.args[0])) && rigid(find(f.args[0])) {
 				in.mismatch(pos, e, f)

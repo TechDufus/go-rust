@@ -2286,6 +2286,9 @@ func (fb *fnBuilder) lowerBinary(x *syntax.BinaryExpr, want *Type) Operand {
 	rWant := lhs.Type()
 	if x.Op == "<<" || x.Op == ">>" {
 		rWant = U32Ty
+	} else if x.Op == "+" && rWant != nil && rWant.Kind == TyString {
+		// `String + &str`: an `if` / `match` operand's arms are `&str`.
+		rWant = StrTy
 	} else if isCmp && isDefaultGenericTy(rWant) {
 		// A still-placeholder lhs (`let mut prev = None;`) is typed by the
 		// right side, not the other way round.

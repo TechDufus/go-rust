@@ -414,8 +414,6 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_t_" + t.Mangle() + " *"
 	case mir.TyWeak:
 		return "gr_t_rc_" + t.Elem.Mangle() + " *"
-	case mir.TySender, mir.TyReceiver:
-		return "gr_t_chan_" + t.Elem.Mangle() + " *"
 	default:
 		return "gr_unit"
 	}
@@ -778,16 +776,6 @@ func (e *emitter) ensureType(t *mir.Type) {
 		}
 		fmt.Fprintf(&e.typeDecls, "typedef struct { pthread_t tid; %s *result; gr_thr_st *st; } %s;\n", elemC, cname)
 		e.emittedTys[cname] = true
-		return
-	case mir.TySender, mir.TyReceiver:
-		chanName := "gr_t_chan_" + t.Elem.Mangle()
-		if e.emittedTys[chanName] {
-			return
-		}
-		e.ensureType(t.Elem)
-		elemC := e.cType(t.Elem)
-		fmt.Fprintf(&e.typeDecls, "typedef struct { pthread_mutex_t mu; pthread_cond_t cv; %s *buf; size_t head; size_t len; size_t cap; size_t senders; } %s;\n", elemC, chanName)
-		e.emittedTys[chanName] = true
 		return
 	case mir.TyOutput:
 		cname := "gr_cmd_output"
@@ -3194,31 +3182,6 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		out.WriteString("    __atomic_thread_fence(__ATOMIC_SEQ_CST);\n")
 	case "atomic_compiler_fence":
 		out.WriteString("    __atomic_signal_fence(__ATOMIC_SEQ_CST);\n")
-	case "chan_new":
-		chanName := "gr_t_chan_" + rv.Type.Elems[0].Elem.Mangle()
-		fmt.Fprintf(out, "    { %s *_c = (%s *)calloc(1, sizeof(%s)); pthread_mutex_init(&_c->mu, NULL); pthread_cond_init(&_c->cv, NULL); _c->senders = 1; (%s).f0 = _c; (%s).f1 = _c; }\n",
-			chanName, chanName, chanName, dst, dst)
-	case "chan_sender_clone":
-		op := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    { %s = %s; if (%s) { pthread_mutex_lock(&(%s)->mu); (%s)->senders++; pthread_mutex_unlock(&(%s)->mu); } }\n", dst, op, dst, dst, dst, dst)
-	case "chan_sender_drop":
-		sp := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    if (*(%s)) { pthread_mutex_lock(&(*(%s))->mu); if ((*(%s))->senders > 0) (*(%s))->senders--; if ((*(%s))->senders == 0) pthread_cond_broadcast(&(*(%s))->cv); pthread_mutex_unlock(&(*(%s))->mu); *(%s) = NULL; }\n",
-			sp, sp, sp, sp, sp, sp, sp, sp)
-	case "chan_send":
-		cp := e.emitOp(fn, rv.Elems[0])
-		val := e.emitOp(fn, rv.Elems[1])
-		elemC := e.cType(rv.Elems[0].Type().Elem)
-		fmt.Fprintf(out, "    { pthread_mutex_lock(&(%s)->mu); if ((%s)->len == (%s)->cap) { size_t _nc = (%s)->cap ? (%s)->cap * 2 : 8; %s *_nb = (%s *)malloc(_nc * sizeof(%s)); for (size_t _i = 0; _i < (%s)->len; _i++) _nb[_i] = (%s)->buf[((%s)->head + _i) %% (%s)->cap]; free((%s)->buf); (%s)->buf = _nb; (%s)->head = 0; (%s)->cap = _nc; } (%s)->buf[((%s)->head + (%s)->len) %% (%s)->cap] = %s; (%s)->len++; pthread_cond_signal(&(%s)->cv); pthread_mutex_unlock(&(%s)->mu); (%s).is_ok = true; (%s).u.ok = 0; }\n",
-			cp, cp, cp, cp, cp, elemC, elemC, elemC, cp, cp, cp, cp, cp, cp, cp, cp, cp, cp, cp, cp, val, cp, cp, cp, dst, dst)
-	case "chan_recv":
-		cp := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    { pthread_mutex_lock(&(%s)->mu); while ((%s)->len == 0 && (%s)->senders > 0) pthread_cond_wait(&(%s)->cv, &(%s)->mu); if ((%s)->len > 0) { (%s).is_ok = true; (%s).u.ok = (%s)->buf[(%s)->head]; (%s)->head = ((%s)->head + 1) %% (%s)->cap; (%s)->len--; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"channel closed\", 14)); } pthread_mutex_unlock(&(%s)->mu); }\n",
-			cp, cp, cp, cp, cp, cp, dst, dst, cp, cp, cp, cp, cp, cp, dst, dst, cp)
-	case "chan_try_recv":
-		cp := e.emitOp(fn, rv.Elems[0])
-		fmt.Fprintf(out, "    { pthread_mutex_lock(&(%s)->mu); if ((%s)->len > 0) { (%s).is_ok = true; (%s).u.ok = (%s)->buf[(%s)->head]; (%s)->head = ((%s)->head + 1) %% (%s)->cap; (%s)->len--; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"empty\", 5)); } pthread_mutex_unlock(&(%s)->mu); }\n",
-			cp, cp, dst, dst, cp, cp, cp, cp, cp, cp, dst, dst, cp)
 	case "tcp_bind":
 		fmt.Fprintf(out, "    { int _fd = gr_tcp_bind_fd(%s); if (_fd < 0) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"tcp bind failed\", 15)); } else { (%s).is_ok = true; (%s).u.ok.fd = _fd; } }\n",
 			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)

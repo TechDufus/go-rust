@@ -206,7 +206,7 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 			t = &term{k: tSlice, args: t.args}
 		case key == "String":
 			t = con(strDef)
-		case (key == "Box" || key == "Rc" || key == "Arc") && len(t.args) == 1:
+		case (key == "Box" || key == "Rc" || key == "Arc" || key == "MutexGuard") && len(t.args) == 1:
 			t = find(t.args[0])
 		default:
 			return nil

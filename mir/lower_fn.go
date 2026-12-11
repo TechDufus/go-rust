@@ -904,6 +904,33 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: op, CastTy: want, Type: want})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
+	// Option<&X> -> Option<Y> when &X coerces to Y (`Option<&&str>` returned as
+	// `Option<&V>` with V = &str: MIR's `&V` is the str itself).
+	if want.Kind == TyOption && got.Kind == TyOption && got.Elem != nil && want.Elem != nil && got.Elem.Kind == TyRef && !TypeEq(got.Elem, want.Elem) && !isDefaultGenericTy(want.Elem) {
+		p := fb.toPlace(op)
+		valP := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: got.Elem}), Type: got.Elem}
+		probe := fb.newBlock()
+		saved := fb.cur
+		fb.cur = probe
+		v := fb.coerce(Operand{Kind: OpCopy, Place: valP}, want.Elem)
+		if !TypeEq(v.Type(), want.Elem) {
+			fb.cur = saved
+			return op
+		}
+		res := fb.newTemp(want)
+		someBB, noneBB, joinBB := probe, fb.newBlock(), fb.newBlock()
+		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{v}, Type: want})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = saved
+		cond := fb.newTemp(BoolTy)
+		fb.emitAssign(cond, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_is_some", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(p, false)}}, Type: BoolTy})
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cond}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: noneBB})
+		fb.cur = noneBB
+		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: want})
+		fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+		fb.cur = joinBB
+		return Operand{Kind: OpCopy, Place: res}
+	}
 	// Result<Ok1, E1> -> Result<Ok2, E2> (e.g. coercing E1 -> Box<dyn Error>!)
 	if want.Kind == TyResult && got.Kind == TyResult {
 		if !TypeEq(got.Ok, want.Ok) || !TypeEq(got.Err, want.Err) {
@@ -2127,12 +2154,11 @@ func (fb *fnBuilder) bindPat(pat syntax.Pat, p Place) {
 			val = Operand{Kind: OpCopy, Place: tmp}
 		} else {
 			val = Operand{Kind: OpCopy, Place: p}
-			// Binding a droppable field/payload by value moves it out of the
-			// matched local (`match e { E::Fine(g) => .. }`): the local must not
-			// be dropped again at scope end.
-			if len(p.Projs) > 0 {
-				fb.markMoved(val)
-			}
+			// Binding a droppable value by value moves it out of the matched
+			// place (`match e { E::Fine(g) => .. }`, and a whole local bound
+			// by a catch-all arm, `match kind { .., kind => v.push(kind) }`):
+			// the place must not be dropped again at scope end.
+			fb.markMoved(val)
 		}
 		id := fb.newLocal(x.Name, ty, x.Mut)
 		fb.emitAssign(Place{Local: id, Type: ty}, Rvalue{Kind: RvUse, Left: val, Type: ty})
@@ -3890,16 +3916,6 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 					if aty != nil && aty.Kind != TyUnit {
 						return aty
 					}
-				}
-			}
-			// `tx.send(v)` on an untyped `channel()` end: Sender<type of v>.
-			if x.Method == "send" && len(x.Args) == 1 && matchVarUse(x.Recv) == 1 {
-				aty := resolveRecvTy(x.Args[0])
-				if aty == nil {
-					aty = fb.syntacticExprType(x.Args[0])
-				}
-				if aty != nil && aty.Kind != TyUnit && !isDefaultGenericTy(aty) {
-					return &Type{Kind: TySender, Elem: aty}
 				}
 			}
 			// `tables.push((pos, t, p.clone(), a))` inside a closure argument whose

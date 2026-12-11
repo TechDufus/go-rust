@@ -136,6 +136,16 @@ func (l *lowerer) ioErrTy() *Type {
 	return StringTy
 }
 
+// mpscShimType is std::sync::mpsc's Sender / SyncSender / Receiver: the
+// shim's MpscSender / MpscSyncSender / MpscReceiver over the element type.
+func (l *lowerer) mpscShimType(name string, gargs []*Type) *Type {
+	elem := I32Ty
+	if len(gargs) > 0 && gargs[0] != nil {
+		elem = gargs[0]
+	}
+	return l.shimType("Mpsc"+name, []*Type{elem})
+}
+
 // ioBoundVecHint types an untyped empty `Vec` initializing a struct field of
 // a type parameter bounded by io::Write / Read / BufRead: the only std Vec
 // implementing them is Vec<u8>.

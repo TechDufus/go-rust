@@ -821,6 +821,17 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			}
 			return fb.emitUserCall(fn, st, sub, nil, e.Args, want, e.Pos)
 		}
+		// `<S as T<5>>::l()` / `<W as T<1>>::l()`: const trait arguments pick
+		// the impl (`impl T<1> for W`) or bind its const parameters
+		// (`impl<const N: usize> T<N> for S`).
+		if p.QTrait != nil && len(p.QTrait.Segments) > 0 {
+			if ta := p.QTrait.Segments[len(p.QTrait.Segments)-1].Args; ta != nil && !ta.Paren && len(ta.Args) > 0 {
+				if fn, st, sub, consts := fb.lookupTraitMethodConstArgs(qSelf, traitName, last.Name, ta); fn != nil && fn.Item != nil && fn.Item.Sig.SelfParam == nil {
+					sub = fb.collectTurboArgs(fn, last.Args, sub)
+					return fb.emitUserCallWithConsts(fn, st, sub, consts, nil, e.Args, want, e.Pos)
+				}
+			}
+		}
 		if fn, st, sub := fb.l.lookupTraitMethod(qSelf, traitName, last.Name); fn != nil {
 			return callQSelf(fn, st, sub)
 		}
@@ -5011,6 +5022,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				ew = want.Elem
 			}
 			v := fb.lowerExpr(args[0], ew)
+			fb.markMoved(v)
 			mt := &Type{Kind: TyMutex, Elem: v.Type()}
 			tmp := fb.newTemp(mt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_new", Elems: []Operand{v}, Type: mt})
@@ -5024,6 +5036,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				ew = want.Elem
 			}
 			v := fb.lowerExpr(args[0], ew)
+			fb.markMoved(v)
 			rt := &Type{Kind: TyRwLock, Elem: v.Type()}
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "rwlock_new", Elems: []Operand{v}, Type: rt})
@@ -5186,17 +5199,33 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		}
 
 	case "mpsc":
-		if last == "channel" && len(args) == 0 {
-			elemT := I32Ty
+		if (last == "channel" && len(args) == 0) || (last == "sync_channel" && len(args) == 1) {
+			var sub map[string]*Type
 			if ga := p.Segments[len(p.Segments)-1].Args; ga != nil && len(ga.Args) > 0 && ga.Args[0].Type != nil {
-				elemT = fb.l.resolveType(ga.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
-			} else if want != nil && want.Kind == TyTuple && len(want.Elems) == 2 && want.Elems[0] != nil && want.Elems[0].Kind == TySender {
-				elemT = want.Elems[0].Elem
+				sub = map[string]*Type{"T": fb.l.resolveType(ga.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)}
+			} else {
+				// The element type comes from the wanted (Sender, Receiver)
+				// pair; with nothing known it is an integer literal's i32.
+				elem := I32Ty
+				if want != nil && want.Kind == TyTuple {
+					for _, w := range want.Elems {
+						if w != nil && w.Kind == TyStruct {
+							if t := fb.l.structSubs[w.Name]["T"]; t != nil && !isDefaultGenericTy(t) {
+								elem = t
+								break
+							}
+						}
+					}
+				}
+				sub = map[string]*Type{"T": elem}
 			}
-			tt := &Type{Kind: TyTuple, Elems: []*Type{{Kind: TySender, Elem: elemT}, {Kind: TyReceiver, Elem: elemT}}}
-			tmp := fb.newTemp(tt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_new", Type: tt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
+			var ops []Operand
+			if len(args) == 1 {
+				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], UsizeTy), UsizeTy)}
+			}
+			if op, ok := fb.callShimFnOps("mpsc_"+last, sub, ops, want, pos); ok {
+				return op, true
+			}
 		}
 
 	case "TcpListener":
@@ -7773,6 +7802,27 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			}
 		}
 	}
+	// Self = `[T]` whatever place the receiver came from: `a[..].f()` views
+	// the array mutably, but the impl's Self (and its `&self`) is `[T]`. A
+	// `&mut self` method keeps the mutable view, MIR's `&mut [T]` (hashbrown
+	// `ctrl_slice().fill_empty()`).
+	if foundFn != nil && foundFn.Item != nil && (foundFn.Item.Sig.SelfParam == nil || !foundFn.Item.Sig.SelfParam.Mut) {
+		foundSelf = immutSliceTy(foundSelf)
+		copied := false
+		for k, v := range foundSub {
+			if nv := immutSliceTy(v); nv != v {
+				if !copied {
+					foundSub, copied = copyTyMap(foundSub), true
+				}
+				foundSub[k] = nv
+			}
+		}
+		if foundSelf != nil && foundSelf.Kind == TySlice && recvPlace.Type != nil && recvPlace.Type.Kind == TySlice && recvPlace.Type.Mut &&
+			foundFn.Item != nil && foundFn.Item.Sig.SelfParam != nil && !foundFn.Item.Sig.SelfParam.Mut {
+			recvPlace = fb.toPlace(fb.coerce(Operand{Kind: OpCopy, Place: recvPlace}, foundSelf))
+			recvTy = recvPlace.Type
+		}
+	}
 	// Inherent std methods beat trait methods: `s.as_bytes()` on `str` is
 	// `str::as_bytes`, not a user trait's default `as_bytes` implemented for `str`.
 	// An iterator receiver MIR holds as a slice / Vec (`v.iter().chunks(2)`)
@@ -10173,11 +10223,6 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		if bty.Kind == TyRc || bty.Kind == TyDynTrait && bty.DynRc {
 			tmp := fb.newTemp(bty)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-		if bty.Kind == TySender {
-			tmp := fb.newTemp(bty)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_clone", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 		if fb.l.needsDeepClone(bty) {
@@ -14955,23 +15000,6 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
-	case "send":
-		if bty.Kind == TySender && len(e.Args) == 1 {
-			v := fb.coerce(fb.lowerExpr(e.Args[0], bty.Elem), bty.Elem)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_send", Elems: []Operand{{Kind: OpCopy, Place: base}, v}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
-	case "recv", "try_recv":
-		if bty.Kind == TyReceiver && len(e.Args) == 0 {
-			rt := &Type{Kind: TyResult, Ok: bty.Elem, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_" + e.Method, Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
 	case "local_addr":
 		if bty.Kind == TyTcpListener && len(e.Args) == 0 {
 			rt := &Type{Kind: TyResult, Ok: StringTy, Err: StringTy}
@@ -17381,6 +17409,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				// included), like a Display impl delegating to its field. Inside
 				// an impl of a std fmt trait that trait is in scope, so it is
 				// the one called: `"Full(..)".fmt(f)` in a Debug impl quotes.
+				// The field types' own impls must be monomorphized (a derived
+				// Debug of HirKind reaching hir::Literal's manual impl).
+				if tr := fb.implFmtTrait(); tr == "?" {
+					fb.l.enqueueDebugImpls(base.Type, map[string]bool{})
+				} else if st := FmtSpecTrait(tr); st != "" {
+					if fn, sty, sub := fb.l.lookupFmtImpl(base.Type, st); fn != nil {
+						_, _ = fb.l.enqueueFn(fn, sty, sub)
+					}
+				}
 				fb.emitEval(Rvalue{
 					Kind:      RvIntrinsic,
 					Intrinsic: "fmt_delegate",
@@ -18824,4 +18861,15 @@ func (fb *fnBuilder) lowerAsDeref(base Place, bty *Type, mut bool) Operand {
 	fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 	fb.cur = joinBB
 	return Operand{Kind: OpCopy, Place: out}
+}
+
+// immutSliceTy returns t as the unsized `[T]` type: a mutable slice view
+// (TySlice with Mut) becomes the immutable one; other types are unchanged.
+func immutSliceTy(t *Type) *Type {
+	if t == nil || t.Kind != TySlice || !t.Mut {
+		return t
+	}
+	cp := *t
+	cp.Mut = false
+	return &cp
 }

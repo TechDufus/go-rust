@@ -221,17 +221,21 @@ func (in *inferer) extraStdPath(p *syntax.Path) *term {
 		tv := &term{k: tVar, gen: true}
 		in.bindTurboFirst(tv, last.Args)
 		return &term{k: tFn, args: []*term{refT(tv, false), con(intDefs[Usize])}, id: "std::mem::" + last.Name}
-	case "channel":
+	case "channel", "sync_channel":
 		if qual != "" && qual != "mpsc" {
 			return nil
 		}
 		if qual == "" && !in.importedFromStd(last.Name, "mpsc") {
 			return nil
 		}
+		sName := "Sender"
+		if last.Name == "sync_channel" {
+			sName = "SyncSender"
+		}
 		var sDef, rDef *TypeDef
 		in.ck.quiet(func() {
 			if m := in.ck.in.stdModule("sync::mpsc"); m != nil {
-				sDef, _ = m.Types["Sender"].(*TypeDef)
+				sDef, _ = m.Types[sName].(*TypeDef)
 				rDef, _ = m.Types["Receiver"].(*TypeDef)
 			}
 		})
@@ -240,7 +244,28 @@ func (in *inferer) extraStdPath(p *syntax.Path) *term {
 		}
 		tv := &term{k: tVar, gen: true}
 		in.bindTurboFirst(tv, last.Args)
-		return &term{k: tFn, args: []*term{{k: tTuple, args: []*term{con(sDef, tv), con(rDef, tv)}}}, id: "std::sync::mpsc::channel"}
+		args := []*term{{k: tTuple, args: []*term{con(sDef, tv), con(rDef, tv)}}}
+		if last.Name == "sync_channel" {
+			args = []*term{con(intDefs[Usize]), args[0]}
+		}
+		return &term{k: tFn, args: args, id: "std::sync::mpsc::" + last.Name}
+	case "spawn":
+		// `thread::spawn(f)`: JoinHandle<T> for `f: FnOnce() -> T`.
+		if qual != "thread" {
+			return nil
+		}
+		var jDef *TypeDef
+		in.ck.quiet(func() {
+			if m := in.ck.in.stdModule("thread"); m != nil {
+				jDef, _ = m.Types["JoinHandle"].(*TypeDef)
+			}
+		})
+		if jDef == nil {
+			return nil
+		}
+		tv := &term{k: tVar, gen: true}
+		f := &term{k: tFn, args: []*term{tv}, id: fnBoundTag{}}
+		return &term{k: tFn, args: []*term{f, con(jDef, tv)}, id: "std::thread::spawn"}
 	}
 	return nil
 }

@@ -185,10 +185,13 @@ impl<T> Box<T> {
 
 impl<T> Rc<T> {
     fn new(value: T) -> Rc<T>;
+    // `Rc::clone(&rc)` (Clone::clone through the type path).
+    fn clone(this: &Rc<T>) -> Rc<T>;
 }
 
 impl<T> Arc<T> {
     fn new(data: T) -> Arc<T>;
+    fn clone(this: &Arc<T>) -> Arc<T>;
 }
 
 impl<T> RefCell<T> {
@@ -308,6 +311,32 @@ impl<T> VecDeque<T> {
     fn clear(&mut self);
 }
 
+impl<T> Mutex<T> {
+    fn new(t: T) -> Mutex<T>;
+    fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>>;
+    fn into_inner(self) -> Result<T, PoisonError<T>>;
+    fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>>;
+}
+
+impl<T> JoinHandle<T> {
+    fn join(self) -> Result<T, Box<Any>>;
+}
+
+impl<T> Sender<T> {
+    fn send(&self, t: T) -> Result<(), SendError<T>>;
+}
+
+impl<T> SyncSender<T> {
+    fn send(&self, t: T) -> Result<(), SendError<T>>;
+    fn try_send(&self, t: T) -> Result<(), TrySendError<T>>;
+}
+
+impl<T> Receiver<T> {
+    fn recv(&self) -> Result<T, RecvError>;
+    fn try_recv(&self) -> Result<T, TryRecvError>;
+    fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError>;
+}
+
 // Iterator producers.
 impl<T> [T] {
     fn iter(&self) -> Iter<&T>;
@@ -355,6 +384,11 @@ impl<T> BTreeSet<T> {
 impl<T> VecDeque<T> {
     fn iter(&self) -> Iter<&T>;
     fn iter_mut(&mut self) -> Iter<&mut T>;
+}
+
+impl<T> Receiver<T> {
+    fn iter(&self) -> Iter<T>;
+    fn try_iter(&self) -> Iter<T>;
 }
 
 // Iterator methods (sum and product are typed by the inferer itself).

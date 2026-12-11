@@ -82,8 +82,6 @@ const (
 	TyRwGuard      // std::sync::RwLockReadGuard<T> / RwLockWriteGuard<T>
 	TyAtomic       // std::sync::atomic::Atomic*
 	TyJoinHandle   // std::thread::JoinHandle<T>
-	TySender       // std::sync::mpsc::Sender<T>
-	TyReceiver     // std::sync::mpsc::Receiver<T>
 	TyTcpListener  // std::net::TcpListener
 	TyTcpStream    // std::net::TcpStream
 	TyCommand      // std::process::Command

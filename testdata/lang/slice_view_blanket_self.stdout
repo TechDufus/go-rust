@@ -1,0 +1,5 @@
+true
+false
+Some("two") None
+[5, 9, 9]
+[5, 0, 0]

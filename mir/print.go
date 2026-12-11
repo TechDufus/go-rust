@@ -144,10 +144,6 @@ func (t *Type) String() string {
 		return "Atomic<" + t.Elem.String() + ">"
 	case TyJoinHandle:
 		return "JoinHandle<" + t.Elem.String() + ">"
-	case TySender:
-		return "Sender<" + t.Elem.String() + ">"
-	case TyReceiver:
-		return "Receiver<" + t.Elem.String() + ">"
 	case TyTcpListener:
 		return "TcpListener"
 	case TyTcpStream:
@@ -315,10 +311,6 @@ func (t *Type) Mangle() string {
 		return "atomic_" + t.Elem.Mangle()
 	case TyJoinHandle:
 		return "join_" + t.Elem.Mangle()
-	case TySender:
-		return "tx_" + t.Elem.Mangle()
-	case TyReceiver:
-		return "rx_" + t.Elem.Mangle()
 	case TyTcpListener:
 		return "tcplistener"
 	case TyTcpStream:
@@ -361,7 +353,7 @@ func TypeEq(a, b *Type) bool {
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
 	case TyVec:
 		return a.Deque == b.Deque && a.Heap == b.Heap && TypeEq(a.Elem, b.Elem)
-	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyWeak, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle, TySender, TyReceiver:
+	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyWeak, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle:
 		return TypeEq(a.Elem, b.Elem)
 	case TyRwGuard:
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)

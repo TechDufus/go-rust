@@ -1,0 +1,9 @@
+Literal { c: 'x' }
+Concat([Literal("ab")])
+Concat(
+    [
+        Literal(
+            "ab",
+        ),
+    ],
+)

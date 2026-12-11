@@ -1174,7 +1174,7 @@ func (l *lowerer) needsDropSeen(ty *Type, seen map[string]bool) bool {
 		return true
 	case TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock:
 		return l.needsDropSeen(ty.Elem, seen)
-	case TyMutexGuard, TyRwGuard, TySender:
+	case TyMutexGuard, TyRwGuard:
 		return true
 	case TyRef:
 		return ty.Guard
@@ -1489,8 +1489,6 @@ func (l *lowerer) ensureDropGlue(ty *Type) string {
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "mutex_guard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	case TyRwGuard:
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "rwguard_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
-	case TySender:
-		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_drop", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: UnitTy})
 	}
 	fb.terminate(Terminator{Kind: TermReturn})
 	return name
@@ -1510,7 +1508,7 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 		return false
 	}
 	switch ty.Kind {
-	case TyVec, TyString, TyBox, TyRc, TyWeak, TySender, TyHashMap, TyHashSet:
+	case TyVec, TyString, TyBox, TyRc, TyWeak, TyHashMap, TyHashSet:
 		return true
 	case TyStruct:
 		if seen[ty.Name] {
@@ -1665,8 +1663,6 @@ func (l *lowerer) ensureCloneFn(ty *Type) string {
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
 	case TyWeak:
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "weak_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
-	case TySender:
-		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "chan_sender_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
 	case TyBox:
 		inner := Place{Local: 1, Projs: []Projection{{Kind: ProjDeref, Type: ty}, {Kind: ProjDeref, Type: ty.Elem}}, Type: ty.Elem}
 		cv := clonePlace(inner)
