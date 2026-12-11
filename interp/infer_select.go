@@ -47,7 +47,7 @@ func (in *inferer) boundObligations(fd *FnDef, sub map[string]*term) []*obligati
 			}
 			var tr *TraitDef
 			in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
-			if tr == nil || tr.Mod == nil || tr.Mod.Crate != in.ck.in.g.main {
+			if tr == nil || tr.Mod == nil || !in.ck.ownCrate(tr.Mod.Crate) {
 				continue
 			}
 			var args []*term
@@ -113,7 +113,11 @@ func (in *inferer) selectImpls(obls []*obligation) {
 				cand = im
 			}
 		}
-		if cand == nil || len(cand.Params) > 0 || cand.Item == nil || cand.Item.Trait == nil {
+		if cand == nil || cand.Item == nil || cand.Item.Trait == nil {
+			continue
+		}
+		implSub, env, ok := in.implInstance(cand, s)
+		if !ok {
 			continue
 		}
 		ga := cand.Item.Trait.Segments[len(cand.Item.Trait.Segments)-1].Args
@@ -130,8 +134,8 @@ func (in *inferer) selectImpls(obls []*obligation) {
 				break
 			}
 			var r *Ty
-			in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, cand.Mod, nil, nil) })
-			implArgs = append(implArgs, in.fromTy(r, nil))
+			in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, cand.Mod, env, nil) })
+			implArgs = append(implArgs, in.fromTy(r, implSub))
 		}
 		if len(implArgs) != len(o.args) {
 			continue
@@ -140,4 +144,62 @@ func (in *inferer) selectImpls(obls []*obligation) {
 			in.try(o.args[i], implArgs[i])
 		}
 	}
+}
+
+// implInstance matches im's self type against s. A generic impl
+// (`impl<T> Pointer<T> for Shared<T>`) gets fresh variables for its
+// parameters, fixed by that match; sub maps them and env names them for
+// resolving the impl's other types. ok is false when s is not an instance.
+func (in *inferer) implInstance(im *Impl, s *term) (sub map[string]*term, env map[string]*Ty, ok bool) {
+	if len(im.Params) == 0 {
+		return nil, nil, true
+	}
+	sub = map[string]*term{}
+	env = map[string]*Ty{}
+	for _, p := range im.Params {
+		sub[p] = newVar(litNone)
+		env[p] = nil
+	}
+	var st *Ty
+	in.ck.quiet(func() { st = in.ck.in.resolveTyIn(im.SelfAST, im.Mod, env, nil) })
+	if st == nil || !in.try(in.fromTy(st, sub), s) {
+		return nil, nil, false
+	}
+	return sub, env, true
+}
+
+// derefTarget is `<s as Deref>::Target` for a source-inferred type s: the
+// first argument of std's Box / Rc / Arc (`Arc<SegQueue<T>>` reaching
+// `push`), or through a user Deref impl (crossbeam's `CachePadded<Atomic<T>>`
+// reaching `Atomic::store`); nil otherwise.
+func (in *inferer) derefTarget(s *term) *term {
+	if s.k != tCon || s.def == nil || s.def.Mod == nil {
+		return nil
+	}
+	if s.def.Mod.Crate == in.ck.in.g.std && (s.def.Name == "Box" || s.def.Name == "Rc" || s.def.Name == "Arc") && len(s.args) > 0 {
+		return s.args[0]
+	}
+	if !in.ck.ownCrate(s.def.Mod.Crate) {
+		return nil
+	}
+	for _, im := range s.def.Impls {
+		if im.Trait == nil || im.Trait.Name != "Deref" || im.Trait.Mod == nil || im.Trait.Mod.Crate != in.ck.in.g.std {
+			continue
+		}
+		tt, ok := im.Types["Target"]
+		if !ok {
+			return nil
+		}
+		sub, env, ok := in.implInstance(im, s)
+		if !ok {
+			return nil
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(tt, im.Mod, env, nil) })
+		if r == nil {
+			return nil
+		}
+		return in.fromTy(r, sub)
+	}
+	return nil
 }

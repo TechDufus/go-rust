@@ -2136,6 +2136,15 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		}
 	}
 	var suffix strings.Builder
+	// An unknown argument before a known one still takes a slot in the name:
+	// `Either<i32, ?>` (from `Left(x)`) and `Either<?, i32>` (from
+	// `Right(x)`) are different placeholders until an arm merge fills them.
+	lastKnown := -1
+	for i, g := range gargs {
+		if g != nil {
+			lastKnown = i
+		}
+	}
 	ti := 0
 	for _, gp := range d.Generics {
 		if cv, isConst := cargs[gp]; isConst {
@@ -2155,6 +2164,9 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			}
 			ti++
 		} else {
+			if ti < lastKnown {
+				suffix.WriteString("__x")
+			}
 			ti++
 		}
 	}
@@ -2212,6 +2224,7 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 				Rust:    d.Name,
 				ReprC:   hasReprC(d.Item),
 				Pack:    reprPack(d.Item),
+				Align:   reprAlign(d.Item),
 				Tuple:   d.SKind == syntax.TupleFields,
 				IsUnion: d.Kind == interp.TDUnion,
 			}
@@ -2459,7 +2472,7 @@ func isAPITParam(t syntax.Type) bool {
 		}
 		it, ok := el.(*syntax.ImplTraitType)
 		if !ok {
-			return false
+			return nestedImplTrait(el, 0)
 		}
 		for _, b := range it.Bounds {
 			if b.Trait != nil && len(b.Trait.Segments) > 0 {
@@ -2471,8 +2484,64 @@ func isAPITParam(t syntax.Type) bool {
 		}
 		return true
 	}
-	_, ok := t.(*syntax.ImplTraitType)
-	return ok
+	if _, ok := t.(*syntax.ImplTraitType); ok {
+		return true
+	}
+	// `&Vec<impl Display>`, `Option<impl AsRef<str>>`: the parameter's type is
+	// the argument's, as for a top-level `impl Trait`.
+	return nestedImplTrait(t, 0)
+}
+
+// nestedImplTrait reports whether t mentions a non-closure `impl Trait`
+// inside a generic argument, slice, array or tuple.
+func nestedImplTrait(t syntax.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch x := t.(type) {
+	case *syntax.ImplTraitType:
+		if depth == 0 {
+			return false
+		}
+		for _, b := range x.Bounds {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 {
+				switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+				case "Fn", "FnMut", "FnOnce":
+					return false
+				}
+			}
+		}
+		return true
+	case *syntax.RefType:
+		return nestedImplTrait(x.Elem, depth)
+	case *syntax.ParenType:
+		return nestedImplTrait(x.Elem, depth)
+	case *syntax.SliceType:
+		return nestedImplTrait(x.Elem, depth+1)
+	case *syntax.ArrayType:
+		return nestedImplTrait(x.Elem, depth+1)
+	case *syntax.TupleType:
+		for _, el := range x.Elems {
+			if nestedImplTrait(el, depth+1) {
+				return true
+			}
+		}
+	case *syntax.PathType:
+		if x.Path == nil {
+			return false
+		}
+		for _, s := range x.Path.Segments {
+			if s.Args == nil {
+				continue
+			}
+			for _, a := range s.Args.Args {
+				if a.Type != nil && nestedImplTrait(a.Type, depth+1) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*Type) (string, error) {
@@ -4343,6 +4412,26 @@ func (l *lowerer) lookupFmtImpl(ty *Type, trait string) (*interp.FnDef, *Type, m
 		}
 	}
 	return nil, nil, nil
+}
+
+// FmtSpecTrait names the std fmt trait a format spec's trait letter calls
+// for a user type ("x" -> "LowerHex", ..), or "" for Display / Debug.
+func FmtSpecTrait(spec string) string {
+	switch spec {
+	case "x":
+		return "LowerHex"
+	case "X":
+		return "UpperHex"
+	case "o":
+		return "Octal"
+	case "b":
+		return "Binary"
+	case "e":
+		return "LowerExp"
+	case "E":
+		return "UpperExp"
+	}
+	return ""
 }
 
 // enqueueDebugImpls monomorphizes the user `impl fmt::Debug` of every type `{:?}`

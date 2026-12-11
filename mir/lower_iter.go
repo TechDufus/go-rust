@@ -622,7 +622,8 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 		// No item hint: a String collects char, &str or String items.
 	} else {
 		elemT := srcElem
-		hasConcreteElem = innerWant != nil && innerWant.Kind == TyVec && innerWant.Elem != nil && innerWant.Elem.Kind != TyUnit && !isDefaultGenericTy(innerWant)
+		// A Box<[T]> target is a slice in MIR: its element types the items too.
+		hasConcreteElem = innerWant != nil && (innerWant.Kind == TyVec || innerWant.Kind == TySlice) && innerWant.Elem != nil && innerWant.Elem.Kind != TyUnit && !isDefaultGenericTy(innerWant)
 		if hasConcreteElem {
 			elemT = innerWant.Elem
 		}

@@ -130,7 +130,7 @@ func inferTypeHasFnPtr(t syntax.Type) bool {
 // of def, substituting any earlier already-resolved arguments. Returns nil
 // when the parameter has no default or cannot be resolved cleanly.
 func (in *inferer) defaultGenericArg(def *TypeDef, idx int, prior []*term) *term {
-	if def == nil || def.Mod == nil || def.Mod.Crate != in.ck.in.g.main {
+	if def == nil || def.Mod == nil || !in.ck.ownCrate(def.Mod.Crate) {
 		return nil
 	}
 	var gp []syntax.GenericParam
@@ -179,7 +179,7 @@ func (in *inferer) extraStdPath(p *syntax.Path) *term {
 	// Resolve the path to ensure it actually points into std/core (not a user fn).
 	var ent any
 	in.ck.quiet(func() { ent = in.ck.in.resolvePathIn(p, nsValue, in.ck.mod, nil) })
-	if fd, ok := ent.(*FnDef); ok && fd.Mod != nil && fd.Mod.Crate == in.ck.in.g.main {
+	if fd, ok := ent.(*FnDef); ok && fd.Mod != nil && in.ck.ownCrate(fd.Mod.Crate) {
 		return nil
 	}
 	qual := ""
@@ -280,7 +280,7 @@ func (in *inferer) pickMethodAlt(alts []*methodRef) *FnDef {
 	var inh, tr []*FnDef
 	for _, a := range alts {
 		f := a.fn
-		if f == nil || f.Item == nil || f.Item.Sig.Async || f.Mod == nil || f.Mod.Crate != ck.in.g.main {
+		if f == nil || f.Item == nil || f.Item.Sig.Async || f.Mod == nil || !ck.ownCrate(f.Mod.Crate) {
 			continue
 		}
 		if a.impl == nil {
@@ -292,7 +292,9 @@ func (in *inferer) pickMethodAlt(alts []*methodRef) *FnDef {
 			if !f.Item.Vis.Pub && !ck.mod.within(f.Mod) {
 				continue
 			}
-			inh = append(inh, f)
+			if len(inh) == 0 || inh[len(inh)-1] != f {
+				inh = append(inh, f)
+			}
 		} else {
 			if !ck.traitInScope(a.impl.Trait) {
 				continue
@@ -300,7 +302,10 @@ func (in *inferer) pickMethodAlt(alts []*methodRef) *FnDef {
 			tr = append(tr, f)
 		}
 	}
-	if len(inh) == 1 && !implHasBounds(inh[0].Impl) {
+	// The only candidate is picked even from a bounded impl (`impl<T:
+	// Pointable> Owned<T> { fn into_shared .. }`): rustc then requires the
+	// bound, it has nothing else to choose.
+	if len(inh) == 1 && (len(tr) == 0 || !implHasBounds(inh[0].Impl)) {
 		return inh[0]
 	}
 	if len(inh) == 0 && len(tr) == 1 && !implHasBounds(tr[0].Impl) {
@@ -316,7 +321,7 @@ func (in *inferer) pickInScopeTraitMethod(def *TypeDef, name string) *FnDef {
 	ck := in.ck
 	var found *FnDef
 	for _, im := range def.Impls {
-		if im.Trait == nil || im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+		if im.Trait == nil || im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate) {
 			continue
 		}
 		if !ck.traitInScope(im.Trait) || implHasBounds(im) {
@@ -449,7 +454,7 @@ func (in *inferer) rpititMethod(e *syntax.MethodCallExpr, base *term) *term {
 				}
 				var td *TraitDef
 				ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
-				if td == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+				if td == nil || td.Mod == nil || !ck.ownCrate(td.Mod.Crate) {
 					return nil
 				}
 				if fd, ok := td.Fns[e.Method]; ok && fd.HasSelf() {
@@ -480,7 +485,7 @@ func (in *inferer) rpititMethod(e *syntax.MethodCallExpr, base *term) *term {
 	}
 	var found *FnDef
 	for _, im := range targetDef.Impls {
-		if im.Trait == nil || im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+		if im.Trait == nil || im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate) {
 			continue
 		}
 		if !ck.traitInScope(im.Trait) {
@@ -655,7 +660,7 @@ func (in *inferer) checkCmpMismatch(op string, l, r *term, pos syntax.Pos) {
 	}
 	// Primitive scalar compared with a rigid user ADT/tuple/array/slice.
 	if a.k == tCon && (isIntDef(a.def) || isFloatDef(a.def) || a.def == boolDef || a.def == charDef) {
-		if b.k == tCon && b.def != a.def && b.def != nil && b.def.Mod != nil && b.def.Mod.Crate == in.ck.in.g.main {
+		if b.k == tCon && b.def != a.def && b.def != nil && b.def.Mod != nil && in.ck.ownCrate(b.def.Mod.Crate) {
 			if !in.hasCmpImplFor(a.def, op) {
 				in.mismatch(pos, a, b)
 				return
@@ -699,7 +704,7 @@ func (in *inferer) checkAssertCmp(l, r *term, pos syntax.Pos) {
 	}
 	d := a.def
 	strict := d == optionDef || d == resultDef
-	if !strict && d.Mod != nil && d.Mod.Crate == in.ck.in.g.main && d.Derives["PartialEq"] && !in.hasCmpImplFor(d, "==") {
+	if !strict && d.Mod != nil && in.ck.ownCrate(d.Mod.Crate) && d.Derives["PartialEq"] && !in.hasCmpImplFor(d, "==") {
 		strict = true
 	}
 	if strict && termsCertainlyClash(a, b, 0) {
@@ -1044,7 +1049,7 @@ func (in *inferer) callHasReturnOnlyGeneric(e *syntax.CallExpr) bool {
 	case *assocItem:
 		fd = in.ck.inherentFn(d)
 	}
-	if fd == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main {
+	if fd == nil || fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) {
 		return false
 	}
 	return fnHasReturnOnlyGeneric(fd)
@@ -1076,7 +1081,7 @@ func (in *inferer) methodCallHasReturnOnlyGeneric(e *syntax.MethodCallExpr) bool
 //     to a bounded generic or `impl Trait` parameter not mentioned elsewhere (E0283).
 func (in *inferer) checkCallArgAmbig(e *syntax.CallExpr, f *term) {
 	fd, isFn := f.id.(*FnDef)
-	if !isFn || fd == nil || fd.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main {
+	if !isFn || fd == nil || fd.Item == nil || fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) {
 		return
 	}
 	sig := &fd.Item.Sig
@@ -1205,7 +1210,7 @@ func fnBoundInputIsolated(sig *syntax.FnSig, paramIdx, inputIdx int) bool {
 }
 
 func (in *inferer) checkMethodArgAmbig(e *syntax.MethodCallExpr, fd *FnDef, params []*term, sub map[string]*term) {
-	if fd == nil || fd.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main {
+	if fd == nil || fd.Item == nil || fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) {
 		return
 	}
 	sig := &fd.Item.Sig
@@ -1360,7 +1365,7 @@ func (in *inferer) checkTraitMethodAmbig(e *syntax.MethodCallExpr, base *term, e
 	// Collect in-scope user trait impls providing e.Method.
 	byTrait := map[*TraitDef][]*Impl{}
 	for _, im := range def.Impls {
-		if im.Trait == nil || im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+		if im.Trait == nil || im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate) {
 			continue
 		}
 		if !ck.traitInScope(im.Trait) {
@@ -1468,7 +1473,7 @@ func (in *inferer) checkTraitPathPlaceholder(p *syntax.Path, pos syntax.Pos) {
 	}
 	var td *TraitDef
 	ck.quiet(func() { td, _ = ck.in.resolvePathIn(trPath, nsType, ck.mod, nil).(*TraitDef) })
-	if td == nil || td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+	if td == nil || td.Item == nil || td.Mod == nil || !ck.ownCrate(td.Mod.Crate) {
 		return
 	}
 	fd, ok := td.Fns[methodName]

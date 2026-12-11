@@ -2298,7 +2298,9 @@ pub mod __gorust_mir {
             if let Some(n) = &self.name {
                 crate::thread::__gr_set_name(n.as_str());
             }
-            Ok(crate::thread::spawn(f))
+            // A closure around f: F may be a `Box<dyn FnOnce() -> T + Send>`
+            // (crossbeam-utils' scoped spawn), which native spawn takes as a closure.
+            Ok(crate::thread::spawn(move || f()))
         }
     }
     pub struct Scope {
@@ -2965,6 +2967,8 @@ pub mod thread {
         }
     }
     impl crate::error::Error for AccessError {}
+    /// A joined thread's result: the panic payload is a `Box<dyn Any + Send>`.
+    pub type Result<T> = crate::result::Result<T, Box<dyn crate::any::Any + Send + 'static>>;
 }
 pub mod time {}
 pub mod env {

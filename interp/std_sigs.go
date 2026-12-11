@@ -262,6 +262,21 @@ func (in *inferer) stdPath(p *syntax.Path) *term {
 	in.ck.quiet(func() {
 		ent = in.ck.in.resolvePathIn(&syntax.Path{Pos: p.Pos, Global: p.Global, Segments: p.Segments[:n-1]}, nsType, in.ck.mod, nil)
 	})
+	// An alias of a std type (`type SharedOption<T> = Arc<Mutex<Option<T>>>`)
+	// stands for its expansion, the alias's parameters fresh variables.
+	var aliased *term
+	if ta, isAlias := ent.(*TypeAlias); isAlias && ta.Item != nil && ta.Item.Type != nil && p.Segments[n-2].Args == nil {
+		env := map[string]*Ty{}
+		for _, g := range ta.Generics {
+			env[g] = nil
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(ta.Item.Type, ta.Mod, env, nil) })
+		if r.known() {
+			aliased = in.fromTy(r, fresh(ta.Generics))
+			ent = r.Def
+		}
+	}
 	d, ok := ent.(*TypeDef)
 	if !ok {
 		return nil
@@ -278,9 +293,30 @@ func (in *inferer) stdPath(p *syntax.Path) *term {
 		}
 	}
 	if pick == nil {
+		// `SharedOption::default()` (an alias of Arc<Mutex<Option<T>>>):
+		// Default is a trait impl, not in stdSigs; the instance's arguments
+		// come from the later uses.
+		if len(cands) == 0 && p.Segments[n-1].Name == "default" && stdDefaultTypes[d.Name] && d.Mod != nil && d.Mod.Crate == in.ck.in.g.std {
+			it, _ := instance(d)
+			in.typeArgs(it, p.Segments[n-2].Args)
+			if aliased != nil && !in.try(it, aliased) {
+				return nil
+			}
+			return &term{k: tFn, args: []*term{it}}
+		}
 		return nil
 	}
 	self, params, ret := in.stdInstance(*pick)
 	in.typeArgs(self, p.Segments[n-2].Args)
+	if aliased != nil && !in.try(self, aliased) {
+		return nil
+	}
 	return &term{k: tFn, args: append(params, ret), id: pick.fn}
+}
+
+// stdDefaultTypes are the generic std types with a `Default` impl for any
+// type arguments.
+var stdDefaultTypes = map[string]bool{
+	"Arc": true, "Rc": true, "Box": true, "Vec": true, "VecDeque": true, "HashMap": true, "HashSet": true,
+	"BTreeMap": true, "BTreeSet": true, "Mutex": true, "RwLock": true, "Cell": true, "RefCell": true, "Option": true,
 }

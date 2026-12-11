@@ -365,7 +365,7 @@ func (in *inferer) derefTo(from *term) bool {
 		if from.def.Mod == nil || from.def.Kind == TDNative || from.def == stringDef || from.def == vecDef || from.def == boxDef {
 			return true
 		}
-		if from.def.Mod.Crate != in.ck.in.g.main {
+		if !in.ck.ownCrate(from.def.Mod.Crate) {
 			return true // std types gorust may not model fully
 		}
 		return in.ck.hasDeref(from.def)

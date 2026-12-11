@@ -910,6 +910,9 @@ type FmtSpec struct {
 	Prec      int    // -1 when absent
 	PrecArg   int    // -1 when absent
 	Trait     string // "", "?", "x", "X", "o", "b", "e", "E", "p", "x?", "X?"
+	// Runtime takes fill, alignment, sign, #, 0, width and precision from the
+	// Formatter being written to instead (`x.fmt(f)` delegation, native only).
+	Runtime bool
 }
 
 func (*LitExpr) exprNode()         {}

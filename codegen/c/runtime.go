@@ -41,6 +41,27 @@ static inline void *gr_calloc_nz(size_t c, size_t n) { return calloc(c ? c : 1, 
 #define realloc(p, n) gr_realloc_nz(p, n)
 #define calloc(c, n) gr_calloc_nz(c, n)
 
+// Allocations of a type aligned beyond malloc's 16 bytes
+// (#[repr(align(128))], crossbeam's CachePadded) use posix_memalign, as
+// Rust's allocator honours the layout's alignment; free() releases either.
+static inline void *gr_alloc_al(size_t sz, size_t al) {
+#ifndef _WIN32
+    if (al > 16) {
+        void *p = NULL;
+        if (posix_memalign(&p, al, sz ? sz : al) != 0) return NULL;
+        return p;
+    }
+#endif
+    return malloc(sz);
+}
+static inline void *gr_realloc_al(void *p, size_t old, size_t sz, size_t al) {
+    if (al <= 16) return realloc(p, sz);
+    void *q = gr_alloc_al(sz, al);
+    if (q && p) memcpy(q, p, old < sz ? old : sz);
+    free(p);
+    return q;
+}
+
 #ifndef _WIN32
 // thread::park / Thread::unpark: one token per thread id (pthread_self),
 // guarded by a single mutex; parked threads wait on one condition variable.

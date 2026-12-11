@@ -1634,7 +1634,7 @@ func (ck *checker) inherentFn(ai *assocItem) *FnDef {
 		return nil
 	}
 	d := ai.Ty.Def
-	if d.Mod == nil || d.Mod.Crate != ck.in.g.main {
+	if d.Mod == nil || !ck.ownCrate(d.Mod.Crate) {
 		return nil
 	}
 	var fd *FnDef
@@ -1672,7 +1672,7 @@ func (in *inferer) paramAssocFn(p *syntax.Path) *term {
 			}
 			var td *TraitDef
 			ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
-			if td == nil || td.Item == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+			if td == nil || td.Item == nil || td.Mod == nil || !ck.ownCrate(td.Mod.Crate) {
 				return nil // a std or unknown trait: not judged
 			}
 			if fd, ok := td.Fns[fname]; ok {
@@ -1809,7 +1809,22 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		}
 	}
 	base := in.autoderef(recv)
-	if e.Method == "clone" && len(e.Args) == 0 && !ck.in.g.userMethods["clone"] && !in.cloneBounded() {
+	// A method the type lacks is looked up on its user Deref target.
+	for i := 0; i < 4 && base.k == tCon; i++ {
+		var m *methodRef
+		ck.quiet(func() { m = ck.in.staticMethodOf(base.def, e.Method) })
+		if m != nil {
+			break
+		}
+		t := in.derefTarget(base)
+		if t == nil {
+			break
+		}
+		base = in.autoderef(t)
+	}
+	// A user `clone` method elsewhere (dependency crates define some) does
+	// not change std's Clone impls: `Arc<SegQueue<T>>::clone` is the Arc.
+	if e.Method == "clone" && len(e.Args) == 0 && (!ck.in.g.userMethods["clone"] || base.k == tCon && base.def != nil && base.def.Mod != nil && base.def.Mod.Crate == ck.in.g.std) && !in.cloneBounded() {
 		if t := cloneResult(recv); t != nil {
 			return t
 		}
@@ -1820,7 +1835,7 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		ck.quiet(func() { m = ck.in.staticMethodOf(base.def, e.Method) })
 		// Only the user's own signatures: gorust's std is written to run,
 		// not to match std's signatures.
-		if m != nil && m.fn != nil && m.fn.Impl != nil && m.fn.Item != nil && !m.fn.Item.Sig.Async && m.fn.Mod != nil && m.fn.Mod.Crate == ck.in.g.main {
+		if m != nil && m.fn != nil && m.fn.Impl != nil && m.fn.Item != nil && !m.fn.Item.Sig.Async && m.fn.Mod != nil && ck.ownCrate(m.fn.Mod.Crate) {
 			if m.fn.Impl.Trait == nil && !m.fn.Item.Vis.Pub && !ck.mod.within(m.fn.Mod) {
 				fd = in.pickInScopeTraitMethod(base.def, e.Method)
 			} else {
@@ -1873,6 +1888,11 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	for i, a := range e.Args {
 		in.coerceArg(in.exprExp(a, params[i+1]), params[i+1], a, e.Pos)
 	}
+	// `head.store(shared)` with `fn store<P: Pointer<T>>(&self, p: P)`: the
+	// impl selected for the argument's type fixes the bound's arguments.
+	if obls := in.boundObligations(fd, sub); len(obls) > 0 {
+		in.selectImpls(obls)
+	}
 	in.checkMethodArgAmbig(e, fd, params, sub)
 	return ret
 }
@@ -1886,7 +1906,7 @@ func (in *inferer) field(e *syntax.FieldExpr) *term {
 		}
 	case tCon:
 		d := x.def
-		if d.Kind != TDStruct || d.Mod == nil || d.Mod.Crate != in.ck.in.g.main {
+		if d.Kind != TDStruct || d.Mod == nil || !in.ck.ownCrate(d.Mod.Crate) {
 			return errT
 		}
 		i, ok := d.FieldIdx[e.Name]
@@ -1947,7 +1967,7 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 			def, fields = st.Def, st.Def.Fields
 		}
 	}
-	if def == nil || def.Mod == nil || def.Mod.Crate != ck.in.g.main {
+	if def == nil || def.Mod == nil || !ck.ownCrate(def.Mod.Crate) {
 		for _, f := range e.Fields {
 			in.expr(f.Value)
 		}
@@ -1957,7 +1977,11 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 		return errT
 	}
 	it, sub := instance(def)
-	if e.Path != nil && len(e.Path.Segments) > 0 {
+	if aliased, ok := in.aliasStructTerm(e.Path); ok {
+		// `Wide { x: 1, .. }` with `type Wide<U> = S3<u64, U>`: the alias's
+		// fixed arguments hold, its own come from the path or the fields.
+		in.try(it, aliased)
+	} else if e.Path != nil && len(e.Path.Segments) > 0 {
 		in.typeArgs(it, e.Path.Segments[len(e.Path.Segments)-1].Args)
 	}
 	if p := e.Path; p != nil && len(p.Segments) == 1 && p.Segments[0].Name == "Self" && p.Segments[0].Args == nil {
@@ -1985,6 +2009,44 @@ func (in *inferer) structLit(e *syntax.StructExpr, exp *term) *term {
 		in.coerce(in.exprExp(e.Base, it), it, startPos(e.Base))
 	}
 	return it
+}
+
+// aliasStructTerm is the expansion of a struct literal / pattern path that
+// names a type alias (`type S4<U> = S3<U, char>`), the alias's parameters
+// fresh variables bound by the path's generic arguments (`S4::<u8>`).
+func (in *inferer) aliasStructTerm(p *syntax.Path) (*term, bool) {
+	if p == nil || p.QSelf != nil || len(p.Segments) == 0 {
+		return nil, false
+	}
+	var ent any
+	in.ck.quiet(func() { ent = in.ck.in.resolvePathIn(p, nsType, in.ck.mod, nil) })
+	ta, isAlias := ent.(*TypeAlias)
+	if !isAlias || ta.Item == nil || ta.Item.Type == nil {
+		return nil, false
+	}
+	env := map[string]*Ty{}
+	for _, g := range ta.Generics {
+		env[g] = nil
+	}
+	var r *Ty
+	in.ck.quiet(func() { r = in.ck.in.resolveTyIn(ta.Item.Type, ta.Mod, env, nil) })
+	if !r.known() {
+		return nil, false
+	}
+	vars := fresh(ta.Generics)
+	if ga := p.Segments[len(p.Segments)-1].Args; ga != nil {
+		i := 0
+		for _, a := range ga.Args {
+			if a.Type == nil || a.AssocName != "" {
+				continue
+			}
+			if i < len(ta.Generics) {
+				in.try(vars[ta.Generics[i]], in.resolve(a.Type))
+			}
+			i++
+		}
+	}
+	return in.fromTy(r, vars), true
 }
 
 func (in *inferer) closure(e *syntax.ClosureExpr, exp *term) *term {

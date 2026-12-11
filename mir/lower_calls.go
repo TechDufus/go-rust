@@ -858,6 +858,15 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			}
 		}
 	}
+	// `SharedOption::default()` for `type SharedOption<T> = Arc<Mutex<Option<T>>>`
+	// wanted as a known type: the default of that type. Only a generic alias
+	// leaves arguments open; `sha2::Sha224::default()` boxed as `dyn DynDigest`
+	// is the alias's own type.
+	if n := len(p.Segments); n >= 2 && p.QSelf == nil && len(e.Args) == 0 && p.Segments[n-1].Name == "default" && p.Segments[n-1].Args == nil && p.Segments[n-2].Args == nil && want != nil && want.Kind != TyUnit && want.Kind != TyDynTrait {
+		if ta, isAlias := fb.l.cp.ResolveType(&syntax.Path{Global: p.Global, Segments: p.Segments[:n-1]}, fb.mod).(*interp.TypeAlias); isAlias && len(ta.Generics) > 0 {
+			return fb.lowerDefaultValue(want, e.Pos)
+		}
+	}
 	if op, handled := fb.tryLowerStdCall(p, e.Args, want, e.Pos); handled {
 		return op
 	}
@@ -1866,7 +1875,7 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 				if concrete.Elem != nil {
 					fb.inferTypeParamFromAST(argASTs[0], concrete.Elem, gset, out)
 				}
-			case TyVec, TySlice, TyOption, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock, TyHashSet, TyWeak:
+			case TyVec, TySlice, TyOption, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock, TyMutexGuard, TyRwGuard, TyHashSet, TyWeak:
 				if concrete.Elem != nil {
 					elem := concrete.Elem
 					if (last.Name == "Iter" || last.Name == "IterMut") && elem.Kind == TyRef && elem.Elem != nil {
@@ -2833,8 +2842,9 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 				} else if at, isArr := pTy.(*syntax.ArrayType); isArr && len(unboundConsts) > 0 && !mentionsUnboundParam(at.Elem, unbound, sub) {
 					elemT := fb.l.resolveType(at.Elem, fn.Mod, selfTy, sub)
 					hint = &Type{Kind: TySlice, Elem: elemT}
-				} else if _, isRef := pTy.(*syntax.RefType); isRef && isAPITParam(pTy) {
-					// `&impl Writeable`: the argument keeps its own concrete type.
+				} else if _, isTop := pTy.(*syntax.ImplTraitType); !isTop && isAPITParam(pTy) {
+					// `&impl Writeable`, `Option<impl AsRef<str>>`: the argument
+					// keeps its own concrete type.
 				} else if it, isAPIT := pTy.(*syntax.ImplTraitType); isAPIT {
 					hint = fb.fnBoundsToHint(it.Bounds, fn.Mod, unbound, sub, selfTy)
 				} else if !mentionsUnboundParam(pTy, unbound, sub) && len(unboundConsts) == 0 {
@@ -2949,6 +2959,11 @@ func (fb *fnBuilder) maybeRefineRefArg(ae syntax.Expr, pw *Type) {
 	if !((pw.Kind == TyRef && pw.Elem != nil && (pw.Elem.Kind == TyVec || pw.Elem.Kind == TyHashSet || pw.Elem.Kind == TyHashMap || pw.Elem.Kind == TyOption || pw.Elem.Kind == TyBox || pw.Elem.Kind == TyArray || pw.Elem.IsInt())) || (pw.Kind == TySlice && pw.Elem != nil)) {
 		return
 	}
+	// `&Vec<impl Display>` given `&v`: the parameter's element is the
+	// caller's type, not a refinement of it.
+	if mentionsDynTrait(pw.Elem, 0) {
+		return
+	}
 	re, ok := unwrapParens(ae).(*syntax.RefExpr)
 	if !ok {
 		return
@@ -2977,6 +2992,25 @@ func (fb *fnBuilder) maybeRefineRefArg(ae syntax.Expr, pw *Type) {
 	} else if pw.Kind == TyRef && (isDefaultGenericTy(lt) || ((lt.Kind == TyOption || lt.Kind == TyBox) && lt.Elem != nil && lt.Elem.Kind == TyI32) || (lt != nil && lt.Kind == TyI32 && pw.Elem.IsInt())) && !TypeEq(lt, pw.Elem) {
 		fb.refineLocalType(lid, pw.Elem)
 	}
+}
+
+// mentionsDynTrait reports whether t contains a trait object type.
+func mentionsDynTrait(t *Type, depth int) bool {
+	if t == nil || depth > 8 {
+		return false
+	}
+	if t.Kind == TyDynTrait {
+		return true
+	}
+	if mentionsDynTrait(t.Elem, depth+1) || mentionsDynTrait(t.Key, depth+1) || mentionsDynTrait(t.Val, depth+1) || mentionsDynTrait(t.Ok, depth+1) || mentionsDynTrait(t.Err, depth+1) {
+		return true
+	}
+	for _, el := range t.Elems {
+		if mentionsDynTrait(el, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // refineIntPathArg gives a local passed by name where the parameter type is
@@ -3223,6 +3257,12 @@ func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool
 		} else if boundTy.Kind == TyStruct {
 			if ci := fb.l.closureTypes[boundTy.Name]; ci != nil {
 				retTy = ci.Ret
+			}
+		} else if boundTy.Kind == TyDynTrait {
+			// `call_now(k)` with `k: Box<dyn FnOnce() -> u8>`: the trait
+			// object's call signature.
+			if def := fb.l.dynMap[boundTy.Name]; def != nil && (def.Trait == "Fn" || def.Trait == "FnMut" || def.Trait == "FnOnce") && len(def.Methods) == 1 {
+				retTy = def.Methods[0].Ret
 			}
 		}
 		for _, b := range bounds {
@@ -5091,7 +5131,10 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 						}
 					} else if fnOp.Type() != nil && fnOp.Type().Kind == TyStruct {
 						if ci := fb.l.closureTypes[fnOp.Type().Name]; ci != nil {
+							// The thread owns the env (its trampoline drops it):
+							// `f` passed on by `Scope::spawn(f)` does not drop here too.
 							envOp = fnOp
+							fb.markMoved(fnOp)
 							envTy = fnOp.Type()
 							callFn = ci.CallFn
 							retTy = ci.Ret
@@ -5907,6 +5950,11 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				}
 				if op, ok := fb.wrapSliceNewtype(v, toTy); ok {
 					return op, true
+				}
+				// transmute takes its argument by value: the source does not
+				// drop again (crossbeam's `transmute::<Box<dyn FnOnce + 'env>, ..>`).
+				if last == "transmute" {
+					fb.markMoved(v)
 				}
 				tmp := fb.newTemp(toTy)
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "mem_transmute", Elems: []Operand{v}, Type: toTy})
@@ -7578,7 +7626,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	} else if e.Method == "map" && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
 		recvPlace = fb.lowerPlace(e.Recv)
 	} else if e.Method == "map_err" && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
-		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, want))
+		// The receiver keeps the Ok type; its Err is whatever the mapper
+		// takes (`match .. { .. }.map_err(|e| match e { Timeout(m) => SendError(m) })`).
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: want.Ok}))
 	} else if (e.Method == "assume_init" || e.Method == "assume_init_read") && len(e.Args) == 0 && want != nil {
 		// MaybeUninit<T> is erased to T, so `MaybeUninit::uninit().assume_init()` wants T.
 		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, want))
@@ -7806,6 +7856,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 							}
 						} else if h := fb.refFnBoundHint(fn, pTy, gset, sub, st); h != nil {
 							hint = h
+						} else if _, isTop := pTy.(*syntax.ImplTraitType); !isTop && isAPITParam(pTy) {
+							// `&impl Display`, `&Vec<impl Display>`: the argument keeps its type.
 						} else if it, isAPIT := pTy.(*syntax.ImplTraitType); isAPIT {
 							// `cb: impl FnOnce(&[&[u8]]) -> R`: the closure's params are
 							// known even while R is not.
@@ -9618,6 +9670,32 @@ func (fb *fnBuilder) lowerFileWrite(base Place, intr string, arg syntax.Expr, ok
 	tmp := fb.newTemp(rt)
 	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: refP}, buf}, Type: rt})
 	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// implFmtTrait is the format spec trait ("?", "x", ..) of the std fmt trait
+// whose impl the function being lowered belongs to, "" (Display) otherwise.
+func (fb *fnBuilder) implFmtTrait() string {
+	d := fb.def
+	if d == nil || d.Impl == nil || d.Impl.Trait == nil || d.Impl.Trait.Mod == nil || d.Impl.Trait.Mod.Crate != fb.l.cp.Std {
+		return ""
+	}
+	switch d.Impl.Trait.Name {
+	case "Debug":
+		return "?"
+	case "LowerHex":
+		return "x"
+	case "UpperHex":
+		return "X"
+	case "Octal":
+		return "o"
+	case "Binary":
+		return "b"
+	case "LowerExp":
+		return "e"
+	case "UpperExp":
+		return "E"
+	}
+	return ""
 }
 
 // isBareNonePath reports a plain `None` (no turbofish) expression.
@@ -15311,6 +15389,12 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				} else {
 					fallback = fb.lowerInlineClosureWithOps(cl, nil, outTy)
 				}
+			} else if pe, isPath := unwrapParens(e.Args[0]).(*syntax.PathExpr); isPath && bty.Kind == TyResult && pe.Path != nil && len(pe.Path.Segments) > 1 {
+				// `.unwrap_or_else(PoisonError::into_inner)`: a direct call on the
+				// error, so the generic impl is instantiated from its type.
+				errVal := fb.newTemp(bty.Err)
+				fb.emitAssign(errVal, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_unwrap_err", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty.Err})
+				fallback = fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: errVal}, outTy, e.Pos)
 			} else {
 				callee := fb.lowerExpr(e.Args[0], nil)
 				if bty.Kind == TyResult {
@@ -17274,12 +17358,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fp := fb.derefPlaceIfRef(fb.toPlace(fOp))
 			if fp.Type != nil && fp.Type.Kind == TyFormatter {
 				// `x.fmt(f)` renders x into f's buffer with f's flags (# flag
-				// included), like a Display impl delegating to its field.
+				// included), like a Display impl delegating to its field. Inside
+				// an impl of a std fmt trait that trait is in scope, so it is
+				// the one called: `"Full(..)".fmt(f)` in a Debug impl quotes.
 				fb.emitEval(Rvalue{
 					Kind:      RvIntrinsic,
 					Intrinsic: "fmt_delegate",
 					Elems:     []Operand{{Kind: OpCopy, Place: base}, {Kind: OpCopy, Place: fp}},
-					FmtPieces: []syntax.FmtPiece{{IsArg: true, Arg: 0, Spec: syntax.FmtSpec{WidthArg: -1, Prec: -1, PrecArg: -1}}},
+					FmtPieces: []syntax.FmtPiece{{IsArg: true, Arg: 0, Spec: syntax.FmtSpec{WidthArg: -1, Prec: -1, PrecArg: -1, Trait: fb.implFmtTrait(), Runtime: true}}},
 					Type:      UnitTy,
 				})
 				rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
@@ -17763,6 +17849,15 @@ func (fb *fnBuilder) lowerDefaultValue(ty *Type, pos syntax.Pos) Operand {
 		el := fb.lowerDefaultValue(ty.Elem, pos)
 		tmp := fb.newTemp(ty)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "atomic_new", Elems: []Operand{el}, Type: ty})
+		return Operand{Kind: OpCopy, Place: tmp}
+	case TyMutex, TyRwLock:
+		el := fb.lowerDefaultValue(ty.Elem, pos)
+		intr := "mutex_new"
+		if ty.Kind == TyRwLock {
+			intr = "rwlock_new"
+		}
+		tmp := fb.newTemp(ty)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{el}, Type: ty})
 		return Operand{Kind: OpCopy, Place: tmp}
 	}
 	if ty.IsInt() {

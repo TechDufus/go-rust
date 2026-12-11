@@ -314,7 +314,7 @@ func (ck *checker) checkExtraMissingAssoc(path *syntax.Path, ai *assocItem) bool
 		ck.errorf(at, "E0599", "no associated function or constant named `%s` found for struct `Vec` in the current scope", ai.Name)
 		return true
 	}
-	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || (d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion) || d.hasRefImpls {
+	if d.Mod == nil || !ck.ownCrate(d.Mod.Crate) || (d.Kind != TDStruct && d.Kind != TDEnum && d.Kind != TDUnion) || d.hasRefImpls {
 		return false
 	}
 	// `A::partial_cmp()` on a user ADT that does not implement `PartialOrd`.
@@ -376,7 +376,7 @@ func (ck *checker) dynLacksMethodStrict(recv, b *Ty, name string) bool {
 			return false
 		}
 		for _, s := range ck.allSupertraits(tr) {
-			if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+			if s.Mod == nil || !ck.ownCrate(s.Mod.Crate) {
 				ms, known := knownStdTraitMethods[s.Name]
 				if !known {
 					return false
@@ -555,7 +555,7 @@ func (ck *checker) checkExtraMethodE0599(e *syntax.MethodCallExpr, recv, b *Ty) 
 
 	// 12. Deref smart wrappers (`Box<Foo>`, `Ref<Foo>`, `RefMut<Foo>`) calling an associated fn (no `self`) on `Foo`.
 	if rd == boxDef || (rd.Kind == TDNative && (rd.Name == "Ref" || rd.Name == "RefMut")) {
-		if inner := r.arg(0); inner.known() && !boxRcArcMethods[e.Method] && inner.Def.Mod != nil && inner.Def.Mod.Crate == ck.in.g.main {
+		if inner := r.arg(0); inner.known() && !boxRcArcMethods[e.Method] && inner.Def.Mod != nil && ck.ownCrate(inner.Def.Mod.Crate) {
 			if ck.onlyAssocFn(inner.Def, e.Method) {
 				ck.errorf(e.Pos, "E0599", "no method named `%s` found for struct `%s` in the current scope", e.Method, diagTypeName(r))
 				return true
@@ -564,7 +564,7 @@ func (ck *checker) checkExtraMethodE0599(e *syntax.MethodCallExpr, recv, b *Ty) 
 	}
 
 	// 13. `&P<Q>.partial_cmp(...)` on a user ADT that does not implement `PartialOrd`.
-	if e.Method == "partial_cmp" && rd.Mod != nil && rd.Mod.Crate == ck.in.g.main &&
+	if e.Method == "partial_cmp" && rd.Mod != nil && ck.ownCrate(rd.Mod.Crate) &&
 		(rd.Kind == TDStruct || rd.Kind == TDEnum || rd.Kind == TDUnion) &&
 		!ck.in.g.userMethods["partial_cmp"] && !ck.userAdtHasStdTrait(rd, "PartialOrd") && !rd.hasRefImpls && !ck.hasDeref(rd) {
 		ck.errorf(e.Pos, "E0599", "the method `partial_cmp` exists for `%s`, but its trait bounds were not satisfied", diagTypeName(recv))
@@ -573,7 +573,7 @@ func (ck *checker) checkExtraMethodE0599(e *syntax.MethodCallExpr, recv, b *Ty) 
 
 	// 14. User ADT checks: blanket-impl unsatisfied bounds, generic-impl unsatisfied bounds,
 	// and missing methods on ADTs implementing only known std traits (`Iterator`, `Future`, `Drop`, ...).
-	if rd.Mod != nil && rd.Mod.Crate == ck.in.g.main && (rd.Kind == TDStruct || rd.Kind == TDEnum || rd.Kind == TDUnion) && !rd.hasRefImpls && !ck.hasDeref(rd) {
+	if rd.Mod != nil && ck.ownCrate(rd.Mod.Crate) && (rd.Kind == TDStruct || rd.Kind == TDEnum || rd.Kind == TDUnion) && !rd.hasRefImpls && !ck.hasDeref(rd) {
 		if ck.blanketMethodBoundsUnmet(rd, e.Method, true) {
 			ck.errorf(e.Pos, "E0599", "the method `%s` exists for %s `%s`, but its trait bounds were not satisfied", e.Method, kindWord(rd), rd.Name)
 			return true
@@ -660,7 +660,7 @@ func (ck *checker) traitSelfLacksMethod(name string) bool {
 					}
 					var td *TraitDef
 					ck.quiet(func() { td, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
-					if td == nil || td.Mod == nil || td.Mod.Crate != ck.in.g.main {
+					if td == nil || td.Mod == nil || !ck.ownCrate(td.Mod.Crate) {
 						return true // unknown std bound on Self
 					}
 					if _, ok := td.Fns[name]; ok {
@@ -680,7 +680,7 @@ func (ck *checker) traitSelfLacksMethod(name string) bool {
 		}
 	}
 	for _, s := range ck.allSupertraits(tr) {
-		if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+		if s.Mod == nil || !ck.ownCrate(s.Mod.Crate) {
 			ms, known := knownStdTraitMethods[s.Name]
 			if !known || ms[name] {
 				return false
@@ -710,11 +710,11 @@ func (ck *checker) paramUnreachableSelf(paramName, method string) bool {
 				return false
 			}
 			for _, tr := range ck.allSupertraits(td) {
-				if tr.Name == "Future" && (tr.Mod == nil || tr.Mod.Crate != ck.in.g.main) && method == "poll" {
+				if tr.Name == "Future" && (tr.Mod == nil || !ck.ownCrate(tr.Mod.Crate)) && method == "poll" {
 					foundUnreachable = true
 					continue
 				}
-				if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main {
+				if tr.Mod == nil || !ck.ownCrate(tr.Mod.Crate) {
 					ms, known := knownStdTraitMethods[tr.Name]
 					if !known || ms[method] {
 						return false
@@ -786,7 +786,7 @@ func (ck *checker) checkAPITMethodE0599(e *syntax.MethodCallExpr) bool {
 			return false
 		}
 		for _, tr := range ck.allSupertraits(td) {
-			if tr.Mod == nil || tr.Mod.Crate != ck.in.g.main {
+			if tr.Mod == nil || !ck.ownCrate(tr.Mod.Crate) {
 				ms, known := knownStdTraitMethods[tr.Name]
 				if !known || ms[e.Method] {
 					return false
@@ -810,7 +810,7 @@ func (ck *checker) pinMutMismatch(e *syntax.MethodCallExpr, ptr *Ty) bool {
 		return false
 	}
 	d := ptr.arg(0).Def
-	if d.Mod == nil || d.Mod.Crate != ck.in.g.main || universalOrTraitProvided(e.Method) || ck.blanketProvides(e.Method) {
+	if d.Mod == nil || !ck.ownCrate(d.Mod.Crate) || universalOrTraitProvided(e.Method) || ck.blanketProvides(e.Method) {
 		return false
 	}
 	foundMismatch := false
@@ -885,7 +885,7 @@ func (ck *checker) blanketMethodBoundsUnmet(d *TypeDef, name string, needSelf bo
 			return false
 		}
 		if im.Trait != nil {
-			if im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+			if im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate) {
 				ms, known := knownStdTraitMethods[im.Trait.Name]
 				if !known || ms[name] {
 					return false
@@ -942,7 +942,7 @@ func (ck *checker) blanketParamUnmet(bi *Impl, paramName string, d *TypeDef) boo
 		if td.Name == "Default" && !ck.userAdtHasStdTrait(d, "Default") {
 			return true
 		}
-		if td.Mod != nil && td.Mod.Crate == ck.in.g.main && !ck.implementsTrait(d, td) {
+		if td.Mod != nil && ck.ownCrate(td.Mod.Crate) && !ck.implementsTrait(d, td) {
 			return true
 		}
 	}
@@ -1016,7 +1016,7 @@ func (ck *checker) implParamBoundsUnmetByScope(implGen *syntax.Generics, implPar
 		if td == nil {
 			continue
 		}
-		if (td.Name == "Default" || (td.Mod != nil && td.Mod.Crate == ck.in.g.main)) && !ck.paramBoundsMayTransitive(scopeParam, td) {
+		if (td.Name == "Default" || (td.Mod != nil && ck.ownCrate(td.Mod.Crate))) && !ck.paramBoundsMayTransitive(scopeParam, td) {
 			return true
 		}
 	}
@@ -1063,7 +1063,7 @@ func (ck *checker) missingMethodKnownStdTraits(d *TypeDef, name string) bool {
 	hasKnownStd := false
 	for _, im := range d.Impls {
 		if f, ok := im.Fns[name]; ok {
-			if im.Trait != nil && im.Trait.Name == "Future" && (im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main) && name == "poll" {
+			if im.Trait != nil && im.Trait.Name == "Future" && (im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate)) && name == "poll" {
 				// `std::future::Future::poll` takes `Pin<&mut Self>`, unreachable on `Self` / `&mut Self`.
 				hasKnownStd = true
 				continue
@@ -1079,7 +1079,7 @@ func (ck *checker) missingMethodKnownStdTraits(d *TypeDef, name string) bool {
 			}
 			continue
 		}
-		if im.Trait.Mod == nil || im.Trait.Mod.Crate != ck.in.g.main {
+		if im.Trait.Mod == nil || !ck.ownCrate(im.Trait.Mod.Crate) {
 			ms, known := knownStdTraitMethods[im.Trait.Name]
 			if !known || ms[name] {
 				return false
@@ -1091,7 +1091,7 @@ func (ck *checker) missingMethodKnownStdTraits(d *TypeDef, name string) bool {
 			return false
 		}
 		for _, s := range ck.in.supertraits(im.Trait) {
-			if s.Mod == nil || s.Mod.Crate != ck.in.g.main {
+			if s.Mod == nil || !ck.ownCrate(s.Mod.Crate) {
 				ms, known := knownStdTraitMethods[s.Name]
 				if !known || ms[name] {
 					return false
@@ -1106,7 +1106,7 @@ func (ck *checker) missingMethodKnownStdTraits(d *TypeDef, name string) bool {
 		if _, ok := bi.Fns[name]; ok {
 			return false
 		}
-		if bi.Trait != nil && (bi.Trait.Mod == nil || bi.Trait.Mod.Crate != ck.in.g.main || ck.in.traitDefaultFn(bi.Trait, name) != nil) {
+		if bi.Trait != nil && (bi.Trait.Mod == nil || !ck.ownCrate(bi.Trait.Mod.Crate) || ck.in.traitDefaultFn(bi.Trait, name) != nil) {
 			return false
 		}
 	}
@@ -1186,7 +1186,7 @@ func (ck *checker) onlyDynImplProvides(name string) bool {
 						}
 					}
 				case *Module:
-					if x.Crate == ck.in.g.main {
+					if ck.ownCrate(x.Crate) {
 						walkMod(x)
 					}
 				}
@@ -1276,7 +1276,7 @@ func (ck *checker) checkPinSelfFieldPoll(e *syntax.MethodCallExpr) bool {
 		}
 		return false
 	}
-	if ft.known() && ft.Def.Mod != nil && ft.Def.Mod.Crate == ck.in.g.main {
+	if ft.known() && ft.Def.Mod != nil && ck.ownCrate(ft.Def.Mod.Crate) {
 		if ck.missingMethodKnownStdTraits(ft.Def, "poll") {
 			ck.errorf(e.Pos, "E0599", "no method named `poll` found for %s `%s` in the current scope", kindWord(ft.Def), ft.Def.Name)
 			return true

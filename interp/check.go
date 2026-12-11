@@ -342,6 +342,10 @@ type checker struct {
 	// inferredLocals holds the types the inference pass (run before the
 	// checker walks a body) fixed for binding patterns.
 	inferredLocals map[*syntax.IdentPat]*Ty
+	// allCrates widens inference to every non-std crate's own items
+	// (InferLocals over dependency bodies); `gorust check` judges only the
+	// user crate.
+	allCrates bool
 	// inferredExprs holds the types it fixed for expressions.
 	inferredExprs map[syntax.Expr]*Ty
 	// immutScrut names the local not declared mut that the `match`/`let`

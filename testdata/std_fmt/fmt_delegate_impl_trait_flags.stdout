@@ -1,0 +1,4 @@
+"in-debug" in-display 5'c' Some("in-debug")
+ff 0xff 00001000
+[    42] [000042] [7   ] [+3]
+[    ab] [ab] [---x---]

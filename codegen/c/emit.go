@@ -486,7 +486,12 @@ func (e *emitter) ensureType(t *mir.Type) {
 			if st.Pack > 0 {
 				fmt.Fprintf(&e.typeDecls, "#pragma pack(push, %d)\n", st.Pack)
 			}
-			fmt.Fprintf(&e.typeDecls, "%s %s {\n", kw, st.Name)
+			if st.Align > 0 {
+				// #[repr(align(N))]: the struct's alignment, and its size a multiple of it.
+				fmt.Fprintf(&e.typeDecls, "%s __attribute__((aligned(%d))) %s {\n", kw, st.Align, st.Name)
+			} else {
+				fmt.Fprintf(&e.typeDecls, "%s %s {\n", kw, st.Name)
+			}
 			// A fieldless struct (PhantomData, unit structs) is zero-sized,
 			// as in Rust: GNU C gives an empty struct size 0, so layouts that
 			// embed one (generic_array's nested arrays) stay byte-exact.
@@ -838,15 +843,15 @@ func (e *emitter) emitVecHelpers(vt *mir.Type, cname, elemC string) {
     if (nc < need) nc = need;
     size_t mn = sizeof(%s) == 1 ? 8 : (sizeof(%s) <= 1024 ? 4 : 1);
     if (nc < mn) nc = mn;
-    v->ptr = (%s *)realloc(v->ptr, nc * sizeof(%s));
+    v->ptr = (%s *)gr_realloc_al(v->ptr, v->cap * sizeof(%s), nc * sizeof(%s), _Alignof(%s));
     if (!v->ptr) gr_panic("oom");
     v->cap = nc;
 }
-`, cname, cname, elemC, elemC, elemC, elemC)
+`, cname, cname, elemC, elemC, elemC, elemC, elemC, elemC)
 	fmt.Fprintf(&e.helperDecls, `static inline %s %s_new(void) { %s v = { NULL, 0, 0 }; return v; }
 static inline %s %s_with_cap(size_t c) {
     %s v = { NULL, 0, c };
-    if (c > 0) { v.ptr = (%s *)malloc(c * sizeof(%s)); if (!v.ptr) gr_panic("oom"); }
+    if (c > 0) { v.ptr = (%s *)gr_alloc_al(c * sizeof(%s), _Alignof(%s)); if (!v.ptr) gr_panic("oom"); }
     return v;
 }
 static inline void %s_push(%s *v, %s val) {
@@ -873,7 +878,7 @@ static inline %s %s_remove(%s *v, size_t idx) {
     return val;
 }
 `, cname, cname, cname,
-		cname, cname, cname, elemC, elemC,
+		cname, cname, cname, elemC, elemC, elemC,
 		cname, cname, elemC, cname,
 		cname, cname, elemC, cname, cname,
 		cname, cname, cname, cname, cname, elemC,
@@ -1170,6 +1175,9 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 					e.cType(lt), tv, ls, dst, ptrC, tv, dst, tv)
 			} else if lt != nil && (lt.Kind == mir.TySlice || lt.Kind == mir.TyStr) && rv.CastTy != nil && (rv.CastTy.Kind == mir.TyPtr || rv.CastTy.IsInt()) {
 				fmt.Fprintf(out, "    %s = (%s)((%s).ptr);\n", dst, e.cType(rv.CastTy), ls)
+			} else if lt != nil && lt.Kind == mir.TyDynTrait && rv.CastTy != nil && (rv.CastTy.Kind == mir.TyPtr || rv.CastTy.IsInt()) {
+				// `r as *mut dyn T as *mut u8` / `as usize`: the data address.
+				fmt.Fprintf(out, "    %s = (%s)((%s).data);\n", dst, e.cType(rv.CastTy), ls)
 			} else if lt != nil && lt.IsFloat() && rv.CastTy != nil && rv.CastTy.IsInt() {
 				// `f as int` saturates, with NaN as 0.
 				in := e.intInfo(rv.CastTy)
@@ -1377,8 +1385,8 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		// clones or moves as ownership requires).
 		s := e.nextTmp()
 		elemC := e.cType(rv.Type.Elem)
-		fmt.Fprintf(out, "    { %s %s = %s; %s.len = %s.len; %s.cap = %s.len; %s.ptr = %s.len ? (%s *)malloc(%s.len * sizeof(%s)) : NULL; if (%s.len) memcpy(%s.ptr, %s.ptr, %s.len * sizeof(%s)); }\n",
-			e.cType(rv.Elems[0].Type()), s, e.emitOp(fn, rv.Elems[0]), dst, s, dst, s, dst, s, elemC, s, elemC, s, dst, s, s, elemC)
+		fmt.Fprintf(out, "    { %s %s = %s; %s.len = %s.len; %s.cap = %s.len; %s.ptr = %s.len ? (%s *)gr_alloc_al(%s.len * sizeof(%s), _Alignof(%s)) : NULL; if (%s.len) memcpy(%s.ptr, %s.ptr, %s.len * sizeof(%s)); }\n",
+			e.cType(rv.Elems[0].Type()), s, e.emitOp(fn, rv.Elems[0]), dst, s, dst, s, dst, s, elemC, s, elemC, elemC, s, dst, s, s, elemC)
 	case "vec_splice":
 		// Vec::drain / Vec::splice: remove [lo, hi) into dst, then move src's
 		// elements into the gap (src's buffer is consumed).
@@ -1388,10 +1396,10 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			e.cType(rv.Type), v, e.emitOp(fn, rv.Elems[0]), lo, e.emitOp(fn, rv.Elems[1]), hi, e.emitOp(fn, rv.Elems[2]), e.cType(rv.Elems[3].Type()), src, e.emitOp(fn, rv.Elems[3]), old, v)
 		fmt.Fprintf(out, "      if (%s > %s) { char _b[96]; snprintf(_b, sizeof(_b), \"slice index starts at %%zu but ends at %%zu\", %s, %s); gr_panic(_b); }\n", lo, hi, lo, hi)
 		fmt.Fprintf(out, "      if (%s > %s) { char _b[96]; snprintf(_b, sizeof(_b), \"range end index %%zu out of range for slice of length %%zu\", %s, %s); gr_panic(_b); }\n", hi, old, hi, old)
-		fmt.Fprintf(out, "      size_t %s = %s - %s, %s = %s.len; %s.len = %s; %s.cap = %s; %s.ptr = %s ? (%s *)malloc(%s * sizeof(%s)) : NULL; if (%s) memcpy(%s.ptr, %s->ptr + %s, %s * sizeof(%s));\n",
-			n, hi, lo, m, src, dst, n, dst, n, dst, n, elemC, n, elemC, n, dst, v, lo, n, elemC)
-		fmt.Fprintf(out, "      if (%s - %s + %s > %s->cap) { %s->cap = %s - %s + %s; %s->ptr = (%s *)realloc(%s->ptr, %s->cap * sizeof(%s)); }\n",
-			old, n, m, v, v, old, n, m, v, elemC, v, v, elemC)
+		fmt.Fprintf(out, "      size_t %s = %s - %s, %s = %s.len; %s.len = %s; %s.cap = %s; %s.ptr = %s ? (%s *)gr_alloc_al(%s * sizeof(%s), _Alignof(%s)) : NULL; if (%s) memcpy(%s.ptr, %s->ptr + %s, %s * sizeof(%s));\n",
+			n, hi, lo, m, src, dst, n, dst, n, dst, n, elemC, n, elemC, elemC, n, dst, v, lo, n, elemC)
+		fmt.Fprintf(out, "      if (%s - %s + %s > %s->cap) { size_t _oc = %s->cap; %s->cap = %s - %s + %s; %s->ptr = (%s *)gr_realloc_al(%s->ptr, _oc * sizeof(%s), %s->cap * sizeof(%s), _Alignof(%s)); }\n",
+			old, n, m, v, v, v, old, n, m, v, elemC, v, elemC, v, elemC, elemC)
 		fmt.Fprintf(out, "      if (%s > %s) memmove(%s->ptr + %s + %s, %s->ptr + %s, (%s - %s) * sizeof(%s));\n", old, hi, v, lo, m, v, hi, old, hi, elemC)
 		fmt.Fprintf(out, "      if (%s) memcpy(%s->ptr + %s, %s.ptr, %s * sizeof(%s)); %s->len = %s - %s + %s; free(%s.ptr); }\n", m, v, lo, src, m, elemC, v, old, n, m, src)
 	case "vec_free_buffer":
@@ -1523,8 +1531,8 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		vt := rv.Elems[0].Type().Elem
 		elemC := e.cType(vt.Elem)
 		tn := e.nextTmp()
-		fmt.Fprintf(out, "    { size_t %s = (%s)->len + (size_t)(%s); if (%s > (%s)->cap) { (%s)->ptr = (%s *)realloc((%s)->ptr, %s * sizeof(%s)); (%s)->cap = %s; } }\n",
-			tn, vp, addp, tn, vp, vp, elemC, vp, tn, elemC, vp, tn)
+		fmt.Fprintf(out, "    { size_t %s = (%s)->len + (size_t)(%s); if (%s > (%s)->cap) { (%s)->ptr = (%s *)gr_realloc_al((%s)->ptr, (%s)->cap * sizeof(%s), %s * sizeof(%s), _Alignof(%s)); (%s)->cap = %s; } }\n",
+			tn, vp, addp, tn, vp, vp, elemC, vp, vp, elemC, tn, elemC, elemC, vp, tn)
 	case "vec_set_len":
 		fmt.Fprintf(out, "    (%s)->len = (size_t)(%s);\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "string_truncate":
@@ -1866,7 +1874,7 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    free(%s);\n", e.emitOp(fn, rv.Elems[0]))
 	case "box_new":
 		elemC := e.cType(rv.Type.Elem)
-		fmt.Fprintf(out, "    %s = (%s *)malloc(sizeof(%s)); *(%s) = %s;\n", dst, elemC, elemC, dst, e.emitOp(fn, rv.Elems[0]))
+		fmt.Fprintf(out, "    %s = (%s *)gr_alloc_al(sizeof(%s), _Alignof(%s)); *(%s) = %s;\n", dst, elemC, elemC, elemC, dst, e.emitOp(fn, rv.Elems[0]))
 	case "option_some":
 		fmt.Fprintf(out, "    (%s).is_some = true; (%s).val = %s;\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
 	case "option_none":
@@ -2061,7 +2069,7 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, " } free(_ord); }\n")
 	case "rc_new":
 		boxName := "gr_t_" + rv.Type.Mangle()
-		fmt.Fprintf(out, "    %s = (%s *)malloc(sizeof(%s)); %s->strong = 1; %s->weak = 0; %s->val = %s;\n", dst, boxName, boxName, dst, dst, dst, e.emitOp(fn, rv.Elems[0]))
+		fmt.Fprintf(out, "    %s = (%s *)gr_alloc_al(sizeof(%s), _Alignof(%s)); %s->strong = 1; %s->weak = 0; %s->val = %s;\n", dst, boxName, boxName, boxName, dst, dst, dst, e.emitOp(fn, rv.Elems[0]))
 	case "rc_clone":
 		rop := e.emitOp(fn, rv.Elems[0])
 		if t := rv.Elems[0].Type(); t != nil && t.Kind == mir.TyDynTrait {
@@ -3420,7 +3428,6 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	if spec.Fill != 0 && spec.Fill < 128 {
 		fillC = byte(spec.Fill)
 	}
-	alignC := spec.Align
 	width, prec := strconv.Itoa(spec.Width), strconv.Itoa(spec.Prec)
 	if spec.WidthArg >= 0 && spec.WidthArg < len(elems) {
 		width = "(int)(" + e.derefFmtArg(fn, elems[spec.WidthArg]) + ")"
@@ -3432,6 +3439,18 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	if spec.Fill != 0 && spec.Fill < 128 {
 		numFill = byte(spec.Fill)
 	}
+	// The spec's parts as C expressions: constants, or with spec.Runtime the
+	// current Formatter's (gr_dbg_spec / gr_dbg_alt, set by the caller).
+	fillS, alignS, numFillS := fmt.Sprintf("'%c'", fillC), strconv.Itoa(int(spec.Align)), strconv.Itoa(int(numFill))
+	plusS, zeroS, altS := strconv.Itoa(boolInt(spec.Sign == '+')), strconv.Itoa(boolInt(spec.Zero)), strconv.Itoa(boolInt(spec.Alternate))
+	if spec.Runtime {
+		fillS = "(gr_dbg_spec.fill ? (char)gr_dbg_spec.fill : gr_dbg_spec.zero ? '0' : ' ')"
+		alignS = "gr_dbg_spec.align"
+		numFillS = "(gr_dbg_spec.fill ? (char)gr_dbg_spec.fill : ' ')"
+		plusS, zeroS, altS = "gr_dbg_spec.plus", "gr_dbg_spec.zero", "gr_dbg_alt"
+		width = "(gr_dbg_spec.has_width ? gr_dbg_spec.width : 0)"
+		prec = "(gr_dbg_spec.has_prec ? gr_dbg_spec.prec : -1)"
+	}
 	numTrait := byte(0)
 	if tb := strings.TrimSuffix(spec.Trait, "?"); len(tb) == 1 && strings.Contains("xXobeE", tb) {
 		numTrait = tb[0]
@@ -3441,20 +3460,20 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	debug := spec.Trait == "?" || spec.Trait == "x?" || spec.Trait == "X?"
 
 	if ty == nil || ty.Kind == mir.TyUnit {
-		fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_str_lit(\"()\", 2), '%c', %d, %s, '<');\n", bufExpr, fillC, alignC, width)
+		fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_str_lit(\"()\", 2), %s, %s, %s, '<');\n", bufExpr, fillS, alignS, width)
 		return
 	}
 	switch ty.Kind {
 	case mir.TyBool:
-		fmt.Fprintf(out, "    gr_fmt_bool(%s, %s, '%c', %d, %s);\n", bufExpr, valS, fillC, alignC, width)
+		fmt.Fprintf(out, "    gr_fmt_bool(%s, %s, %s, %s, %s);\n", bufExpr, valS, fillS, alignS, width)
 	case mir.TyChar:
 		tc := e.nextTmp()
 		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_char(%s, %s);\n", bufExpr, valS)
 		} else {
-			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); gr_string_push_char(&%s, %s); gr_fmt_push_str(%s, gr_string_as_str(%s), '%c', %d, %s, %s); }\n",
-				tc, tc, valS, bufExpr, tc, fillC, alignC, width, prec)
+			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); gr_string_push_char(&%s, %s); gr_fmt_push_str(%s, gr_string_as_str(%s), %s, %s, %s, %s); }\n",
+				tc, tc, valS, bufExpr, tc, fillS, alignS, width, prec)
 		}
 	case mir.TyI8, mir.TyI16, mir.TyI32, mir.TyI64, mir.TyIsize, mir.TyI128,
 		mir.TyU8, mir.TyU16, mir.TyU32, mir.TyU64, mir.TyUsize, mir.TyU128:
@@ -3464,30 +3483,30 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 			neg = fmt.Sprintf("((%s) < 0)", valS)
 			mag = fmt.Sprintf("((%s) < 0 ? (unsigned __int128)0 - (unsigned __int128)(__int128)(%s) : (unsigned __int128)(%s))", valS, valS, valS)
 		}
-		fmt.Fprintf(out, "    gr_fmt_int(%s, %s, %s, %d, %d, %d, %s, %d, %d, %d);\n", bufExpr, mag, neg, numTrait, numFill, alignC, width, boolInt(spec.Sign == '+'), boolInt(spec.Zero), boolInt(spec.Alternate))
+		fmt.Fprintf(out, "    gr_fmt_int(%s, %s, %s, %d, %s, %s, %s, %s, %s, %s);\n", bufExpr, mag, neg, numTrait, numFillS, alignS, width, plusS, zeroS, altS)
 	case mir.TyF32, mir.TyF64:
-		fmt.Fprintf(out, "    gr_fmt_float(%s, (double)(%s), %d, %d, %d, %d, %s, %s, %d, %d, %d);\n", bufExpr, valS, boolInt(ty.Kind == mir.TyF32), numTrait, numFill, alignC, width, prec, boolInt(spec.Sign == '+'), boolInt(spec.Zero), boolInt(debug))
+		fmt.Fprintf(out, "    gr_fmt_float(%s, (double)(%s), %d, %d, %s, %s, %s, %s, %s, %s, %d);\n", bufExpr, valS, boolInt(ty.Kind == mir.TyF32), numTrait, numFillS, alignS, width, prec, plusS, zeroS, boolInt(debug))
 	case mir.TyStr:
 		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, %s);\n", bufExpr, valS)
 		} else {
-			fmt.Fprintf(out, "    gr_fmt_push_str(%s, %s, '%c', %d, %s, %s);\n", bufExpr, valS, fillC, alignC, width, prec)
+			fmt.Fprintf(out, "    gr_fmt_push_str(%s, %s, %s, %s, %s, %s);\n", bufExpr, valS, fillS, alignS, width, prec)
 		}
 	case mir.TyString:
 		if debug {
 			e.ensureDebugEscape()
 			fmt.Fprintf(out, "    gr_fmt_debug_str(%s, gr_string_as_str(%s));\n", bufExpr, valS)
 		} else {
-			fmt.Fprintf(out, "    gr_fmt_push_str(%s, gr_string_as_str(%s), '%c', %d, %s, %s);\n", bufExpr, valS, fillC, alignC, width, prec)
+			fmt.Fprintf(out, "    gr_fmt_push_str(%s, gr_string_as_str(%s), %s, %s, %s, %s);\n", bufExpr, valS, fillS, alignS, width, prec)
 		}
 	case mir.TyVec:
 		// Display of `char::to_uppercase()` / `to_lowercase()` (held as a
 		// Vec<char>): the characters, padded like a string.
 		if !debug && spec.Trait == "" && ty.Elem != nil && ty.Elem.Kind == mir.TyChar {
 			ts, ti := e.nextTmp(), e.nextTmp()
-			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); for (size_t %s = 0; %s < (%s).len; %s++) gr_string_push_char(&%s, (%s).ptr[%s]); gr_fmt_push_padded(%s, gr_string_as_str(%s), '%c', %d, %s, '<'); }\n",
-				ts, ti, ti, valS, ti, ts, valS, ti, bufExpr, ts, fillC, alignC, width)
+			fmt.Fprintf(out, "    { gr_string %s = gr_string_new(); for (size_t %s = 0; %s < (%s).len; %s++) gr_string_push_char(&%s, (%s).ptr[%s]); gr_fmt_push_padded(%s, gr_string_as_str(%s), %s, %s, %s, '<'); }\n",
+				ts, ti, ti, valS, ti, ts, valS, ti, bufExpr, ts, fillS, alignS, width)
 			return
 		}
 		e.emitFormatValueRaw(out, bufExpr, valS, ty, debug)
@@ -3509,7 +3528,7 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 			}
 			if debug && dtDef.Trait == "Any" {
 				// std's `impl Debug for dyn Any (+ Send + Sync)`.
-				fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_str_lit(\"Any { .. }\", 10), '%c', %d, %s, '<');\n", bufExpr, fillC, alignC, width)
+				fmt.Fprintf(out, "    gr_fmt_push_padded(%s, gr_str_lit(\"Any { .. }\", 10), %s, %s, %s, '<');\n", bufExpr, fillS, alignS, width)
 				return
 			}
 		}
@@ -3517,13 +3536,18 @@ func (e *emitter) emitFormatValue(out *strings.Builder, fn *mir.Function, bufExp
 	case mir.TyStruct, mir.TyEnum:
 		if spec.Trait == "" {
 			if msg := stdErrorDisplay(ty, valS); msg != "" {
-				fmt.Fprintf(out, "    gr_fmt_push_padded(%s, %s, '%c', %d, %s, '<');\n", bufExpr, msg, fillC, alignC, width)
+				fmt.Fprintf(out, "    gr_fmt_push_padded(%s, %s, %s, %s, %s, '<');\n", bufExpr, msg, fillS, alignS, width)
 				return
 			}
 		}
-		// User `impl fmt::Display` (including generic impls like `impl<B> Display for Cow<B>`) for `{}`.
-		if spec.Trait == "" {
-			if matched := e.userFmtFn(ty, "Display"); matched != "" {
+		// User `impl fmt::Display` (including generic impls like `impl<B> Display for Cow<B>`) for `{}`,
+		// and `impl fmt::LowerHex` / `UpperHex` / .. for `{:x}` / `{:X}` / ...
+		userTrait := "Display"
+		if spec.Trait != "" {
+			userTrait = mir.FmtSpecTrait(spec.Trait)
+		}
+		if userTrait != "" {
+			if matched := e.userFmtFn(ty, userTrait); matched != "" {
 				tv, tf := e.nextTmp(), e.nextTmp()
 				fmt.Fprintf(out, "    { %s %s = %s; gr_fmt %s = { %s, gr_dbg_alt, gr_dbg_spec }; %s(&%s, %s); }\n",
 					e.cType(ty), tv, valS, tf, bufExpr, matched, tv, tf)
@@ -3729,6 +3753,12 @@ func (e *emitter) emitFormatValueRaw(out *strings.Builder, bufExpr, exprS string
 						return
 					}
 				}
+			}
+			if debugMode && dtDef.Trait == "Any" {
+				// std's `impl Debug for dyn Any (+ Send + Sync)`, nested
+				// (`Err(Any { .. })` of a joined thread's panic).
+				fmt.Fprintf(out, "      gr_string_push_cstr(%s, \"Any { .. }\");\n", bufExpr)
+				return
 			}
 		}
 		fmt.Fprintf(out, "      gr_string_push_cstr(%s, %s);\n", bufExpr, cQuote("<"+ty.String()+">"))

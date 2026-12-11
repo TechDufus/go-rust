@@ -2558,7 +2558,14 @@ func (fb *fnBuilder) lowerAssign(x *syntax.AssignExpr) Operand {
 		if len(dst.Projs) == 0 && x.Op == "=" && (dst.Type == nil || dst.Type.Kind == TyUnit || isDefaultGenericTy(dst.Type)) {
 			rhsWant = nil
 		}
+		loose := x.Op == "=" && fb.loosePlaceholderElemDst(dst)
+		if loose {
+			rhsWant = loosenTupleLiterals(dst.Type)
+		}
 		rhs = fb.lowerExpr(x.R, rhsWant)
+		if loose && !fb.termSet(fb.cur) {
+			dst = fb.refinePlaceholderElem(dst, rhs.Type())
+		}
 	}
 	if fb.termSet(fb.cur) {
 		return fb.unitOp()
@@ -3620,6 +3627,86 @@ func sameShapeLooser(from, ty *Type) bool {
 	return isDefaultGenericTy(from)
 }
 
+// loosePlaceholderElemDst reports an assignment target `arr[i]` (an array or
+// Vec local indexed once) whose element is a tuple with placeholder parts
+// from untyped initializers: `[(h, 0, ptr::null()); N]` holds
+// `(.., i32, *const ())` until `arr[i] = (h, 1usize, p as *const u8)` says
+// otherwise (crossbeam-channel's `select!`).
+func (fb *fnBuilder) loosePlaceholderElemDst(dst Place) bool {
+	if len(dst.Projs) != 1 || dst.Projs[0].Kind != ProjIndex {
+		return false
+	}
+	lt := fb.fn.Locals[dst.Local].Type
+	if lt == nil || (lt.Kind != TyArray && lt.Kind != TyVec) || lt.Elem == nil {
+		return false
+	}
+	_, ok := loosenTupleLiteralsOk(lt.Elem)
+	return ok
+}
+
+// loosenTupleLiterals returns tuple t with its literal-defaulted elements
+// (i32 from an untyped integer, `*const ()` from `ptr::null()`) left nil.
+func loosenTupleLiterals(t *Type) *Type {
+	r, _ := loosenTupleLiteralsOk(t)
+	return r
+}
+
+func loosenTupleLiteralsOk(t *Type) (*Type, bool) {
+	if t == nil || t.Kind != TyTuple {
+		return t, false
+	}
+	out := make([]*Type, len(t.Elems))
+	changed := false
+	for i, el := range t.Elems {
+		if isLiteralDefaultTy(el) {
+			changed = true
+			continue
+		}
+		out[i] = el
+	}
+	if !changed {
+		return t, false
+	}
+	return &Type{Kind: TyTuple, Elems: out}, true
+}
+
+func isLiteralDefaultTy(t *Type) bool {
+	return t != nil && (t.Kind == TyI32 || t.Kind == TyPtr && t.Elem != nil && t.Elem.Kind == TyUnit)
+}
+
+// refinePlaceholderElem retypes the array / Vec local behind dst (see
+// loosePlaceholderElemDst) when the assigned tuple fixes a placeholder part
+// to another type of the same kind, and returns dst with the new element.
+func (fb *fnBuilder) refinePlaceholderElem(dst Place, rt *Type) Place {
+	old := dst.Type
+	if rt == nil || old == nil || rt.Kind != TyTuple || len(rt.Elems) != len(old.Elems) || TypeEq(rt, old) {
+		return dst
+	}
+	elems := append([]*Type(nil), old.Elems...)
+	changed := false
+	for i, el := range old.Elems {
+		r := rt.Elems[i]
+		if !isLiteralDefaultTy(el) || r == nil || TypeEq(el, r) {
+			continue
+		}
+		if el.Kind == TyI32 && !r.IsInt() || el.Kind == TyPtr && r.Kind != TyPtr {
+			return dst
+		}
+		elems[i] = r
+		changed = true
+	}
+	if !changed {
+		return dst
+	}
+	ne := &Type{Kind: TyTuple, Elems: elems}
+	lt := *fb.fn.Locals[dst.Local].Type
+	lt.Elem = ne
+	fb.refineLocalType(dst.Local, &lt)
+	projs := append([]Projection(nil), dst.Projs...)
+	projs[0].Type = ne
+	return Place{Local: dst.Local, Projs: projs, Type: ne}
+}
+
 func tupleHasNilElem(t *Type) bool {
 	if t == nil {
 		return true
@@ -4407,6 +4494,11 @@ func (fb *fnBuilder) refineLocalType(lid LocalID, newTy *Type) {
 										st.Rvalue.Elems[ei].Const.Kind = ConstUint
 										st.Rvalue.Elems[ei].Const.Uint = uint64(st.Rvalue.Elems[ei].Const.Int)
 									}
+								} else if el := st.Rvalue.Elems[ei]; el.Kind != OpConst && len(el.Place.Projs) == 0 && literalLooser(fb.fn.Locals[el.Place.Local].Type, newTy.Elems[ei]) {
+									// `(h, 0, ptr::null())` refined to `(.., usize, *const u8)`:
+									// the `null()` temp takes the pointer type.
+									fb.refineLocalType(el.Place.Local, newTy.Elems[ei])
+									st.Rvalue.Elems[ei].Place.Type = newTy.Elems[ei]
 								}
 							}
 						} else if st.Rvalue.Kind == RvUse && st.Rvalue.Left.Kind != OpConst && len(st.Rvalue.Left.Place.Projs) == 1 && st.Rvalue.Left.Place.Projs[0].Kind == ProjField {
@@ -4419,7 +4511,7 @@ func (fb *fnBuilder) refineLocalType(lid LocalID, newTy *Type) {
 							srcID := st.Rvalue.Left.Place.Local
 							srcTy := fb.fn.Locals[srcID].Type
 							if isDefaultGenericTy(srcTy) || ((srcTy.Kind == TyBox || srcTy.Kind == TyOption) && srcTy.Elem != nil && srcTy.Elem.Kind == TyI32) || (srcTy.Kind == newTy.Kind && (srcTy.Kind == TyHashSet || srcTy.Kind == TyVec || srcTy.Kind == TyHashMap)) ||
-								(srcTy.Kind == TyArray && newTy.Kind == TyArray && srcTy.Len == newTy.Len && srcTy.Elem != nil && srcTy.Elem.Kind == TyI32) {
+								(srcTy.Kind == TyArray && newTy.Kind == TyArray && srcTy.Len == newTy.Len && srcTy.Elem != nil && srcTy.Elem.Kind == TyI32) || literalLooser(srcTy, newTy) {
 								fb.fn.Locals[srcID].Type = newTy
 								st.Rvalue.Left.Place.Type = newTy
 								refined[srcID] = true
@@ -4439,6 +4531,11 @@ func (fb *fnBuilder) refineLocalType(lid LocalID, newTy *Type) {
 								st.Rvalue.Left.Const.Kind = ConstUint
 								st.Rvalue.Left.Const.Uint = uint64(st.Rvalue.Left.Const.Int)
 							}
+						}
+						// `[(h, 0, ptr::null()); N]` refined: the repeated tuple temp too.
+						if st.Rvalue.Kind == RvRepeat && newTy.Kind == TyArray && st.Rvalue.Left.Kind != OpConst && len(st.Rvalue.Left.Place.Projs) == 0 && literalLooser(fb.fn.Locals[st.Rvalue.Left.Place.Local].Type, newTy.Elem) {
+							fb.refineLocalType(st.Rvalue.Left.Place.Local, newTy.Elem)
+							st.Rvalue.Left.Place.Type = newTy.Elem
 						}
 					}
 					if st.Rvalue.Kind == RvUse && st.Rvalue.Left.Kind != OpConst && len(st.Rvalue.Left.Place.Projs) == 0 && refined[st.Rvalue.Left.Place.Local] && len(st.Place.Projs) == 0 {
@@ -4556,6 +4653,38 @@ func (fb *fnBuilder) refineLocalType(lid LocalID, newTy *Type) {
 			}
 		}
 	}
+}
+
+// literalLooser reports whether from is to with some literal-defaulted parts
+// (i32 from an untyped integer, `*const ()` from `ptr::null()`) where to has
+// another integer / pointer type, through tuples, arrays and Vecs.
+func literalLooser(from, to *Type) bool {
+	if from == nil || to == nil || TypeEq(from, to) {
+		return false
+	}
+	if isLiteralDefaultTy(from) {
+		return from.Kind == TyI32 && to.IsInt() || from.Kind == TyPtr && to.Kind == TyPtr
+	}
+	if from.Kind != to.Kind {
+		return false
+	}
+	switch from.Kind {
+	case TyTuple:
+		if len(from.Elems) != len(to.Elems) {
+			return false
+		}
+		for i, el := range from.Elems {
+			if !TypeEq(el, to.Elems[i]) && !literalLooser(el, to.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case TyArray:
+		return from.Len == to.Len && literalLooser(from.Elem, to.Elem)
+	case TyVec:
+		return literalLooser(from.Elem, to.Elem)
+	}
+	return false
 }
 
 func (fb *fnBuilder) findLoop(label string) *loopTarget {
@@ -5831,9 +5960,15 @@ func (fb *fnBuilder) lowerFormatArgs(fa *syntax.FormatArgsExpr) Operand {
 			_, _ = fb.l.enqueueFn(fn, st, sub)
 		}
 		for _, pc := range fa.Pieces {
-			if pc.IsArg && pc.Arg == i && pc.Spec.Trait == "?" {
+			if !pc.IsArg || pc.Arg != i {
+				continue
+			}
+			if pc.Spec.Trait == "?" {
 				fb.l.enqueueDebugImpls(args[i].Type(), debugSeen)
-				break
+			} else if tr := FmtSpecTrait(pc.Spec.Trait); tr != "" {
+				if fn, st, sub := fb.l.lookupFmtImpl(args[i].Type(), tr); fn != nil {
+					_, _ = fb.l.enqueueFn(fn, st, sub)
+				}
 			}
 		}
 	}

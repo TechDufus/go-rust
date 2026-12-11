@@ -14,10 +14,13 @@ import (
 
 // inferredLocal is the checker-inferred type of binding p in fd, made
 // concrete with tyArgs (fd's monomorphized generic arguments), or nil when
-// inference left it open or it has no MIR form here.
-func (l *lowerer) inferredLocal(fd *interp.FnDef, p *syntax.IdentPat, tyArgs map[string]*Type) *Type {
+// inference left it open or it has no MIR form here. weak reports a type
+// that rests on an unconstrained literal's fallback (`{integer}` as i32): the
+// checker may not see what fixes it (a trait impl for usize), so lowering's
+// own hints come first.
+func (l *lowerer) inferredLocal(fd *interp.FnDef, p *syntax.IdentPat, tyArgs map[string]*Type) (ty *Type, weak bool) {
 	if fd == nil || p == nil {
-		return nil
+		return nil, false
 	}
 	if l.inferCache == nil {
 		l.inferCache = map[*interp.FnDef]map[*syntax.IdentPat]*interp.Ty{}
@@ -29,13 +32,29 @@ func (l *lowerer) inferredLocal(fd *interp.FnDef, p *syntax.IdentPat, tyArgs map
 	}
 	t := locals[p]
 	if t == nil {
-		return nil
+		return nil, false
 	}
 	mod := fd.Mod
 	if fd.Impl != nil && fd.Impl.Mod != nil {
 		mod = fd.Impl.Mod
 	}
-	return l.typeFromInterp(t, mod, tyArgs, 0)
+	return l.typeFromInterp(t, mod, tyArgs, 0), hasLiteralFallback(t, 0)
+}
+
+// hasLiteralFallback reports whether t mentions an unsuffixed literal type.
+func hasLiteralFallback(t *interp.Ty, depth int) bool {
+	if t == nil || depth > 16 {
+		return false
+	}
+	if s := interp.TyShape(t); s == "int" || s == "float" {
+		return true
+	}
+	for _, a := range t.Args {
+		if hasLiteralFallback(a, depth+1) {
+			return true
+		}
+	}
+	return false
 }
 
 // typeFromInterp converts a checker type to a MIR type. Structural types are
@@ -56,6 +75,10 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	default:
 		return nil // inference variable, dyn / impl Trait
 	}
+	// `&dyn SelectHandle`: MIR's trait object is the fat reference itself.
+	if interp.TyShape(t) == "ref" && len(t.Args) == 1 && t.Args[0] != nil && t.Args[0].K == interp.TyDyn {
+		return l.dynFromInterp(t.Args[0])
+	}
 	args := make([]*Type, len(t.Args))
 	for i, a := range t.Args {
 		if args[i] = l.typeFromInterp(a, mod, tyArgs, depth+1); args[i] == nil {
@@ -63,6 +86,12 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 		}
 	}
 	switch interp.TyShape(t) {
+	case "int":
+		// An unsuffixed integer literal nothing else constrains: rustc's
+		// fallback type.
+		return I32Ty
+	case "float":
+		return F64Ty
 	case "tuple":
 		if len(args) == 0 {
 			return UnitTy
@@ -122,6 +151,35 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	}
 	r := l.resolveType(&syntax.PathType{Path: &syntax.Path{Segments: []syntax.PathSegment{seg}}}, mod, nil, ph)
 	if r == nil || r.Kind == TyUnit && t.Def.Name != "()" {
+		return nil
+	}
+	return r
+}
+
+// dynFromInterp is the MIR trait object for a checker `dyn Trait` (auto
+// traits ignored), or nil when it has trait arguments or associated type
+// bindings (`dyn Iterator<Item = u8>`), which are left to lowering.
+func (l *lowerer) dynFromInterp(t *interp.Ty) *Type {
+	if len(t.TraitArgs) > 0 || len(t.Assoc) > 0 {
+		return nil
+	}
+	var main *interp.TraitDef
+	for _, tr := range t.Traits {
+		switch tr.Name {
+		case "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe":
+			continue
+		}
+		if main != nil {
+			return nil
+		}
+		main = tr
+	}
+	if main == nil || main.Mod == nil {
+		return nil
+	}
+	dt := &syntax.DynTraitType{Bounds: []syntax.Bound{{Trait: &syntax.Path{Segments: []syntax.PathSegment{{Name: main.Name}}}}}}
+	r := l.ensureDynTrait(dt, main.Mod, nil, nil)
+	if r == nil || r.Kind != TyDynTrait {
 		return nil
 	}
 	return r

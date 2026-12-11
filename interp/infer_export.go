@@ -16,7 +16,7 @@ func (p *CheckedProgram) InferLocals(fd *FnDef) map[*syntax.IdentPat]*Ty {
 	var out map[*syntax.IdentPat]*Ty
 	p.quiet(func() {
 		p.withCrateCfg(fd.Mod, func() {
-			ck := &checker{in: p.in, mod: fd.Mod}
+			ck := &checker{in: p.in, mod: fd.Mod, allCrates: true}
 			run := func() {
 				ck.withGenerics(&fd.Item.Sig.Generics, func() {
 					ck.preInfer(&fd.Item.Sig, fd.Item.Body)
@@ -43,9 +43,16 @@ func (p *CheckedProgram) InferLocals(fd *FnDef) map[*syntax.IdentPat]*Ty {
 	return out
 }
 
+// ownCrate reports whether c's signatures are inferred from source: the
+// user crate, or with allCrates any crate but gorust's std (written to run,
+// not to match std's signatures).
+func (ck *checker) ownCrate(c *Crate) bool {
+	return c == ck.in.g.main || ck.allCrates && c != nil && c != ck.in.g.std
+}
+
 // TyShape classifies t's built-in structural types for lowering: "ref",
-// "ptr", "slice", "array", "tuple", "fnptr", or "" for a nominal (or
-// primitive) type.
+// "ptr", "slice", "array", "tuple", "fnptr", "int" / "float" for an
+// unsuffixed literal's type left open, or "" for a nominal (or primitive) type.
 func TyShape(t *Ty) string {
 	if t == nil || t.K != TyDef {
 		return ""
@@ -63,6 +70,10 @@ func TyShape(t *Ty) string {
 		return "tuple"
 	case fnPtrDef:
 		return "fnptr"
+	case litIntDef:
+		return "int"
+	case litFloatDef:
+		return "float"
 	}
 	return ""
 }

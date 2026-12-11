@@ -2010,3 +2010,98 @@ fn main() {
 		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
+
+// A local typed only by a later use through a trait-bound generic method
+// reached by Deref, from a bounded inherent impl (crossbeam-epoch
+// Queue::new: `Owned::new(Node { data: MaybeUninit::uninit(), .. })`,
+// `.into_shared(g)` from `impl<T: Pointable> Owned<T>`, then
+// `head.store(P: Pointer<T>)` through CachePadded's Deref, with the generic
+// `impl<T> Pointer<T> for Shared<T>`): the node is allocated at its real size.
+// Native only: the interpreter's size_of_val still reports 8 here.
+func TestBuildLetTypedThroughBoundedGenericImpl(t *testing.T) {
+	src := `use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+
+trait Pointer<T: Pointable> {
+    fn into_usize(self) -> usize;
+}
+
+struct Owned<T> {
+    b: Box<T>,
+}
+struct Shared<T> {
+    p: usize,
+    _m: PhantomData<*const T>,
+}
+struct Guard;
+
+impl<T> Owned<T> {
+    fn new(v: T) -> Owned<T> {
+        Owned { b: Box::new(v) }
+    }
+}
+trait Pointable {}
+impl<T> Pointable for T {}
+impl<T: Pointable> Owned<T> {
+    fn into_shared(self, _g: &Guard) -> Shared<T> {
+        Shared { p: Box::into_raw(self.b) as usize, _m: PhantomData }
+    }
+}
+impl<T: Pointable> Pointer<T> for Owned<T> {
+    fn into_usize(self) -> usize {
+        Box::into_raw(self.b) as usize
+    }
+}
+impl<T: Pointable> Pointer<T> for Shared<T> {
+    fn into_usize(self) -> usize {
+        self.p
+    }
+}
+
+struct Atomic<T> {
+    p: usize,
+    _m: PhantomData<*mut T>,
+}
+impl<T: Pointable> Atomic<T> {
+    fn null() -> Atomic<T> {
+        Atomic { p: 0, _m: PhantomData }
+    }
+    fn store<P: Pointer<T>>(&mut self, p: P) {
+        self.p = p.into_usize();
+    }
+}
+
+struct Node<T> {
+    data: MaybeUninit<T>,
+    next: Atomic<Node<T>>,
+}
+struct Queue<T> {
+    head: CachePadded<Atomic<Node<T>>>,
+}
+impl<T> Queue<T> {
+    fn new() -> Queue<T> {
+        let mut q = Queue { head: CachePadded::new(Atomic::null()) };
+        let guard = &Guard;
+        let sentinel = Owned::new(Node { data: MaybeUninit::uninit(), next: Atomic::null() });
+        println!("sentinel {}", std::mem::size_of_val(&*sentinel.b));
+        let sentinel = sentinel.into_shared(guard);
+        q.head.store(sentinel);
+        q
+    }
+}
+
+fn main() {
+    let q: Queue<[u64; 16]> = Queue::new();
+    println!("{}", q.head.p != 0);
+}
+
+struct CachePadded<T> { value: T }
+impl<T> CachePadded<T> { fn new(t: T) -> CachePadded<T> { CachePadded { value: t } } }
+impl<T> std::ops::Deref for CachePadded<T> { type Target = T; fn deref(&self) -> &T { &self.value } }
+impl<T> std::ops::DerefMut for CachePadded<T> { fn deref_mut(&mut self) -> &mut T { &mut self.value } }
+`
+	out, code := buildAndRun(t, "let_typed_through_bound", src, false)
+	if want := "sentinel 136\ntrue\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}

@@ -11,7 +11,7 @@ import "github.com/TechDufus/go-rust/syntax"
 // segment last that names fd, an ambiguity for each such parameter the
 // path does not supply explicitly.
 func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos syntax.Pos, sub map[string]*term) {
-	if fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+	if fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) || pos.Line == 0 {
 		return
 	}
 	sig := &fd.Item.Sig
@@ -46,7 +46,7 @@ func (in *inferer) unconstrainedParams(fd *FnDef, last syntax.PathSegment, pos s
 // or const generic parameters (not supplied via turbofish and not mentioned
 // anywhere in the signature).
 func (in *inferer) unconstrainedMethodParams(fd *FnDef, turbo *syntax.GenericArgs, pos syntax.Pos, sub map[string]*term) {
-	if fd == nil || fd.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+	if fd == nil || fd.Item == nil || fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) || pos.Line == 0 {
 		return
 	}
 	sig := &fd.Item.Sig
@@ -149,7 +149,7 @@ func methodParamHasTraitBound(fd *FnDef, name string) bool {
 // takes no `self`, and neither its signature nor `Self` mentions it. Only
 // unbounded parameters of impls without where clauses are judged.
 func (in *inferer) unconstrainedImplParams(fd *FnDef, pos syntax.Pos, sub map[string]*term) {
-	if fd.Impl == nil || fd.Impl.Item == nil || fd.Mod == nil || fd.Mod.Crate != in.ck.in.g.main || pos.Line == 0 {
+	if fd.Impl == nil || fd.Impl.Item == nil || fd.Mod == nil || !in.ck.ownCrate(fd.Mod.Crate) || pos.Line == 0 {
 		return
 	}
 	sig := &fd.Item.Sig

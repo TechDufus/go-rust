@@ -267,6 +267,7 @@ func (t *Type) IsZeroSized() bool {
 type StructDef struct {
 	// Pack is `#[repr(packed(N))]`'s N (1 for bare `packed`; 0: not packed).
 	Pack    int
+	Align   int    // N of #[repr(align(N))]; 0 when absent
 	Name    string // mangled C-safe identifier
 	Rust    string // display name (for Debug)
 	ReprC   bool

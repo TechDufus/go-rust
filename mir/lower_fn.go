@@ -1512,6 +1512,19 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			}
 		}
 		initHint := annTy
+		// The checker's inference sees every later use (`let s =
+		// Owned::new(Node { data: MaybeUninit::uninit(), .. });
+		// q.head.store(s)`, `let r = SharedOption::default(); .. H { r }`),
+		// so its type wins over lowering's own scans, unless it is only a
+		// literal's fallback (then it is the last resort, below).
+		var weakHint *Type
+		if ip, isIdent := x.Pat.(*syntax.IdentPat); initHint == nil && isIdent {
+			if h, weak := fb.l.inferredLocal(fb.def, ip, fb.tyArgs); weak {
+				weakHint = h
+			} else {
+				initHint = h
+			}
+		}
 		if initHint == nil {
 			initHint = inferHint
 		}
@@ -1553,12 +1566,6 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				if initHint == nil && annTy == nil {
 					initHint = fb.litMethodLetHint(pat.Name, x.Init, rest)
 				}
-				// Typed only by a later use the scans above miss (`let s =
-				// Owned::new(Node { data: MaybeUninit::uninit(), .. });
-				// q.head.store(s)`): the checker's inference.
-				if initHint == nil && annTy == nil {
-					initHint = fb.l.inferredLocal(fb.def, pat, fb.tyArgs)
-				}
 			case *syntax.TuplePat:
 				// Partial hints (unknown elements nil) still drive tuple literals,
 				// if/match arms and generic return inference (`Kind::split_blocks(x)`).
@@ -1570,6 +1577,18 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				}
 				for i, ep := range pat.Elems {
 					if ip, ok := ep.(*syntax.IdentPat); ok {
+						// `let (tx, rx) = unbounded(); .. tx.send(i * 10)`: the
+						// checker's type for a by-value element binding.
+						var weakElem *Type
+						if !ip.ByRef {
+							h, weak := fb.l.inferredLocal(fb.def, ip, fb.tyArgs)
+							if h != nil && !weak {
+								elemHints[i] = h
+								anyHint = true
+								continue
+							}
+							weakElem = h
+						}
 						if h := fb.inferLetHintFromStmts(ip.Name, rest, blockWant); h != nil {
 							// `let (a, b) = (vec![], vec![]); f(&b)` with `f(&[T])`:
 							// the element is the Vec, as for a plain `let`.
@@ -1584,6 +1603,9 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 							}
 							elemHints[i] = h
 							anyHint = true
+						} else if weakElem != nil {
+							elemHints[i] = weakElem
+							anyHint = true
 						}
 					}
 				}
@@ -1596,6 +1618,9 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			// `let Foo::<i32>(a, b) = Default::default();` / `let Y { y: X { x } }
 			// = ..`: the destructured struct type is the initializer's type.
 			initHint = fb.structPatHint(x.Pat)
+		}
+		if initHint == nil {
+			initHint = weakHint
 		}
 		if initHint != nil && annTy == nil {
 			if re, isRef := unwrapParens(x.Init).(*syntax.RefExpr); isRef && !re.Raw {
@@ -3640,6 +3665,10 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 							fn = fd
 						}
 					}
+				} else if fd, ok2 := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.FnDef); ok2 && fd.Impl == nil {
+					// `crate::internal::sel(&mut s)` (crossbeam-channel's
+					// `$crate::internal::try_select(&mut $sel, ..)`): a free fn.
+					fn = fd
 				} else {
 					last := pe.Path.Segments[len(pe.Path.Segments)-1].Name
 					typePath := &syntax.Path{Segments: pe.Path.Segments[:len(pe.Path.Segments)-1]}
