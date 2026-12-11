@@ -9445,6 +9445,25 @@ var resultConsumingMethods = map[string]bool{
 	"flatten": true, "transpose": true,
 }
 
+// optionConsumingMethods take an Option by value: the payload moves on (or
+// is dropped by the method), so the receiver itself does not drop it.
+var optionConsumingMethods = map[string]bool{
+	"unwrap": true, "expect": true, "unwrap_or": true, "unwrap_or_else": true, "unwrap_or_default": true,
+	"unwrap_unchecked": true, "map": true, "map_or": true, "map_or_else": true, "and_then": true,
+	"and": true, "or": true, "or_else": true, "xor": true, "ok_or": true, "ok_or_else": true,
+	"filter": true, "flatten": true, "zip": true, "unzip": true, "into_iter": true, "inspect": true,
+	"is_some_and": true, "is_none_or": true, "transpose": true,
+}
+
+// dropUnusedArg drops an already-evaluated argument the method discards
+// (`opt.unwrap_or(d)` on Some drops d) and keeps it from dropping again.
+func (fb *fnBuilder) dropUnusedArg(op Operand) {
+	if op.Kind == OpConst || op.Type() == nil || !fb.l.needsDrop(op.Type()) {
+		return
+	}
+	fb.emitDropPlace(op.Place)
+}
+
 func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, want *Type) Operand {
 	if recvPlace.Type != nil && len(recvPlace.Projs) == 0 && isOwnedRvalue(e.Recv) && !fb.termSet(fb.cur) {
 		// A temporary Rc / Weak (or an Option of one) that the call only borrows
@@ -9469,6 +9488,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 	// `r.unwrap_or_else(|e| ..)`, `r.ok()`, `r.map(f)`: a by-value Result
 	// receiver hands its payload on, so the Result itself does not drop it.
 	if recvPlace.Type != nil && recvPlace.Type.Kind == TyResult && resultConsumingMethods[e.Method] {
+		defer fb.markMoved(Operand{Kind: OpCopy, Place: recvPlace})
+	}
+	// `opt.unwrap_or(d)`, `opt.map(f)`: the same for a by-value Option whose
+	// payload needs dropping (otherwise the receiver drops it again).
+	if recvPlace.Type != nil && recvPlace.Type.Kind == TyOption && optionConsumingMethods[e.Method] && fb.l.needsDrop(recvPlace.Type) {
 		defer fb.markMoved(Operand{Kind: OpCopy, Place: recvPlace})
 	}
 	if e.Method == "clone" && len(e.Args) == 0 && want != nil && recvPlace.Type != nil && recvPlace.Type.Kind == TyRef && !recvPlace.Type.Mut && TypeEq(want, recvPlace.Type) {
@@ -12318,10 +12342,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: noneBB})
 
 			fb.cur = noneBB
+			if bty.Kind == TyResult {
+				fb.dropDiscardedResultPart(recvPlace, base, bty, false)
+			}
 			fb.emitAssign(res, Rvalue{Kind: RvUse, Left: fb.coerce(defVal, resTy), Type: resTy})
 			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 
 			fb.cur = someBB
+			fb.dropUnusedArg(defVal)
 			// The payload: Some(v) / Ok(v) (both discriminant 1).
 			valF := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: bty.Elem}), Type: bty.Elem}
 			if bty.Kind == TyResult {
@@ -12332,6 +12360,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 
 			fb.cur = joinBB
+			fb.markMoved(defVal)
 			return Operand{Kind: OpCopy, Place: res}
 		}
 
@@ -12408,16 +12437,41 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "unwrap_or":
-		if bty.Kind == TyOption && len(e.Args) == 1 {
-			defVal := fb.coerce(fb.lowerExpr(e.Args[0], bty.Elem), bty.Elem)
-			tmp := fb.newTemp(bty.Elem)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_unwrap_or", Elems: []Operand{{Kind: OpCopy, Place: base}, defVal}, Type: bty.Elem})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-		if bty.Kind == TyResult && len(e.Args) == 1 {
-			defVal := fb.coerce(fb.lowerExpr(e.Args[0], bty.Ok), bty.Ok)
-			tmp := fb.newTemp(bty.Ok)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_unwrap_or", Elems: []Operand{{Kind: OpCopy, Place: base}, defVal}, Type: bty.Ok})
+		if (bty.Kind == TyOption || bty.Kind == TyResult) && len(e.Args) == 1 {
+			payTy, payName := bty.Elem, "val"
+			if bty.Kind == TyResult {
+				payTy, payName = bty.Ok, "ok"
+			}
+			defVal := fb.coerce(fb.lowerExpr(e.Args[0], payTy), payTy)
+			tmp := fb.newTemp(payTy)
+			errDrops := bty.Kind == TyResult && bty.Err != nil && fb.l.needsDrop(bty.Err)
+			if !fb.l.needsDrop(payTy) && !errDrops {
+				intr := "option_unwrap_or"
+				if bty.Kind == TyResult {
+					intr = "result_unwrap_or"
+				}
+				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: base}, defVal}, Type: payTy})
+				return Operand{Kind: OpCopy, Place: tmp}
+			}
+			// A droppable payload: the unused side drops (the default on
+			// Some / Ok, the error on Err) and the receiver is moved.
+			someBB, noneBB, joinBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: base, Type: I32Ty})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: noneBB})
+			fb.cur = someBB
+			fb.dropUnusedArg(defVal)
+			valF := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: payName, Type: payTy}), Type: payTy}
+			fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: valF}, Type: payTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = noneBB
+			if bty.Kind == TyResult {
+				fb.dropDiscardedResultPart(recvPlace, base, bty, false)
+			}
+			fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: defVal, Type: payTy})
+			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
+			fb.cur = joinBB
+			fb.markMoved(defVal)
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 

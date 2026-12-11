@@ -1,0 +1,27 @@
+drop err-a
+a dflt-a
+drop dflt-b
+b ok-b
+drop err-c
+c 1
+drop dflt-d
+d some-d
+drop err-e
+e true
+drop some-d
+drop ok-b
+drop dflt-a
+a o1
+drop dflt-b
+b o2
+c c
+drop d
+d Some(1)
+e e
+g g
+drop g
+drop e
+drop c
+drop o2
+drop o1
+end
