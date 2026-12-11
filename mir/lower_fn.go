@@ -1524,6 +1524,18 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			fb.declareUninit(x.Pat, annTy, rest, blockWant)
 			return
 		}
+		// `let y = Some;` (a generic tuple-variant / tuple-struct constructor
+		// whose type arguments only a later call fixes): bind it as the
+		// closure `|a0, ..| Some(a0, ..)`, so `y(42)` lowers as `Some(42)` with
+		// the call's expected type.
+		if ip, ok := x.Pat.(*syntax.IdentPat); ok && annTy == nil && !ip.ByRef {
+			if cl := fb.genericCtorClosure(x.Init); cl != nil {
+				id := fb.newLocal(ip.Name, UnitTy, ip.Mut)
+				fb.closures[id] = cl
+				fb.bindNameMarked(ip.Name, ip.Mark, id)
+				return
+			}
+		}
 		// Track unannotated closure let-bindings so direct calls work seamlessly;
 		// typed/capturing closures can also materialize cleanly on demand.
 		if cl, ok := x.Init.(*syntax.ClosureExpr); ok {
@@ -5477,4 +5489,47 @@ func stripDerefOfRef(e syntax.Expr) syntax.Expr {
 		}
 		e = r.X
 	}
+}
+
+// genericCtorClosure returns `|a0, ..| P(a0, ..)` when init is a path P naming
+// a tuple variant or tuple struct of a generic type (`Some`, `Ok`,
+// `Wrapper`), else nil.
+func (fb *fnBuilder) genericCtorClosure(init syntax.Expr) *syntax.ClosureExpr {
+	pe, ok := unwrapParens(init).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || pe.Path.QSelf != nil {
+		return nil
+	}
+	if len(pe.Path.Segments) == 1 {
+		if _, isLocal := fb.lookupLocalMarked(pe.Path.Segments[0].Name, pe.Path.Segments[0].Mark); isLocal {
+			return nil
+		}
+	}
+	n := 0
+	switch d := fb.l.cp.ResolveValue(pe.Path, fb.mod).(type) {
+	case *interp.VariantDef:
+		if d.Kind != syntax.TupleFields || len(d.Def.Generics) == 0 {
+			return nil
+		}
+		n = len(d.Fields)
+	case *interp.TypeDef:
+		if d.Kind != interp.TDStruct || len(d.Generics) == 0 || d.SKind != syntax.TupleFields {
+			return nil
+		}
+		n = len(d.Fields)
+	default:
+		return nil
+	}
+	if n == 0 {
+		return nil
+	}
+	pos := pe.Pos
+	cl := &syntax.ClosureExpr{ExprBase: syntax.ExprBase{Pos: pos}}
+	call := &syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Fn: pe}
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("__ctor_a%d", i)
+		cl.Params = append(cl.Params, syntax.ClosureParam{Pat: &syntax.IdentPat{Name: name, Pos: pos}})
+		call.Args = append(call.Args, &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: name, Pos: pos}}}})
+	}
+	cl.Body = call
+	return cl
 }

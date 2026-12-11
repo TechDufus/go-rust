@@ -1,0 +1,4 @@
+(Some(42), Some(42))
+Wrap("s", 1) Wrap(2.5, 3)
+Ok(7)
+[Some('a'), Some('b')]
