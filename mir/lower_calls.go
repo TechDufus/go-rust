@@ -630,7 +630,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				return Operand{Kind: OpCopy, Place: tmp}
 			}
 		}
-		if name == "Some" && len(e.Args) == 1 {
+		if name == "Some" && len(e.Args) == 1 && fb.isPreludeCtor(p) {
 			var ew *Type
 			if want != nil && want.Kind == TyOption {
 				ew = want.Elem
@@ -652,7 +652,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 		if name == "black_box" && len(e.Args) == 1 {
 			return fb.lowerExpr(e.Args[0], want)
 		}
-		if name == "Ok" && len(e.Args) == 1 {
+		if name == "Ok" && len(e.Args) == 1 && fb.isPreludeCtor(p) {
 			var okW, errW *Type
 			if p.Segments[0].Args != nil && len(p.Segments[0].Args.Args) >= 1 && p.Segments[0].Args.Args[0].Type != nil {
 				okW = fb.l.resolveType(p.Segments[0].Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
@@ -689,7 +689,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{v}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
-		if name == "Err" && len(e.Args) == 1 {
+		if name == "Err" && len(e.Args) == 1 && fb.isPreludeCtor(p) {
 			var okW, errW *Type
 			if p.Segments[0].Args != nil && len(p.Segments[0].Args.Args) >= 1 && p.Segments[0].Args.Args[0].Type != nil {
 				okW = fb.l.resolveType(p.Segments[0].Args.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
@@ -18910,4 +18910,17 @@ func (fb *fnBuilder) fnItemRecvWant(e *syntax.MethodCallExpr) *Type {
 		}
 	}
 	return &Type{Kind: TyFnPtr, Elems: elems}
+}
+
+// isPreludeCtor reports whether the one-segment path p (`Some`, `Ok`, `Err`)
+// names std's Option / Result variant rather than a user item of the same
+// name (`struct Ok(u32);`).
+func (fb *fnBuilder) isPreludeCtor(p *syntax.Path) bool {
+	switch d := fb.l.cp.ResolveValue(p, fb.mod).(type) {
+	case *interp.VariantDef:
+		return d.Def.Mod != nil && d.Def.Mod.Crate == fb.l.cp.Std
+	case nil:
+		return true
+	}
+	return false
 }
