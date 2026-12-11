@@ -789,6 +789,14 @@ func (fb *fnBuilder) coerce(op Operand, want *Type) Operand {
 		}
 	}
 	// &[T; N] / &mut [T; N] / Box<[T; N]> -> &[T] / &mut [T] / Box<[T]>
+	// `let s: &str = &r.read().unwrap();`: `&RwLockReadGuard<String>` (or a
+	// MutexGuard) deref-coerces through the guard to the protected value.
+	if got.Kind == TyRef && got.Elem != nil && (got.Elem.Kind == TyMutexGuard || got.Elem.Kind == TyRwGuard) && got.Elem.Elem != nil &&
+		(want.Kind == TyStr || want.Kind == TySlice || (want.Kind == TyRef && want.Elem != nil && want.Elem.Kind != TyMutexGuard && want.Elem.Kind != TyRwGuard)) {
+		inner := fb.derefPlace(fb.derefPlace(fb.toPlace(op)))
+		mut := want.Mut && got.Mut
+		return fb.coerce(Operand{Kind: OpCopy, Place: fb.refOfPlace(inner, mut)}, want)
+	}
 	if want.Kind == TySlice && (got.Kind == TyRef || got.Kind == TyBox) && got.Elem != nil && got.Elem.Kind == TyArray {
 		tmp := fb.newTemp(want)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "array_as_slice", Elems: []Operand{op}, Type: want})
