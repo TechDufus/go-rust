@@ -216,6 +216,11 @@ func sliceV(e []Value, mut bool) Value {
 	}
 	return v
 }
+
+// refDynAny in a VRef's N marks a `&dyn Any` (`&(dyn Any + Send)`), whose
+// Debug is `Any { .. }`.
+const refDynAny = 1
+
 func refV(p *Value, mut bool) Value {
 	v := Value{T: VRef, R: p}
 	if mut {

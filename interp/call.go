@@ -2220,6 +2220,13 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 // Method calls
 
 func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
+	if !want.known() && (e.Method == "unwrap_or_default") {
+		// `None.map(|s| s.to_string()).unwrap_or_default()`: the None carries
+		// no T at runtime; the checker fixed it from the closure's result.
+		if t := in.g.exprTypes[e]; hintTy(t) {
+			want = t
+		}
+	}
 	var recvPlace *Value
 	if w := in.convResultWant(e, fr, want); w != nil {
 		// `let x: u8 = s.parse().unwrap()` / `let c: NonZero<u8> =

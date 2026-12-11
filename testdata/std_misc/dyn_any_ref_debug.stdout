@@ -1,0 +1,5 @@
+Any { .. } Any { .. }
+Any { .. }
+true Some(5)
+Some(1)
+Any { .. } true true

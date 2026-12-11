@@ -120,6 +120,10 @@ func (g *Global) noteUserMethod(name string) {
 type Global struct {
 	// uses lists the user crate's imports (checked statically).
 	uses []useRecord
+	// exprTypes holds the static checker's inferred types of user-crate
+	// expressions, a hint where a runtime value carries none (`None.map(f)
+	// .unwrap_or_default()` with T fixed by f's result).
+	exprTypes map[syntax.Expr]*Ty
 	// emptyUses are `use a::b::{};` trees (checked only for a::b naming a
 	// module).
 	emptyUses []useRecord

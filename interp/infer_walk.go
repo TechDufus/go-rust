@@ -70,9 +70,16 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	if ck.inferredExprs == nil {
 		ck.inferredExprs = map[syntax.Expr]*Ty{}
 	}
+	ownMain := ck.mod != nil && ck.mod.Crate == ck.in.g.main
+	if ownMain && ck.in.g.exprTypes == nil {
+		ck.in.g.exprTypes = map[syntax.Expr]*Ty{}
+	}
 	for e, et := range in.exprTerms {
 		if ty := toTy(et, 0); ty != nil {
 			ck.inferredExprs[e] = ty
+			if ownMain {
+				ck.in.g.exprTypes[e] = ty
+			}
 		}
 	}
 	return in
@@ -1807,6 +1814,11 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		if it := in.iterOrIntoIter(e.Recv, recv); it != nil {
 			return in.iterClonedCopied(e, it.args[0])
 		}
+	}
+	// `x.to_string()` (ToString, blanket over Display) is a String whatever x
+	// is, unless some user type declares its own `to_string`.
+	if e.Method == "to_string" && len(e.Args) == 0 && !ck.in.g.userMethods["to_string"] {
+		return con(stringDef)
 	}
 	base := in.autoderef(recv)
 	// A method the type lacks is looked up on its user Deref target.

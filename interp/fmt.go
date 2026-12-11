@@ -429,6 +429,10 @@ func (in *Interp) debugString(v Value) string {
 func (in *Interp) debug(sb *strings.Builder, v Value, st *fmtState, pos syntax.Pos) {
 	switch v.T {
 	case VRef:
+		if v.N == refDynAny {
+			pad(sb, "Any { .. }", st, '<')
+			return
+		}
 		in.debug(sb, *v.Ref(), st, pos)
 	case VBox:
 		if v.R.(*Box).dynAny {

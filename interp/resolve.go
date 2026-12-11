@@ -1543,6 +1543,11 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 					return Value{T: VRef, K: v.K, R: cell}
 				}
 			}
+			// `&x as &dyn Any`: Debug prints `Any { .. }` (std's impl for
+			// dyn Any), not the referent.
+			if inner := t.arg(0); inner != nil && inner.K == TyDyn && len(inner.Traits) > 0 && inner.Traits[0].Name == "Any" && inner.Traits[0].Mod != nil && inner.Traits[0].Mod.Crate == in.g.std {
+				v.N = refDynAny
+			}
 			// Type the referent in place: `&mut count` passed as `&mut u32`
 			// fixes the type of `count` itself.
 			if inner := t.arg(0); inner.known() {

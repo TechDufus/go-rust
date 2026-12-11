@@ -113,3 +113,25 @@ func (in *Interp) tupleCtorArgTy(callee syntax.Expr, out *Ty, fr *Frame) *Ty {
 	}
 	return nil
 }
+
+// hintTy reports whether t, a static checker's inferred type, is usable as a
+// runtime want: concrete, with no type parameter (the body may run for any
+// instance) and no unresolved literal placeholder.
+func hintTy(t *Ty) bool {
+	if !fullyTyped(t) {
+		return false
+	}
+	var ok func(t *Ty) bool
+	ok = func(t *Ty) bool {
+		if t == nil || t.K == TyParam || t.Def == litIntDef || t.Def == litFloatDef {
+			return false
+		}
+		for _, a := range t.Args {
+			if a != nil && a.Const == nil && !ok(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return ok(t)
+}
