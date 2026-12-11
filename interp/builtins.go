@@ -328,7 +328,9 @@ func (in *Interp) expandBuiltin(name string, mac *syntax.MacroCall, m *Module) s
 		}
 		return &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: pos}, Path: &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: sb.String()}}}}
 	case "thread_local":
-		fail(pos, "thread_local! is only valid in item position")
+		// In statement position its statics were hoisted into the block's
+		// scope (blockModule); the statement itself does nothing.
+		return &syntax.TupleExpr{ExprBase: syntax.ExprBase{Pos: pos}}
 	}
 	fail(pos, "unsupported builtin macro `%s!`", name)
 	return nil

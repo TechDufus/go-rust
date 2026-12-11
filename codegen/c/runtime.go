@@ -1357,6 +1357,26 @@ void gr_sys_sleep(uint64_t secs, uint32_t nanos) {
 }
 
 #ifndef _WIN32
+// thread::park_timeout: wait for the thread's unpark token at most d (a
+// spurious early return is allowed, as in std); consume the token if set.
+void gr_sys_park_timeout(uint64_t secs, uint32_t nanos) {
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    if (secs > (uint64_t)(INT64_MAX / 2)) secs = (uint64_t)(INT64_MAX / 2);
+    dl.tv_sec += (time_t)secs;
+    dl.tv_nsec += (long)nanos;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000L; }
+    uint64_t me = (uint64_t)(uintptr_t)pthread_self();
+    pthread_mutex_lock(&gr_park_mu);
+    while (!*gr_park_slot(me)) {
+        if (pthread_cond_timedwait(&gr_park_cv, &gr_park_mu, &dl) != 0) break;
+    }
+    *gr_park_slot(me) = 0;
+    pthread_mutex_unlock(&gr_park_mu);
+}
+#endif
+
+#ifndef _WIN32
 static inline void gr_thread_sleep_secs(double secs) {
     if (secs <= 0.0) return;
     struct timespec ts;

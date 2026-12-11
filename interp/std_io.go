@@ -633,6 +633,9 @@ func init() {
 			return nativeV(&StdioObj{name: "StdinLock"})
 		},
 	})
+	for _, n := range []string{"Stdin", "StdinLock", "Stdout", "StdoutLock", "Stderr", "StderrLock", "File"} {
+		methods(n, map[string]NativeMethod{"is_terminal": stdIsTerminal})
+	}
 	assocFns("BufReader", map[string]NativeFn{
 		"new": func(in *Interp, args []Value, want *Ty) Value {
 			return nativeV(in.newBufReader(args[0]))
@@ -1772,4 +1775,22 @@ func (in *Interp) durFromF64(f float64) Value {
 	}
 	secs := math.Floor(f)
 	return mkDuration(uint64(secs), uint32(math.Round((f-secs)*1e9)))
+}
+
+// stdIsTerminal is std::io::IsTerminal::is_terminal on a File or a stdio
+// handle (or its lock).
+func stdIsTerminal(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+	switch r := recv.R.(type) {
+	case *FileObj:
+		return boolV(isTerminal(r.f))
+	case *StdioObj:
+		switch {
+		case strings.HasPrefix(r.name, "Stdin"):
+			return boolV(isTerminal(os.Stdin))
+		case strings.HasPrefix(r.name, "Stderr"):
+			return boolV(isTerminal(os.Stderr))
+		}
+		return boolV(isTerminal(os.Stdout))
+	}
+	return boolV(false)
 }

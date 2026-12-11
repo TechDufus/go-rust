@@ -8,6 +8,7 @@ pub mod __gorust_std {
     extern "C" {
         fn gr_sys_clock(clk: i32, out: *mut i64) -> i32;
         fn gr_sys_sleep(secs: u64, nanos: u32);
+        fn gr_sys_park_timeout(secs: u64, nanos: u32);
     }
 
     const NANOS_PER_SEC: u32 = 1_000_000_000;
@@ -471,6 +472,10 @@ pub mod __gorust_std {
 
     pub fn thread_sleep(d: Duration) {
         unsafe { gr_sys_sleep(d.secs, d.nanos) }
+    }
+
+    pub fn thread_park_timeout(d: Duration) {
+        unsafe { gr_sys_park_timeout(d.secs, d.nanos) }
     }
 
     fn clock(clk: i32) -> Duration {

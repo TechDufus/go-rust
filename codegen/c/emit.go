@@ -2672,6 +2672,43 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			ts, ps, tb, ts, tb, ts, ts, tb, ts, tf, tb, mode, tb, tf, dst, dst, dst, dst, tf)
 	case "bufreader_new":
 		fmt.Fprintf(out, "    (%s).inner = %s;\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "file_write", "file_write_all":
+		// Rust's File is unbuffered: flush so the bytes are visible to a
+		// later open of the same path.
+		fp := fmt.Sprintf("(%s)->fp", e.emitOp(fn, rv.Elems[0]))
+		tb, tn := e.nextTmp(), e.nextTmp()
+		// write: a short count is Ok(n), only writing nothing of a non-empty
+		// buffer fails; write_all: any short write fails.
+		okV, failC := tn, fmt.Sprintf("%s == 0 && %s.len > 0", tn, tb)
+		if rv.Intrinsic == "file_write_all" {
+			okV, failC = "0", fmt.Sprintf("%s != %s.len", tn, tb)
+		}
+		fmt.Fprintf(out, "    { %s %s = %s; size_t %s = %s.len ? fwrite(%s.ptr, 1, %s.len, %s) : 0; fflush(%s); if (%s) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"failed to write whole buffer\", 28)); } else { (%s).is_ok = true; (%s).u.ok = %s; } }\n",
+			e.cType(rv.Elems[1].Type()), tb, e.emitOp(fn, rv.Elems[1]), tn, tb, tb, tb, fp, fp, failC, dst, dst, dst, dst, okV)
+	case "is_terminal":
+		rop := e.emitOp(fn, rv.Elems[0])
+		fd := "0" // Stdin / StdinLock
+		switch rv.Elems[0].Type().Elem.Kind {
+		case mir.TyFile:
+			fd = fmt.Sprintf("fileno((%s)->fp)", rop)
+		case mir.TyStdout:
+			fd = "1"
+		case mir.TyStderr:
+			fd = "2"
+		}
+		fmt.Fprintf(out, "    (void)(%s); %s = isatty(%s) == 1;\n", rop, dst, fd)
+	case "file_flush":
+		fmt.Fprintf(out, "    fflush((%s)->fp); (%s).is_ok = true; (%s).u.ok = 0;\n", e.emitOp(fn, rv.Elems[0]), dst, dst)
+	case "file_read_to_string", "file_read_to_end":
+		// Read the rest of the stream in chunks, appending to *dst-arg.
+		fp := fmt.Sprintf("(%s)->fp", e.emitOp(fn, rv.Elems[0]))
+		into := e.emitOp(fn, rv.Elems[1])
+		push := fmt.Sprintf("gr_string_push_bytes(%s, _buf, _n);", into)
+		if rv.Intrinsic == "file_read_to_end" {
+			push = fmt.Sprintf("for (size_t _i = 0; _i < _n; _i++) %s_push(%s, (uint8_t)_buf[_i]);", e.cType(rv.Elems[1].Type().Elem), into)
+		}
+		fmt.Fprintf(out, "    { char _buf[8192]; size_t _n, _tot = 0; while ((_n = fread(_buf, 1, sizeof(_buf), %s)) > 0) { %s _tot += _n; } if (ferror(%s)) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } else { (%s).is_ok = true; (%s).u.ok = _tot; } }\n",
+			fp, push, fp, dst, dst, dst, dst)
 	case "read_exact":
 		rop := e.emitOp(fn, rv.Elems[0])
 		bop := e.emitOp(fn, rv.Elems[1])
@@ -3127,6 +3164,10 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    gr_thread_sleep_secs(%s);\n", e.emitOp(fn, rv.Elems[0]))
 	case "thread_yield_now":
 		out.WriteString("    sched_yield();\n")
+	case "atomic_fence":
+		out.WriteString("    __atomic_thread_fence(__ATOMIC_SEQ_CST);\n")
+	case "atomic_compiler_fence":
+		out.WriteString("    __atomic_signal_fence(__ATOMIC_SEQ_CST);\n")
 	case "chan_new":
 		chanName := "gr_t_chan_" + rv.Type.Elems[0].Elem.Mangle()
 		fmt.Fprintf(out, "    { %s *_c = (%s *)calloc(1, sizeof(%s)); pthread_mutex_init(&_c->mu, NULL); pthread_cond_init(&_c->cv, NULL); _c->senders = 1; (%s).f0 = _c; (%s).f1 = _c; }\n",

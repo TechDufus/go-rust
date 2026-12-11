@@ -212,6 +212,15 @@ func init() {
 			k := recv.R.(*LocalKey)
 			return in.callValue(args[0], []Value{refV(k.get(in), false)}, c.want, c.pos)
 		},
+		// Keys are never destroyed while a Rust thread can still run code.
+		"try_with": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			k := recv.R.(*LocalKey)
+			var w *Ty
+			if c.want.known() && c.want.Def == resultDef {
+				w = c.want.arg(0)
+			}
+			return okV(in.callValue(args[0], []Value{refV(k.get(in), false)}, w, c.pos))
+		},
 		"with_borrow": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return in.localKeyWithBorrow(recv, "borrow", args[0], c)
 		},

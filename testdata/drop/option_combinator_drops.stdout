@@ -1,0 +1,22 @@
+drop filt
+a true
+drop zip-a
+b true
+drop and-a
+c and-b
+drop and-d
+d true
+drop or-b
+e or-a
+drop xor-a
+drop xor-b
+f true
+g dflt
+drop dflt
+end
+drop or-a
+drop and-b
+f dflt-f
+Some("g")
+5
+drop dflt-f

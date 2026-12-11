@@ -1766,6 +1766,23 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	} else if rf.k == tVar && rf.gen && rf.lit == litNone && in.isAmbigRecvExpr(e.Recv) {
 		in.ambigs = append(in.ambigs, &ambig{pos: startPos(e.Recv), t: rf, eager: true, forceCode: "E0282"})
 	}
+	// A method on an untyped std `None` whose result never mentions the
+	// Option's T leaves T uninferable: `None.is_some()` / `None.is_none()`
+	// (reported at `None`) and `None.and(o)` (at the method, from its
+	// `T: Destruct` bound). `or` / `xor` / `unwrap_or` / `map` take T from
+	// their argument.
+	if (e.Method == "and" && len(e.Args) == 1 || (e.Method == "is_some" || e.Method == "is_none") && len(e.Args) == 0) && isBareNoneExprR3(e.Recv) {
+		if rf := find(recv); rf.k == tCon && rf.def == optionDef && len(rf.args) == 1 {
+			if t := find(rf.args[0]); t.k == tVar && t.lit == litNone {
+				pos := startPos(e.Recv)
+				if e.Method == "and" {
+					pos = e.Pos
+				}
+				t.gen = true
+				in.ambigs = append(in.ambigs, &ambig{pos: pos, t: t, forceCode: "E0282"})
+			}
+		}
+	}
 	if e.Method == "parse" && len(e.Args) == 0 && e.Turbo == nil && !ck.in.g.userMethods["parse"] {
 		if b := in.autoderef(recv); b.k == tCon && (b.def == strDef || b.def == stringDef) {
 			tv := &term{k: tVar, gen: true, constGen: true}

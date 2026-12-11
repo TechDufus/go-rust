@@ -1190,8 +1190,15 @@ func (in *Interp) blockModule(b *syntax.BlockExpr, fr *Frame) *Module {
 	}
 	var items []syntax.Item
 	for _, s := range b.Stmts {
-		if is, ok := s.(*syntax.ItemStmt); ok {
-			items = append(items, is.Item)
+		switch s := s.(type) {
+		case *syntax.ItemStmt:
+			items = append(items, s.Item)
+		case *syntax.MacroStmt:
+			// `thread_local! { static X: T = .. }` in a fn body declares
+			// block-scoped statics, like an item macro.
+			if isThreadLocal(s.Mac) && in.cfgAttrs(s.Attrs) {
+				items = append(items, &syntax.MacroItem{ItemBase: syntax.ItemBase{Pos: s.Mac.Pos, Attrs: s.Attrs}, Mac: s.Mac})
+			}
 		}
 	}
 	if len(items) == 0 {

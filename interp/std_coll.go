@@ -1041,13 +1041,20 @@ func collAssoc(name string) map[string]NativeFn {
 		return nativeV(c)
 	}
 	newFn := func(in *Interp, args []Value, want *Ty) Value { return nativeV(mk(want)) }
-	return map[string]NativeFn{
+	fns := map[string]NativeFn{
 		"new":           newFn,
 		"default":       newFn,
 		"with_capacity": newFn,
 		"from":          from,
 		"from_iter":     from,
 	}
+	if name == "HashMap" || name == "HashSet" {
+		// The interpreter hashes with its own function; a BuildHasher only
+		// changes the (unspecified) iteration order.
+		fns["with_hasher"] = newFn
+		fns["with_capacity_and_hasher"] = newFn
+	}
+	return fns
 }
 
 func init() {

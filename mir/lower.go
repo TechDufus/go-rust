@@ -4115,11 +4115,17 @@ func (l *lowerer) traitInScope(tr *interp.TraitDef, mod *interp.Module) bool {
 	return false
 }
 
+// isAutoderefPtr reports a smart pointer method lookup derefs through to
+// reach the receiver's own methods (references, Box, Rc/Arc, lock guards).
+func isAutoderefPtr(k TypeKind) bool {
+	return k == TyRef || k == TyBox || k == TyRc || k == TyMutexGuard || k == TyRwGuard
+}
+
 // lookupMethodIn is like lookupMethod, preferring traits visible in callerMod
 // when a type implements multiple traits defining the same method name (e.g. SerializeSeq::end vs SerializeMap::end).
 func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Module) (*interp.FnDef, *Type, map[string]*Type) {
 	base := recvTy
-	for base != nil && (base.Kind == TyRef || base.Kind == TyBox || base.Kind == TyRc) {
+	for base != nil && isAutoderefPtr(base.Kind) {
 		base = base.Elem
 	}
 	if base == nil {

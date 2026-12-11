@@ -1239,7 +1239,18 @@ pub mod hash {
         fn write_length_prefix(&mut self, len: usize) { self.write_usize(len) }
         fn write_str(&mut self, s: &str) { self.write(s.as_bytes()); self.write_u8(0xff) }
     }
-    pub trait BuildHasher {}
+    pub trait BuildHasher {
+        type Hasher: Hasher;
+        fn build_hasher(&self) -> Self::Hasher;
+        fn hash_one<T: Hash>(&self, x: T) -> u64
+        where
+            Self: Sized,
+        {
+            let mut hasher = self.build_hasher();
+            x.hash(&mut hasher);
+            hasher.finish()
+        }
+    }
 }
 
 pub mod error {
@@ -1730,6 +1741,7 @@ pub mod io {
     pub trait Write {}
     pub trait BufRead {}
     pub trait Seek {}
+    pub trait IsTerminal {}
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum SeekFrom {
@@ -2809,6 +2821,10 @@ pub mod sync {
             AcqRel,
             SeqCst,
         }
+        // The interpreter's atomics are sequentially consistent already;
+        // native builds lower these to C11 fences.
+        pub fn fence(_order: Ordering) {}
+        pub fn compiler_fence(_order: Ordering) {}
     }
     pub mod mpsc {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2888,6 +2904,9 @@ pub mod sync {
         impl<T> crate::error::Error for TrySendError<T> {}
     }
 
+    pub type LockResult<G> = Result<G, PoisonError<G>>;
+    pub type TryLockResult<G> = Result<G, TryLockError<G>>;
+
     pub struct PoisonError<T> {
         guard: T,
     }
@@ -2931,7 +2950,22 @@ pub mod sync {
     }
     impl<T> crate::error::Error for TryLockError<T> {}
 }
-pub mod thread {}
+pub mod thread {
+    /// LocalKey::try_with's error (the key was already destroyed).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct AccessError;
+    impl crate::fmt::Debug for AccessError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("AccessError").finish_non_exhaustive()
+        }
+    }
+    impl crate::fmt::Display for AccessError {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.write_str("already destroyed")
+        }
+    }
+    impl crate::error::Error for AccessError {}
+}
 pub mod time {}
 pub mod env {
     #[derive(Clone, PartialEq, Eq, Debug)]
