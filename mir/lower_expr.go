@@ -873,7 +873,13 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 		if fn, ok := fb.localFns[name]; ok {
-			mangled, err := fb.l.enqueueFn(fn, nil, nil)
+			// `call::<F>` (a block-local generic fn named with the enclosing
+			// fn's parameter, crossbeam-epoch Deferred::new).
+			var sub map[string]*Type
+			if seg0.Args != nil {
+				sub = fb.collectTurboArgs(fn, seg0.Args, nil)
+			}
+			mangled, err := fb.l.enqueueFn(fn, nil, sub)
 			if err == nil {
 				mfn := fb.l.fnMap[mangled]
 				var ps []*Type

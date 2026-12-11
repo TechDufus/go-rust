@@ -1837,6 +1837,13 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 			}
 			return
 		}
+		// MIR erases MaybeUninit<X> / ManuallyDrop<X> to X (flagged), so the
+		// concrete type is X itself (crossbeam-epoch `Node { data:
+		// MaybeUninit::new(t), .. }`).
+		if (last.Name == "MaybeUninit" || last.Name == "ManuallyDrop") && len(argASTs) == 1 {
+			fb.inferTypeParamFromAST(argASTs[0], concrete, gset, out)
+			return
+		}
 		if len(argASTs) > 0 {
 			switch concrete.Kind {
 			case TyRc:
@@ -1859,7 +1866,7 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 				if concrete.Elem != nil {
 					fb.inferTypeParamFromAST(argASTs[0], concrete.Elem, gset, out)
 				}
-			case TyVec, TySlice, TyOption, TyRefCell, TyCell, TyHashSet, TyWeak:
+			case TyVec, TySlice, TyOption, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyRwLock, TyHashSet, TyWeak:
 				if concrete.Elem != nil {
 					elem := concrete.Elem
 					if (last.Name == "Iter" || last.Name == "IterMut") && elem.Kind == TyRef && elem.Elem != nil {
@@ -1993,6 +2000,13 @@ func (fb *fnBuilder) inferFnSugarBounds(bounds []syntax.Bound, concrete *Type, g
 			return false
 		}
 		params, ret = def.Methods[0].Params, def.Methods[0].Ret
+	case TyStruct:
+		// A closure (`f: impl FnOnce(*mut T) -> R` given `|b| &mut *b`).
+		ci := fb.l.closureTypes[concrete.Name]
+		if ci == nil {
+			return false
+		}
+		params, ret = ci.Params, ci.Ret
 	default:
 		return false
 	}
@@ -2846,6 +2860,10 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 			if pi := i - off; pi >= 0 && pi < len(fn.Item.Sig.Params) {
 				if isAPITParam(fn.Item.Sig.Params[pi].Type) {
 					sub[fmt.Sprintf("__apit_%d", pi)] = v.Type()
+					// `f: impl FnOnce(*mut T) -> R` given a closure binds R.
+					if len(unbound) > 0 {
+						fb.inferTypeParamFromAST(fn.Item.Sig.Params[pi].Type, v.Type(), unbound, sub)
+					}
 				} else {
 					if len(unbound) > 0 {
 						fb.inferTypeParamFromAST(fn.Item.Sig.Params[pi].Type, v.Type(), unbound, sub)
@@ -7800,6 +7818,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 					if i < len(fn.Item.Sig.Params) {
 						if isAPITParam(fn.Item.Sig.Params[i].Type) {
 							sub[fmt.Sprintf("__apit_%d", i)] = op.Type()
+							// `f: impl FnOnce(*mut T) -> R` given a closure binds R.
+							fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 						} else {
 							fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 						}
