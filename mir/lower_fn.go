@@ -4773,6 +4773,16 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 				return inner.Elem
 			}
 		}
+	case *syntax.RefExpr:
+		// `&mut input` with `input: &str` (a method argument binding a fn
+		// item's generics, winnow's `f.parse_next(&mut input)`). The inner
+		// types here are sized values (a `str` local is already `&str`).
+		if x.Raw {
+			return nil
+		}
+		if inner := fb.syntacticExprType(x.X); inner != nil {
+			return &Type{Kind: TyRef, Elem: inner, Mut: x.Mut}
+		}
 	case *syntax.IndexExpr:
 		// `self.bitset[i]` with `bitset: Vec<usize>` (regex-automata Visited).
 		if _, isRange := unwrapParens(x.Index).(*syntax.RangeExpr); isRange {

@@ -10,6 +10,15 @@ func (in *Interp) convResultWant(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	if !want.known() {
 		return nil
 	}
+	if e.Method == "map_err" && want.Def == resultDef && len(e.Args) == 1 {
+		// `match .. { None => visitor.visit_none(), .. }.map_err(|e: Self::Error| ..)`:
+		// the annotated parameter is the receiver's error type.
+		if cl, ok := unwrapParen(e.Args[0]).(*syntax.ClosureExpr); ok && len(cl.Params) == 1 && cl.Params[0].Type != nil {
+			if et := in.resolveTy(cl.Params[0].Type, fr); fullyTyped(et) {
+				return defTy(resultDef, want.arg(0), et)
+			}
+		}
+	}
 	if _, ok := e.Recv.(*syntax.MethodCallExpr); !ok {
 		switch e.Method {
 		case "unwrap", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default":

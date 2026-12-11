@@ -7662,8 +7662,16 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		recvPlace = fb.lowerPlace(e.Recv)
 	} else if e.Method == "map_err" && len(e.Args) == 1 && want != nil && want.Kind == TyResult && want.Ok != nil {
 		// The receiver keeps the Ok type; its Err is whatever the mapper
-		// takes (`match .. { .. }.map_err(|e| match e { Timeout(m) => SendError(m) })`).
-		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyResult, Ok: want.Ok}))
+		// takes (`match .. { .. }.map_err(|e| match e { Timeout(m) => SendError(m) })`),
+		// known when the closure annotates it (toml_edit's
+		// `match .. { None => visitor.visit_none(), .. }.map_err(|e: Self::Error| ..)`).
+		rw := &Type{Kind: TyResult, Ok: want.Ok}
+		if cl, ok := unwrapParens(e.Args[0]).(*syntax.ClosureExpr); ok && len(cl.Params) == 1 && cl.Params[0].Type != nil {
+			if et := fb.l.resolveType(cl.Params[0].Type, fb.mod, fb.selfTy, fb.tyArgs); et != nil && et.Kind != TyUnit {
+				rw.Err = et
+			}
+		}
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, rw))
 	} else if (e.Method == "assume_init" || e.Method == "assume_init_read") && len(e.Args) == 0 && want != nil {
 		// MaybeUninit<T> is erased to T, so `MaybeUninit::uninit().assume_init()` wants T.
 		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, want))
@@ -7689,6 +7697,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		if recvPlace.Type == nil {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
+	} else if fw := fb.fnItemRecvWant(e); fw != nil {
+		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, fw))
 	} else if lt := fb.literalRecvType(e); lt != nil {
 		recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, lt))
 	} else if fb.derefRecvWantsMut(e) {
@@ -18872,4 +18882,32 @@ func immutSliceTy(t *Type) *Type {
 	cp := *t
 	cp.Mut = false
 	return &cp
+}
+
+// fnItemRecvWant types a generic fn item used as a method receiver
+// (`multispace1::<_, ContextError>.parse_next(&mut input)`, winnow's Parser
+// impl for `F: FnMut(&mut I) -> ..`): the method's arguments are what the fn
+// is called with, so they bind the fn's open generics. nil when the receiver
+// is no such fn item or an argument's type is not evident without lowering.
+func (fb *fnBuilder) fnItemRecvWant(e *syntax.MethodCallExpr) *Type {
+	pe, ok := unwrapParens(e.Recv).(*syntax.PathExpr)
+	if !ok || pe.Path == nil || len(e.Args) == 0 {
+		return nil
+	}
+	if len(pe.Path.Segments) == 1 {
+		if _, isLocal := fb.lookupVarPlace(pe.Path.Segments[0].Name); isLocal {
+			return nil
+		}
+	}
+	fd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.FnDef)
+	if !ok || fd.Item == nil || fd.Impl != nil || len(fd.Item.Sig.Params) != len(e.Args) || len(fd.Item.Sig.Generics.Params) == 0 {
+		return nil
+	}
+	elems := make([]*Type, len(e.Args))
+	for i, a := range e.Args {
+		if elems[i] = fb.syntacticExprType(a); elems[i] == nil {
+			return nil
+		}
+	}
+	return &Type{Kind: TyFnPtr, Elems: elems}
 }
