@@ -1848,16 +1848,19 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	// `iter.unzip()` into an annotated `(Vec<_>, Vec<_>)`: each Vec's element is
 	// that half of the item pair (rayon-core's workers / stealers, whose T is
 	// fixed by a later `stealers.into_iter().map(ThreadInfo::new)`).
-	// `stealers.into_iter()` on a Vec / array (or a reference to one) is std's
-	// IntoIterator even where some user type implements IntoIterator (rayon),
-	// which keeps the std signature table out of `into_iter`. Without such a
-	// user method the usual path keeps std's IntoIter<T> type.
-	if e.Method == "into_iter" && len(e.Args) == 0 && e.Turbo == nil && ck.in.g.userMethods["into_iter"] {
+	// For lowering (allCrates), `stealers.into_iter()` on a Vec / array (or a
+	// reference to one) is std's IntoIterator even where some user type
+	// implements IntoIterator (rayon), which keeps the std signature table out
+	// of `into_iter`. `gorust check` keeps std's nominal IntoIter<T>: a field or
+	// return type naming it would not unify with the iterator term.
+	if e.Method == "into_iter" && len(e.Args) == 0 && e.Turbo == nil && ck.in.g.userMethods["into_iter"] && ck.allCrates {
 		if ii := in.iterIntoIter(recv); ii != nil {
 			return ii
 		}
 	}
-	if e.Method == "unzip" && len(e.Args) == 0 && exp != nil && !ck.in.g.userMethods["unzip"] {
+	// (For lowering, allCrates, a user `unzip` elsewhere, rayon's
+	// ParallelIterator::unzip, does not apply to a std iterator receiver.)
+	if e.Method == "unzip" && len(e.Args) == 0 && exp != nil && (!ck.in.g.userMethods["unzip"] || ck.allCrates) {
 		if it := in.iterOrIntoIter(e.Recv, recv); it != nil {
 			if item, x := find(it.args[0]), find(exp); item.k == tTuple && len(item.args) == 2 && x.k == tTuple && len(x.args) == 2 {
 				for i := range 2 {

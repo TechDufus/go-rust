@@ -8818,6 +8818,9 @@ func (fb *fnBuilder) typeParamBounds(gpName string) []traitBoundSpec {
 }
 
 func (fb *fnBuilder) recvTraitBounds(recv syntax.Expr) []traitBoundSpec {
+	if fx, ok := unwrapParens(recv).(*syntax.FieldExpr); ok {
+		return fb.fieldRecvTraitBounds(fx)
+	}
 	pe, ok := unwrapParens(recv).(*syntax.PathExpr)
 	if !ok || len(pe.Path.Segments) != 1 || fb.def == nil || fb.def.Item == nil {
 		return nil
@@ -8871,6 +8874,92 @@ func (fb *fnBuilder) recvTraitBounds(recv syntax.Expr) []traitBoundSpec {
 			if wpt, ok3 := wp.Type.(*syntax.PathType); ok3 && wpt.Path != nil && len(wpt.Path.Segments) == 1 && wpt.Path.Segments[0].Name == gpName {
 				addBounds(wp.Bounds)
 			}
+		}
+	}
+	return out
+}
+
+// fieldRecvTraitBounds is recvTraitBounds for `self.base` whose field type
+// is a type parameter of the impl's self type: the impl's bounds on that
+// parameter (`impl<T, C, P> Consumer<T> for FilterConsumer<C, P> where
+// C: Consumer<T>` in rayon), so `self.base.into_folder()` picks C's impl
+// with T bound through the trait arguments.
+func (fb *fnBuilder) fieldRecvTraitBounds(fx *syntax.FieldExpr) []traitBoundSpec {
+	pe, ok := unwrapParens(fx.X).(*syntax.PathExpr)
+	if !ok || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Name != "self" || fb.def == nil || fb.def.Impl == nil || fb.def.Impl.Item == nil || fb.def.Impl.SelfDef == nil {
+		return nil
+	}
+	td := fb.def.Impl.SelfDef
+	si, ok := td.Item.(*syntax.StructItem)
+	if !ok || si == nil {
+		return nil
+	}
+	var fty syntax.Type
+	for _, f := range si.Fields {
+		if f.Name == fx.Name {
+			fty = f.Type
+		}
+	}
+	fpt, ok := fty.(*syntax.PathType)
+	if !ok || fpt.Path == nil || len(fpt.Path.Segments) != 1 || fpt.Path.Segments[0].Args != nil {
+		return nil
+	}
+	// The struct's parameter, positionally, as the impl's self type names it.
+	idx := -1
+	for i, g := range td.Generics {
+		if g == fpt.Path.Segments[0].Name {
+			idx = i
+		}
+	}
+	sp, ok := fb.def.Impl.SelfAST.(*syntax.PathType)
+	if idx < 0 || !ok || sp.Path == nil || len(sp.Path.Segments) == 0 {
+		return nil
+	}
+	ga := sp.Path.Segments[len(sp.Path.Segments)-1].Args
+	if ga == nil {
+		return nil
+	}
+	var targs []syntax.Type
+	for _, a := range ga.Args {
+		if a.Type != nil && a.AssocName == "" {
+			targs = append(targs, a.Type)
+		}
+	}
+	if idx >= len(targs) {
+		return nil
+	}
+	ipt, ok := targs[idx].(*syntax.PathType)
+	if !ok || ipt.Path == nil || len(ipt.Path.Segments) != 1 {
+		return nil
+	}
+	gpName := ipt.Path.Segments[0].Name
+	g := &fb.def.Impl.Item.Generics
+	var out []traitBoundSpec
+	add := func(bs []syntax.Bound) {
+		for _, b := range bs {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			var args []*Type
+			if last.Args != nil && !last.Args.Paren {
+				for _, a := range last.Args.Args {
+					if a.Type != nil && a.AssocName == "" {
+						args = append(args, fb.l.resolveType(a.Type, fb.def.Impl.Mod, fb.selfTy, fb.tyArgs))
+					}
+				}
+			}
+			out = append(out, traitBoundSpec{traitName: last.Name, args: args})
+		}
+	}
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.TypeParam && gp.Name == gpName {
+			add(gp.Bounds)
+		}
+	}
+	for _, wp := range g.Where {
+		if wpt, ok := wp.Type.(*syntax.PathType); ok && wpt.Path != nil && len(wpt.Path.Segments) == 1 && wpt.Path.Segments[0].Name == gpName {
+			add(wp.Bounds)
 		}
 	}
 	return out
@@ -14631,6 +14720,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
 			fb.cur = exitBB
 			return Operand{Kind: OpCopy, Place: res}
+		}
+		// `x.max(y)` with x: &u64 (Ord for &u64, rayon's `reduce_with(Ord::max)`
+		// over references): the result is one of the references.
+		if (e.Method == "min" || e.Method == "max") && len(e.Args) == 1 && recvPlace.Type != nil && recvPlace.Type.Kind == TyRef && bty.IsNumeric() {
+			return fb.lowerOrdSelect(recvPlace, recvPlace.Type, e)
 		}
 		if bty.IsNumeric() && len(e.Args) == 1 {
 			rhs := fb.coerce(fb.lowerExpr(e.Args[0], bty), bty)

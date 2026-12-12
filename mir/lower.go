@@ -1153,7 +1153,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 	// Unqualified associated type projection: `Self::Assoc`, `T::Assoc`, `T::A::B`
 	if len(p.Segments) >= 2 {
 		first := p.Segments[0]
-		if first.Name == "Self" && selfTy == nil && tyArgs != nil {
+		if first.Name == "Self" && tyArgs != nil {
 			if bound, ok := tyArgs["Self::"+p.Segments[1].Name]; ok && bound != nil {
 				cur := bound
 				for _, seg := range p.Segments[2:] {
@@ -2638,6 +2638,23 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 	savedConsts := l.curConstArgs
 	l.curConstArgs = ccopy
 	defer func() { l.curConstArgs = savedConsts }()
+	// `fn par_iter(&self) -> Self::Iter` in `impl<I> ParRef for I`: Self::Iter
+	// is this impl's `type Iter`, not another trait's impl for the same Self
+	// (rayon: `Vec<T>: IntoParallelIterator` also has an `Iter`).
+	if fn.Impl != nil && fn.Impl.Trait != nil && selfTy != nil && len(fn.Impl.Types) > 0 {
+		cp := make(map[string]*Type, len(tyArgs)+len(fn.Impl.Types))
+		for k, v := range tyArgs {
+			cp[k] = v
+		}
+		for name, ast := range fn.Impl.Types {
+			if cp["Self::"+name] == nil {
+				if t := l.resolveImplAssoc(fn.Impl, ast, selfTy, tyArgs); t != nil {
+					cp["Self::"+name] = t
+				}
+			}
+		}
+		tyArgs = cp
+	}
 	retTy := UnitTy
 	if fn.Item != nil && fn.Item.Sig.Ret != nil {
 		retTy = l.resolveType(fn.Item.Sig.Ret, fn.Mod, selfTy, tyArgs)
@@ -3497,32 +3514,80 @@ func (l *lowerer) projTraitArgs(param, assoc string, selfTy *Type, tyArgs map[st
 				continue
 			}
 			tr, ok := l.cp.ResolveType(b.Trait, sc.mod).(*interp.TraitDef)
-			trName := ""
-			if ok {
-				if _, has := tr.Types[assoc]; !has {
-					continue
-				}
-				trName = tr.Name
-			} else if seg.Name == "SliceIndex" && assoc == "Output" {
-				// std's `I: SliceIndex<[T]>` (not modelled as a trait):
-				// resolveAssocTypeArgs knows its Output.
-				trName = "SliceIndex"
-			} else {
-				continue
-			}
 			var targs []*Type
 			for _, a := range seg.Args.Args {
 				if a.Type != nil && a.AssocName == "" {
 					targs = append(targs, l.resolveType(a.Type, sc.mod, selfTy, tyArgs))
 				}
 			}
-			if len(targs) > 0 {
-				return trName, targs, true
+			if len(targs) == 0 {
+				continue
+			}
+			if ok {
+				// `C: UnindexedConsumer<Item>` naming Consumer<Item>'s Result
+				// (rayon): the supertrait declaring assoc, its arguments mapped.
+				if st, sargs := l.superWithAssoc(tr, targs, assoc, selfTy, 0); st != nil {
+					return st.Name, sargs, true
+				}
+				continue
+			}
+			if seg.Name == "SliceIndex" && assoc == "Output" {
+				// std's `I: SliceIndex<[T]>` (not modelled as a trait):
+				// resolveAssocTypeArgs knows its Output.
+				return "SliceIndex", targs, true
 			}
 		}
 		return "", nil, false
 	}
 	return "", nil, false
+}
+
+// superWithAssoc returns tr (or a supertrait of it) declaring assoc, with
+// the trait arguments targs given to tr mapped to that trait's arguments.
+func (l *lowerer) superWithAssoc(tr *interp.TraitDef, targs []*Type, assoc string, selfTy *Type, depth int) (*interp.TraitDef, []*Type) {
+	if tr == nil || depth > 8 {
+		return nil, nil
+	}
+	if _, has := tr.Types[assoc]; has {
+		return tr, targs
+	}
+	ti := tr.Item
+	if ti == nil {
+		return nil, nil
+	}
+	sub := map[string]*Type{}
+	i := 0
+	for _, gp := range ti.Generics.Params {
+		if gp.Kind != syntax.TypeParam {
+			continue
+		}
+		if i < len(targs) {
+			sub[gp.Name] = targs[i]
+		}
+		i++
+	}
+	for _, sb := range ti.Supertraits {
+		if sb.Trait == nil || len(sb.Trait.Segments) == 0 {
+			continue
+		}
+		sseg := sb.Trait.Segments[len(sb.Trait.Segments)-1]
+		super, ok := l.cp.ResolveType(sb.Trait, tr.Mod).(*interp.TraitDef)
+		if !ok || super == nil {
+			continue
+		}
+		var sargs []*Type
+		if sseg.Args != nil && !sseg.Args.Paren {
+			for _, a := range sseg.Args.Args {
+				if a.Type != nil && a.AssocName == "" {
+					sargs = append(sargs, l.resolveType(a.Type, tr.Mod, selfTy, sub))
+				}
+			}
+		}
+		if st, out := l.superWithAssoc(super, sargs, assoc, selfTy, depth+1); st != nil {
+			return st, out
+		}
+	}
+	return nil, nil
 }
 
 // resolveAssocType resolves `<base as traitName>::assocName` (or `base::assocName` when traitName == "").

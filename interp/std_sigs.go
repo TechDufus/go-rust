@@ -180,8 +180,17 @@ func (in *inferer) stdInstance(s stdSig) (self *term, params []*term, ret *term)
 // alone.
 func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 	// An inherent method of some user type with the same name (`fn insert` on
-	// a syn type) never applies to a std receiver; a user trait might.
-	if e.Turbo != nil || in.ck.userTraitDefinesMethodR3(e.Method) {
+	// a syn type) never applies to a std receiver; a user trait might. For
+	// lowering (allCrates) only a user impl that could cover the receiver
+	// counts: rayon's ParallelIterator::map leaves `(0..n).map(..)` std's.
+	if e.Turbo != nil {
+		return nil
+	}
+	if in.ck.allCrates {
+		if in.userTraitMethodMayApply(e.Method, recv) {
+			return nil
+		}
+	} else if in.ck.userTraitDefinesMethodR3(e.Method) {
 		return nil
 	}
 	sigs := stdSigs()
@@ -215,6 +224,40 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 		}
 	}
 	return nil
+}
+
+// userTraitMethodMayApply reports whether a user trait impl declaring method
+// could cover recv (or what it derefs to): a blanket impl, an impl whose self
+// type is not a plain path, or one for recv's own type definition.
+func (in *inferer) userTraitMethodMayApply(method string, recv *term) bool {
+	if !in.ck.in.g.userMethods[method] {
+		return false
+	}
+	if len(in.ck.in.g.blanketImpls) > 0 {
+		for _, im := range in.ck.in.g.blanketImpls {
+			if im.Trait != nil {
+				if _, ok := im.Trait.Fns[method]; ok {
+					return true
+				}
+			}
+		}
+	}
+	t := find(recv)
+	for i := 0; t.k == tRef && i < 8; i++ {
+		t = find(t.args[0])
+	}
+	for _, im := range in.ck.in.g.userImpls {
+		if im.Trait == nil {
+			continue
+		}
+		if _, ok := im.Trait.Fns[method]; !ok {
+			continue
+		}
+		if im.SelfDef == nil || (t.k == tCon && t.def == im.SelfDef) || t.k == tVar || t.k == tErr {
+			return true
+		}
+	}
+	return false
 }
 
 // stdCall types a call of the one method among cands whose self type
