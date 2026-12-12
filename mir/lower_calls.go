@@ -8651,8 +8651,14 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			fb.emitAssign(acc, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_new", Type: vt})
 		} else {
 			sumTy := want
+			if sumTy == nil && e.Turbo != nil && len(e.Turbo.Args) > 0 && e.Turbo.Args[0].Type != nil && !containsInfer(e.Turbo.Args[0].Type) {
+				sumTy = fb.l.resolveType(e.Turbo.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
+			}
 			if sumTy == nil {
 				sumTy = idxTy
+				// Typed by the mapped items below (`.map(|x| x as u32).sum()`).
+				accInitBB = fb.cur
+				accInitIdx = len(fb.fn.Blocks[fb.cur].Stmts)
 			}
 			acc = fb.newTemp(sumTy)
 			if sumTy.IsFloat() {
@@ -8699,9 +8705,26 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 			refAcc := fb.refOfPlace(acc, true)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refAcc}, item}, Type: UnitTy})
 		} else {
+			if it := item.Type(); accInitIdx >= 0 && it != nil && (it.IsInt() || it.IsFloat()) && !TypeEq(acc.Type, it) {
+				acc.Type = it
+				fb.fn.Locals[acc.Local].Type = it
+				init := fb.intOp(accID, it)
+				if it.IsFloat() {
+					init = fb.floatOp(float64(accID), it)
+				}
+				fb.fn.Blocks[accInitBB].Stmts[accInitIdx] = Stmt{Kind: StmtAssign, Place: Place{Local: acc.Local, Type: it}, Rvalue: Rvalue{Kind: RvUse, Left: init, Type: it}}
+			}
 			nv := fb.newTemp(acc.Type)
 			fb.emitAssign(nv, Rvalue{Kind: RvBinary, Op: accOp, Left: Operand{Kind: OpCopy, Place: acc}, Right: fb.coerce(item, acc.Type), Type: acc.Type})
 			fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nv}, Type: acc.Type})
+		}
+		if rng.Inclusive {
+			// `lo..=MAX`: stop at the last item rather than step past it.
+			atEnd := fb.newTemp(BoolTy)
+			fb.emitAssign(atEnd, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: idxVar}, Right: Operand{Kind: OpCopy, Place: hiVar}, Type: BoolTy})
+			stepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: atEnd}, Targets: []SwitchTarget{{Value: 1, Target: exitBB}}, Otherwise: stepBB})
+			fb.cur = stepBB
 		}
 		nxt := fb.newTemp(idxTy)
 		fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idxVar}, Right: fb.intOp(1, idxTy), Type: idxTy})

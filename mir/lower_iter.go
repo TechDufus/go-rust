@@ -483,6 +483,15 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 		fb.cur = bodyBB
 		refV := fb.refOfPlace(vecP, true)
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refV}, {Kind: OpCopy, Place: cur}}, Type: UnitTy})
+		if rng.Inclusive {
+			// `0u8..=255`: the last item is the type's MAX, so stop there
+			// rather than step past it (which overflows).
+			atEnd := fb.newTemp(BoolTy)
+			fb.emitAssign(atEnd, Rvalue{Kind: RvBinary, Op: "==", Left: Operand{Kind: OpCopy, Place: cur}, Right: hi, Type: BoolTy})
+			stepBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: atEnd}, Targets: []SwitchTarget{{Value: 1, Target: exitBB}}, Otherwise: stepBB})
+			fb.cur = stepBB
+		}
 		nxt := fb.newTemp(elemTy)
 		fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: cur}, Right: fb.intOp(1, elemTy), Type: elemTy})
 		fb.emitAssign(cur, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: elemTy})
