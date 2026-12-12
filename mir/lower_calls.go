@@ -6283,6 +6283,28 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			}
 			bOp := fb.lowerExpr(args[0], bWant)
 			fb.markMoved(bOp)
+			// `collect::<Box<[_]>>()` materializes a Vec: its raw pointer is
+			// the (leaked) buffer as a mutable slice.
+			if bt := bOp.Type(); bt != nil && bt.Kind == TyVec && !bt.Deque && !bt.Heap && (want == nil || want.Kind != TyPtr || want.Elem == nil || want.Elem.Kind != TyVec) {
+				st := &Type{Kind: TySlice, Elem: bt.Elem, Mut: true, FatPtr: last == "into_raw"}
+				src := fb.toPlace(bOp)
+				tmp := fb.newTemp(st)
+				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_as_mut_slice", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(src, true)}}, Type: st})
+				return Operand{Kind: OpCopy, Place: tmp}, true
+			}
+			// MIR's Box<[T]> / Box<str> is the fat slice / str: its raw
+			// pointer (`*mut [T]`) or leaked `&mut [T]` is that slice.
+			if bt := bOp.Type(); bt != nil && (bt.Kind == TySlice || bt.Kind == TyStr) {
+				if bt.Kind == TySlice && (!bt.Mut || bt.FatPtr != (last == "into_raw")) {
+					cp := *bt
+					cp.Mut = true
+					cp.FatPtr = last == "into_raw"
+					tmp := fb.newTemp(&cp)
+					fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: bOp, Type: &cp})
+					return Operand{Kind: OpCopy, Place: tmp}, true
+				}
+				return bOp, true
+			}
 			elem := UnitTy
 			if bOp.Type() != nil && bOp.Type().Elem != nil {
 				elem = bOp.Type().Elem
@@ -14741,6 +14763,22 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		if (bty.Kind == TySlice || bty.Kind == TyVec || bty.Kind == TyArray) && len(e.Args) == 1 {
 			if rng, ok := unwrapParens(e.Args[0]).(*syntax.RangeExpr); ok {
 				return fb.lowerSlice(e.Recv, rng, e.Method == "get_unchecked_mut")
+			}
+			// `things.get_unchecked(range)` with a `Range<usize>` value
+			// (zerovec's get_things_range): slice by its bounds.
+			if lo, hi, incl, ok := fb.rangeValueBounds(e.Args[0]); ok {
+				fb.pushScope()
+				mk := func(op Operand) syntax.Expr {
+					name := "__gr_rng_" + strconv.Itoa(len(fb.fn.Locals))
+					t := fb.newTemp(UsizeTy)
+					fb.emitAssign(t, Rvalue{Kind: RvUse, Left: fb.coerce(op, UsizeTy), Type: UsizeTy})
+					fb.bindName(name, t.Local)
+					return &syntax.PathExpr{ExprBase: syntax.ExprBase{Pos: e.Pos}, Path: &syntax.Path{Pos: e.Pos, Segments: []syntax.PathSegment{{Name: name, Pos: e.Pos}}}}
+				}
+				rng := &syntax.RangeExpr{ExprBase: syntax.ExprBase{Pos: e.Pos}, Lo: mk(lo), Hi: mk(hi), Inclusive: incl}
+				res := fb.lowerSlice(e.Recv, rng, e.Method == "get_unchecked_mut")
+				fb.popScope()
+				return res
 			}
 			idx := fb.coerce(fb.lowerExpr(e.Args[0], UsizeTy), UsizeTy)
 			// ProjIndex takes a bare local: a field index (`self.index`) is copied out.

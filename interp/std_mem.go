@@ -2285,13 +2285,8 @@ func (in *Interp) evalUnionLit(e *syntax.StructExpr, def *TypeDef, selfTy, want 
 		f[i] = unionInactive
 	}
 	if ga := e.Path.Segments[len(e.Path.Segments)-1].Args; ga != nil && selfTy == nil {
-		var args []*Ty
-		for _, a := range ga.Args {
-			if a.Type != nil {
-				args = append(args, in.resolveTy(a.Type, fr))
-			}
-		}
-		if len(args) == len(def.Generics) {
+		// `NichedOptionULE::<Tiny, 4> { .. }`: type and const arguments.
+		if args := in.genericArgTys(ga, fr); len(args) == len(def.Generics) {
 			selfTy = defTy(def, args...)
 		}
 	}

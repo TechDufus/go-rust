@@ -1115,7 +1115,7 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 					}
 				}
 			}
-			evalAssocConst := func(ci *syntax.ConstItem, mod *interp.Module, sub map[string]*Type) (Operand, bool) {
+			evalAssocConst := func(ci *syntax.ConstItem, im *interp.Impl, mod *interp.Module, sub map[string]*Type) (Operand, bool) {
 				if ci == nil || ci.Value == nil {
 					return Operand{}, false
 				}
@@ -1129,10 +1129,15 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				fb.loweringConsts[ckey] = true
 				defer delete(fb.loweringConsts, ckey)
 				ct := fb.l.resolveType(ci.Type, mod, t, sub)
-				savedSelf, savedMod, savedArgs := fb.selfTy, fb.mod, fb.tyArgs
+				savedSelf, savedMod, savedArgs, savedConsts := fb.selfTy, fb.mod, fb.tyArgs, fb.constArgs
 				fb.selfTy, fb.mod, fb.tyArgs = t, mod, sub
+				// `impl<const N: usize> NicheBytes<N> for Tiny<N> { const P: [u8; N] = [255; N]; }`:
+				// the impl's const params come from the concrete Self.
+				if cs := fb.l.implConstArgs(im, t); len(cs) > 0 {
+					fb.constArgs = cs
+				}
 				v := fb.lowerConstInit(ci.Value, ct)
-				fb.selfTy, fb.mod, fb.tyArgs = savedSelf, savedMod, savedArgs
+				fb.selfTy, fb.mod, fb.tyArgs, fb.constArgs = savedSelf, savedMod, savedArgs, savedConsts
 				return v, true
 			}
 			// `T::CONST` on a generic param (or `<T as Tr>::CONST`) resolves through the
@@ -1180,7 +1185,7 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 							if !mok {
 								continue
 							}
-							if v, ok2 := evalAssocConst(ci, im.Mod, sub); ok2 {
+							if v, ok2 := evalAssocConst(ci, im, im.Mod, sub); ok2 {
 								return v
 							}
 						}
@@ -1193,12 +1198,12 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 					for _, im := range tr.Impls {
 						if sub, mok := fb.l.matchImplSelf(im, t); mok {
 							if ci, ok := im.Consts[constName]; ok {
-								if v, ok2 := evalAssocConst(ci, im.Mod, sub); ok2 {
+								if v, ok2 := evalAssocConst(ci, im, im.Mod, sub); ok2 {
 									return v
 								}
 							}
 							if ci, ok := tr.Consts[constName]; ok {
-								if v, ok2 := evalAssocConst(ci, tr.Mod, sub); ok2 {
+								if v, ok2 := evalAssocConst(ci, im, tr.Mod, sub); ok2 {
 									return v
 								}
 							}

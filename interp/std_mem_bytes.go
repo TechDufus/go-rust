@@ -1233,7 +1233,7 @@ func (in *Interp) unionTy(s *Struct, st *unionState, hint *Ty) *Ty {
 	for _, src := range []*Ty{st.ty, hint} {
 		if src.known() && src.Def == def {
 			for i, g := range def.Generics {
-				if env[g] == nil && i < len(src.Args) && isConcrete(src.Args[i]) {
+				if a := src.Args; env[g] == nil && i < len(a) && a[i] != nil && (a[i].Const != nil || isConcrete(a[i])) {
 					env[g] = src.Args[i]
 				}
 			}

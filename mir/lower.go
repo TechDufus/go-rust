@@ -2606,24 +2606,13 @@ func (l *lowerer) enqueueFn(fn *interp.FnDef, selfTy *Type, tyArgs map[string]*T
 		}
 	}
 	// `impl<T, const N: usize> Trait for [T; N]`: bind the impl's const params from the concrete Self.
-	if fn.Impl != nil && fn.Impl.Item != nil && fn.Impl.SelfAST != nil && selfTy != nil {
-		cset := map[string]bool{}
-		for _, gp := range fn.Impl.Item.Generics.Params {
-			if gp.Kind == syntax.ConstParam {
-				cset[gp.Name] = true
+	if fn.Impl != nil && selfTy != nil {
+		for k, v := range l.implConstArgs(fn.Impl, selfTy) {
+			if ccopy == nil {
+				ccopy = map[string]int64{}
 			}
-		}
-		if len(cset) > 0 {
-			inferred := map[string]int64{}
-			inferConstParamsFromAST(fn.Impl.SelfAST, selfTy, cset, inferred)
-			l.inferImplConstsFromStruct(fn.Impl.SelfAST, selfTy, cset, inferred)
-			for k, v := range inferred {
-				if ccopy == nil {
-					ccopy = map[string]int64{}
-				}
-				if _, ok := ccopy[k]; !ok {
-					ccopy[k] = v
-				}
+			if _, ok := ccopy[k]; !ok {
+				ccopy[k] = v
 			}
 		}
 	}
@@ -4640,4 +4629,26 @@ func nonNullTy(elem *Type) *Type {
 		return &c
 	}
 	return &Type{Kind: TyPtr, Elem: elem, Mut: true}
+}
+
+// implConstArgs binds im's const generic parameters from the concrete self
+// type (`impl<T, const N: usize> Trait for [T; N]` on `[u8; 4]`: N = 4); nil
+// when im has none or self does not fix them.
+func (l *lowerer) implConstArgs(im *interp.Impl, selfTy *Type) map[string]int64 {
+	if im == nil || im.Item == nil || im.SelfAST == nil || selfTy == nil {
+		return nil
+	}
+	cset := map[string]bool{}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Kind == syntax.ConstParam {
+			cset[gp.Name] = true
+		}
+	}
+	if len(cset) == 0 {
+		return nil
+	}
+	inferred := map[string]int64{}
+	inferConstParamsFromAST(im.SelfAST, selfTy, cset, inferred)
+	l.inferImplConstsFromStruct(im.SelfAST, selfTy, cset, inferred)
+	return inferred
 }
