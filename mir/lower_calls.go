@@ -845,11 +845,16 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 				}
 			}
 		}
-		if fn, st, sub := fb.l.lookupTraitMethod(qSelf, traitName, last.Name); fn != nil {
-			return callQSelf(fn, st, sub)
-		}
-		if fn, st, sub := fb.l.lookupMethod(qSelf, last.Name); fn != nil {
-			return callQSelf(fn, st, sub)
+		// `<u8>::checked_add(a, b)` (no trait): the primitive's inherent
+		// method comes before any trait's of that name.
+		qPrimInherent := p.QTrait == nil && qSelf != nil && (qSelf.IsNumeric() || qSelf.Kind == TyChar) && isInherentPrimMethod(qSelf, last.Name)
+		if !qPrimInherent {
+			if fn, st, sub := fb.l.lookupTraitMethod(qSelf, traitName, last.Name); fn != nil {
+				return callQSelf(fn, st, sub)
+			}
+			if fn, st, sub := fb.l.lookupMethod(qSelf, last.Name); fn != nil {
+				return callQSelf(fn, st, sub)
+			}
 		}
 		// `<Type>::f(args)` with no trait (macro-expanded `<$ty>::from_le_bytes(..)`) is `Type::f(args)`.
 		if pt, ok := p.QSelf.(*syntax.PathType); ok && p.QTrait == nil && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) > 0 {
@@ -1383,7 +1388,11 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 					return fb.lowerOwnedSliceFrom(e.Args[0], t.Elem)
 				}
 			}
-			if fn, st, sub := fb.l.lookupMethodIn(t, last.Name, fb.mod); fn != nil && !fb.fromImplArgMismatch(fn, last.Name, e.Args) && !refImplViaStrPath(typePath, fn) {
+			// `<u8>::checked_add(*self, *v)` inside num-traits' `impl
+			// CheckedAdd for u8`: the primitive's inherent method, not the
+			// trait's (inherent associated items come first).
+			primInherent := (t.IsNumeric() || t.Kind == TyChar) && isInherentPrimMethod(t, last.Name)
+			if fn, st, sub := fb.l.lookupMethodIn(t, last.Name, fb.mod); fn != nil && !primInherent && !fb.fromImplArgMismatch(fn, last.Name, e.Args) && !refImplViaStrPath(typePath, fn) {
 				sub = fb.collectTurboArgs(fn, last.Args, sub)
 				return fb.emitUserCall(fn, st, sub, nil, e.Args, want, e.Pos)
 			}
@@ -6546,7 +6555,9 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: prev + "_" + last, Elems: []Operand{arr}, Type: pt})
 			return Operand{Kind: OpCopy, Place: tmp}, true
 		}
-		if fn, st, sub := fb.l.lookupMethod(pt, last); fn != nil {
+		// `<u8>::checked_add(*self, *v)` inside `impl CheckedAdd for u8`
+		// (num-traits): the primitive's inherent method comes first.
+		if fn, st, sub := fb.l.lookupMethod(pt, last); fn != nil && !((pt.IsNumeric() || pt.Kind == TyChar) && isInherentPrimMethod(pt, last)) {
 			sub = fb.collectTurboArgs(fn, p.Segments[len(p.Segments)-1].Args, sub)
 			if fn.Item != nil && fn.Item.Sig.SelfParam != nil && len(args) >= 1 {
 				// The operand has the self parameter's type: `&self` takes `&T`
@@ -7110,7 +7121,9 @@ func isInherentPrimMethod(t *Type, name string) bool {
 		"checked_rem_euclid", "checked_div_euclid", "wrapping_rem_euclid", "wrapping_div_euclid", "div_ceil",
 		"leading_zeros", "trailing_zeros", "count_ones", "count_zeros", "leading_ones", "trailing_ones",
 		"reverse_bits", "swap_bytes", "rotate_left", "rotate_right", "to_le", "to_be",
-		"is_power_of_two", "next_power_of_two":
+		"is_power_of_two", "next_power_of_two", "from_str_radix", "from_le_bytes", "from_be_bytes", "from_ne_bytes",
+		"checked_pow", "saturating_pow", "wrapping_pow", "overflowing_pow", "isqrt", "ilog", "ilog2", "ilog10",
+		"checked_ilog2", "checked_ilog10", "min_value", "max_value":
 		return isInt
 	case "to_bits", "is_nan", "is_infinite", "is_finite", "is_normal", "is_subnormal", "is_sign_positive", "is_sign_negative", "classify",
 		"mul_add", "hypot", "atan2", "copysign", "cbrt", "exp2", "log", "log2", "log10",
@@ -7887,7 +7900,8 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			}
 		}
 	}
-	if bounds := fb.recvTraitBounds(e.Recv); len(bounds) > 0 {
+	primInherentRecv := isPrimRecv(recvTy) && isInherentPrimMethod(recvTy, e.Method) && !fb.boundParamOffers(recvTy, e.Method)
+	if bounds := fb.recvTraitBounds(e.Recv); len(bounds) > 0 && !primInherentRecv {
 		for _, b := range bounds {
 			if fn, st, sub := fb.l.lookupTraitMethodWithTraitArgs(recvTy, b.traitName, e.Method, b.args); fn != nil {
 				foundFn, foundSelf, foundSub = fn, st, sub

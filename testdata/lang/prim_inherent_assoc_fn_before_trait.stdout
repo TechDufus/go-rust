@@ -1,0 +1,2 @@
+Ok(-255) Err("invalid digit found in string")
+Ok(1.5) true

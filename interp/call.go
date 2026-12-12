@@ -1501,6 +1501,29 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		}
 		fail(pos, "type annotations needed for `%s::%s`", t, a.Name)
 	}
+	// `<u8>::checked_add(*self, *v)` inside num-traits' `impl CheckedAdd for
+	// u8`: the primitive's inherent method, not the trait's.
+	if a.Trait == nil && t.Def.Kind == TDPrim && len(argExprs) > 0 && !primTraitMethodNames[a.Name] {
+		if nf := nativeAssocFn(t.Def, a.Name); nf != nil {
+			args := in.evalArgs(argExprs, fr, nil)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			in.callPos = pos
+			return nf(in, args, in.assocWant(t, a, want, fr))
+		}
+		if nm := nativeMethodFor(t.Def, a.Name); nm != nil {
+			var wants []*Ty
+			if t.Def.IntK != IUnk || t.Def.FloatK != 0 {
+				wants = []*Ty{t}
+			}
+			args := in.evalArgs(argExprs, fr, wants)
+			if in.ctl != ctlNone {
+				return unitV
+			}
+			return in.invokeMethod(&methodRef{native: nm}, args[0], args[1:], want, pos)
+		}
+	}
 	fn, im, cv, native := in.findAssoc(t, a.Name, a.Trait)
 	var traitArgs []*Ty
 	if a.TraitArgs != nil && !a.TraitArgs.Paren {
@@ -3689,4 +3712,13 @@ func (in *Interp) bindImplParamDefaults(im *Impl, fr *Frame) {
 			fr.tyEnv[p] = d
 		}
 	}
+}
+
+// primTraitMethodNames are std trait methods the interpreter implements
+// natively on primitives: `u8::clone(&x)` is not an inherent call.
+var primTraitMethodNames = map[string]bool{
+	"clone": true, "to_string": true, "into": true, "try_into": true, "from": true, "try_from": true,
+	"eq": true, "ne": true, "cmp": true, "partial_cmp": true, "lt": true, "le": true, "gt": true, "ge": true,
+	"hash": true, "fmt": true, "default": true, "to_owned": true, "borrow": true, "as_ref": true,
+	"add": true, "sub": true, "mul": true, "div": true, "rem": true, "neg": true, "not": true,
 }
