@@ -472,6 +472,7 @@ func init() {
 		{"io", "Empty", nil},
 		{"env", "Args", nil},
 		{"fs", "Metadata", nil},
+		{"fs", "Permissions", nil},
 	}...)
 
 	// io::Error
@@ -983,6 +984,33 @@ func (m *MetadataObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos s
 	sb.WriteString("Metadata { .. }")
 }
 
+// rawMode is the stat st_mode bits of fi (Go's FileMode renumbers them).
+func rawMode(fi os.FileInfo) uint32 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint32(st.Mode)
+	}
+	return uint32(fi.Mode().Perm())
+}
+
+// PermissionsObj is std::fs::Permissions: unix mode bits.
+type PermissionsObj struct {
+	mode uint32
+}
+
+func (*PermissionsObj) TypeName() string { return "Permissions" }
+
+func (p *PermissionsObj) clone(in *Interp, pos syntax.Pos) Value {
+	return nativeV(&PermissionsObj{mode: p.mode})
+}
+
+func (p *PermissionsObj) eq(in *Interp, other Value, pos syntax.Pos) (bool, bool) {
+	o, ok := unwrapRefs(other).R.(*PermissionsObj)
+	if !ok {
+		return false, false
+	}
+	return p.mode == o.mode, true
+}
+
 func fsPath(v Value) string {
 	v = deref(v)
 	if v.T == VEnum && v.Enum().Def.Name == "Cow" && len(v.Enum().F) == 1 {
@@ -1240,7 +1268,46 @@ func initFs() {
 		"len": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return uintV(U64, uint64(recv.R.(*MetadataObj).info.Size()))
 		},
+		"permissions": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return nativeV(&PermissionsObj{mode: rawMode(recv.R.(*MetadataObj).info)})
+		},
+		"mode": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U32, uint64(rawMode(recv.R.(*MetadataObj).info)))
+		},
 	})
+	methods("Permissions", map[string]NativeMethod{
+		// unix: no write bit for anyone.
+		"readonly": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return boolV(recv.R.(*PermissionsObj).mode&0o222 == 0)
+		},
+		"set_readonly": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			p := recv.R.(*PermissionsObj)
+			if deref(args[0]).N != 0 {
+				p.mode &^= 0o222
+			} else {
+				p.mode |= 0o222
+			}
+			return unitV
+		},
+		"mode": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return uintV(U32, uint64(recv.R.(*PermissionsObj).mode))
+		},
+		"set_mode": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			recv.R.(*PermissionsObj).mode = uint32(deref(args[0]).N)
+			return unitV
+		},
+	})
+	assocFns("Permissions", map[string]NativeFn{
+		"from_mode": func(in *Interp, args []Value, want *Ty) Value {
+			return nativeV(&PermissionsObj{mode: uint32(deref(args[0]).N)})
+		},
+	})
+	freeFns["std::fs::set_permissions"] = func(in *Interp, args []Value, want *Ty) Value {
+		if err := os.Chmod(fsPath(args[0]), os.FileMode(deref(args[1]).R.(*PermissionsObj).mode&0o777)); err != nil {
+			return in.fsErr(err)
+		}
+		return okV(unitV)
+	}
 
 	pathFsMethods := map[string]NativeMethod{
 		"exists": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {

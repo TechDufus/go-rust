@@ -35,7 +35,7 @@ func debugBuilderTy(name string) *Type {
 // constructors on a Formatter, and the methods of a builder.
 func (fb *fnBuilder) lowerFmtBuilderMethod(base Place, bty *Type, e *syntax.MethodCallExpr) (Operand, bool) {
 	okResult := func() Operand {
-		rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+		rt := fb.l.fmtResultTy()
 		tmp := fb.newTemp(rt)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 		return Operand{Kind: OpCopy, Place: tmp}

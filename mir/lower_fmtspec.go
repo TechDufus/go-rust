@@ -15,7 +15,7 @@ func (fb *fnBuilder) lowerFormatterSpecMethod(base Place, e *syntax.MethodCallEx
 		return Operand{Kind: OpCopy, Place: tmp}, true
 	}
 	okResult := func() Operand {
-		rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+		rt := fb.l.fmtResultTy()
 		tmp := fb.newTemp(rt)
 		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 		return Operand{Kind: OpCopy, Place: tmp}

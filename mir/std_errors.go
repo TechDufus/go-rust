@@ -56,6 +56,13 @@ var stdErrorStructs = map[string]stdErrorStruct{
 	"TryReserveError": {field: "kind", kind: "TryReserveErrorKind", msgs: []string{
 		"memory allocation failed because the computed capacity exceeded the collection's maximum",
 	}},
+	// fmt::Error, a unit struct.
+	"Error": {msgs: []string{"an error occurred when formatting an argument"}},
+}
+
+// fmtResultTy is fmt::Result, `Result<(), fmt::Error>`.
+func (l *lowerer) fmtResultTy() *Type {
+	return &Type{Kind: TyResult, Ok: UnitTy, Err: l.stdErrorType("Error")}
 }
 
 func stdErrorCName(name string) string { return "gr_ty_std__" + name }
@@ -250,7 +257,7 @@ func (l *lowerer) stdErrorFmtFn(ty *Type) string {
 	if _, exists := l.fnMap[name]; exists {
 		return name
 	}
-	rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+	rt := l.fmtResultTy()
 	self := &Type{Kind: TyRef, Elem: ty}
 	mfn := &Function{
 		Name:    name,

@@ -861,6 +861,7 @@ pub mod __gorust_io {
     const FS_COPY: i32 = 6;
     const FS_STAT: i32 = 7;
     const FS_LSTAT: i32 = 8;
+    const FS_CHMOD: i32 = 9;
 
     fn fs_op(op: i32, p: &str, q: &str, out: &mut [u64; 4]) -> R<()> {
         let code = unsafe { gr_sys_fs(op, p.as_ptr(), p.len(), q.as_ptr(), q.len(), out.as_mut_ptr()) };
@@ -894,6 +895,44 @@ pub mod __gorust_io {
         pub fn mode(&self) -> u32 {
             self.mode as u32
         }
+        pub fn permissions(&self) -> FsPermissions {
+            FsPermissions { mode: self.mode as u32 }
+        }
+    }
+
+    // std::fs::Permissions: the stat mode bits.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct FsPermissions {
+        mode: u32,
+    }
+
+    impl FsPermissions {
+        // No write bit for anyone, as std's unix `readonly`.
+        pub fn readonly(&self) -> bool {
+            self.mode & 0o222 == 0
+        }
+        pub fn mode(&self) -> u32 {
+            self.mode
+        }
+        // std's unix set_readonly clears / sets every write bit.
+        pub fn set_readonly(&mut self, readonly: bool) {
+            if readonly {
+                self.mode &= !0o222;
+            } else {
+                self.mode |= 0o222;
+            }
+        }
+        pub fn set_mode(&mut self, mode: u32) {
+            self.mode = mode;
+        }
+        pub fn from_mode(mode: u32) -> FsPermissions {
+            FsPermissions { mode }
+        }
+    }
+
+    pub fn fs_set_permissions(p: &str, perm: FsPermissions) -> R<()> {
+        let mut out = [perm.mode as u64, 0, 0, 0];
+        fs_op(FS_CHMOD, p, "", &mut out)
     }
 
     impl fmt::Debug for FsMetadata {

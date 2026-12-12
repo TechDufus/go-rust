@@ -1352,6 +1352,7 @@ int gr_sys_fs(int op, const uint8_t *p, size_t plen, const uint8_t *q, size_t ql
         out[1] = (uint64_t)st.st_size;
         out[2] = (uint64_t)st.st_mode;
         break;
+    case 9: rc = chmod(a, (mode_t)(out[0] & 07777)) == 0 ? 0 : errno; break;
     default: rc = EINVAL;
     }
     free(a);

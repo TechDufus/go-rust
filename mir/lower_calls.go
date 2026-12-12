@@ -4628,7 +4628,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				Type:      StringTy,
 			})
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "fmt_write_str", Elems: []Operand{fOp, {Kind: OpCopy, Place: st}}, Type: UnitTy})
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+			rt := fb.l.fmtResultTy()
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}, true
@@ -5822,6 +5822,10 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		case "write":
 			if len(args) == 2 {
 				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy), fb.bytesArg(fb.lowerExpr(args[1], nil))}
+			}
+		case "set_permissions":
+			if len(args) == 2 {
+				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy), fb.lowerExpr(args[1], nil)}
 			}
 		}
 		if ops != nil {
@@ -17534,7 +17538,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 					FmtPieces: []syntax.FmtPiece{{IsArg: true, Arg: 0, Spec: syntax.FmtSpec{WidthArg: -1, Prec: -1, PrecArg: -1, Trait: fb.implFmtTrait(), Runtime: true}}},
 					Type:      UnitTy,
 				})
-				rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+				rt := fb.l.fmtResultTy()
 				if want != nil && want.Kind == TyResult {
 					rt = want
 				}
@@ -17555,7 +17559,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				refP := fb.refOfPlace(base, true)
 				fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "string_push_str", Elems: []Operand{{Kind: OpCopy, Place: refP}, s}, Type: UnitTy})
 			}
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+			rt := fb.l.fmtResultTy()
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
@@ -17583,7 +17587,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 					return fb.emitUserCallOps(fn, st, sub, &self, []Operand{fb.coerce(Operand{Kind: OpCopy, Place: s}, StrTy)}, nil, e.Pos)
 				}
 			}
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+			rt := fb.l.fmtResultTy()
 			tmp := fb.newTemp(rt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_ok", Elems: []Operand{fb.unitOp()}, Type: rt})
 			return Operand{Kind: OpCopy, Place: tmp}
@@ -17593,7 +17597,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		// Result of `write!(w, ...)` macro expansion: append to the writer.
 		if len(e.Args) == 1 {
 			s := fb.lowerExpr(e.Args[0], StringTy)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
+			rt := fb.l.fmtResultTy()
 			if bty.Kind != TyFormatter && bty.Kind != TyString {
 				rt.Err = fb.l.ioErrTy()
 			}

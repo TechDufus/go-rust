@@ -1567,6 +1567,9 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 	case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error", "TryReserveError":
 		return l.stdErrorType(name)
 	case "Error":
+		if len(p.Segments) >= 2 && p.Segments[len(p.Segments)-2].Name == "fmt" {
+			return l.stdErrorType("Error")
+		}
 		return StringTy
 	case "Bytes":
 		return &Type{Kind: TyVec, Elem: U8Ty}
@@ -1977,6 +1980,9 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 		case "ParseIntError", "ParseFloatError", "ParseBoolError", "ParseCharError", "TryFromIntError", "CharTryFromError", "Utf8Error", "FromUtf8Error", "TryReserveError":
 			return l.stdErrorType(d.Name)
 		case "Error", "TryFromSliceError":
+			if d.Name == "Error" && d.Mod != nil && (d.Mod.Path == "fmt" || strings.HasSuffix(d.Mod.Path, "::fmt")) {
+				return l.stdErrorType("Error")
+			}
 			return StringTy
 		case "Bytes":
 			return &Type{Kind: TyVec, Elem: U8Ty}

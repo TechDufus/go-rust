@@ -3220,6 +3220,18 @@ pub mod os {
                 fn into_vec(self) -> crate::vec::Vec<u8>;
             }
         }
+        // Permissions / Metadata mode bits; the methods are the native
+        // types' own (inherent natively, native in the interpreter).
+        pub mod fs {
+            pub trait PermissionsExt {
+                fn mode(&self) -> u32;
+                fn set_mode(&mut self, mode: u32);
+                fn from_mode(mode: u32) -> Self;
+            }
+            pub trait MetadataExt {
+                fn mode(&self) -> u32;
+            }
+        }
     }
 }
 
