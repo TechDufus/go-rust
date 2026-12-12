@@ -99,6 +99,79 @@ func (in *inferer) iterIntoIter(recv *term) *term {
 	return nil
 }
 
+// vecTurbo is the term of a turbofish written `Vec<X>` naming std's Vec,
+// with `_` a fresh variable, else nil.
+func (in *inferer) vecTurbo(t syntax.Type) *term {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil || pt.Path.QSelf != nil || len(pt.Path.Segments) == 0 {
+		return nil
+	}
+	seg := pt.Path.Segments[len(pt.Path.Segments)-1]
+	if seg.Name != "Vec" || seg.Args == nil || len(seg.Args.Args) != 1 || seg.Args.Args[0].Type == nil {
+		return nil
+	}
+	if r := find(in.resolve(t)); r.k != tCon || r.def != vecDef {
+		return nil
+	}
+	if _, inf := seg.Args.Args[0].Type.(*syntax.InferType); inf {
+		return con(vecDef, newVar(litNone))
+	}
+	return con(vecDef, in.resolve(seg.Args.Args[0].Type))
+}
+
+// intoIterItem is the item type of u as an IntoIterator (Vec, array,
+// slice reference, Option, std iterators). Anything else (a user iterator,
+// whose `Item` may be `&'a T`) is the error term: it binds nothing, so a
+// later pattern (`matches!(p, Pred::Ty(_))`) cannot settle it wrongly.
+func (in *inferer) intoIterItem(u *term) *term {
+	r := find(u)
+	if ii := in.iterIntoIter(r); ii != nil && len(ii.args) == 1 {
+		return ii.args[0]
+	}
+	if r.k == tCon && len(r.args) == 1 && (r.def == optionDef || (r.def.Name == "IntoIter" && r.def.Kind == TDNative)) {
+		return r.args[0]
+	}
+	if it := in.userIterItem(r); it != nil {
+		return it
+	}
+	return errT
+}
+
+// userIterItem is `<r as Iterator>::Item` for a user type with exactly one
+// `impl Iterator` (syn's `punctuated::Iter<'a, T>`: `type Item = &'a T`),
+// instantiated at r's arguments; nil otherwise.
+func (in *inferer) userIterItem(r *term) *term {
+	if r.k != tCon || r.def == nil || in.ck.in.g.iteratorTrait == nil {
+		return nil
+	}
+	var found *Impl
+	for _, im := range in.ck.in.g.userImpls {
+		if im.SelfDef != r.def || im.Trait != in.ck.in.g.iteratorTrait {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = im
+	}
+	if found == nil || found.Types["Item"] == nil {
+		return nil
+	}
+	snap := in.snapshot()
+	sub, env, ok := in.implInstance(found, r)
+	if !ok {
+		in.rollback(snap)
+		return nil
+	}
+	var t *Ty
+	in.ck.quiet(func() { t = in.ck.in.resolveTyIn(found.Types["Item"], found.Mod, env, nil) })
+	if t == nil {
+		in.rollback(snap)
+		return nil
+	}
+	return in.fromTy(t, sub)
+}
+
 // iterOrIntoIter returns `Iter<T>` if recv is already `Iter<T>` or `IntoIter<T>`
 // or if expr is a `.into_iter()` call on an array, Vec, or reference to one.
 func (in *inferer) iterOrIntoIter(expr syntax.Expr, ty *term) *term {

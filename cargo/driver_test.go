@@ -349,6 +349,91 @@ fn main() {
 	}
 }
 
+// An attribute macro reached through a re-export (`#[facade::strip]`, as
+// `#[zerovec::make_ule]`) receives the item's later attributes as input:
+// `#[facade::helper(..)]` names nothing in `facade` and must not be judged.
+func TestCargoReexportedAttrMacroConsumesHelperAttr(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "Cargo.toml"), `
+[workspace]
+members = ["strip_mac", "facade", "app"]
+`)
+	writeFile(t, filepath.Join(ws, "strip_mac", "Cargo.toml"), `
+[package]
+name = "strip_mac"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+`)
+	writeFile(t, filepath.Join(ws, "strip_mac", "src", "lib.rs"), `
+extern crate proc_macro;
+use proc_macro::{TokenStream, TokenTree};
+
+#[proc_macro_attribute]
+pub fn strip(_attr: TokenStream, input: TokenStream) -> TokenStream {
+    let toks: Vec<TokenTree> = input.into_iter().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if let TokenTree::Punct(p) = &toks[i] {
+            if p.as_char() == '#' && i + 1 < toks.len() {
+                if let TokenTree::Group(g) = &toks[i + 1] {
+                    if g.to_string().contains("helper") {
+                        i += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out.into_iter().collect()
+}
+`)
+	writeFile(t, filepath.Join(ws, "facade", "Cargo.toml"), `
+[package]
+name = "facade"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+strip_mac = { path = "../strip_mac" }
+`)
+	writeFile(t, filepath.Join(ws, "facade", "src", "lib.rs"), `
+pub use strip_mac::strip;
+pub fn tag() -> u8 { 7 }
+`)
+	writeFile(t, filepath.Join(ws, "app", "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+facade = { path = "../facade" }
+`)
+	writeFile(t, filepath.Join(ws, "app", "src", "main.rs"), `
+#[facade::strip]
+#[derive(Debug)]
+#[facade::helper(Debug)]
+struct S(u8);
+
+fn main() {
+    println!("{:?} {}", S(5), facade::tag());
+}
+`)
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(ws, "Cargo.toml"), "-p", "app"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	if want := "S(5) 7\n"; outBuf.String() != want {
+		t.Fatalf("output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}
+
 func TestCargoRealCStaticLibFFI(t *testing.T) {
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("cc not found")

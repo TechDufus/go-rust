@@ -593,7 +593,17 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 			if r.mut && mode != ibRef {
 				m = ibRefMut
 			}
-			in.pat(p, r.args[0], m)
+			inner := r.args[0]
+			// For lowering (allCrates), `&T` with T still open does not let
+			// the pattern settle T: rustc knew T here, and it may itself be a
+			// reference (yoke-derive's `matches!(p, WherePredicate::Type(_))`
+			// over syn's `Iter<'a, T>` items, `&&WherePredicate`).
+			if in.ck.allCrates {
+				if v := find(inner); v.k == tVar && v.lit == litNone {
+					inner = errT
+				}
+			}
+			in.pat(p, inner, m)
 			return
 		}
 	}
@@ -1845,17 +1855,67 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			return in.iterClonedCopied(e, it.args[0])
 		}
 	}
+	// `let v: Vec<_> = it.collect();` / `it.collect::<Vec<_>>()`: Vec<T>:
+	// FromIterator<T>, so the element is the item type, settled before later
+	// uses (rustc selects the impl first): `is_blank(s)` on `v.last()` must
+	// not bind it through a `&String -> &str` coercion (clap_derive's
+	// extract_doc_comment).
+	if e.Method == "collect" && len(e.Args) == 0 && in.stdRuleApplies("collect", recv) {
+		if it := in.iterOrIntoIter(e.Recv, recv); it != nil && len(it.args) == 1 {
+			if e.Turbo == nil && exp != nil {
+				if t := find(exp); t.k == tCon && t.def == vecDef && len(t.args) == 1 {
+					in.try(t.args[0], it.args[0])
+				}
+			} else if e.Turbo != nil && !e.Turbo.Paren && len(e.Turbo.Args) == 1 && e.Turbo.Args[0].Type != nil {
+				if t := in.vecTurbo(e.Turbo.Args[0].Type); t != nil {
+					in.try(t.args[0], it.args[0])
+					if exp != nil {
+						in.try(exp, t)
+					}
+					return t
+				}
+			}
+		}
+	}
+	// `it.flat_map(f)`: f is typed as `fn(T) -> U` (closures get their
+	// parameter), and the result iterates U's items.
+	if e.Method == "flat_map" && len(e.Args) == 1 && e.Turbo == nil && in.stdRuleApplies("flat_map", recv) {
+		if it := in.iterOrIntoIter(e.Recv, recv); it != nil && len(it.args) == 1 {
+			u := newVar(litNone)
+			ft := &term{k: tFn, args: []*term{it.args[0], u}}
+			in.try(in.exprExp(e.Args[0], ft), ft)
+			return con(iterDef, in.intoIterItem(u))
+		}
+	}
+	// `s.to_owned()` on str / String is a String, on a slice a Vec.
+	if e.Method == "to_owned" && len(e.Args) == 0 && e.Turbo == nil && in.stdRuleApplies("to_owned", recv) {
+		switch b := in.autoderef(recv); {
+		case b.k == tCon && (b.def == strDef || b.def == stringDef):
+			return con(stringDef)
+		case b.k == tSlice && len(b.args) == 1:
+			return con(vecDef, b.args[0])
+		}
+	}
 	// `iter.unzip()` into an annotated `(Vec<_>, Vec<_>)`: each Vec's element is
 	// that half of the item pair (rayon-core's workers / stealers, whose T is
 	// fixed by a later `stealers.into_iter().map(ThreadInfo::new)`).
 	// For lowering (allCrates), `stealers.into_iter()` on a Vec / array (or a
 	// reference to one) is std's IntoIterator even where some user type
 	// implements IntoIterator (rayon), which keeps the std signature table out
-	// of `into_iter`. `gorust check` keeps std's nominal IntoIter<T>: a field or
-	// return type naming it would not unify with the iterator term.
+	// of `into_iter`.
 	if e.Method == "into_iter" && len(e.Args) == 0 && e.Turbo == nil && ck.in.g.userMethods["into_iter"] && ck.allCrates {
 		if ii := in.iterIntoIter(recv); ii != nil {
 			return ii
+		}
+	}
+	// An owned `Vec<T>.into_iter()` is std's nominal `vec::IntoIter<T>`: a
+	// field or return type naming it unifies (syn's Punctuated, clap's
+	// FlatSet), and its iterator methods are Iter's (see stdKey).
+	if e.Method == "into_iter" && len(e.Args) == 0 && e.Turbo == nil && !ck.in.g.userMethods["into_iter"] {
+		if r := find(recv); r.k == tCon && r.def == vecDef && len(r.args) == 1 {
+			if d := nativeDefs["IntoIter"]; d != nil {
+				return con(d, r.args[0])
+			}
 		}
 	}
 	// (For lowering, allCrates, a user `unzip` elsewhere, rayon's

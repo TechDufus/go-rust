@@ -62,7 +62,7 @@ func (ck *checker) featureGates(f *syntax.File) {
 	for _, gt := range ck.in.g.macroGates {
 		ck.errorf(gt.Pos, "E0658", "%s", gt.Msg)
 	}
-	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs}
+	g := &gateWalker{ck: ck, seen: map[uintptr]bool{}, exprAttrs: f.ExprAttrs, macroInput: map[syntax.Pos]bool{}}
 	g.walk(reflect.ValueOf(f), gateNone)
 	for _, it := range ck.expandedItems {
 		for _, a := range itemAttrs(it) {
@@ -102,6 +102,10 @@ type gateWalker struct {
 	// inConst is true while walking inside a const fn, const item, static
 	// item, or const block (for gating `?` in const contexts).
 	inConst bool
+	// macroInput marks the attributes following an attribute macro on the
+	// same item: they are the macro's input (`#[zerovec::derive(Debug)]` after
+	// `#[zerovec::make_ule(..)]`), consumed before any resolution.
+	macroInput map[syntax.Pos]bool
 }
 
 func (g *gateWalker) report(pos syntax.Pos, format string, args ...any) {
@@ -138,6 +142,19 @@ func (g *gateWalker) walk(v reflect.Value, ctx gateCtx) {
 					}
 				}
 				return
+			}
+			if f := v.Elem().FieldByName("Attrs"); f.IsValid() && f.Type() == reflect.TypeOf([]syntax.Attr(nil)) {
+				attrs := f.Interface().([]syntax.Attr)
+				for i, a := range attrs {
+					// Through a re-export too: `zerovec::make_ule` is
+					// zerovec_derive's `make_ule`.
+					if g.ck.in.g.procMacroAttrs[a.Path] != nil || g.ck.in.g.procMacroAttrs[a.Path[strings.LastIndex(a.Path, ":")+1:]] != nil {
+						for _, b := range attrs[i+1:] {
+							g.macroInput[b.Pos] = true
+						}
+						break
+					}
+				}
 			}
 		}
 		if v.CanInterface() && g.node(v.Interface(), &ctx) {
@@ -434,6 +451,9 @@ func (g *gateWalker) abi(abi string, pos syntax.Pos) {
 }
 
 func (g *gateWalker) attr(a syntax.Attr) {
+	if g.macroInput[a.Pos] {
+		return
+	}
 	switch {
 	case strings.HasPrefix(a.Path, "rustc_") || a.Path == "pattern_complexity_limit":
 		g.report(attrNamePos(a), "use of an internal attribute")

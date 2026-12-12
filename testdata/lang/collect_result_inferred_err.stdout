@@ -1,0 +1,2 @@
+Ok(12)
+Err(Error("bad x"))

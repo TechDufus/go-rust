@@ -226,6 +226,16 @@ func (in *inferer) stdMethod(e *syntax.MethodCallExpr, recv *term) *term {
 	return nil
 }
 
+// stdRuleApplies reports whether std's method of this name is the one a call
+// on recv reaches: no user trait declares it, or (for lowering, allCrates)
+// none whose impls could cover recv.
+func (in *inferer) stdRuleApplies(method string, recv *term) bool {
+	if in.ck.allCrates {
+		return !in.userTraitMethodMayApply(method, recv)
+	}
+	return !in.ck.in.g.userMethods[method]
+}
+
 // userTraitMethodMayApply reports whether a user trait impl declaring method
 // could cover recv (or what it derefs to): a blanket impl, an impl whose self
 // type is not a plain path, or one for recv's own type definition.

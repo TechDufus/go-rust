@@ -1608,8 +1608,10 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				fb.emptyVecLet = false
 				fb.syncVecWrap = nil
 				// `let mut v = vec![1, 2]; f(&mut v)` with `f(&mut [usize])`:
-				// the use shows the slice; the binding itself is the Vec.
-				if initHint != nil && (isVecInit(x.Init) || isVecTypeAST(x.Type)) {
+				// the use shows the slice; the binding itself is the Vec. So
+				// for a collect (no FromIterator for slices): clap_derive's
+				// `let fields = ...collect::<Result<Vec<_>, _>>()?; gen(&fields)`.
+				if initHint != nil && (isVecInit(x.Init) || isVecTypeAST(x.Type) || isCollectInit(x.Init)) {
 					sh := initHint
 					for sh.Kind == TyRef && sh.Elem != nil {
 						sh = sh.Elem
@@ -5570,4 +5572,15 @@ func slicePatHasRest(sp *syntax.SlicePat) bool {
 		}
 	}
 	return false
+}
+
+// isCollectInit reports whether e is `.collect()` (turbofish or not),
+// optionally behind `?`.
+func isCollectInit(e syntax.Expr) bool {
+	e = unwrapParens(e)
+	if te, ok := e.(*syntax.TryExpr); ok {
+		e = unwrapParens(te.X)
+	}
+	mc, ok := e.(*syntax.MethodCallExpr)
+	return ok && mc.Method == "collect" && len(mc.Args) == 0
 }

@@ -479,7 +479,13 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 		}
 	}
 	if rng, isRng := src.(*syntax.RangeExpr); isRng && rng.Lo != nil && rng.Hi != nil {
-		lo := fb.lowerExpr(rng.Lo, nil)
+		// `(0..5).map(|i| ..)`: an unsuffixed bound takes the type the checker
+		// settled from later uses (`Vec<u64>` of the results), not i32.
+		var loHint *Type
+		if t := fb.l.inferredExpr(fb.def, rng.Lo, fb.tyArgs); t != nil && t.IsInt() {
+			loHint = t
+		}
+		lo := fb.lowerExpr(rng.Lo, loHint)
 		hi := fb.lowerExpr(rng.Hi, lo.Type())
 		elemTy := lo.Type()
 		if lo.Kind == OpConst && hi.Type() != nil && hi.Type().IsInt() && !TypeEq(lo.Type(), hi.Type()) {
@@ -694,6 +700,14 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	enumVar := fb.newTemp(UsizeTy)
 	fb.emitAssign(enumVar, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
 	stageCounters := fb.initStageCounters(active)
+	// take_while over owned items that need drop: once it fails, the rest of
+	// the source drops (rustc drops the inner iterator with them).
+	var taking Place
+	drain := !yieldRef && hasStageKind(active, "take_while") && fb.l.needsDrop(srcElem)
+	if drain {
+		taking = fb.newTemp(BoolTy)
+		fb.emitAssign(taking, Rvalue{Kind: RvUse, Left: fb.boolOp(true), Type: BoolTy})
+	}
 
 	condBB := fb.newBlock()
 	bodyBB := fb.newBlock()
@@ -718,6 +732,14 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	elemP := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjIndex, IndexLocal: realIdx.Local, Type: srcElem}), Type: srcElem}
 	if yieldRef {
 		elemP = fb.refOfPlace(elemP, yieldMut)
+	}
+	if drain {
+		liveBB, restBB := fb.newBlock(), fb.newBlock()
+		fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: taking}, Targets: []SwitchTarget{{Value: 1, Target: liveBB}}, Otherwise: restBB})
+		fb.cur = restBB
+		fb.emitDropPlace(elemP)
+		fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+		fb.cur = liveBB
 	}
 	item := Operand{Kind: OpCopy, Place: elemP}
 
@@ -770,13 +792,25 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, stepBB)})
 			fb.cur = keepBB
 		case "take_while":
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			stopBB := fb.rejectTarget(item, exitBB)
+			if drain {
+				stopBB = fb.newBlock()
+				saved := fb.cur
+				fb.cur = stopBB
+				if t := item.Type(); t != nil && t.Kind != TyRef && fb.l.needsDrop(t) {
+					fb.emitDropPlace(fb.toPlace(item))
+				}
+				fb.emitAssign(taking, Rvalue{Kind: RvUse, Left: fb.boolOp(false), Type: BoolTy})
+				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				fb.cur = saved
+			}
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stopBB})
 			fb.cur = keepBB
 		case "map":
 			var mapHint *Type
@@ -1062,13 +1096,13 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, x.Pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, stepBB)})
 			fb.cur = keepBB
 		case "take_while":
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, x.Pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, exitBB)})
 			fb.cur = keepBB
 		case "map":
 			item = fb.applyMapper(st.arg, item, nil, x.Pos)
@@ -1197,12 +1231,12 @@ func (fb *fnBuilder) lowerChainedForEach(recv syntax.Expr, bodyFn syntax.Expr, p
 		case "filter":
 			pred := fb.applyMapper(st.arg, item, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: stepBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, stepBB)})
 			fb.cur = keepBB
 		case "take_while":
 			pred := fb.applyMapper(st.arg, item, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, exitBB)})
 			fb.cur = keepBB
 		case "map":
 			item = fb.applyMapper(st.arg, item, nil, pos)
@@ -1483,13 +1517,13 @@ func (fb *fnBuilder) runCustomIterLoop(
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: condBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, condBB)})
 			fb.cur = keepBB
 		case "take_while":
 			refItem := fb.refOfPlace(fb.toPlace(item), false)
 			pred := fb.applyMapper(st.arg, Operand{Kind: OpCopy, Place: refItem}, BoolTy, pos)
 			keepBB := fb.newBlock()
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: exitBB})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: fb.rejectTarget(item, exitBB)})
 			fb.cur = keepBB
 		case "map":
 			var mapHint *Type
@@ -1990,4 +2024,21 @@ func (fb *fnBuilder) lowerCustomIterTerminal(base Place, stages []iterStage, mod
 		return Operand{Kind: OpCopy, Place: res}, true
 	}
 	return Operand{}, false
+}
+
+// rejectTarget is where an iterator stage sends an item it rejects
+// (filter / take_while): a block dropping the item first when it is an owned
+// value that needs drop, else target itself.
+func (fb *fnBuilder) rejectTarget(item Operand, target BlockID) BlockID {
+	t := item.Type()
+	if item.Kind == OpConst || t == nil || t.Kind == TyRef || !fb.l.needsDrop(t) {
+		return target
+	}
+	bb := fb.newBlock()
+	saved := fb.cur
+	fb.cur = bb
+	fb.emitDropPlace(fb.toPlace(item))
+	fb.terminate(Terminator{Kind: TermGoto, Target: target})
+	fb.cur = saved
+	return bb
 }

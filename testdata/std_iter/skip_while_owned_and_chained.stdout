@@ -1,0 +1,6 @@
+["a", "b", " ", "c"]
+[5, 1, 7]
+drop x
+kept 2
+drop y
+drop z

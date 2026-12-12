@@ -8065,6 +8065,10 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			// `it.next().and_then(|x| x.parse().ok()).unwrap_or(0)` wanted as
 			// u64 (libc build.rs): the closure's Option carries the payload.
 			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyOption, Elem: want}))
+		} else if isBareNonePath(e.Recv) {
+			// `None.unwrap_or_else(String::new)` wanted as String: the
+			// payload is the wanted type.
+			recvPlace = fb.toPlace(fb.lowerExpr(e.Recv, &Type{Kind: TyOption, Elem: want}))
 		} else {
 			recvPlace = fb.lowerPlace(e.Recv)
 		}
@@ -9054,6 +9058,14 @@ func (fb *fnBuilder) tryLowerIterTerminal(e *syntax.MethodCallExpr, want *Type) 
 		colWant := want
 		if colWant == nil && e.Turbo != nil && len(e.Turbo.Args) > 0 && e.Turbo.Args[0].Type != nil {
 			colWant = fb.l.resolveType(e.Turbo.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
+			// `collect::<Result<Vec<_>, _>>()`: the `_` error is the items'
+			// (`|s| { let v = parse(s)?; Ok(v) }`), not Result's String
+			// default; the collect fills an open Err from them.
+			if colWant != nil && colWant.Kind == TyResult && turboErrInferred(e.Turbo.Args[0].Type) {
+				cw := *colWant
+				cw.Err = nil
+				colWant = &cw
+			}
 		}
 		if colWant != nil && (colWant.Kind == TyHashMap || colWant.Kind == TyHashSet) && isDefaultGenericTy(colWant) {
 			// `collect::<HashSet<_>>()` / `BTreeMap<_, _>`: the element types
@@ -12682,7 +12694,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			}
 		}
 
-	case "filter", "take_while":
+	case "filter", "take_while", "skip_while":
 		if e.Method == "filter" && bty.Kind == TyOption && len(e.Args) == 1 {
 			res := fb.newTemp(bty)
 			disc := fb.newTemp(I32Ty)
@@ -12707,6 +12719,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 		if len(e.Args) == 1 && (bty.Kind == TyVec || bty.Kind == TySlice || bty.Kind == TyArray || bty.Kind == TyStruct || bty.Kind == TyEnum) {
 			isTakeWhile := e.Method == "take_while"
+			isSkipWhile := e.Method == "skip_while"
 			var coll Place
 			yieldRef, yieldMut := false, false
 			if bty.Kind == TyVec || bty.Kind == TySlice || bty.Kind == TyArray {
@@ -12735,6 +12748,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			idxP := fb.newTemp(UsizeTy)
 			fb.emitAssign(idxP, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
 			condBB, bodyBB, keepBB, stepBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock()
+			// Owned items the adapter rejects are dropped as they are rejected;
+			// take_while drops the failing item and, past it, the rest.
+			ownedDrop := !yieldRef && fb.l.needsDrop(elemTy)
+			var skipping, taking Place
+			if isSkipWhile {
+				skipping = fb.newTemp(BoolTy)
+				fb.emitAssign(skipping, Rvalue{Kind: RvUse, Left: fb.boolOp(true), Type: BoolTy})
+			}
+			if isTakeWhile && ownedDrop {
+				taking = fb.newTemp(BoolTy)
+				fb.emitAssign(taking, Rvalue{Kind: RvUse, Left: fb.boolOp(true), Type: BoolTy})
+			}
 			fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
 			fb.cur = condBB
 			cmp := fb.newTemp(BoolTy)
@@ -12748,13 +12773,50 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			} else {
 				itemP = elP
 			}
+			if isSkipWhile {
+				// Once an item fails the predicate every later item is kept
+				// without testing it.
+				predBB := fb.newBlock()
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: skipping}, Targets: []SwitchTarget{{Value: 1, Target: predBB}}, Otherwise: keepBB})
+				fb.cur = predBB
+			} else if isTakeWhile && ownedDrop {
+				predBB, restBB := fb.newBlock(), fb.newBlock()
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: taking}, Targets: []SwitchTarget{{Value: 1, Target: predBB}}, Otherwise: restBB})
+				fb.cur = restBB
+				fb.emitDropPlace(elP)
+				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				fb.cur = predBB
+			}
 			predArg := Operand{Kind: OpCopy, Place: fb.refOfPlace(itemP, false)}
 			pred := fb.coerce(fb.applyMapper(e.Args[0], predArg, BoolTy, e.Pos), BoolTy)
-			elseBB := stepBB
-			if isTakeWhile {
-				elseBB = exitBB
+			if isSkipWhile {
+				skipBB, stopBB := fb.newBlock(), fb.newBlock()
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: skipBB}}, Otherwise: stopBB})
+				fb.cur = skipBB
+				if ownedDrop {
+					fb.emitDropPlace(elP)
+				}
+				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				fb.cur = stopBB
+				fb.emitAssign(skipping, Rvalue{Kind: RvUse, Left: fb.boolOp(false), Type: BoolTy})
+				fb.terminate(Terminator{Kind: TermGoto, Target: keepBB})
+			} else {
+				rejBB := fb.newBlock()
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: rejBB})
+				fb.cur = rejBB
+				if ownedDrop {
+					fb.emitDropPlace(elP)
+				}
+				switch {
+				case isTakeWhile && ownedDrop:
+					fb.emitAssign(taking, Rvalue{Kind: RvUse, Left: fb.boolOp(false), Type: BoolTy})
+					fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				case isTakeWhile:
+					fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+				default:
+					fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				}
 			}
-			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: keepBB}}, Otherwise: elseBB})
 			fb.cur = keepBB
 			refOut := fb.refOfPlace(outVec, true)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_push", Elems: []Operand{{Kind: OpCopy, Place: refOut}, {Kind: OpCopy, Place: itemP}}, Type: UnitTy})
@@ -16120,6 +16182,10 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				errVal := fb.newTemp(bty.Err)
 				fb.emitAssign(errVal, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_unwrap_err", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: bty.Err})
 				fallback = fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: errVal}, outTy, e.Pos)
+			} else if pe, isPath := unwrapParens(e.Args[0]).(*syntax.PathExpr); isPath && bty.Kind == TyOption && pe.Path != nil && len(pe.Path.Segments) > 1 {
+				// `.unwrap_or_else(Vec::new)` (clap's derived getters): a direct
+				// call of the path, typed by the payload.
+				fallback = fb.lowerCall(&syntax.CallExpr{ExprBase: syntax.ExprBase{Pos: e.Pos}, Fn: e.Args[0]}, outTy)
 			} else {
 				callee := fb.lowerExpr(e.Args[0], nil)
 				if bty.Kind == TyResult {
@@ -19742,4 +19808,19 @@ func (l *lowerer) callableRet(t *Type) *Type {
 		}
 	}
 	return nil
+}
+
+// turboErrInferred reports whether t is `Result<_, _>`-shaped with the error
+// argument written `_`.
+func turboErrInferred(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) == 0 {
+		return false
+	}
+	seg := pt.Path.Segments[len(pt.Path.Segments)-1]
+	if seg.Name != "Result" || seg.Args == nil || len(seg.Args.Args) < 2 {
+		return false
+	}
+	_, inf := seg.Args.Args[1].Type.(*syntax.InferType)
+	return inf
 }

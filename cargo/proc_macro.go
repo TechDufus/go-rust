@@ -202,6 +202,9 @@ impl fmt::Display for LexError {
 #[derive(Clone, Debug)]
 pub struct TokenStream {
     raw: String,
+    // glue: the last pushed tree was a Joint punct (` + "`::`" + `, ` + "`=>`" + `), so the
+    // next one follows without a space.
+    glue: bool,
 }
 
 impl Default for TokenStream {
@@ -212,10 +215,10 @@ impl Default for TokenStream {
 
 impl TokenStream {
     pub fn new() -> TokenStream {
-        TokenStream { raw: String::new() }
+        TokenStream { raw: String::new(), glue: false }
     }
     pub fn from_raw(raw: String) -> TokenStream {
-        TokenStream { raw }
+        TokenStream { raw, glue: false }
     }
     pub fn is_empty(&self) -> bool {
         self.raw.trim().is_empty()
@@ -223,11 +226,55 @@ impl TokenStream {
     pub fn to_string(&self) -> String {
         self.raw.clone()
     }
-    pub fn extend(&mut self, other: TokenStream) {
-        if !self.raw.is_empty() && !other.raw.is_empty() {
+    fn push_raw(&mut self, s: &str, glue: bool) {
+        if !self.raw.is_empty() && !s.is_empty() && !self.glue {
             self.raw.push(' ');
         }
-        self.raw.push_str(&other.raw);
+        self.raw.push_str(s);
+        self.glue = glue;
+    }
+    fn push_tree(&mut self, tt: TokenTree) {
+        let glue = match &tt {
+            TokenTree::Punct(p) => p.spacing == Spacing::Joint,
+            _ => false,
+        };
+        self.push_raw(&tt.to_string(), glue);
+    }
+}
+
+impl Extend<TokenTree> for TokenStream {
+    fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, iter: I) {
+        for tt in iter {
+            self.push_tree(tt);
+        }
+    }
+}
+
+impl Extend<TokenStream> for TokenStream {
+    fn extend<I: IntoIterator<Item = TokenStream>>(&mut self, iter: I) {
+        for ts in iter {
+            self.push_raw(&ts.raw, ts.glue);
+        }
+    }
+}
+
+impl std::iter::FromIterator<TokenTree> for TokenStream {
+    fn from_iter<I: IntoIterator<Item = TokenTree>>(iter: I) -> TokenStream {
+        let mut ts = TokenStream::new();
+        for tt in iter {
+            ts.push_tree(tt);
+        }
+        ts
+    }
+}
+
+impl std::iter::FromIterator<TokenStream> for TokenStream {
+    fn from_iter<I: IntoIterator<Item = TokenStream>>(iter: I) -> TokenStream {
+        let mut ts = TokenStream::new();
+        for s in iter {
+            ts.push_raw(&s.raw, s.glue);
+        }
+        ts
     }
 }
 
@@ -240,13 +287,15 @@ impl fmt::Display for TokenStream {
 impl FromStr for TokenStream {
     type Err = LexError;
     fn from_str(s: &str) -> Result<TokenStream, LexError> {
-        Ok(TokenStream { raw: s.to_string() })
+        Ok(TokenStream { raw: s.to_string(), glue: false })
     }
 }
 
 impl From<TokenTree> for TokenStream {
     fn from(tt: TokenTree) -> TokenStream {
-        TokenStream { raw: tt.to_string() }
+        let mut ts = TokenStream::new();
+        ts.push_tree(tt);
+        ts
     }
 }
 

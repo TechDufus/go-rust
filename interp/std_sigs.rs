@@ -375,6 +375,13 @@ impl str {
     fn char_indices(&self) -> Iter<(usize, char)>;
     fn lines(&self) -> Iter<&str>;
     fn split_whitespace(&self) -> Iter<&str>;
+    fn split<P>(&self, pat: P) -> Iter<&str>;
+    fn rsplit<P>(&self, pat: P) -> Iter<&str>;
+    fn split_terminator<P>(&self, pat: P) -> Iter<&str>;
+    fn split_inclusive<P>(&self, pat: P) -> Iter<&str>;
+    fn splitn<P>(&self, n: usize, pat: P) -> Iter<&str>;
+    fn rsplitn<P>(&self, n: usize, pat: P) -> Iter<&str>;
+    fn matches<P>(&self, pat: P) -> Iter<&str>;
 }
 
 impl<K, V> HashMap<K, V> {

@@ -5931,7 +5931,11 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 		retTy = ct.retTy
 		if retTy == nil {
 			if v.Type.Kind == TyResult {
+				// `|s| { let v = parse(s)?; Ok(v * 2) }` collected into
+				// `Result<Vec<_>, _>`: the first `?` fixes the closure's error
+				// type, which the later `Ok(..)` takes (not a String default).
 				retTy = &Type{Kind: TyResult, Ok: UnitTy, Err: v.Type.Err}
+				ct.retTy = retTy
 			} else if v.Type.Kind == TyOption {
 				retTy = &Type{Kind: TyOption, Elem: UnitTy}
 			}
