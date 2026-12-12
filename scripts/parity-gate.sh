@@ -104,16 +104,23 @@ compare crates
 if [ -z "${GATE_SKIP_REGISTRY:-}" ]; then
 	echo "== G2 registry check diff"
 	# check_all BIN: `gorust check` every registry .rs file with its crate's
-	# edition; prints "file: error..." lines.
+	# edition; prints sorted "file: error..." lines. Each xargs batch writes
+	# its own file: parallel writers sharing one pipe split long lines.
 	check_all() {
+		local parts
+		parts=$(mktemp -d)
 		find "$reg" -name '*.rs' -print0 | xargs -0 -P "$j" -n 64 bash -c '
-			bin=$0
+			bin=$0 parts=$1
+			shift
+			exec >"$(mktemp -p "$parts")"
 			for f; do
 				d=$(dirname "$f")
 				while [ ! -f "$d/Cargo.toml" ] && [ "$d" != / ]; do d=$(dirname "$d"); done
 				ed=$(sed -n "s/^edition *= *\"\([0-9]*\)\".*/\1/p" "$d/Cargo.toml" | head -1)
 				timeout -s KILL 30 "$bin" check --edition "${ed:-2015}" "$f" 2>&1 | sed -n "s|^error|$f: error|p"
-			done' "$1" | sort
+			done' "$1" "$parts"
+		find "$parts" -type f -exec cat {} + | sort
+		rm -rf "$parts"
 	}
 	check_all "$old" >"$out/registry.old.txt"
 	check_all "$new" >"$out/registry.new.txt"
