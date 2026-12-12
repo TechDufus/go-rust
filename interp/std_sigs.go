@@ -88,6 +88,8 @@ func (in *inferer) sigTerm(t syntax.Type, sub map[string]*term) *term {
 		return refT(in.sigTerm(t.Elem, sub), t.Mut)
 	case *syntax.SliceType:
 		return &term{k: tSlice, args: []*term{in.sigTerm(t.Elem, sub)}}
+	case *syntax.PtrType:
+		return &term{k: tPtr, args: []*term{in.sigTerm(t.Elem, sub)}, mut: t.Mut}
 	case *syntax.TupleType:
 		if len(t.Elems) == 0 {
 			return unitT

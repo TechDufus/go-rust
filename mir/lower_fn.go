@@ -86,6 +86,10 @@ type fnBuilder struct {
 	// turboConsts holds const generic arguments written in a call's
 	// turbofish (`m::<3>()`), from collectTurboArgs to the call emission.
 	turboConsts map[*interp.FnDef]map[string]int64
+	// turboHoles holds turbofish type arguments with `_` holes
+	// (`collect::<Vec<_>>()`), from collectTurboArgs to the call site,
+	// which fills them through the parameter's bounds (turboFromBound).
+	turboHoles map[*interp.FnDef]map[string]syntax.Type
 	// constTemps are temporaries dropped at the end of their statement: a
 	// dropping const's value used as a place (`BAR.0`), or an owned receiver
 	// a `&self` method borrows (`make().vals()`).

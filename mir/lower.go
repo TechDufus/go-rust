@@ -1018,8 +1018,9 @@ func (l *lowerer) resolveTypeInner(t syntax.Type, mod *interp.Module, selfTy *Ty
 			return &cp
 		}
 		// `&Arc<dyn Tr>` (a field `aut: &'a A` at A = Arc<dyn AcAutomaton>) points
-		// at the refcounted handle; only `&dyn Tr` is the trait object itself.
-		if elem != nil && elem.Kind == TyDynTrait && !elem.DynRc {
+		// at the refcounted handle, `&Box<dyn Tr>` at the box; only `&dyn Tr`
+		// (or `&impl Tr`) is the trait object itself.
+		if elem != nil && elem.Kind == TyDynTrait && !elem.DynRc && !(elem.DynOwned && namesBox(x.Elem)) {
 			cp := *elem
 			cp.Mut = x.Mut
 			cp.DynOwned = false
@@ -1061,7 +1062,8 @@ func (l *lowerer) resolveTypeInner(t syntax.Type, mod *interp.Module, selfTy *Ty
 			cp.Mut = x.Mut
 			return &cp
 		}
-		if elem != nil && elem.Kind == TyDynTrait {
+		// `*mut Box<dyn Any>` (rayon-core's ScopeBase panic slot) points at the box.
+		if elem != nil && elem.Kind == TyDynTrait && !(elem.DynOwned && namesBox(x.Elem)) {
 			cp := *elem
 			cp.Mut = x.Mut
 			cp.DynOwned = false
@@ -3675,6 +3677,21 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 		if base.Kind == TyFnPtr && base.Ret != nil {
 			return base.Ret
 		}
+		// `type Item = F::Output` with F a closure or `dyn Fn` (rayon's Map).
+		fnBase := base
+		for fnBase.Kind == TyRef && fnBase.Elem != nil {
+			fnBase = fnBase.Elem
+		}
+		if fnBase.Kind == TyStruct {
+			if ci := l.closureTypes[fnBase.Name]; ci != nil && ci.Ret != nil {
+				return ci.Ret
+			}
+		}
+		if fnBase.Kind == TyDynTrait {
+			if def := l.dynMap[fnBase.Name]; def != nil && (def.Trait == "Fn" || def.Trait == "FnMut" || def.Trait == "FnOnce") && len(def.Methods) == 1 && def.Methods[0].Ret != nil {
+				return def.Methods[0].Ret
+			}
+		}
 		// `<T as Add>::Output` / `<i32 as Add<T>>::Output` on a primitive:
 		// the built-in operator impls return the operand type.
 		switch traitName {
@@ -4661,4 +4678,12 @@ func (l *lowerer) implConstArgs(im *interp.Impl, selfTy *Type) map[string]int64 
 	inferConstParamsFromAST(im.SelfAST, selfTy, cset, inferred)
 	l.inferImplConstsFromStruct(im.SelfAST, selfTy, cset, inferred)
 	return inferred
+}
+
+// namesBox reports whether a pointee written in a type is literally a Box
+// (`*mut Box<dyn Any>`): a pointer to an owned trait object then points at
+// the box, where `&impl Tr` / `&dyn Tr` is the trait object itself.
+func namesBox(t syntax.Type) bool {
+	pt, ok := t.(*syntax.PathType)
+	return ok && pt.Path != nil && len(pt.Path.Segments) > 0 && pt.Path.Segments[len(pt.Path.Segments)-1].Name == "Box"
 }

@@ -1240,6 +1240,19 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 						for _, gs := range []*syntax.Generics{&fn.Item.Sig.Generics, implGenerics} {
 							fb.inferFromAssocBindings(gs, gset, inferred)
 						}
+						// `StackJob::new(call_b(f), latch)` in `impl<L, F, R> StackJob<L, F, R>
+						// where F: FnOnce(bool) -> R` (rayon-core): R is the closure's result.
+						if implGenerics != nil {
+							unbound := map[string]bool{}
+							for gp := range gset {
+								if inferred[gp] == nil {
+									unbound[gp] = true
+								}
+							}
+							if len(unbound) > 0 {
+								fb.inferFromBounds(im.Mod, *implGenerics, unbound, inferred, 0)
+							}
+						}
 						// `Type::new(..)` inside an impl of the same generic Type
 						// (serde's `ContentDeserializer::new(v)` in its own impl):
 						// params the arguments leave open are Self's, as rustc infers
@@ -2057,6 +2070,10 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 func (fb *fnBuilder) inferFnSugarBounds(bounds []syntax.Bound, concrete *Type, gset map[string]bool, out map[string]*Type) bool {
 	var params []*Type
 	var ret *Type
+	// `&F` is callable as F (`opt_fold(&op)` with `op: impl Fn(T, T) -> T`).
+	for concrete.Kind == TyRef && concrete.Elem != nil && concrete.Elem.Kind != TyDynTrait {
+		concrete = concrete.Elem
+	}
 	switch concrete.Kind {
 	case TyFnPtr:
 		params, ret = concrete.Elems, concrete.Ret
@@ -2685,6 +2702,15 @@ func (fb *fnBuilder) collectTurboArgs(fn *interp.FnDef, ga *syntax.GenericArgs, 
 					out["__tuple_arity_"+gp.Name] = &Type{Kind: TyTuple, Elems: make([]*Type, len(tt.Elems))}
 				}
 			}
+			if arg.Type != nil {
+				if fb.turboHoles == nil {
+					fb.turboHoles = map[*interp.FnDef]map[string]syntax.Type{}
+				}
+				if fb.turboHoles[fn] == nil {
+					fb.turboHoles[fn] = map[string]syntax.Type{}
+				}
+				fb.turboHoles[fn][gp.Name] = arg.Type
+			}
 			continue
 		}
 		var resolved *Type
@@ -2699,6 +2725,117 @@ func (fb *fnBuilder) collectTurboArgs(fn *interp.FnDef, ga *syntax.GenericArgs, 
 		out[gp.Name] = resolved
 	}
 	return out
+}
+
+// fillTurboHoles binds a parameter written with `_` holes in fn's turbofish
+// (rayon's `.collect::<Vec<_>>()` with `C: FromParallelIterator<Self::Item>`)
+// through the impl of the parameter's bound trait whose self type has the
+// written head and whose trait arguments match the resolved bound's.
+func (fb *fnBuilder) fillTurboHoles(fn *interp.FnDef, selfTy *Type, sub map[string]*Type) {
+	holes := fb.turboHoles[fn]
+	if len(holes) == 0 || fn.Item == nil {
+		return
+	}
+	delete(fb.turboHoles, fn)
+	for name, ast := range holes {
+		if sub[name] != nil {
+			continue
+		}
+		if t := fb.turboFromBound(fn, selfTy, name, ast, sub); t != nil {
+			sub[name] = t
+		}
+	}
+}
+
+func (fb *fnBuilder) turboFromBound(fn *interp.FnDef, selfTy *Type, name string, ast syntax.Type, sub map[string]*Type) *Type {
+	head := ""
+	if pt, ok := ast.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) > 0 {
+		head = pt.Path.Segments[len(pt.Path.Segments)-1].Name
+	}
+	if head == "" {
+		return nil
+	}
+	var bounds []syntax.Bound
+	g := &fn.Item.Sig.Generics
+	for _, gp := range g.Params {
+		if gp.Name == name {
+			bounds = append(bounds, gp.Bounds...)
+		}
+	}
+	for _, wp := range g.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name {
+			bounds = append(bounds, wp.Bounds...)
+		}
+	}
+	mod := fnTypeMod(fn)
+	var found *Type
+	for _, b := range bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		seg := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if seg.Args == nil || seg.Args.Paren {
+			continue
+		}
+		var targs []*Type
+		for _, a := range seg.Args.Args {
+			if a.Type == nil || a.AssocName != "" {
+				continue
+			}
+			t := fb.l.resolveType(a.Type, mod, selfTy, sub)
+			if t == nil {
+				targs = nil
+				break
+			}
+			targs = append(targs, t)
+		}
+		if len(targs) == 0 {
+			continue
+		}
+		tr, ok := fb.l.cp.ResolveType(b.Trait, mod).(*interp.TraitDef)
+		if !ok || tr == nil {
+			continue
+		}
+		for _, im := range tr.Impls {
+			if im.Item == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+				continue
+			}
+			sp, ok := im.SelfAST.(*syntax.PathType)
+			if !ok || sp.Path == nil || len(sp.Path.Segments) == 0 || sp.Path.Segments[len(sp.Path.Segments)-1].Name != head {
+				continue
+			}
+			iga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+			if iga == nil {
+				continue
+			}
+			igset := map[string]bool{}
+			for _, gp := range im.Item.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					igset[gp.Name] = true
+				}
+			}
+			isub := map[string]*Type{}
+			i := 0
+			for _, a := range iga.Args {
+				if a.Type == nil || a.AssocName != "" {
+					continue
+				}
+				if i < len(targs) {
+					fb.inferTypeParamFromAST(a.Type, targs[i], igset, isub)
+				}
+				i++
+			}
+			t := fb.l.resolveType(im.SelfAST, im.Mod, nil, isub)
+			if t == nil || mentionsUnboundParam(im.SelfAST, igset, isub) {
+				continue
+			}
+			if found != nil && !TypeEq(found, t) {
+				return nil
+			}
+			found = t
+		}
+	}
+	return found
 }
 
 // turboConstValue evaluates a const generic argument: an expression
@@ -2832,7 +2969,8 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 		if selfArg == nil && fn.Item.Sig.SelfParam != nil {
 			off = 1
 		}
-		for i, ae := range argExprs {
+		for _, i := range inferQSelfLast(argExprs) {
+			ae := argExprs[i]
 			var hint *Type
 			if pi := i - off; pi >= 0 && pi < len(fn.Item.Sig.Params) {
 				pTy := fn.Item.Sig.Params[pi].Type
@@ -2948,7 +3086,7 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 			// A later argument's hint may need what this one fixed through
 			// a bound (`init: Init` with `Init: FnMut() -> R` types R before
 			// `op: Op` with `Op: FnMut(R, O) -> R` is lowered).
-			if len(unbound) > 0 && i+1 < len(argExprs) {
+			if len(unbound) > 0 && len(argExprs) > 1 {
 				fb.inferFromFnBounds(fn, unbound, sub)
 			}
 		}
@@ -5498,6 +5636,20 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 				tmp := fb.newTemp(vt)
 				fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: inner}, Type: vt})
 				return Operand{Kind: OpCopy, Place: tmp}, true
+			}
+		}
+		if last == "drop" && len(args) == 1 {
+			// ManuallyDrop::drop(&mut slot): run the value's drop glue in place.
+			r := fb.lowerExpr(args[0], nil)
+			if r.Type() != nil && (r.Type().Kind == TyRef || r.Type().Kind == TyPtr) && r.Type().Elem != nil {
+				inner := fb.derefPlace(fb.toPlace(r))
+				if inner.Type != nil && inner.Type.NoDrop {
+					cp := *inner.Type
+					cp.NoDrop = false
+					inner.Type = &cp
+				}
+				fb.emitDropPlace(inner)
+				return fb.unitOp(), true
 			}
 		}
 
@@ -8098,6 +8250,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		}
 		var refMode, refMut bool
 		sub = fb.collectTurboArgs(fn, e.Turbo, sub)
+		fb.fillTurboHoles(fn, st, sub)
 		// If method itself has generic type params not supplied via turbofish (e.g. `rng.shuffle(&mut docs)`),
 		// infer them from call argument types!
 		if fn.Item != nil && len(fn.Item.Sig.Generics.Params) > 0 {
@@ -8129,8 +8282,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 				if retWant != nil && fn.Item.Sig.Ret != nil {
 					fb.inferTypeParamFromAST(fn.Item.Sig.Ret, retWant, gset, sub)
 				}
-				var preArgs []Operand
-				for i, ae := range e.Args {
+				preArgs := make([]Operand, len(e.Args))
+				for _, i := range inferQSelfLast(e.Args) {
+					ae := e.Args[i]
 					var hint *Type
 					if i < len(fn.Item.Sig.Params) {
 						pTy := fn.Item.Sig.Params[i].Type
@@ -8174,7 +8328,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 						}
 					}
 					op := fb.lowerExpr(ae, hint)
-					preArgs = append(preArgs, op)
+					preArgs[i] = op
 					if i < len(fn.Item.Sig.Params) {
 						if isAPITParam(fn.Item.Sig.Params[i].Type) {
 							sub[fmt.Sprintf("__apit_%d", i)] = op.Type()
@@ -8185,7 +8339,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 							fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 						}
 					}
-					if i+1 < len(e.Args) {
+					if len(e.Args) > 1 {
 						fb.inferFromFnBounds(fn, gset, sub)
 					}
 				}
@@ -9800,6 +9954,27 @@ func (fb *fnBuilder) tryLowerIterFold(e *syntax.MethodCallExpr, want *Type) (Ope
 	}
 	acc := fb.newTemp(accTy)
 	fb.emitAssign(acc, Rvalue{Kind: RvUse, Left: initOp, Type: accTy})
+	// A callable value as the fold op (`fold(None, &f)`, `fold(init, f)` with
+	// f a closure, a fn item or a `dyn Fn`): evaluated once, called per item.
+	var foldFn Operand
+	switch x := unwrapParens(e.Args[1]).(type) {
+	case *syntax.ClosureExpr:
+	case *syntax.PathExpr:
+		if n := len(x.Path.Segments); n >= 2 && (x.Path.Segments[n-1].Name == "max" || x.Path.Segments[n-1].Name == "min") {
+			break
+		}
+		foldFn = fb.lowerExpr(e.Args[1], nil)
+	default:
+		foldFn = fb.lowerExpr(e.Args[1], nil)
+	}
+	// `fold(None, &f)`: the callable's result types the untyped init.
+	if want == nil && isDefaultGenericTy(accTy) && foldFn.Type() != nil {
+		if rt := fb.l.callableRet(foldFn.Type()); rt != nil && rt.Kind == accTy.Kind && !isDefaultGenericTy(rt) {
+			fb.refineLocalType(acc.Local, rt)
+			accTy = rt
+			acc.Type = rt
+		}
+	}
 
 	lenP := fb.newTemp(UsizeTy)
 	fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: base, Type: UsizeTy})
@@ -9837,14 +10012,14 @@ func (fb *fnBuilder) tryLowerIterFold(e *syntax.MethodCallExpr, want *Type) (Ope
 	}
 	if cl, ok := unwrapParens(e.Args[1]).(*syntax.ClosureExpr); ok {
 		nextAcc = fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: acc}, itemOp}, foldHint)
+	} else if foldFn.Type() != nil {
+		nextAcc = fb.lowerIndirectCallOps(foldFn, []Operand{{Kind: OpCopy, Place: acc}, itemOp}, foldHint, e.Pos)
 	} else if pe, ok := unwrapParens(e.Args[1]).(*syntax.PathExpr); ok && len(pe.Path.Segments) >= 2 {
 		// e.g. `f64::max`, `f32::min`
 		fnName := pe.Path.Segments[len(pe.Path.Segments)-1].Name
-		if fnName == "max" || fnName == "min" {
-			tmp := fb.newTemp(accTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "math_" + fnName, Elems: []Operand{{Kind: OpCopy, Place: acc}, fb.coerce(itemOp, accTy)}, Type: accTy})
-			nextAcc = Operand{Kind: OpCopy, Place: tmp}
-		}
+		tmp := fb.newTemp(accTy)
+		fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "math_" + fnName, Elems: []Operand{{Kind: OpCopy, Place: acc}, fb.coerce(itemOp, accTy)}, Type: accTy})
+		nextAcc = Operand{Kind: OpCopy, Place: tmp}
 	}
 	if nextAcc.Type() == nil {
 		nextAcc = Operand{Kind: OpCopy, Place: acc}
@@ -15958,11 +16133,17 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: okBB}}, Otherwise: errBB})
 			fb.cur = errBB
 			errV := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "err", Type: bty.Err}), Type: bty.Err}
+			// The closure returns a Result over the same Ok type: a wanted
+			// Option (from a later `.expect(..)`, which both have) is no hint.
+			cw := want
+			if cw != nil && cw.Kind != TyResult {
+				cw = nil
+			}
 			var alt Operand
 			if cl, ok := unwrapParens(e.Args[0]).(*syntax.ClosureExpr); ok {
-				alt = fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: errV}}, want)
+				alt = fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: errV}}, cw)
 			} else {
-				alt = fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: errV}, want, e.Pos)
+				alt = fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: errV}, cw, e.Pos)
 			}
 			outTy := alt.Type()
 			if outTy == nil || outTy.Kind != TyResult {
@@ -19319,4 +19500,68 @@ func (fb *fnBuilder) lowerDerivedCmp(base Place, bty *Type, e *syntax.MethodCall
 	arg := fb.lowerExpr(e.Args[0], &Type{Kind: TyRef, Elem: bty})
 	self := Operand{Kind: OpCopy, Place: fb.refOfPlace(base, false)}
 	return fb.lowerTemplate("{ "+body+" }", []tmplBind{{"__gr_cmp_a", self}, {"__gr_cmp_b", fb.coerce(arg, &Type{Kind: TyRef, Elem: bty})}}, nil, nil, e.Pos), true
+}
+
+// inferQSelfLast orders call arguments for lowering: `<_>::default` (a fn
+// item whose self type only the call's bounds fix, rayon's
+// `self.fold(<_>::default, opt_fold(&op))`) and a factory closure `|| None`
+// followed only by non-closure arguments (typed by `ID: Fn() -> T` once a
+// later argument fixes T) come after the others. A factory closure before a
+// closure stays first: `fold(|| 0u64, |acc, x| ..)` types acc through it.
+// Naming a fn item or creating a closure has no effects, so the evaluation
+// order is unchanged.
+func inferQSelfLast(args []syntax.Expr) []int {
+	order := make([]int, 0, len(args))
+	var later []int
+	for i, a := range args {
+		switch x := unwrapParens(a).(type) {
+		case *syntax.PathExpr:
+			if x.Path != nil && x.Path.QSelf != nil {
+				if _, inf := x.Path.QSelf.(*syntax.InferType); inf {
+					later = append(later, i)
+					continue
+				}
+			}
+		case *syntax.ClosureExpr:
+			if len(x.Params) == 0 && x.Ret == nil && i+1 < len(args) && !anyClosure(args[i+1:]) {
+				later = append(later, i)
+				continue
+			}
+		}
+		order = append(order, i)
+	}
+	return append(order, later...)
+}
+
+func anyClosure(args []syntax.Expr) bool {
+	for _, a := range args {
+		if _, ok := unwrapParens(a).(*syntax.ClosureExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// callableRet is the result type of a callable value's type (a closure, fn
+// pointer or `dyn Fn*`, through references), or nil.
+func (l *lowerer) callableRet(t *Type) *Type {
+	for t != nil && t.Kind == TyRef && t.Elem != nil {
+		t = t.Elem
+	}
+	if t == nil {
+		return nil
+	}
+	switch t.Kind {
+	case TyFnPtr:
+		return t.Ret
+	case TyStruct:
+		if ci := l.closureTypes[t.Name]; ci != nil {
+			return ci.Ret
+		}
+	case TyDynTrait:
+		if def := l.dynMap[t.Name]; def != nil && (def.Trait == "Fn" || def.Trait == "FnMut" || def.Trait == "FnOnce") && len(def.Methods) == 1 {
+			return def.Methods[0].Ret
+		}
+	}
+	return nil
 }

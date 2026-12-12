@@ -142,8 +142,12 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	case interp.TyNever:
 		return NeverTy
 	case interp.TyDef:
+	case interp.TyDyn:
+		// A trait object as a type argument (`Box<dyn Any>`): the containing
+		// type's resolution decides ownership (Box) or reference.
+		return l.dynFromInterp(t)
 	default:
-		return nil // inference variable, dyn / impl Trait
+		return nil // inference variable, impl Trait
 	}
 	// `&dyn SelectHandle`: MIR's trait object is the fat reference itself.
 	if interp.TyShape(t) == "ref" && len(t.Args) == 1 && t.Args[0] != nil && t.Args[0].K == interp.TyDyn {
@@ -190,12 +194,16 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 			case TySlice:
 				return &Type{Kind: TySlice, Elem: args[0].Elem, Mut: t.Mut}
 			case TyDynTrait:
+				// `&Box<dyn Tr>` points at the box (an owned dyn value).
+				if args[0].DynOwned {
+					return &Type{Kind: TyRef, Elem: args[0], Mut: t.Mut}
+				}
 				return nil
 			}
 		}
 		return &Type{Kind: TyRef, Elem: args[0], Mut: t.Mut}
 	case "ptr":
-		if len(args) != 1 || args[0].Kind == TyDynTrait || args[0].Kind == TySlice || args[0].Kind == TyStr {
+		if len(args) != 1 || (args[0].Kind == TyDynTrait && !args[0].DynOwned) || args[0].Kind == TySlice || args[0].Kind == TyStr {
 			return nil
 		}
 		return &Type{Kind: TyPtr, Elem: args[0], Mut: t.Mut}

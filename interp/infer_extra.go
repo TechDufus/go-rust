@@ -221,6 +221,24 @@ func (in *inferer) extraStdPath(p *syntax.Path) *term {
 		tv := &term{k: tVar, gen: true}
 		in.bindTurboFirst(tv, last.Args)
 		return &term{k: tFn, args: []*term{refT(tv, false), con(intDefs[Usize])}, id: "std::mem::" + last.Name}
+	case "min", "max":
+		// `Ord::min(a, b)` (rayon-core's thread count) / `cmp::max(a, b)`:
+		// both arguments and the result share one type.
+		switch qual {
+		case "Ord":
+			if tr, ok := ent.(*traitItemRef); !ok || tr.Trait.Mod == nil || tr.Trait.Mod.Crate != in.ck.in.g.std {
+				return nil
+			}
+		case "cmp":
+			if _, ok := ent.(*nativeFnEntity); !ok {
+				return nil
+			}
+		default:
+			return nil
+		}
+		tv := &term{k: tVar, gen: true}
+		in.bindTurboFirst(tv, last.Args)
+		return &term{k: tFn, args: []*term{tv, tv, tv}, id: "std::cmp::" + last.Name}
 	case "channel", "sync_channel":
 		if qual != "" && qual != "mpsc" {
 			return nil

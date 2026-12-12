@@ -802,6 +802,12 @@ func toTy(t *term, depth int) *Ty {
 			return defTy(litFloatDef)
 		}
 		return nil
+	case tErr:
+		// An opaque trait object (see fromTyOpt): its type, for lowering.
+		if d, ok := t.id.(*Ty); ok {
+			return d
+		}
+		return nil
 	case tParam:
 		return &Ty{K: TyParam, Name: t.name}
 	case tRef, tPtr, tSlice, tArray, tTuple, tCon:
@@ -924,6 +930,17 @@ func (in *inferer) fromTyOpt(t *Ty, sub map[string]*term, useDefaults bool) *ter
 		}
 		return errT
 	case TyDef:
+	case TyDyn:
+		// For lowering (InferBody, allCrates), `dyn Any` stays an error term
+		// to inference (it unifies with anything, as before) but remembers
+		// its type, so a binding fixed through it (`*mut Box<dyn Any>`)
+		// exports a type. `gorust check` keeps the plain error term: its
+		// checks treat such locals as unknown. Only plain trait lists: trait
+		// arguments may name generic parameters.
+		if in.ck.allCrates && len(t.TraitArgs) == 0 && len(t.Assoc) == 0 {
+			return &term{k: tErr, id: t}
+		}
+		return errT
 	default:
 		return errT
 	}

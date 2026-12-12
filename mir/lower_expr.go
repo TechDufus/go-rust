@@ -1312,8 +1312,10 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 	}
 
 	// `self.map(Clone::clone)`: a trait or type function passed as a value
-	// where a callable is wanted is its eta-expansion `|a..| Path(a..)`.
-	if len(p.Segments) >= 2 && want != nil && want.Kind == TyFnPtr {
+	// where a callable is wanted is its eta-expansion `|a..| Path(a..)`;
+	// `<_>::default` too, the call then typed by the wanted result.
+	_, inferQSelf := p.QSelf.(*syntax.InferType)
+	if (len(p.Segments) >= 2 || inferQSelf) && want != nil && want.Kind == TyFnPtr {
 		params := make([]syntax.ClosureParam, len(want.Elems))
 		args := make([]syntax.Expr, len(want.Elems))
 		for i := range want.Elems {
@@ -6285,8 +6287,25 @@ func (fb *fnBuilder) dynEq(lhs Operand, x *syntax.BinaryExpr) (Operand, bool) {
 	fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: lhs, Type: lhs.Type()})
 	name := fmt.Sprintf("__gr_dyneq%d", tmp.Local)
 	fb.bindName(name, tmp.Local)
+	var arg syntax.Expr = &syntax.RefExpr{ExprBase: x.ExprBase, X: x.R}
+	// `job_b_id == job.id()` with both sides an `impl Eq` of one fn (rayon's
+	// JobRef::id): `other: &Self` is the rhs's concrete value, its data pointer.
+	if def.Trait == "Eq" || def.Trait == "PartialEq" {
+		rhs := fb.lowerExpr(x.R, lhs.Type())
+		var argLocal Place
+		if rt := rhs.Type(); rt != nil && rt.Kind == TyDynTrait && rt.Name == lhs.Type().Name {
+			refTy := &Type{Kind: TyRef, Elem: UnitTy}
+			argLocal = fb.newTemp(refTy)
+			fb.emitAssign(argLocal, Rvalue{Kind: RvIntrinsic, Intrinsic: "dyn_data_ptr", Elems: []Operand{rhs}, Type: refTy})
+		} else {
+			argLocal = fb.refOfPlace(fb.toPlace(rhs), false)
+		}
+		aname := fmt.Sprintf("__gr_dyneqr%d", argLocal.Local)
+		fb.bindName(aname, argLocal.Local)
+		arg = &syntax.PathExpr{ExprBase: x.ExprBase, Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: aname, Pos: x.Pos}}}}
+	}
 	call := &syntax.MethodCallExpr{ExprBase: x.ExprBase, Recv: &syntax.PathExpr{ExprBase: x.ExprBase, Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: name, Pos: x.Pos}}}}, Method: method,
-		Args: []syntax.Expr{&syntax.RefExpr{ExprBase: x.ExprBase, X: x.R}}}
+		Args: []syntax.Expr{arg}}
 	r := fb.lowerExpr(call, BoolTy)
 	if x.Op == "!=" && method == "eq" {
 		neg := fb.newTemp(BoolTy)

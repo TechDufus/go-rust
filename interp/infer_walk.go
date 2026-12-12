@@ -1845,6 +1845,30 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			return in.iterClonedCopied(e, it.args[0])
 		}
 	}
+	// `iter.unzip()` into an annotated `(Vec<_>, Vec<_>)`: each Vec's element is
+	// that half of the item pair (rayon-core's workers / stealers, whose T is
+	// fixed by a later `stealers.into_iter().map(ThreadInfo::new)`).
+	// `stealers.into_iter()` on a Vec / array (or a reference to one) is std's
+	// IntoIterator even where some user type implements IntoIterator (rayon),
+	// which keeps the std signature table out of `into_iter`. Without such a
+	// user method the usual path keeps std's IntoIter<T> type.
+	if e.Method == "into_iter" && len(e.Args) == 0 && e.Turbo == nil && ck.in.g.userMethods["into_iter"] {
+		if ii := in.iterIntoIter(recv); ii != nil {
+			return ii
+		}
+	}
+	if e.Method == "unzip" && len(e.Args) == 0 && exp != nil && !ck.in.g.userMethods["unzip"] {
+		if it := in.iterOrIntoIter(e.Recv, recv); it != nil {
+			if item, x := find(it.args[0]), find(exp); item.k == tTuple && len(item.args) == 2 && x.k == tTuple && len(x.args) == 2 {
+				for i := range 2 {
+					if c := find(x.args[i]); c.k == tCon && c.def == vecDef && len(c.args) == 1 {
+						in.try(c.args[0], item.args[i])
+					}
+				}
+				return exp
+			}
+		}
+	}
 	// `x.to_string()` (ToString, blanket over Display) is a String whatever x
 	// is, unless some user type declares its own `to_string`.
 	if e.Method == "to_string" && len(e.Args) == 0 && !ck.in.g.userMethods["to_string"] {

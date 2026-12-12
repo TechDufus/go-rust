@@ -943,6 +943,67 @@ func (in *Interp) moveCaptures(c *Closure, e *syntax.ClosureExpr, fr *Frame) {
 	}
 }
 
+var closureRecvCalls sync.Map // *syntax.ClosureExpr -> map[string][]string
+
+// moveConsumedCaptures moves into a non-`move` closure the variables its
+// body calls a by-value `self` method on (`b.spawn(|| t.run())` with
+// `fn run(self)`, rayon-core's DefaultSpawn): Rust captures those by move,
+// so the closure keeps the value after the defining frame ends.
+func (in *Interp) moveConsumedCaptures(c *Closure, e *syntax.ClosureExpr, fr *Frame) {
+	var calls map[string][]string
+	if v, ok := closureRecvCalls.Load(e); ok {
+		calls = v.(map[string][]string)
+	} else {
+		VisitSyntax(e.Body, func(n any) bool {
+			if mc, ok := n.(*syntax.MethodCallExpr); ok {
+				if pe, ok := mc.Recv.(*syntax.PathExpr); ok && pe.Path != nil && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
+					if calls == nil {
+						calls = map[string][]string{}
+					}
+					nm := pe.Path.Segments[0].Name
+					calls[nm] = append(calls[nm], mc.Method)
+				}
+			}
+			return true
+		})
+		closureRecvCalls.Store(e, calls)
+	}
+	if len(calls) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for i := len(c.captured) - 1; i >= 0; i-- {
+		b := c.captured[i]
+		if seen[b.name] {
+			continue
+		}
+		seen[b.name] = true
+		methods := calls[b.name]
+		if len(methods) == 0 || b.cell == nil {
+			continue
+		}
+		v := *b.cell
+		if (v.T != VStruct && v.T != VEnum) || isCopyValue(v) {
+			continue
+		}
+		for _, name := range methods {
+			m := in.tryLookupMethod(v, name)
+			if m == nil || m.fn == nil || m.fn.Item == nil {
+				continue
+			}
+			sp := m.fn.Item.Sig.SelfParam
+			if sp == nil || sp.Ref || sp.Type != nil {
+				continue
+			}
+			cell := new(Value)
+			*cell = v
+			c.captured[i] = binding{name: b.name, mark: b.mark, cell: cell}
+			*b.cell = movedV
+			break
+		}
+	}
+}
+
 // copyFieldsOnly reports whether the fields of v named by fields (none when
 // the closure uses v bare) all hold Copy values.
 func copyFieldsOnly(v Value, fields []string) bool {
@@ -1565,6 +1626,9 @@ func initAtomics() {
 		assocFns(name, map[string]NativeFn{
 			"new": func(in *Interp, args []Value, want *Ty) Value { return mk(args[0]) },
 			"default": func(in *Interp, args []Value, want *Ty) Value {
+				if name == "AtomicPtr" {
+					return mk(nullPtr())
+				}
 				if !isInt {
 					return mk(boolV(false))
 				}
@@ -1658,7 +1722,7 @@ func initAtomics() {
 		m["compare_exchange_weak"] = m["compare_exchange"]
 		methods(name, m)
 	}
-	for _, n := range []string{"AtomicUsize", "AtomicIsize", "AtomicU64", "AtomicI64", "AtomicU32", "AtomicI32", "AtomicU16", "AtomicI16", "AtomicU8", "AtomicI8", "AtomicBool"} {
+	for _, n := range []string{"AtomicUsize", "AtomicIsize", "AtomicU64", "AtomicI64", "AtomicU32", "AtomicI32", "AtomicU16", "AtomicI16", "AtomicU8", "AtomicI8", "AtomicBool", "AtomicPtr"} {
 		build(n)
 	}
 }

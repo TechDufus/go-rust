@@ -883,6 +883,7 @@ func (in *Interp) makeClosure(e *syntax.ClosureExpr, fr *Frame, want *Ty) Value 
 		}
 	} else {
 		c.captured = append([]binding(nil), fr.vars...)
+		in.moveConsumedCaptures(c, e, fr)
 	}
 	if e.Ret != nil {
 		c.retTy = in.resolveTy(e.Ret, fr)
@@ -1039,6 +1040,16 @@ func (in *Interp) evalCall(e *syntax.CallExpr, fr *Frame, want *Ty) Value {
 				args := in.evalArgs(e.Args, fr, in.closureParamWants(f))
 				if in.ctl != ctlNone {
 					return unitV
+				}
+				if !want.known() && f.T == VFn {
+					if cb, ok := f.R.(*Callable); ok && cb.Kind == CNative && strings.HasPrefix(cb.Name, "<_>::") {
+						// `identity()` with identity = `<_>::default` passed for
+						// `identity: ID` with `ID: Fn() -> T` (rayon's reduce_with):
+						// the bound's output under this frame's bindings.
+						if t := in.paramFnBoundOutput(fr, seg.Name); t.known() && isConcrete(t) {
+							want = t
+						}
+					}
 				}
 				res := in.callValue(f, args, want, e.Pos)
 				if fr.once[c] && !isMoved(*c) {
@@ -1966,6 +1977,22 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 	}
 	if !t.known() && want.known() && !(want.Def == fnPtrDef) {
 		t = want
+	}
+	// `<_>::default` as a value: Self is what the call returns, known from
+	// a wanted `fn() -> T`, else from the call's own expected type.
+	if !t.known() && t != nil && t.K == TyInfer {
+		if want.known() && want.Def == fnPtrDef && len(want.Args) == 0 && want.Assoc["Output"].known() {
+			t = want.Assoc["Output"]
+		} else {
+			name, trait := a.Name, a.Trait
+			return nativeClosure("<_>::"+name, func(in *Interp, args []Value, cw *Ty) Value {
+				if !cw.known() {
+					fail(pos, "type annotations needed for `<_>::%s`", name)
+					return unitV
+				}
+				return in.callAssocValues(&assocItem{Ty: cw, Name: name, Trait: trait}, args, fr, cw, pos)
+			})
+		}
 	}
 	// Inherent items come before trait items: in `impl Float for f32`,
 	// `Self::MANTISSA_DIGITS` is f32's own constant, not the impl's.
@@ -3722,4 +3749,45 @@ var primTraitMethodNames = map[string]bool{
 	"eq": true, "ne": true, "cmp": true, "partial_cmp": true, "lt": true, "le": true, "gt": true, "ge": true,
 	"hash": true, "fmt": true, "default": true, "to_owned": true, "borrow": true, "as_ref": true,
 	"add": true, "sub": true, "mul": true, "div": true, "rem": true, "neg": true, "not": true,
+}
+
+// paramFnBoundOutput is the Output of the Fn-family bound on the declared
+// type of fr's parameter name (`f: F` with `F: Fn() -> T`), resolved in fr.
+func (in *Interp) paramFnBoundOutput(fr *Frame, name string) *Ty {
+	if fr == nil || fr.fn == nil || fr.fn.Item == nil {
+		return nil
+	}
+	sig := &fr.fn.Item.Sig
+	gname := ""
+	for _, p := range sig.Params {
+		if ip, ok := p.Pat.(*syntax.IdentPat); ok && ip.Name == name {
+			if pt, ok := p.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 {
+				gname = pt.Path.Segments[0].Name
+			}
+		}
+	}
+	if gname == "" {
+		return nil
+	}
+	var bounds []syntax.Bound
+	for _, gp := range sig.Generics.Params {
+		if gp.Name == gname {
+			bounds = append(bounds, gp.Bounds...)
+		}
+	}
+	for _, wp := range sig.Generics.Where {
+		if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == gname {
+			bounds = append(bounds, wp.Bounds...)
+		}
+	}
+	for _, b := range bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		last := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if (last.Name == "Fn" || last.Name == "FnMut" || last.Name == "FnOnce") && last.Args != nil && last.Args.Paren && last.Args.Output != nil {
+			return in.resolveTyFr(last.Args.Output, fr.mod, fr)
+		}
+	}
+	return nil
 }

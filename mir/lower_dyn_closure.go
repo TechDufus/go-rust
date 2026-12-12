@@ -356,8 +356,9 @@ func (l *lowerer) ensureVTable(dynTy *Type, implTy *Type) *VTableDef {
 		// fmt::Write` / `io::Write`: their trait impls are native, so the slot
 		// calls a shim lowering the method the way a direct call does. Other
 		// std types (iterator views, closures) keep their own dyn paths. A
-		// builtin PartialEq (`trait Foo: PartialEq<i32>` on i32) is native too.
-		nativeEq := (m.Name == "eq" || m.Name == "ne") && len(m.Params) == 1 && implTy.Kind != TyStruct && implTy.Kind != TyEnum
+		// builtin PartialEq (`trait Foo: PartialEq<i32>` on i32) is native too,
+		// as is a derived one (an `impl Eq` struct value).
+		nativeEq := (m.Name == "eq" || m.Name == "ne") && len(m.Params) == 1
 		if fn == nil && !isFmt && (isNativeWriter(implTy) || nativeEq) && m.Ret != nil {
 			if name := l.nativeMethodShim(implTy, m); name != "" {
 				vt.Methods[i] = name
@@ -403,6 +404,11 @@ func (l *lowerer) nativeMethodShim(implTy *Type, m DynMethodSig) string {
 	call := &syntax.MethodCallExpr{Recv: recv, Method: m.Name}
 	for i := range m.Params {
 		call.Args = append(call.Args, shimPath(fmt.Sprintf("__shim_a%d", i)))
+	}
+	// `other: &Self` of PartialEq (an `impl Eq` value) is erased to `&()` in
+	// the dyn signature: the shim takes the concrete type.
+	if (m.Name == "eq" || m.Name == "ne") && len(m.Params) == 1 && m.Params[0].Kind == TyRef && m.Params[0].Elem != nil && m.Params[0].Elem.Kind == TyUnit {
+		m.Params = []*Type{{Kind: TyRef, Elem: implTy}}
 	}
 	return l.shimFn("gr_shim_"+implTy.Mangle()+"__"+sanitizeIdent(m.Name), implTy, m, call)
 }
@@ -850,6 +856,7 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 		}
 	}
 	freeNames, mutSet, movedSet := collectFreeVars(cl.Body, bound)
+	consumedRecvs := fb.consumingRecvCalls(cl.Body)
 	// Filter to names actually bound as locals (or captured places) in enclosing function!
 	type capItem struct {
 		name     string
@@ -873,7 +880,7 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 			// A non-Copy value the body consumes is captured by value (Rust's
 			// by-move capture); borrowing it would dangle once the closure
 			// outlives the frame (`fn parser(logic: F) -> impl Parser { |i| f(i, logic) }`).
-			movesIn := movedSet[nm] && !isCopySimple(p.Type) && p.Type.Kind != TyRef
+			movesIn := (movedSet[nm] || consumedRecvs[nm]) && !isCopySimple(p.Type) && p.Type.Kind != TyRef
 			byRef := !cl.Move && !movesIn && (isMut || !isCopySimple(p.Type))
 			// Edition 2021 captures `x.f` rather than `x`: a move closure that
 			// only reads Copy fields copies them and leaves `x` owned (and
@@ -1076,6 +1083,41 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	tmp := fb.newTemp(envTy)
 	fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggStruct, AggName: envName, Elems: envElems, Type: envTy})
 	return Operand{Kind: OpCopy, Place: tmp}
+}
+
+// consumingRecvCalls names the free locals a closure body calls a by-value
+// `self` method on (`|| thread.run()` with `fn run(self)`, rayon-core's
+// DefaultSpawn): Rust captures those by move even without `move`.
+func (fb *fnBuilder) consumingRecvCalls(body syntax.Expr) map[string]bool {
+	var out map[string]bool
+	interp.VisitSyntax(body, func(n any) bool {
+		mc, ok := n.(*syntax.MethodCallExpr)
+		if !ok {
+			return true
+		}
+		pe, ok := mc.Recv.(*syntax.PathExpr)
+		if !ok || pe.Path == nil || pe.Path.QSelf != nil || len(pe.Path.Segments) != 1 {
+			return true
+		}
+		name := pe.Path.Segments[0].Name
+		p, found := fb.lookupVarPlace(name)
+		if !found || p.Type == nil || (p.Type.Kind != TyStruct && p.Type.Kind != TyEnum) {
+			return true
+		}
+		fn, _, _ := fb.l.lookupMethod(p.Type, mc.Method)
+		if fn == nil || fn.Item == nil || fn.Item.Sig.SelfParam == nil || fn.Item.Sig.SelfParam.Ref || fn.Item.Sig.SelfParam.Type != nil {
+			return true
+		}
+		if fb.l.derivesCopy(p.Type) {
+			return true
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[name] = true
+		return true
+	})
+	return out
 }
 
 // copyFieldsOnly reports whether fields (the fields of a value of type t a

@@ -244,8 +244,28 @@ impl AtomicU8 {
     fn new(v: u8) -> AtomicU8;
 }
 
+// Hasher's methods, which DefaultHasher (and SipHasher) implement.
+impl DefaultHasher {
+    fn new() -> DefaultHasher;
+    fn finish(&self) -> u64;
+    fn write(&mut self, bytes: &[u8]);
+}
+
+impl SipHasher {
+    fn new() -> SipHasher;
+    fn finish(&self) -> u64;
+    fn write(&mut self, bytes: &[u8]);
+}
+
+// (atomic::Ordering is not cmp::Ordering: orderings are left generic.)
 impl<T> AtomicPtr<T> {
     fn new(p: *mut T) -> AtomicPtr<T>;
+    fn load<O>(&self, order: O) -> *mut T;
+    fn store<O>(&self, p: *mut T, order: O);
+    fn swap<O>(&self, p: *mut T, order: O) -> *mut T;
+    fn compare_exchange<O, P>(&self, current: *mut T, new: *mut T, success: O, failure: P) -> Result<*mut T, *mut T>;
+    fn compare_exchange_weak<O, P>(&self, current: *mut T, new: *mut T, success: O, failure: P) -> Result<*mut T, *mut T>;
+    fn into_inner(self) -> *mut T;
 }
 
 impl<K, V> HashMap<K, V> {

@@ -4095,6 +4095,11 @@ func (e *emitter) emitVTable(out *strings.Builder, vt *mir.VTableDef) {
 		for pi, pt := range m.Params {
 			an := fmt.Sprintf("_a%d", pi)
 			ps = append(ps, fmt.Sprintf("%s %s", e.cType(pt), an))
+			// `other: &Self` (PartialEq::eq of an `impl Eq` / dyn Eq) is erased to
+			// `&()` in the slot: the impl takes a pointer to its concrete type.
+			if pt != nil && pt.Kind == mir.TyRef && pt.Elem != nil && pt.Elem.Kind == mir.TyUnit {
+				an = "(void *)" + an
+			}
 			callArgs = append(callArgs, an)
 		}
 		fmt.Fprintf(out, "static %s %s(%s) {\n", retC, trampName, strings.Join(ps, ", "))
