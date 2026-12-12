@@ -15,6 +15,10 @@ type assocItem struct {
 	// TraitArgs are the trait's generic arguments in `<T as Trait<..>>::f`;
 	// they select and bind the impl's parameters (`impl<const N> Tr<N>`).
 	TraitArgs *syntax.GenericArgs
+	// Generic marks a path through a type parameter or an associated type
+	// projection (`I::Bound::min_value`): it resolves through the bounds,
+	// never to a primitive's inherent item of the same name.
+	Generic bool
 }
 
 // traitItemRef is Trait::name used as a value (UFCS through the trait).
@@ -423,7 +427,7 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 				if len(segs) == 1 {
 					return t, false
 				}
-				return in.typeRelative(t, segs[1:]), false
+				return markGeneric(in.typeRelative(t, segs[1:])), false
 			}
 		}
 		segNs := nsType
@@ -514,7 +518,7 @@ func (in *Interp) typeRelative(t *Ty, rest []syntax.PathSegment) any {
 	}
 	if len(rest) > 1 {
 		at := in.assocType(t, rest[0].Name, nil)
-		return in.typeRelative(at, rest[1:])
+		return markGeneric(in.typeRelative(at, rest[1:]))
 	}
 	if t.known() && t.Def.Kind == TDEnum {
 		if vi, ok := t.Def.VariantIdx[rest[0].Name]; ok {
@@ -522,6 +526,15 @@ func (in *Interp) typeRelative(t *Ty, rest []syntax.PathSegment) any {
 		}
 	}
 	return &assocItem{Ty: t, Name: rest[0].Name, Args: rest[0].Args}
+}
+
+// markGeneric flags an assocItem reached through a type parameter or a
+// projection (see assocItem.Generic).
+func markGeneric(r any) any {
+	if a, ok := r.(*assocItem); ok {
+		a.Generic = true
+	}
+	return r
 }
 
 func (in *Interp) crateForMarker(seg string) *Module {

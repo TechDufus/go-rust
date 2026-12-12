@@ -1390,8 +1390,11 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 			}
 			// `<u8>::checked_add(*self, *v)` inside num-traits' `impl
 			// CheckedAdd for u8`: the primitive's inherent method, not the
-			// trait's (inherent associated items come first).
-			primInherent := (t.IsNumeric() || t.Kind == TyChar) && isInherentPrimMethod(t, last.Name)
+			// trait's (inherent associated items come first). Only for a
+			// written primitive: `I::Bound::min_value()` (regex-syntax's
+			// `Bound` trait, I::Bound = u8) resolves through the bound.
+			primInherent := (t.IsNumeric() || t.Kind == TyChar) && isInherentPrimMethod(t, last.Name) &&
+				len(typePath.Segments) == 1 && primTypeByName(typePath.Segments[0].Name) != nil
 			if fn, st, sub := fb.l.lookupMethodIn(t, last.Name, fb.mod); fn != nil && !primInherent && !fb.fromImplArgMismatch(fn, last.Name, e.Args) && !refImplViaStrPath(typePath, fn) {
 				sub = fb.collectTurboArgs(fn, last.Args, sub)
 				return fb.emitUserCall(fn, st, sub, nil, e.Args, want, e.Pos)

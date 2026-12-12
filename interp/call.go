@@ -1502,8 +1502,9 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 		fail(pos, "type annotations needed for `%s::%s`", t, a.Name)
 	}
 	// `<u8>::checked_add(*self, *v)` inside num-traits' `impl CheckedAdd for
-	// u8`: the primitive's inherent method, not the trait's.
-	if a.Trait == nil && t.Def.Kind == TDPrim && len(argExprs) > 0 && !primTraitMethodNames[a.Name] {
+	// u8`, `u8::min_value()` beside a user `Bound for u8`: the primitive's
+	// inherent item, not the trait's.
+	if a.Trait == nil && !a.Generic && t.Def.Kind == TDPrim && !primTraitMethodNames[a.Name] {
 		if nf := nativeAssocFn(t.Def, a.Name); nf != nil {
 			args := in.evalArgs(argExprs, fr, nil)
 			if in.ctl != ctlNone {
@@ -1512,7 +1513,7 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 			in.callPos = pos
 			return nf(in, args, in.assocWant(t, a, want, fr))
 		}
-		if nm := nativeMethodFor(t.Def, a.Name); nm != nil {
+		if nm := nativeMethodFor(t.Def, a.Name); nm != nil && len(argExprs) > 0 {
 			var wants []*Ty
 			if t.Def.IntK != IUnk || t.Def.FloatK != 0 {
 				wants = []*Ty{t}
