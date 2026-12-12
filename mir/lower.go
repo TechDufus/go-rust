@@ -3268,6 +3268,13 @@ func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
 	l.checkingTrait[key] = true
 	defer delete(l.checkingTrait, key)
 
+	// `dyn Parser<..>` (also an `-> impl Parser<..>` value) implements the
+	// trait it names.
+	if ty.Kind == TyDynTrait {
+		if def := l.dynMap[ty.Name]; def != nil && def.Trait == tr.Name {
+			return true
+		}
+	}
 	if tr.Name == "Iterator" {
 		// `impl<I: Iterator> Iterator for &mut I`.
 		if ty.Kind == TyRef && ty.Mut && ty.Elem != nil && l.typeImplementsTrait(ty.Elem, tr) {
@@ -3998,6 +4005,27 @@ func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type
 			params = append(params, gp)
 		}
 	}
+	// Impl params the self type leaves open (`impl<I, O1, O2, P1: Parser<I,
+	// O1>, P2: Parser<I, O2>> Parser<I, (O1, O2)> for (P1, P2)`): inferred
+	// from the impl's bounds, so a provided method sees the trait's real
+	// arguments. They only resolve those arguments: the method's own
+	// generics may reuse the names (`fn map<G, O2>`).
+	rsub := sub
+	if im.Item != nil {
+		open := map[string]bool{}
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam && sub[gp.Name] == nil {
+				open[gp.Name] = true
+			}
+		}
+		if len(open) > 0 {
+			rsub = make(map[string]*Type, len(sub)+len(open))
+			for k, v := range sub {
+				rsub[k] = v
+			}
+			(&fnBuilder{l: l, mod: im.Mod}).inferFromBounds(im.Mod, im.Item.Generics, open, rsub, 1)
+		}
+	}
 	var out map[string]*Type
 	i := 0
 	for _, a := range ga.Args {
@@ -4012,7 +4040,7 @@ func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type
 		if gp.Kind != syntax.TypeParam || a.Type == nil || sub[gp.Name] != nil {
 			continue
 		}
-		t := l.resolveType(a.Type, im.Mod, self, sub)
+		t := l.resolveType(a.Type, im.Mod, self, rsub)
 		if t == nil {
 			continue
 		}

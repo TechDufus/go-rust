@@ -2904,6 +2904,7 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 			if pi := i - off; pi >= 0 && pi < len(fn.Item.Sig.Params) {
 				if isAPITParam(fn.Item.Sig.Params[pi].Type) {
 					sub[fmt.Sprintf("__apit_%d", pi)] = v.Type()
+					fb.inferAPITTraitArgs(fn.Mod, fn.Item.Sig.Params[pi].Type, v.Type(), unbound, sub)
 					// `f: impl FnOnce(*mut T) -> R` given a closure binds R.
 					if len(unbound) > 0 {
 						fb.inferTypeParamFromAST(fn.Item.Sig.Params[pi].Type, v.Type(), unbound, sub)
@@ -2917,6 +2918,12 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 						fb.l.inferImplConstsFromStruct(fn.Item.Sig.Params[pi].Type, v.Type(), unboundConsts, constArgs)
 					}
 				}
+			}
+			// A later argument's hint may need what this one fixed through
+			// a bound (`init: Init` with `Init: FnMut() -> R` types R before
+			// `op: Op` with `Op: FnMut(R, O) -> R` is lowered).
+			if len(unbound) > 0 && i+1 < len(argExprs) {
+				fb.inferFromFnBounds(fn, unbound, sub)
 			}
 		}
 		fb.inferTupleTurbo(fn, selfTy, unbound, sub)
@@ -3300,17 +3307,33 @@ func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool
 	if len(unbound) == 0 || fn == nil || fn.Item == nil {
 		return
 	}
+	fb.inferFromBounds(fn.Mod, fn.Item.Sig.Generics, unbound, sub, 0)
+	// A method's impl params that the self type leaves open (`impl<I, O1,
+	// O2, P1: Parser<I, O1>, ..> Parser<I, (O1, O2)> for (P1, P2)`).
+	if fn.Impl != nil && fn.Impl.Item != nil {
+		fb.inferFromBounds(fn.Impl.Mod, fn.Impl.Item.Generics, unbound, sub, 0)
+	}
+}
+
+// inferFromBounds binds unbound generic params of an item (a fn, or an impl
+// being selected) from the bounds on its params whose types sub knows:
+// Fn-sugar outputs and inputs, Into targets, associated types, and trait
+// arguments fixed by the one matching impl (recursively, depth-limited).
+func (fb *fnBuilder) inferFromBounds(mod *interp.Module, generics syntax.Generics, unbound map[string]bool, sub map[string]*Type, depth int) {
 	check := func(paramName string, bounds []syntax.Bound) {
 		boundTy := sub[paramName]
 		if boundTy == nil {
 			return
 		}
 		var retTy *Type
+		var paramTys []*Type
 		if boundTy.Kind == TyFnPtr {
 			retTy = boundTy.Ret
+			paramTys = boundTy.Elems
 		} else if boundTy.Kind == TyStruct {
 			if ci := fb.l.closureTypes[boundTy.Name]; ci != nil {
 				retTy = ci.Ret
+				paramTys = ci.Params
 			}
 		} else if boundTy.Kind == TyDynTrait {
 			// `call_now(k)` with `k: Box<dyn FnOnce() -> u8>`: the trait
@@ -3326,6 +3349,13 @@ func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool
 			seg := b.Trait.Segments[len(b.Trait.Segments)-1]
 			if retTy != nil && (seg.Name == "Fn" || seg.Name == "FnMut" || seg.Name == "FnOnce") && seg.Args != nil && seg.Args.Paren && seg.Args.Output != nil {
 				fb.inferTypeParamFromAST(seg.Args.Output, retTy, unbound, sub)
+				if len(seg.Args.Inputs) == len(paramTys) {
+					for i, in := range seg.Args.Inputs {
+						if paramTys[i] != nil {
+							fb.inferTypeParamFromAST(in, paramTys[i], unbound, sub)
+						}
+					}
+				}
 			} else if seg.Name == "Into" && seg.Args != nil && len(seg.Args.Args) == 1 && seg.Args.Args[0].Type != nil {
 				targetAST := seg.Args.Args[0].Type
 				if boundTy.Kind == TyOption {
@@ -3354,20 +3384,40 @@ func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool
 			// `R: SampleRange<T>` with R = RangeInclusive<u8>: T is the
 			// trait argument of the impl of the trait for R.
 			if seg.Args != nil && !seg.Args.Paren && len(seg.Args.Args) > 0 {
-				fb.inferTraitArgsFromImpl(b.Trait, fn.Mod, boundTy, seg.Args.Args, unbound, sub)
+				fb.inferTraitArgsFromImplDepth(b.Trait, mod, boundTy, seg.Args.Args, unbound, sub, depth)
 			}
 		}
 	}
 	for pass := 0; pass < 2; pass++ {
-		for _, gp := range fn.Item.Sig.Generics.Params {
+		for _, gp := range generics.Params {
 			if gp.Kind == syntax.TypeParam {
 				check(gp.Name, gp.Bounds)
 			}
 		}
-		for _, wp := range fn.Item.Sig.Generics.Where {
+		for _, wp := range generics.Where {
 			if pt, ok := wp.Type.(*syntax.PathType); ok && len(pt.Path.Segments) == 1 {
 				check(pt.Path.Segments[0].Name, wp.Bounds)
 			}
+		}
+	}
+}
+
+// inferAPITTraitArgs binds unbound params in the trait arguments of an
+// argument-position `impl Trait<..>` from the argument's type
+// (`p: impl Parser<&'a str, O>` given `'('`: O is char, from the one impl of
+// Parser for char).
+func (fb *fnBuilder) inferAPITTraitArgs(mod *interp.Module, pTy syntax.Type, argTy *Type, unbound map[string]bool, sub map[string]*Type) {
+	it, ok := pTy.(*syntax.ImplTraitType)
+	if !ok || argTy == nil || len(unbound) == 0 {
+		return
+	}
+	for _, b := range it.Bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		seg := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if seg.Args != nil && !seg.Args.Paren && len(seg.Args.Args) > 0 {
+			fb.inferTraitArgsFromImpl(b.Trait, mod, argTy, seg.Args.Args, unbound, sub)
 		}
 	}
 }
@@ -3376,6 +3426,10 @@ func (fb *fnBuilder) inferFromFnBounds(fn *interp.FnDef, unbound map[string]bool
 // (`Trait<T>`) from the one impl of the trait whose self type matches
 // selfTy; several matching impls leave them unbound.
 func (fb *fnBuilder) inferTraitArgsFromImpl(trait *syntax.Path, mod *interp.Module, selfTy *Type, args []syntax.GenericArg, unbound map[string]bool, sub map[string]*Type) {
+	fb.inferTraitArgsFromImplDepth(trait, mod, selfTy, args, unbound, sub, 0)
+}
+
+func (fb *fnBuilder) inferTraitArgsFromImplDepth(trait *syntax.Path, mod *interp.Module, selfTy *Type, args []syntax.GenericArg, unbound map[string]bool, sub map[string]*Type, depth int) {
 	need := false
 	for _, a := range args {
 		if a.AssocName == "" && a.Type != nil && mentionsUnboundParam(a.Type, unbound, sub) {
@@ -3390,7 +3444,15 @@ func (fb *fnBuilder) inferTraitArgsFromImpl(trait *syntax.Path, mod *interp.Modu
 		return
 	}
 	var found []*Type
-	for _, im := range tr.Impls {
+	impls := tr.Impls
+	// `dyn Parser<&str, char>` (an `-> impl Parser<..>` value) implements
+	// the trait with its own arguments.
+	if selfTy != nil && selfTy.Kind == TyDynTrait {
+		if def := fb.l.dynMap[selfTy.Name]; def != nil && def.Trait == tr.Name && len(def.TraitArgs) > 0 {
+			found, impls = def.TraitArgs, nil
+		}
+	}
+	for _, im := range impls {
 		if im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
 			continue
 		}
@@ -3408,6 +3470,23 @@ func (fb *fnBuilder) inferTraitArgsFromImpl(trait *syntax.Path, mod *interp.Modu
 				if gp.Kind == syntax.TypeParam {
 					igset[gp.Name] = true
 				}
+			}
+		}
+		// Impl params the self type leaves open (`impl<I, O1, O2, P1:
+		// Parser<I, O1>, P2: Parser<I, O2>> Parser<I, (O1, O2)> for (P1,
+		// P2)`): inferred from the impl's own bounds on the bound params.
+		if im.Item != nil && depth < 4 {
+			open := map[string]bool{}
+			for n := range igset {
+				if isub == nil || isub[n] == nil {
+					open[n] = true
+				}
+			}
+			if len(open) > 0 {
+				if isub == nil {
+					isub = map[string]*Type{}
+				}
+				fb.inferFromBounds(im.Mod, im.Item.Generics, open, isub, depth+1)
 			}
 		}
 		var targs []*Type
@@ -3492,6 +3571,7 @@ func (fb *fnBuilder) emitUserCallOpsWithConsts(fn *interp.FnDef, selfTy *Type, s
 				if i < len(fn.Item.Sig.Params) {
 					if len(unbound) > 0 {
 						fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), unbound, sub)
+						fb.inferAPITTraitArgs(fn.Mod, fn.Item.Sig.Params[i].Type, op.Type(), unbound, sub)
 					}
 					if len(unboundConsts) > 0 {
 						inferConstParamsFromAST(fn.Item.Sig.Params[i].Type, op.Type(), unboundConsts, constArgs)
@@ -7999,11 +8079,15 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 					if i < len(fn.Item.Sig.Params) {
 						if isAPITParam(fn.Item.Sig.Params[i].Type) {
 							sub[fmt.Sprintf("__apit_%d", i)] = op.Type()
+							fb.inferAPITTraitArgs(fn.Mod, fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 							// `f: impl FnOnce(*mut T) -> R` given a closure binds R.
 							fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 						} else {
 							fb.inferTypeParamFromAST(fn.Item.Sig.Params[i].Type, op.Type(), gset, sub)
 						}
+					}
+					if i+1 < len(e.Args) {
+						fb.inferFromFnBounds(fn, gset, sub)
 					}
 				}
 				selfForTurbo := st
@@ -10966,6 +11050,21 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 					elems = append(elems, hiOp)
 				}
 				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: elems, Type: ot})
+				return Operand{Kind: OpCopy, Place: tmp}
+			}
+			// `s.get(span.clone())`: a std Range value, not a literal.
+			if lo, hi, incl, ok := fb.rangeValueBounds(e.Args[0]); ok {
+				sOp := Operand{Kind: OpCopy, Place: base}
+				if bty.Kind == TyString {
+					sOp = fb.coerce(sOp, StrTy)
+				}
+				ot := &Type{Kind: TyOption, Elem: StrTy}
+				tmp := fb.newTemp(ot)
+				intr := "str_get_range"
+				if incl {
+					intr = "str_get_range_inclusive"
+				}
+				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{sOp, lo, hi}, Type: ot})
 				return Operand{Kind: OpCopy, Place: tmp}
 			}
 		}

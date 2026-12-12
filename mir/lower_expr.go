@@ -991,6 +991,13 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		var sub map[string]*Type
 		if d.Item != nil && len(d.Item.Sig.Generics.Params) > 0 {
 			sub = fb.collectTurboArgs(d, p.Segments[len(p.Segments)-1].Args, nil)
+			if want == nil || want.Kind != TyFnPtr {
+				// `(self.by_ref(), eof)`: a generic fn item whose arguments
+				// come from where it is used, which the checker inferred.
+				if t := fb.l.inferredExpr(fb.def, x, fb.tyArgs); t != nil && t.Kind == TyFnPtr {
+					want = t
+				}
+			}
 			if want != nil && want.Kind == TyFnPtr {
 				gset := map[string]bool{}
 				for _, gp := range d.Item.Sig.Generics.Params {
@@ -5402,6 +5409,13 @@ func (fb *fnBuilder) userIntoIterColl(refP Place) (Place, bool) {
 	if it.Type.Kind == TyStruct || it.Type.Kind == TyEnum {
 		if col, ok := fb.lowerCustomIterCollect(it, nil, nil, syntax.Pos{}); ok {
 			return fb.toPlace(col), true
+		}
+	}
+	// `type IntoIter = Box<dyn Iterator<Item = &'a V> + 'a>` (toml_edit's
+	// `&Array`): run it through its vtable `next`.
+	if dp := fb.derefRefsAndGuards(it); dp.Type != nil && dp.Type.Kind == TyDynTrait {
+		if vp, ok := fb.drainDynIter(dp); ok {
+			return vp, true
 		}
 	}
 	return Place{}, false

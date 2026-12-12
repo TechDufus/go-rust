@@ -80,9 +80,36 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 			if ownMain {
 				ck.in.g.exprTypes[e] = ty
 			}
+		} else if ck.allCrates {
+			// For lowering only (InferBody): a fn item's signature as a fn
+			// pointer type, so `(p, eof)` instantiates the generic `eof`.
+			if ty := fnItemTy(et); ty != nil {
+				ck.inferredExprs[e] = ty
+			}
 		}
 	}
 	return in
+}
+
+// fnItemTy is the fn pointer type of a fully resolved fn item term, or nil.
+func fnItemTy(t *term) *Ty {
+	t = find(t)
+	if _, isItem := t.id.(*FnDef); t.k != tFn || !isItem || len(t.args) == 0 {
+		return nil
+	}
+	params := make([]*Ty, len(t.args)-1)
+	for i, a := range t.args[:len(t.args)-1] {
+		if params[i] = toTy(a, 1); params[i] == nil {
+			return nil
+		}
+	}
+	ret := toTy(t.args[len(t.args)-1], 1)
+	if ret == nil {
+		return nil
+	}
+	r := defTy(fnPtrDef, params...)
+	r.Assoc = map[string]*Ty{"Output": ret}
+	return r
 }
 
 // finishInfer reports what inference found in a body the checker has

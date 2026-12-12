@@ -175,7 +175,20 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 		}
 		return &Type{Kind: TyPtr, Elem: args[0], Mut: t.Mut}
 	case "fnptr":
-		return nil
+		// A fn item's signature (InferBody): params as args, result as
+		// the Output.
+		if t.Closure != nil {
+			return nil
+		}
+		out := t.Assoc["Output"]
+		if out == nil {
+			return nil
+		}
+		ret := l.typeFromInterp(out, mod, tyArgs, depth+1)
+		if ret == nil {
+			return nil
+		}
+		return &Type{Kind: TyFnPtr, Elems: args, Ret: ret}
 	}
 	if t.Def == nil {
 		return nil

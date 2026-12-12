@@ -365,6 +365,33 @@ func (fb *fnBuilder) rangeToVec(base Place, bty *Type) (Place, bool) {
 	return out, true
 }
 
+// rangeValueBounds lowers e when it is a std integer `Range` /
+// `RangeInclusive` value (`span.clone()`) and returns its start and end as
+// usize operands; ok is false for other expressions.
+func (fb *fnBuilder) rangeValueBounds(e syntax.Expr) (lo, hi Operand, inclusive, ok bool) {
+	p := fb.toPlace(fb.lowerExpr(e, nil))
+	for p.Type != nil && p.Type.Kind == TyRef {
+		p = fb.derefPlace(p)
+	}
+	if p.Type == nil || p.Type.Kind != TyStruct {
+		return Operand{}, Operand{}, false, false
+	}
+	td := fb.l.structDefs[p.Type.Name]
+	if td == nil || td.Mod == nil || td.Mod.Crate != fb.l.cp.Std || (td.Name != "Range" && td.Name != "RangeInclusive") {
+		return Operand{}, Operand{}, false, false
+	}
+	st := fb.l.structMap[p.Type.Name]
+	if st == nil || len(st.Fields) < 2 || st.Fields[0].Type == nil || !st.Fields[0].Type.IsInt() {
+		return Operand{}, Operand{}, false, false
+	}
+	field := func(i int) Operand {
+		f := st.Fields[i]
+		fp := Place{Local: p.Local, Projs: append(append([]Projection{}, p.Projs...), Projection{Kind: ProjField, FieldIdx: i, FieldName: f.Name, Type: f.Type}), Type: f.Type}
+		return fb.coerce(Operand{Kind: OpCopy, Place: fp}, UsizeTy)
+	}
+	return field(0), field(1), td.Name == "RangeInclusive", true
+}
+
 // iterLocalByMutRef returns the place of `it` when e is `&mut it` and it is
 // an iterator local (see fnBuilder.iterLocals).
 func (fb *fnBuilder) iterLocalByMutRef(e syntax.Expr) (Place, bool) {
