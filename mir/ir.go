@@ -16,7 +16,10 @@ type Program struct {
 	Externs   []*ExternFn
 	Functions []*Function
 	Entry     string // mangled name of `main` (empty for library crates)
-	InitFn    string // optional generated static initializer function
+	// EntryReport, when set, is `gr_run_main(main) -> i32`: main returns a
+	// Termination value (ExitCode, Result) whose status is the exit code.
+	EntryReport string
+	InitFn      string // optional generated static initializer function
 }
 
 // SpawnDef describes a generated pthread trampoline for `std::thread::spawn`.

@@ -11,16 +11,17 @@ import (
 
 // stdShimNames maps "module::Type" of a native std type to its shim's name.
 var stdShimNames = map[string]string{
-	"time::Duration":   "Duration",
-	"time::Instant":    "Instant",
-	"time::SystemTime": "SystemTime",
-	"io::Error":        "IoError",
-	"io::Stdin":        "Stdin",
-	"io::StdinLock":    "StdinLock",
-	"io::BufReader":    "BufReader",
-	"io::BufWriter":    "BufWriter",
-	"io::Lines":        "Lines",
-	"fs::File":         "File",
+	"time::Duration":    "Duration",
+	"time::Instant":     "Instant",
+	"time::SystemTime":  "SystemTime",
+	"io::Error":         "IoError",
+	"io::Stdin":         "Stdin",
+	"io::StdinLock":     "StdinLock",
+	"io::BufReader":     "BufReader",
+	"io::BufWriter":     "BufWriter",
+	"io::Lines":         "Lines",
+	"fs::File":          "File",
+	"process::ExitCode": "ExitCode",
 }
 
 // shimModNames are the prelude modules holding shim definitions.

@@ -308,7 +308,6 @@ func (e *emitter) emitProgram() (string, error) {
 
 	// C main entry wrapper.
 	if e.prog.Entry != "" {
-		entryFn := e.fnByName[e.prog.Entry]
 		out.WriteString("int main(int argc, char **argv) {\n")
 		out.WriteString("    gr_argc = argc;\n")
 		out.WriteString("    gr_argv = argv;\n")
@@ -318,17 +317,14 @@ func (e *emitter) emitProgram() (string, error) {
 		if e.prog.InitFn != "" {
 			fmt.Fprintf(&out, "    %s();\n", e.prog.InitFn)
 		}
-		if entryFn != nil && entryFn.RetType != nil && entryFn.RetType.Kind == mir.TyResult {
-			fmt.Fprintf(&out, "    %s _r = %s();\n", e.cType(entryFn.RetType), e.prog.Entry)
-			if entryFn.RetType.Err != nil && entryFn.RetType.Err.Kind == mir.TyString {
-				out.WriteString("    if (!_r.is_ok) { fprintf(stderr, \"Error: %.*s\\n\", (int)_r.u.err.len, _r.u.err.ptr ? _r.u.err.ptr : \"\"); return 1; }\n")
-			} else {
-				out.WriteString("    if (!_r.is_ok) { fprintf(stderr, \"Error\\n\"); return 1; }\n")
-			}
+		if e.prog.EntryReport != "" {
+			fmt.Fprintf(&out, "    int _st = %s(%s);\n", e.prog.EntryReport, e.prog.Entry)
+			out.WriteString("    fflush(stdout);\n")
+			out.WriteString("    return _st;\n")
 		} else {
 			fmt.Fprintf(&out, "    %s();\n", e.prog.Entry)
+			out.WriteString("    return 0;\n")
 		}
-		out.WriteString("    return 0;\n")
 		out.WriteString("}\n")
 	}
 	return out.String(), nil

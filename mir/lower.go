@@ -72,6 +72,32 @@ func Lower(cp *interp.CheckedProgram) (*Program, error) {
 		return nil, err
 	}
 	l.prog.Entry = entryName
+	// A main returning `ExitCode`, `Result<(), E>` or `Result<ExitCode, E>`
+	// exits with the status its Termination impl reports (printing `Error:
+	// {e:?}` for an Err): the prelude's `gr_run_main_*(main)` computes it.
+	if mainFn.Item.Sig.Ret != nil {
+		if rt := l.resolveType(mainFn.Item.Sig.Ret, mainFn.Mod, nil, nil); rt != nil {
+			exitTy := l.shimType("ExitCode", nil)
+			isExit := func(t *Type) bool { return exitTy != nil && TypeEq(t, exitTy) }
+			var run string
+			var sub map[string]*Type
+			switch {
+			case isExit(rt):
+				run = "gr_run_main_exit"
+			case rt.Kind == TyResult && rt.Ok != nil && rt.Ok.Kind == TyUnit:
+				run, sub = "gr_run_main_result_unit", map[string]*Type{"E": rt.Err}
+			case rt.Kind == TyResult && isExit(rt.Ok):
+				run, sub = "gr_run_main_result_exit", map[string]*Type{"E": rt.Err}
+			}
+			if fn := l.stdShimFn(run); run != "" && fn != nil {
+				name, err := l.enqueueFn(fn, nil, sub)
+				if err != nil {
+					return nil, err
+				}
+				l.prog.EntryReport = name
+			}
+		}
+	}
 
 	// Drain monomorphization queue.
 	for len(l.queue) > 0 {
@@ -133,9 +159,9 @@ type rangeMapInfo struct {
 
 type lowerer struct {
 	cp *interp.CheckedProgram
-	// inferCache holds the checker-inferred binding types per fn body
-	// (see lower_infer.go).
-	inferCache map[*interp.FnDef]map[*syntax.IdentPat]*interp.Ty
+	// inferCache holds the checker-inferred binding and expression types
+	// per fn body (see lower_infer.go).
+	inferCache map[*interp.FnDef]*bodyTypes
 	prog       *Program
 	structMap  map[string]*StructDef
 	enumMap    map[string]*EnumDef
@@ -869,6 +895,9 @@ func containsInfer(t syntax.Type) bool {
 	case *syntax.SliceType:
 		return containsInfer(x.Elem)
 	case *syntax.ArrayType:
+		if _, infer := unwrapParens(x.Len).(*syntax.UnderscoreExpr); infer {
+			return true
+		}
 		return containsInfer(x.Elem)
 	case *syntax.TupleType:
 		for _, el := range x.Elems {

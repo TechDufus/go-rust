@@ -7,10 +7,38 @@ import (
 	"github.com/TechDufus/go-rust/syntax"
 )
 
-// The static checker's inference (interp.CheckedProgram.InferLocals) types a
+// The static checker's inference (interp.CheckedProgram.InferBody) types a
 // local from its later uses (`let s = Owned::new(Node { data:
-// MaybeUninit::uninit(), .. }); q.head.store(s)`), which single-pass
-// lowering cannot. Lowering consults it only where it would otherwise guess.
+// MaybeUninit::uninit(), .. }); q.head.store(s)`) and a generic call from
+// what consumes its result, which single-pass lowering cannot. Lowering
+// consults it only where it would otherwise guess.
+
+// bodyTypes is the checker's inference result for one fn body.
+type bodyTypes struct {
+	locals map[*syntax.IdentPat]*interp.Ty
+	exprs  map[syntax.Expr]*interp.Ty
+}
+
+func (l *lowerer) bodyTypesOf(fd *interp.FnDef) *bodyTypes {
+	if l.inferCache == nil {
+		l.inferCache = map[*interp.FnDef]*bodyTypes{}
+	}
+	bt, ok := l.inferCache[fd]
+	if !ok {
+		bt = &bodyTypes{}
+		bt.locals, bt.exprs = l.cp.InferBody(fd)
+		l.inferCache[fd] = bt
+	}
+	return bt
+}
+
+// fnTypeMod is the module fd's signature types resolve in.
+func fnTypeMod(fd *interp.FnDef) *interp.Module {
+	if fd.Impl != nil && fd.Impl.Mod != nil {
+		return fd.Impl.Mod
+	}
+	return fd.Mod
+}
 
 // inferredLocal is the checker-inferred type of binding p in fd, made
 // concrete with tyArgs (fd's monomorphized generic arguments), or nil when
@@ -22,23 +50,40 @@ func (l *lowerer) inferredLocal(fd *interp.FnDef, p *syntax.IdentPat, tyArgs map
 	if fd == nil || p == nil {
 		return nil, false
 	}
-	if l.inferCache == nil {
-		l.inferCache = map[*interp.FnDef]map[*syntax.IdentPat]*interp.Ty{}
-	}
-	locals, ok := l.inferCache[fd]
-	if !ok {
-		locals = l.cp.InferLocals(fd)
-		l.inferCache[fd] = locals
-	}
-	t := locals[p]
+	t := l.bodyTypesOf(fd).locals[p]
 	if t == nil {
 		return nil, false
 	}
-	mod := fd.Mod
-	if fd.Impl != nil && fd.Impl.Mod != nil {
-		mod = fd.Impl.Mod
+	return l.typeFromInterp(t, fnTypeMod(fd), tyArgs, 0), hasLiteralFallback(t, 0)
+}
+
+// inferredExpr is the checker-inferred type of expression e in fd, like
+// inferredLocal; nil when it rests on a literal's fallback.
+func (l *lowerer) inferredExpr(fd *interp.FnDef, e syntax.Expr, tyArgs map[string]*Type) *Type {
+	if fd == nil || e == nil {
+		return nil
 	}
-	return l.typeFromInterp(t, mod, tyArgs, 0), hasLiteralFallback(t, 0)
+	t := l.bodyTypesOf(fd).exprs[e]
+	if t == nil || hasLiteralFallback(t, 0) {
+		return nil
+	}
+	return l.typeFromInterp(t, fnTypeMod(fd), tyArgs, 0)
+}
+
+// inferredExprName names the nominal type the checker inferred for e in fd
+// (references stripped): "PathBuf" vs "OsString" where MIR has one String.
+func (l *lowerer) inferredExprName(fd *interp.FnDef, e syntax.Expr) string {
+	if fd == nil || e == nil {
+		return ""
+	}
+	t := l.bodyTypesOf(fd).exprs[e]
+	for d := 0; t != nil && d < 8 && interp.TyShape(t) == "ref" && len(t.Args) == 1; d++ {
+		t = t.Args[0]
+	}
+	if t == nil || t.K != interp.TyDef || t.Def == nil {
+		return ""
+	}
+	return t.Def.Name
 }
 
 // hasLiteralFallback reports whether t mentions an unsuffixed literal type.

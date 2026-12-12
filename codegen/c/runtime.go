@@ -1413,6 +1413,16 @@ int gr_sys_fs_realpath(const uint8_t *p, size_t plen, uint8_t *buf, size_t cap, 
     return 0;
 }
 
+/* std::env::vars: the i-th environment entry (KEY=VALUE), or NULL. */
+extern char **environ;
+const uint8_t *gr_sys_environ(size_t i, size_t *len) {
+    for (size_t k = 0; k <= i; k++) {
+        if (!environ[k]) return NULL;
+    }
+    *len = strlen(environ[i]);
+    return (const uint8_t *)environ[i];
+}
+
 /* std::fs::File for the prelude shim: how 0 open (read), 1 create
    (write, truncate), 2 create_new (read + write, must not exist). */
 int gr_sys_open(const uint8_t *p, size_t plen, int how, int *out) {

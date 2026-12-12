@@ -2,18 +2,21 @@ package interp
 
 import "github.com/TechDufus/go-rust/syntax"
 
-// InferLocals runs the static checker's type inference over fd's body (any
+// InferBody runs the static checker's type inference over fd's body (any
 // crate, dependencies included) and returns the final type of each binding
-// pattern, as `gorust check` infers it: a local typed only by a later use
-// (`let s = Owned::new(Node { data: MaybeUninit::uninit(), .. });
-// q.head.store(s.into_shared(g))`) gets that use's type. Types may mention
-// fd's (and its impl's) generic parameters as TyParam. nil when the body
-// cannot be inferred (no body, local item declarations, or a failure).
-func (p *CheckedProgram) InferLocals(fd *FnDef) map[*syntax.IdentPat]*Ty {
+// pattern and expression, as `gorust check` infers them: a local typed only
+// by a later use (`let s = Owned::new(Node { data: MaybeUninit::uninit(), .. });
+// q.head.store(s.into_shared(g))`) gets that use's type, a generic call's
+// result its type fixed downstream (`let n: u32 = a.value_from_str().unwrap()`).
+// Types may mention fd's (and its impl's) generic parameters as TyParam.
+// nil maps when the body cannot be inferred (no body, local item
+// declarations, or a failure).
+func (p *CheckedProgram) InferBody(fd *FnDef) (map[*syntax.IdentPat]*Ty, map[syntax.Expr]*Ty) {
 	if fd == nil || fd.Item == nil || fd.Item.Body == nil || fd.Mod == nil {
-		return nil
+		return nil, nil
 	}
-	var out map[*syntax.IdentPat]*Ty
+	var locals map[*syntax.IdentPat]*Ty
+	var exprs map[syntax.Expr]*Ty
 	p.quiet(func() {
 		p.withCrateCfg(fd.Mod, func() {
 			ck := &checker{in: p.in, mod: fd.Mod, allCrates: true}
@@ -37,10 +40,10 @@ func (p *CheckedProgram) InferLocals(fd *FnDef) map[*syntax.IdentPat]*Ty {
 			} else {
 				run()
 			}
-			out = ck.inferredLocals
+			locals, exprs = ck.inferredLocals, ck.inferredExprs
 		})
 	})
-	return out
+	return locals, exprs
 }
 
 // ownCrate reports whether c's signatures are inferred from source: the

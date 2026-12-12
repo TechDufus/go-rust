@@ -718,7 +718,7 @@ pub mod __gorust_io {
         buf: Vec<u8>,
         cap: usize,
     }
-    impl<W> BufWriter<W> {
+    impl<W: crate::io::Write> BufWriter<W> {
         pub fn new(inner: W) -> BufWriter<W> {
             BufWriter::with_capacity(8192, inner)
         }
@@ -803,7 +803,7 @@ pub mod __gorust_io {
     pub struct LineWriter<W> {
         inner: BufWriter<W>,
     }
-    impl<W> LineWriter<W> {
+    impl<W: crate::io::Write> LineWriter<W> {
         pub fn new(inner: W) -> LineWriter<W> {
             LineWriter { inner: BufWriter::with_capacity(1024, inner) }
         }
@@ -988,6 +988,46 @@ pub mod __gorust_io {
             return Err(IoError::from_raw_os_error(code));
         }
         Ok(String::from_utf8_lossy(&buf[..n[0] as usize]).into_owned())
+    }
+
+    // ---- std::env::vars / vars_os ------------------------------------------
+    extern "C" {
+        // The i-th `KEY=VALUE` entry of the environment (length in *len),
+        // or null past the end.
+        fn gr_sys_environ(i: usize, len: *mut usize) -> *const u8;
+    }
+
+    // The environment's (name, value) pairs, in order; an entry without
+    // `=` (past its first byte) is skipped, as std does.
+    pub fn env_vars() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        loop {
+            let mut n = [0usize; 1];
+            let p = unsafe { gr_sys_environ(i, n.as_mut_ptr()) };
+            if p.is_null() {
+                break;
+            }
+            i += 1;
+            let entry = unsafe { crate::slice::from_raw_parts(p, n[0]) };
+            let mut eq = 0;
+            let mut j = 1;
+            while j < entry.len() {
+                if entry[j] == b'=' {
+                    eq = j;
+                    break;
+                }
+                j += 1;
+            }
+            if eq == 0 {
+                continue;
+            }
+            out.push((
+                String::from_utf8_lossy(&entry[..eq]).into_owned(),
+                String::from_utf8_lossy(&entry[eq + 1..]).into_owned(),
+            ));
+        }
+        out
     }
 
     // ---- std::fs::File ---------------------------------------------------

@@ -532,7 +532,15 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 			el = fb.coerce(el, ew)
 		}
 		var n int64
-		if pe, ok := unwrapParens(x.Len).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && fb.constArgs != nil {
+		if _, infer := unwrapParens(x.Len).(*syntax.UnderscoreExpr); infer {
+			// `[2; _]`: the length is the wanted array's, else the one the
+			// checker fixed from a later use (`[1u8; _] == [1, 1, 1]`).
+			if want != nil && want.Kind == TyArray && want.Len > 0 {
+				n = want.Len
+			} else if t := fb.l.inferredExpr(fb.def, x, fb.tyArgs); t != nil && t.Kind == TyArray && t.Len >= 0 {
+				n = t.Len
+			}
+		} else if pe, ok := unwrapParens(x.Len).(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && fb.constArgs != nil {
 			if cv, ok2 := fb.constArgs[pe.Path.Segments[0].Name]; ok2 {
 				n = cv
 			} else {
@@ -692,6 +700,17 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 				}
 				return fb.lowerExpr(ds, UnitTy)
 			}
+		case "some", "none":
+			// `option_env!("X")`: Option<&'static str>.
+			ot := &Type{Kind: TyOption, Elem: StrTy}
+			tmp := fb.newTemp(ot)
+			if x.Name == "some" && len(x.Args) == 1 {
+				v := fb.coerce(fb.lowerExpr(x.Args[0], StrTy), StrTy)
+				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{v}, Type: ot})
+			} else {
+				fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: ot})
+			}
+			return Operand{Kind: OpCopy, Place: tmp}
 		}
 		return fb.unitOp()
 
@@ -2258,6 +2277,14 @@ func (fb *fnBuilder) lowerBinary(x *syntax.BinaryExpr, want *Type) Operand {
 		// still evaluated second).
 		if rt := fb.syntacticExprType(x.R); rt != nil && !isDefaultGenericTy(rt) {
 			opWant = seqLitHint(x.L, rt)
+		}
+		// `[1u8; _] == [1, 1, 1]`: the inferred length is the other literal's.
+		if rep, ok := unwrapParens(x.L).(*syntax.ArrayRepeatExpr); ok && opWant == nil {
+			if _, infer := unwrapParens(rep.Len).(*syntax.UnderscoreExpr); infer {
+				if ra, ok := unwrapParens(x.R).(*syntax.ArrayExpr); ok {
+					opWant = &Type{Kind: TyArray, Len: int64(len(ra.Elems))}
+				}
+			}
 		}
 	}
 	lhs := fb.lowerExpr(x.L, opWant)
@@ -6004,10 +6031,18 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 		paramTys = append(paramTys, pt)
 	}
 	retTy := UnitTy
+	// A wanted result with unknown parts (`Result<u32, ?>` for an
+	// `fn(&str) -> Result<T, E>` parameter with E open) guides the body; the
+	// closure's result type is then the body's.
+	var partialRet *Type
 	if cl.Ret != nil {
 		retTy = fb.l.resolveType(cl.Ret, fb.mod, fb.selfTy, fb.tyArgs)
 	} else if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) && want.Ret != nil {
-		retTy = want.Ret
+		if tupleHasNilElem(want.Ret) {
+			partialRet = want.Ret
+		} else {
+			retTy = want.Ret
+		}
 	}
 	mfn.RetType = retTy
 	mfn.Locals = append(mfn.Locals, Local{ID: 0, Name: "_ret", Type: retTy, Mut: true})
@@ -6041,8 +6076,12 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
 	}
 	bodyWant := retTy
-	if cl.Ret == nil && (want == nil || want.Ret == nil) {
+	if cl.Ret == nil && (want == nil || want.Ret == nil || partialRet != nil) {
 		bodyWant = nil
+	}
+	tailWant := bodyWant
+	if partialRet != nil {
+		tailWant = partialRet
 	}
 	retBB := sub.newBlock()
 	ct := &closureReturnTarget{
@@ -6052,7 +6091,7 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 		scopeDepth: 0,
 	}
 	sub.closureRets = append(sub.closureRets, ct)
-	v := sub.lowerTail(cl.Body, bodyWant)
+	v := sub.lowerTail(cl.Body, tailWant)
 	sub.closureRets = sub.closureRets[:len(sub.closureRets)-1]
 	if !sub.termSet(sub.cur) {
 		if v.Type() != nil && v.Type().Kind != TyNever {

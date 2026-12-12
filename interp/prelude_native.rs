@@ -855,4 +855,49 @@ pub mod __gorust_std {
             self.iter()
         }
     }
+
+    // ---- std::process::ExitCode and main's Termination -------------------
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct ExitCode(u8);
+
+    impl ExitCode {
+        pub const SUCCESS: ExitCode = ExitCode(0);
+        pub const FAILURE: ExitCode = ExitCode(1);
+    }
+
+    impl crate::convert::From<u8> for ExitCode {
+        fn from(code: u8) -> ExitCode {
+            ExitCode(code)
+        }
+    }
+
+    impl fmt::Debug for ExitCode {
+        // std on Unix: `ExitCode(unix_exit_status(N))`.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "ExitCode(unix_exit_status({}))", self.0)
+        }
+    }
+
+    // Run main and return the exit status its result reports
+    // (std::process::Termination for ExitCode, Result<(), E> and
+    // Result<ExitCode, E>); a `()` main keeps the plain C entry.
+    pub fn gr_run_main_exit(main: fn() -> ExitCode) -> i32 {
+        main().0 as i32
+    }
+    fn gr_report_err<E: fmt::Debug>(e: E) -> i32 {
+        eprintln!("Error: {:?}", e);
+        1
+    }
+    pub fn gr_run_main_result_unit<E: fmt::Debug>(main: fn() -> Result<(), E>) -> i32 {
+        match main() {
+            Ok(()) => 0,
+            Err(e) => gr_report_err(e),
+        }
+    }
+    pub fn gr_run_main_result_exit<E: fmt::Debug>(main: fn() -> Result<ExitCode, E>) -> i32 {
+        match main() {
+            Ok(c) => c.0 as i32,
+            Err(e) => gr_report_err(e),
+        }
+    }
 }
