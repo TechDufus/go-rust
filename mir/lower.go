@@ -1017,7 +1017,9 @@ func (l *lowerer) resolveTypeInner(t syntax.Type, mod *interp.Module, selfTy *Ty
 			cp.Mut = x.Mut
 			return &cp
 		}
-		if elem != nil && elem.Kind == TyDynTrait {
+		// `&Arc<dyn Tr>` (a field `aut: &'a A` at A = Arc<dyn AcAutomaton>) points
+		// at the refcounted handle; only `&dyn Tr` is the trait object itself.
+		if elem != nil && elem.Kind == TyDynTrait && !elem.DynRc {
 			cp := *elem
 			cp.Mut = x.Mut
 			cp.DynOwned = false
@@ -3258,10 +3260,18 @@ func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
 	defer delete(l.checkingTrait, key)
 
 	// `dyn Parser<..>` (also an `-> impl Parser<..>` value) implements the
-	// trait it names.
+	// trait it names and that trait's supertraits (`dyn AcAutomaton` is an
+	// `Automaton`).
 	if ty.Kind == TyDynTrait {
-		if def := l.dynMap[ty.Name]; def != nil && def.Trait == tr.Name {
-			return true
+		if def := l.dynMap[ty.Name]; def != nil {
+			if def.Trait == tr.Name {
+				return true
+			}
+			for _, dt := range l.allTraits {
+				if dt.Name == def.Trait && traitInheritsMIR(dt, tr) {
+					return true
+				}
+			}
 		}
 	}
 	if tr.Name == "Iterator" {

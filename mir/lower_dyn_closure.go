@@ -1503,6 +1503,23 @@ func (l *lowerer) needsDeepClone(ty *Type) bool {
 	return l.needsDeepCloneSeen(ty, map[string]bool{})
 }
 
+// cloneOfPlace lowers `Clone::clone(&p)`: the type's clone glue (a user
+// impl, derived field-by-field clones, refcount bumps), else a bitwise copy
+// into a fresh temp.
+func (fb *fnBuilder) cloneOfPlace(p Place) Operand {
+	tmp := fb.newTemp(p.Type)
+	if !fb.l.needsDeepClone(p.Type) {
+		fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: p}, Type: p.Type})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	cfn := fb.l.ensureCloneFn(p.Type)
+	refP := fb.refOfPlace(p, false)
+	nextBB := fb.newBlock()
+	fb.terminate(Terminator{Kind: TermCall, Callee: cfn, Args: []Operand{{Kind: OpCopy, Place: refP}}, Dest: &tmp, Next: nextBB})
+	fb.cur = nextBB
+	return Operand{Kind: OpCopy, Place: tmp}
+}
+
 func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 	if ty == nil {
 		return false
@@ -1510,6 +1527,9 @@ func (l *lowerer) needsDeepCloneSeen(ty *Type, seen map[string]bool) bool {
 	switch ty.Kind {
 	case TyVec, TyString, TyBox, TyRc, TyWeak, TyHashMap, TyHashSet:
 		return true
+	case TyDynTrait:
+		// `Arc<dyn PrefilterI>` (aho-corasick's derived-Clone Prefilter).
+		return ty.DynRc
 	case TyStruct:
 		if seen[ty.Name] {
 			return false
@@ -1660,6 +1680,10 @@ func (l *lowerer) ensureCloneFn(ty *Type) string {
 	case TyString:
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_clone", Elems: []Operand{{Kind: OpCopy, Place: Place{Local: 1, Type: ptrTy}}}, Type: ty})
 	case TyRc:
+		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
+	case TyDynTrait:
+		// Only an `Rc<dyn Tr>` / `Arc<dyn Tr>` reaches here (needsDeepClone):
+		// the clone bumps the count.
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})
 	case TyWeak:
 		fb.emitAssign(retPlace, Rvalue{Kind: RvIntrinsic, Intrinsic: "weak_clone", Elems: []Operand{{Kind: OpCopy, Place: selfVal}}, Type: ty})

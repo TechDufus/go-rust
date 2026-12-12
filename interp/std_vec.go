@@ -128,10 +128,18 @@ func (in *Interp) userIndexAt(p *Value, idx Value, pos syntax.Pos) (*Value, bool
 	if idx.T != VStruct && idx.T != VEnum {
 		return nil, false
 	}
+	// Several impls on [T] (aho-corasick's `Index<PatternID>` and
+	// `Index<SmallIndex>`): pick by the index's type.
 	if in.mutPlace {
+		if m := in.findTraitMethod(*p, "IndexMut", "index_mut", &idx); m != nil && in.rhsMatches(m.impl, idx) {
+			return in.derefPlace(in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos), pos), true
+		}
 		if m := in.tryLookupMethod(refV(p, true), "index_mut"); m != nil && m.native == nil {
 			return in.derefPlace(in.invokeMethod(m, refV(p, true), []Value{idx}, nil, pos), pos), true
 		}
+	}
+	if m := in.findTraitMethod(*p, "Index", "index", &idx); m != nil && in.rhsMatches(m.impl, idx) {
+		return in.derefPlace(in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos), pos), true
 	}
 	if m := in.tryLookupMethod(refV(p, false), "index"); m != nil && m.native == nil {
 		return in.derefPlace(in.invokeMethod(m, refV(p, false), []Value{idx}, nil, pos), pos), true

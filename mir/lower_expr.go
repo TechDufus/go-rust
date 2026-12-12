@@ -1901,7 +1901,7 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 		if base.Type != nil && base.Type.Kind == TyHashMap {
 			return fb.toPlace(fb.lowerIndexRead(x))
 		}
-		if p, ok := fb.userIndexOnBuiltin(base, x); ok {
+		if p, ok := fb.userIndexOnBuiltin(base, x, nil); ok {
 			return p
 		}
 		// Overloaded Index / IndexMut on user structs/enums!
@@ -1929,6 +1929,13 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 		fb.mutPlace = false
 		idxOp := fb.lowerExpr(x.Index, UsizeTy)
 		fb.mutPlace = savedMut
+		// An index whose type only lowering reveals (`replace_with[mat.pattern()]`
+		// in a closure, aho-corasick): a user `Index<PatternID> for [T]`.
+		if t := idxOp.Type(); t != nil && (t.Kind == TyStruct || t.Kind == TyEnum) {
+			if p, ok := fb.userIndexOnBuiltin(base, x, &idxOp); ok {
+				return p
+			}
+		}
 		if p, ok := fb.sliceByRangeValue(base, idxOp, savedMut); ok {
 			return p
 		}
@@ -2080,12 +2087,18 @@ func (fb *fnBuilder) userIndexMethod(ty *Type, trait, method string, idx syntax.
 // userIndexOnBuiltin lowers `slice[idx]` / `s[idx]` whose index is a user
 // type through a user `impl Index<Idx> for [T]` / `for str` (regex-automata's
 // `haystack[span]`); an array base unsizes to its slice. IndexMut is used
-// when the place is written or mutably borrowed.
-func (fb *fnBuilder) userIndexOnBuiltin(base Place, x *syntax.IndexExpr) (Place, bool) {
+// when the place is written or mutably borrowed. idxOp, when set, is the
+// already lowered index.
+func (fb *fnBuilder) userIndexOnBuiltin(base Place, x *syntax.IndexExpr, idxOp *Operand) (Place, bool) {
 	if base.Type == nil {
 		return Place{}, false
 	}
-	it := fb.syntacticExprType(x.Index)
+	var it *Type
+	if idxOp != nil {
+		it = idxOp.Type()
+	} else {
+		it = fb.syntacticExprType(x.Index)
+	}
 	if it == nil || (it.Kind != TyStruct && it.Kind != TyEnum) {
 		return Place{}, false
 	}
@@ -2128,7 +2141,12 @@ func (fb *fnBuilder) userIndexOnBuiltin(base Place, x *syntax.IndexExpr) (Place,
 		if fn == nil {
 			return Place{}, false
 		}
-		res := fb.emitUserCall(fn, st, sub, &self, []syntax.Expr{x.Index}, nil, x.Pos)
+		var res Operand
+		if idxOp != nil {
+			res = fb.emitUserCallOps(fn, st, sub, &self, []Operand{*idxOp}, nil, x.Pos)
+		} else {
+			res = fb.emitUserCall(fn, st, sub, &self, []syntax.Expr{x.Index}, nil, x.Pos)
+		}
 		if res.Type() != nil && res.Type().Kind == TyRef {
 			return fb.derefPlace(fb.toPlace(res)), true
 		}

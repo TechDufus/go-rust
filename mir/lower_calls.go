@@ -2840,7 +2840,7 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 						hint = fb.traitArgBoundHint(fn, pname, unbound, sub, selfTy, ae)
 					}
 					if hint == nil {
-						hint = ioParamVecHint(fn, pname, ae)
+						hint = fb.ioParamVecHint(fn, pname, ae)
 					}
 					if hint == nil {
 						if assocT := sub["__assoc_"+pname]; assocT != nil {
@@ -3264,18 +3264,47 @@ func boundTraitNames(g syntax.Generics, name string) []string {
 // ioParamVecHint types an untyped empty `Vec` passed for a type parameter
 // of fn (or of its impl) bounded by io::Write / Read / BufRead
 // (`BufWriter::with_capacity(16, Vec::new())`): the only std Vec
-// implementing them is Vec<u8>.
-func ioParamVecHint(fn *interp.FnDef, pname string, arg syntax.Expr) *Type {
-	if fn == nil || fn.Item == nil || !isUntypedEmptyVec(arg) {
+// implementing them is Vec<u8>. An untyped Vec local passed there (`let mut
+// out = Vec::new(); ac.try_stream_replace_all(rdr, &mut out, ..)`, through
+// `&mut W: Write`) is refined to Vec<u8> in place.
+func (fb *fnBuilder) ioParamVecHint(fn *interp.FnDef, pname string, arg syntax.Expr) *Type {
+	if fn == nil || fn.Item == nil {
 		return nil
+	}
+	untyped := isUntypedEmptyVec(arg)
+	var local *syntax.PathExpr
+	if !untyped {
+		e := unwrapParens(arg)
+		if r, ok := e.(*syntax.RefExpr); ok && r.Mut {
+			e = unwrapParens(r.X)
+		}
+		if pe, ok := e.(*syntax.PathExpr); ok && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
+			local = pe
+		}
+		if local == nil {
+			return nil
+		}
 	}
 	names := boundTraitNames(fn.Item.Sig.Generics, pname)
 	if fn.Impl != nil && fn.Impl.Item != nil {
 		names = append(names, boundTraitNames(fn.Impl.Item.Generics, pname)...)
 	}
+	io := false
 	for _, b := range names {
-		if b == "Write" || b == "Read" || b == "BufRead" {
-			return &Type{Kind: TyVec, Elem: U8Ty}
+		io = io || b == "Write" || b == "Read" || b == "BufRead"
+	}
+	if !io {
+		return nil
+	}
+	vu8 := &Type{Kind: TyVec, Elem: U8Ty}
+	if untyped {
+		return vu8
+	}
+	// Vec<i32> is the untyped placeholder: no Vec<i32> implements io traits.
+	seg := local.Path.Segments[0]
+	if id, ok := fb.lookupLocalMarked(seg.Name, seg.Mark); ok {
+		if lt := fb.fn.Locals[id].Type; lt != nil && lt.Kind == TyVec && !lt.Deque && !lt.Heap && isDefaultGenericTy(lt) {
+			fb.refineLocalType(id, vu8)
 		}
 	}
 	return nil
@@ -8109,7 +8138,7 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 								hint = fb.traitArgBoundHint(fn, pname, gset, sub, st, ae)
 							}
 							if hint == nil {
-								hint = ioParamVecHint(fn, pname, ae)
+								hint = fb.ioParamVecHint(fn, pname, ae)
 							}
 							if hint == nil {
 								if assocT := sub["__assoc_"+pname]; assocT != nil {
@@ -11794,6 +11823,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.cur = someBB
 			valF := Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: bty.Elem}), Type: bty.Elem}
 			derefV := fb.coerce(Operand{Kind: OpCopy, Place: valF}, elemT)
+			if e.Method == "cloned" {
+				// `opt.cloned()` of a derived-Clone struct holding an `Arc<dyn ..>`
+				// (aho-corasick's Prefilter) bumps the count like `T::clone`.
+				derefV = fb.cloneOfPlace(fb.derefPlace(valF))
+			}
 			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{derefV}, Type: outOpt})
 			fb.terminate(Terminator{Kind: TermGoto, Target: joinBB})
 			fb.cur = noneBB
@@ -11837,25 +11871,8 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			if !yieldRef && elemTy != nil && elemTy.Kind == TyRef {
 				elP = fb.derefPlace(elP)
 			}
-			if e.Method == "cloned" && outElem != nil && (outElem.Kind == TyStruct || outElem.Kind == TyEnum || outElem.Kind == TyString || outElem.Kind == TyVec || outElem.Kind == TyRc) {
-				if cfn, cst, csub := fb.l.lookupTraitMethod(outElem, "Clone", "clone"); cfn != nil {
-					selfRef := Operand{Kind: OpCopy, Place: fb.refOfPlace(elP, false)}
-					valOp = fb.emitUserCallOps(cfn, cst, csub, &selfRef, nil, outElem, e.Pos)
-				} else if outElem.Kind == TyString {
-					tmp := fb.newTemp(StringTy)
-					fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_clone", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(elP, false)}}, Type: StringTy})
-					valOp = Operand{Kind: OpCopy, Place: tmp}
-				} else if outElem.Kind == TyVec {
-					tmp := fb.newTemp(outElem)
-					fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_clone", Elems: []Operand{{Kind: OpCopy, Place: elP}}, Type: outElem})
-					valOp = Operand{Kind: OpCopy, Place: tmp}
-				} else if outElem.Kind == TyRc {
-					tmp := fb.newTemp(outElem)
-					fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "rc_clone", Elems: []Operand{{Kind: OpCopy, Place: elP}}, Type: outElem})
-					valOp = Operand{Kind: OpCopy, Place: tmp}
-				} else {
-					valOp = Operand{Kind: OpCopy, Place: elP}
-				}
+			if e.Method == "cloned" {
+				valOp = fb.cloneOfPlace(elP)
 			} else {
 				valOp = Operand{Kind: OpCopy, Place: elP}
 			}

@@ -941,7 +941,7 @@ func (l *LazyObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos synta
 // depends on drop glue (reference counts, borrow guards, channel
 // disconnection, lock guards, buffered writers).
 func needsDropTracking(src string) bool {
-	for _, kw := range []string{"Rc", "RefCell", "Mutex", "RwLock", "mpsc", "Condvar", "BufWriter", "LazyLock", "Barrier"} {
+	for _, kw := range []string{"Rc", "Arc", "RefCell", "Mutex", "RwLock", "mpsc", "Condvar", "BufWriter", "LazyLock", "Barrier"} {
 		if strings.Contains(src, kw) {
 			return true
 		}
