@@ -743,7 +743,10 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	}
 	item := Operand{Kind: OpCopy, Place: elemP}
 
-	// Execute iterator stages sequentially
+	// Execute iterator stages sequentially. A flat_map followed by more
+	// stages opens an inner loop and makes its step the stages' continue
+	// target; the outer index step stays outerStepBB.
+	outerStepBB := stepBB
 	for si, st := range active {
 		switch st.kind {
 		case "cloned", "copied":
@@ -848,6 +851,56 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 				fb.emitAssign(v, Rvalue{Kind: RvIntrinsic, Intrinsic: "slice_to_vec", Elems: []Operand{sl}, Type: slTy})
 				subP = v
 			}
+			switch {
+			case subP.Type != nil && (subP.Type.Kind == TyStruct || subP.Type.Kind == TyEnum):
+				// A user iterator (syn's `punctuated::Iter`): drained through
+				// its `next` into a Vec.
+				if col, ok := fb.lowerCustomIterCollect(subP, nil, nil, pos); ok {
+					subP = fb.toPlace(col)
+				}
+			case subP.Type != nil && subP.Type.Kind == TyDynTrait:
+				if vp, ok := fb.drainDynIter(subP); ok {
+					subP = vp
+				}
+			}
+			if subP.Type != nil && subP.Type.Kind == TyOption {
+				// An Option yields its payload, as in filter_map.
+				someBB := fb.newBlock()
+				disc2 := fb.newTemp(I32Ty)
+				fb.emitAssign(disc2, Rvalue{Kind: RvDiscriminant, Place: subP, Type: I32Ty})
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc2}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: stepBB})
+				fb.cur = someBB
+				item = Operand{Kind: OpCopy, Place: Place{Local: subP.Local, Projs: append(append([]Projection{}, subP.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: subP.Type.Elem}), Type: subP.Type.Elem}}
+				continue
+			}
+			if subP.Type != nil && subP.Type.Kind == TyVec && si < len(active)-1 {
+				// Later stages see each inner item: loop over the result, then
+				// free its buffer (items moved out) and continue the outer loop.
+				fb.markMoved(Operand{Kind: OpCopy, Place: subP})
+				innerLen := fb.newTemp(UsizeTy)
+				fb.emitAssign(innerLen, Rvalue{Kind: RvLen, Place: subP, Type: UsizeTy})
+				innerIdx := fb.newTemp(UsizeTy)
+				fb.emitAssign(innerIdx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
+				innerCond, innerBody, innerStep, innerDone := fb.newBlock(), fb.newBlock(), fb.newBlock(), fb.newBlock()
+				fb.terminate(Terminator{Kind: TermGoto, Target: innerCond})
+				fb.cur = innerCond
+				more := fb.newTemp(BoolTy)
+				fb.emitAssign(more, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: innerIdx}, Right: Operand{Kind: OpCopy, Place: innerLen}, Type: BoolTy})
+				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: more}, Targets: []SwitchTarget{{Value: 1, Target: innerBody}}, Otherwise: innerDone})
+				fb.cur = innerDone
+				fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "vec_free_buffer", Elems: []Operand{{Kind: OpCopy, Place: subP}}, Type: UnitTy})
+				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
+				fb.cur = innerStep
+				nxt := fb.newTemp(UsizeTy)
+				fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: innerIdx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
+				fb.emitAssign(innerIdx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
+				fb.terminate(Terminator{Kind: TermGoto, Target: innerCond})
+				fb.cur = innerBody
+				elT := subP.Type.Elem
+				item = Operand{Kind: OpCopy, Place: Place{Local: subP.Local, Projs: append(append([]Projection{}, subP.Projs...), Projection{Kind: ProjIndex, IndexLocal: innerIdx.Local, Type: elT}), Type: elT}}
+				stepBB = innerStep
+				continue
+			}
 			if subP.Type != nil && subP.Type.Kind == TyVec {
 				if !hasConcreteElem && !TypeEq(acc.Type.Elem, subP.Type.Elem) {
 					acc.Type = &Type{Kind: TyVec, Elem: subP.Type.Elem}
@@ -862,6 +915,8 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 				fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
 				goto finishLoop
 			}
+			// Never fall through with the outer item: that is wrong output.
+			fb.fail(pos, "unsupported flat_map closure result %s in MIR", typeName(subP.Type))
 		}
 	}
 
@@ -962,7 +1017,7 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	fb.terminate(Terminator{Kind: TermGoto, Target: stepBB})
 
 finishLoop:
-	fb.cur = stepBB
+	fb.cur = outerStepBB
 	nxt := fb.newTemp(UsizeTy)
 	fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idxVar}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
 	fb.emitAssign(idxVar, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
@@ -1546,6 +1601,10 @@ func (fb *fnBuilder) runCustomIterLoop(
 				fb.cur = someBB
 				valF2 := Place{Local: mp.Local, Projs: append(append([]Projection{}, mp.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: mp.Type.Elem}), Type: mp.Type.Elem}
 				item = Operand{Kind: OpCopy, Place: valF2}
+			} else if st.kind == "flat_map" {
+				// Only an Option result is a single item here; a collection
+				// would need a nested loop, so refuse rather than yield it whole.
+				fb.fail(pos, "unsupported flat_map closure result %s in MIR", typeName(mp.Type))
 			} else {
 				item = mapped
 			}
@@ -2041,4 +2100,12 @@ func (fb *fnBuilder) rejectTarget(item Operand, target BlockID) BlockID {
 	fb.terminate(Terminator{Kind: TermGoto, Target: target})
 	fb.cur = saved
 	return bb
+}
+
+// typeName renders t for a diagnostic, "_" when unknown.
+func typeName(t *Type) string {
+	if t == nil {
+		return "_"
+	}
+	return t.String()
 }

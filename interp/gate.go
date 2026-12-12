@@ -150,7 +150,11 @@ func (g *gateWalker) walk(v reflect.Value, ctx gateCtx) {
 					// zerovec_derive's `make_ule`.
 					if g.ck.in.g.procMacroAttrs[a.Path] != nil || g.ck.in.g.procMacroAttrs[a.Path[strings.LastIndex(a.Path, ":")+1:]] != nil {
 						for _, b := range attrs[i+1:] {
-							g.macroInput[b.Pos] = true
+							// A synthesized attribute (no position) would
+							// collide with every other one: keep judging it.
+							if b.Pos.Line > 0 {
+								g.macroInput[b.Pos] = true
+							}
 						}
 						break
 					}
