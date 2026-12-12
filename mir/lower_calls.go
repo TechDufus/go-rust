@@ -2984,6 +2984,9 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 						hint = fb.ioParamVecHint(fn, pname, ae)
 					}
 					if hint == nil {
+						hint = fb.intoIterItemHint(fn, pname, ae, unbound, sub, selfTy)
+					}
+					if hint == nil {
 						if assocT := sub["__assoc_"+pname]; assocT != nil {
 							if pe, isPE := unwrapParens(ae).(*syntax.PathExpr); isPE {
 								ent := fb.l.cp.ResolveValue(pe.Path, fb.mod)
@@ -3400,6 +3403,54 @@ func boundTraitNames(g syntax.Generics, name string) []string {
 		}
 	}
 	return out
+}
+
+// intoIterItemHint types an untyped `vec![..]` passed for a type parameter of
+// fn (or of its impl) bounded `IntoIterator<Item = X>` with X known:
+// `first_even(vec![3, 5], ..)` with `I: IntoIterator<Item = u64>` is a
+// Vec<u64>, which rustc infers through the bound.
+func (fb *fnBuilder) intoIterItemHint(fn *interp.FnDef, pname string, arg syntax.Expr, unbound map[string]bool, sub map[string]*Type, selfTy *Type) *Type {
+	if fn == nil || fn.Item == nil {
+		return nil
+	}
+	if me, ok := unwrapParens(arg).(*syntax.MacroExpr); !ok || me.Mac == nil || me.Mac.Path == nil || len(me.Mac.Path.Segments) != 1 || me.Mac.Path.Segments[0].Name != "vec" {
+		return nil
+	}
+	gens := []*syntax.Generics{&fn.Item.Sig.Generics}
+	if fn.Impl != nil && fn.Impl.Item != nil {
+		gens = append(gens, &fn.Impl.Item.Generics)
+	}
+	for _, g := range gens {
+		var bounds []syntax.Bound
+		for _, gp := range g.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == pname {
+				bounds = append(bounds, gp.Bounds...)
+			}
+		}
+		for _, wp := range g.Where {
+			if pt, ok := wp.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == pname {
+				bounds = append(bounds, wp.Bounds...)
+			}
+		}
+		for _, b := range bounds {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if last.Name != "IntoIterator" || last.Args == nil {
+				continue
+			}
+			for _, a := range last.Args.Args {
+				if a.AssocName != "Item" || a.Type == nil || mentionsUnboundParam(a.Type, unbound, sub) {
+					continue
+				}
+				if t := fb.l.resolveType(a.Type, fn.Mod, selfTy, sub); t != nil && t.Kind != TyUnit {
+					return &Type{Kind: TyVec, Elem: t}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ioParamVecHint types an untyped empty `Vec` passed for a type parameter
@@ -8228,6 +8279,13 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	if foundFn != nil && !isStdFn && !iterRecv && (foundFn.Trait != nil || (foundFn.Impl != nil && foundFn.Impl.Trait != nil)) && stdInherentMethod(recvTy, e.Method) && !(stdOwnerRecv(recvTy) != nil && userTraitOnOwner(foundFn, foundSelf, stdOwnerRecv(recvTy), e.Method)) {
 		foundFn = nil
 	}
+	// A candidate whose parameter count differs from the call's is not the
+	// method being called: `.take_while(..).find(op)` on an iterator MIR models
+	// as a slice is Iterator::find, not rayon's `Fissile::find(&self, &P,
+	// usize, usize)` implemented for `[T]`.
+	if foundFn != nil && foundFn.Item != nil && len(foundFn.Item.Sig.Params) != len(e.Args) {
+		foundFn = nil
+	}
 	// If `MaybeUninit<T>` erased to `T` and `.write(val: T)` is called (`buf[i].write(b'-')` or `(*ptr).write(b'-')`),
 	// avoid hijacking it with an unrelated trait method `write(self, buf: &mut [...])`.
 	if foundFn != nil && e.Method == "write" && len(e.Args) == 1 && foundFn.Item != nil && len(foundFn.Item.Sig.Params) == 1 {
@@ -8296,6 +8354,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 							}
 							if hint == nil {
 								hint = fb.ioParamVecHint(fn, pname, ae)
+							}
+							if hint == nil {
+								hint = fb.intoIterItemHint(fn, pname, ae, gset, sub, st)
 							}
 							if hint == nil {
 								if assocT := sub["__assoc_"+pname]; assocT != nil {
@@ -9372,7 +9433,21 @@ func (fb *fnBuilder) applyMapper(mapFn syntax.Expr, item Operand, want *Type, po
 		fb.popScope()
 		return res
 	}
-	fnOp := fb.lowerExpr(mapFn, nil)
+	var fnOp Operand
+	if _, isField := mapFn.(*syntax.FieldExpr); isField {
+		// `.map(self.map_op)` (rayon's MapFolder, `map_op: &F`): the field is
+		// read in place per item, never moved out of self.
+		fnOp = Operand{Kind: OpCopy, Place: fb.lowerPlace(mapFn)}
+	} else {
+		// `take_while(not_full(found))` with `fn not_full<T>(..) -> impl
+		// Fn(&T) -> bool` (rayon's find): the callable's wanted signature
+		// (item in, `want` out) fixes generics the call leaves open.
+		var fnWant *Type
+		if want != nil && item.Type() != nil {
+			fnWant = &Type{Kind: TyFnPtr, Elems: []*Type{item.Type()}, Ret: want}
+		}
+		fnOp = fb.lowerExpr(mapFn, fnWant)
+	}
 	if fnOp.Kind == OpConst && fnOp.Const.Kind == ConstFnPtr {
 		mfn := fb.l.fnMap[fnOp.Const.Fn]
 		if mfn != nil {
@@ -9386,6 +9461,11 @@ func (fb *fnBuilder) applyMapper(mapFn syntax.Expr, item Operand, want *Type, po
 			fb.cur = nextBB
 			return Operand{Kind: OpCopy, Place: dest}
 		}
+	}
+	// A callable value (a closure, `&F`, fn pointer or `dyn Fn` held in a
+	// field or produced by an expression) is called through its type.
+	if fb.l.callableRet(fnOp.Type()) != nil {
+		return fb.lowerIndirectCallOps(fnOp, []Operand{item}, want, pos)
 	}
 	return item
 }
@@ -9793,7 +9873,7 @@ func (fb *fnBuilder) tryLowerIterReduce(e *syntax.MethodCallExpr) (Operand, bool
 
 // lowerConsumingVecFind lowers Iterator::find over a materialized iterator,
 // popping items from the front until the predicate accepts one.
-func (fb *fnBuilder) lowerConsumingVecFind(vec Place, cl *syntax.ClosureExpr) Operand {
+func (fb *fnBuilder) lowerConsumingVecFind(vec Place, predFn syntax.Expr) Operand {
 	optTy := &Type{Kind: TyOption, Elem: vec.Type.Elem}
 	res := fb.newTemp(optTy)
 	fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: optTy})
@@ -9808,7 +9888,7 @@ func (fb *fnBuilder) lowerConsumingVecFind(vec Place, cl *syntax.ClosureExpr) Op
 	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
 	fb.cur = bodyBB
 	itemP := Place{Local: opt.Local, Projs: []Projection{{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: vec.Type.Elem}}, Type: vec.Type.Elem}
-	pred := fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: fb.refOfPlace(itemP, false)}}, BoolTy)
+	pred := fb.applyMapper(predFn, Operand{Kind: OpCopy, Place: fb.refOfPlace(itemP, false)}, BoolTy, predFn.ExprPos())
 	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: foundBB}}, Otherwise: loopBB})
 	fb.cur = foundBB
 	fb.emitAssign(res, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: opt}, Type: optTy})
@@ -9818,8 +9898,10 @@ func (fb *fnBuilder) lowerConsumingVecFind(vec Place, cl *syntax.ClosureExpr) Op
 }
 
 func (fb *fnBuilder) tryLowerIterFind(e *syntax.MethodCallExpr) (Operand, bool) {
-	cl, ok := unwrapParens(e.Args[0]).(*syntax.ClosureExpr)
-	if !ok {
+	cl := unwrapParens(e.Args[0])
+	switch cl.(type) {
+	case *syntax.ClosureExpr, *syntax.PathExpr, *syntax.FieldExpr:
+	default:
 		return Operand{}, false
 	}
 	isEnum := false
@@ -9923,7 +10005,7 @@ func (fb *fnBuilder) tryLowerIterFind(e *syntax.MethodCallExpr) (Operand, bool) 
 	}
 	// Note: Iterator::find passes `&Self::Item` to its predicate closure!
 	refItem := fb.refOfPlace(itemPlace, false)
-	pred := fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: refItem}}, BoolTy)
+	pred := fb.applyMapper(cl, Operand{Kind: OpCopy, Place: refItem}, BoolTy, e.Pos)
 	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: foundBB}}, Otherwise: stepBB})
 
 	fb.cur = foundBB
@@ -9941,8 +10023,10 @@ func (fb *fnBuilder) tryLowerIterFind(e *syntax.MethodCallExpr) (Operand, bool) 
 }
 
 func (fb *fnBuilder) tryLowerIterPosition(e *syntax.MethodCallExpr) (Operand, bool) {
-	cl, ok := unwrapParens(e.Args[0]).(*syntax.ClosureExpr)
-	if !ok {
+	arg := unwrapParens(e.Args[0])
+	switch arg.(type) {
+	case *syntax.ClosureExpr, *syntax.PathExpr, *syntax.FieldExpr:
+	default:
 		return Operand{}, false
 	}
 	base, yieldRef, yieldMut := fb.resolveIterableCollection(e.Recv)
@@ -9988,7 +10072,7 @@ func (fb *fnBuilder) tryLowerIterPosition(e *syntax.MethodCallExpr) (Operand, bo
 	if yieldRef {
 		elemP = fb.refOfPlace(elemP, yieldMut)
 	}
-	pred := fb.lowerInlineClosureWithOps(cl, []Operand{{Kind: OpCopy, Place: elemP}}, BoolTy)
+	pred := fb.applyMapper(arg, Operand{Kind: OpCopy, Place: elemP}, BoolTy, e.Pos)
 	fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: foundBB}}, Otherwise: stepBB})
 
 	fb.cur = foundBB
