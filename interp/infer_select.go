@@ -76,11 +76,138 @@ func (in *inferer) boundObligations(fd *FnDef, sub map[string]*term) []*obligati
 			add(pt.Path.Segments[0].Name, w.Bounds)
 		}
 	}
+	// For lowering (InferBody): the impl's bounds too, so `(p, eof)` with
+	// `impl<I, O1, O2, P1: Parser<I, O1>, P2: Parser<I, O2>> .. for (P1,
+	// P2)` types `eof` from I.
+	if in.ck.allCrates && fd.Impl != nil && fd.Impl.Item != nil {
+		g := &fd.Impl.Item.Generics
+		for _, p := range g.Params {
+			if p.Kind == syntax.TypeParam {
+				add(p.Name, p.Bounds)
+			}
+		}
+		for _, w := range g.Where {
+			if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && len(w.ForLifetimes) == 0 {
+				add(pt.Path.Segments[0].Name, w.Bounds)
+			}
+		}
+	}
 	return out
+}
+
+// tupleImplMethod is, for lowering's inference (InferBody), method name of
+// the one user trait impl for tuples of base's arity that defines it:
+// `(p, eof).parse_next(i)` through winnow's `impl<..> Parser<I, (O1, O2),
+// E> for (P1, P2)`. nil when none or several match.
+func (in *inferer) tupleImplMethod(base *term, name string) *FnDef {
+	var found *FnDef
+	for _, im := range in.ck.in.g.userImpls {
+		fd := im.Fns[name]
+		if fd == nil || fd.Item == nil {
+			continue
+		}
+		tt, ok := im.SelfAST.(*syntax.TupleType)
+		if !ok || len(tt.Elems) != len(base.args) {
+			continue
+		}
+		snap := in.snapshot()
+		_, _, ok = in.implInstance(im, base)
+		in.rollback(snap)
+		if !ok {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = fd
+	}
+	return found
+}
+
+// selectFnBlanket resolves, for lowering's inference, an obligation whose
+// self is a fn item or pointer through the one blanket impl of its trait
+// for an Fn-bounded parameter (`impl<I, O, E, F: FnMut(&mut I) -> Result<O,
+// E>> Parser<I, O, E> for F`): the fn's signature fixes the bound, and the
+// impl's trait arguments the obligation's.
+func (in *inferer) selectFnBlanket(o *obligation, s *term) {
+	var cand *Impl
+	var bound *term
+	var sub map[string]*term
+	for _, im := range o.tr.Impls {
+		pt, ok := im.SelfAST.(*syntax.PathType)
+		if !ok || im.Item == nil || pt.Path == nil || len(pt.Path.Segments) != 1 {
+			continue
+		}
+		self := pt.Path.Segments[0].Name
+		var bs []syntax.Bound
+		for _, gp := range im.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == self {
+				bs = append(bs, gp.Bounds...)
+			}
+		}
+		for _, w := range im.Item.Generics.Where {
+			if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self {
+				bs = append(bs, w.Bounds...)
+			}
+		}
+		isub := fresh(im.Params)
+		ft := in.fnBound(bs, &FnDef{Mod: im.Mod}, isub)
+		if ft == nil {
+			continue
+		}
+		if cand != nil {
+			return
+		}
+		cand, bound, sub = im, ft, isub
+	}
+	if cand == nil || cand.Item.Trait == nil || len(bound.args) != len(s.args) {
+		return
+	}
+	ga := cand.Item.Trait.Segments[len(cand.Item.Trait.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return
+	}
+	env := map[string]*Ty{}
+	for n := range sub {
+		env[n] = nil
+	}
+	for i := range bound.args {
+		in.try(bound.args[i], s.args[i])
+	}
+	var implArgs []*term
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" {
+			continue
+		}
+		if a.Type == nil {
+			return
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, cand.Mod, env, nil) })
+		implArgs = append(implArgs, in.fromTy(r, sub))
+	}
+	if len(implArgs) != len(o.args) {
+		return
+	}
+	for i := range implArgs {
+		in.try(o.args[i], implArgs[i])
+	}
 }
 
 // selectImpls resolves the obligations whose self type is now known.
 func (in *inferer) selectImpls(obls []*obligation) {
+	if in.ck.allCrates {
+		// Nominal selves first: their impls fix the arguments (`E`) a fn
+		// item's blanket selection then reads.
+		defer func() {
+			for _, o := range obls {
+				if s := find(o.self); !o.done && s.k == tFn {
+					o.done = true
+					in.selectFnBlanket(o, s)
+				}
+			}
+		}()
+	}
 	for _, o := range obls {
 		if o.done {
 			continue
@@ -96,12 +223,18 @@ func (in *inferer) selectImpls(obls []*obligation) {
 				blanket = true
 			}
 		}
-		if blanket {
+		// For lowering, a direct impl for s's type is the one: coherence
+		// keeps a blanket impl (`impl<F: FnMut(..)> Parser for F`) from also
+		// applying in valid code.
+		if blanket && !in.ck.allCrates {
 			continue
 		}
 		var cand *Impl
 		for _, im := range o.tr.Impls {
 			if im.SelfDef == nil {
+				if in.ck.allCrates {
+					continue
+				}
 				cand = nil
 				break
 			}

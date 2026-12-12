@@ -91,20 +91,23 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	return in
 }
 
-// fnItemTy is the fn pointer type of a fully resolved fn item term, or nil.
+// fnItemTy is the fn pointer type of a fn item term, for lowering only: the
+// parts inference left open are nil (eof's `Error` while its `Input` is
+// known), and the whole is nil when nothing is resolved.
 func fnItemTy(t *term) *Ty {
 	t = find(t)
 	if _, isItem := t.id.(*FnDef); t.k != tFn || !isItem || len(t.args) == 0 {
 		return nil
 	}
+	known := false
 	params := make([]*Ty, len(t.args)-1)
 	for i, a := range t.args[:len(t.args)-1] {
-		if params[i] = toTy(a, 1); params[i] == nil {
-			return nil
+		if params[i] = toTy(a, 1); params[i] != nil {
+			known = true
 		}
 	}
 	ret := toTy(t.args[len(t.args)-1], 1)
-	if ret == nil {
+	if ret == nil && !known {
 		return nil
 	}
 	r := defTy(fnPtrDef, params...)
@@ -1882,6 +1885,16 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			}
 		} else if m != nil && m.fn == nil && len(m.alts) > 0 {
 			fd = in.pickMethodAlt(m.alts)
+		}
+	}
+	if fd == nil && ck.allCrates && base.k == tTuple {
+		fd = in.tupleImplMethod(base, e.Method)
+	}
+	// For lowering: `self.by_ref()` inside a provided method of the trait
+	// (`Self` is the trait's own parameter there).
+	if fd == nil && ck.allCrates && base.k == tParam && base.name == "Self" && ck.scopeTrait != nil && ck.scopeTrait.Item != nil {
+		if f := ck.scopeTrait.Fns[e.Method]; f != nil && f.Item != nil && f.Item.Sig.SelfParam != nil {
+			fd = f
 		}
 	}
 	if fd == nil {

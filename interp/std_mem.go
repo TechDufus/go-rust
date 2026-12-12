@@ -259,6 +259,14 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			}
 			return in.danglingPtr(addr, elem)
 		}
+		// `&x as *const T as *const () as *const T` (rayon-core's JobRef):
+		// a byte view at offset 0 cast back to its root's own type points
+		// at the root again.
+		if bp.Root != nil && bp.List == nil && bp.Off == 0 && elemKnown {
+			if rt := in.valueTy(*bp.Root); rt.known() && rt.Def == elem.Def && tyCompatible(rt, elem) && tyCompatible(elem, rt) {
+				return Value{T: VPtr, R: bp.Root}
+			}
+		}
 		return Value{T: VPtr, R: &BytePtr{Root: bp.Root, List: bp.List, Off: bp.Off, Elem: elem}}
 	}
 	if _, ok := v.R.(*NullPtr); ok {

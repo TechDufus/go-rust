@@ -159,6 +159,12 @@ func selfFromParamPattern(pat syntax.Type, at *Type) *Type {
 		if at.Kind == TyRef {
 			return selfFromParamPattern(p.Elem, at.Elem)
 		}
+	case *syntax.PtrType:
+		// `Latch::set(&latch)` with `fn set(this: *const Self)`: the
+		// reference coerces to the raw pointer.
+		if at.Kind == TyPtr || at.Kind == TyRef {
+			return selfFromParamPattern(p.Elem, at.Elem)
+		}
 	case *syntax.SliceType:
 		if at.Kind == TySlice || at.Kind == TyArray || at.Kind == TyVec {
 			return selfFromParamPattern(p.Elem, at.Elem)
@@ -995,6 +1001,14 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 								return fb.emitUserCallOps(fn, st, sub, nil, preOps, want, e.Pos)
 							}
 						}
+						// Self from an argument the parameter's type is not
+						// literally (`&latch` for `this: *const Self`).
+						if selfFromArgs {
+							if fn, st, sub := fb.l.lookupTraitMethod(candTys[0], tr.Name, last.Name); fn != nil {
+								sub = fb.collectTurboArgs(fn, last.Args, sub)
+								return fb.emitUserCallOps(fn, st, sub, nil, preOps, want, e.Pos)
+							}
+						}
 					}
 					if selfFromArgs || (lowered && len(candTys) == 0) {
 						// The arguments are evaluated: no other path may lower them again.
@@ -1369,7 +1383,7 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 					return fb.lowerOwnedSliceFrom(e.Args[0], t.Elem)
 				}
 			}
-			if fn, st, sub := fb.l.lookupMethodIn(t, last.Name, fb.mod); fn != nil && !fb.fromImplArgMismatch(fn, last.Name, e.Args) {
+			if fn, st, sub := fb.l.lookupMethodIn(t, last.Name, fb.mod); fn != nil && !fb.fromImplArgMismatch(fn, last.Name, e.Args) && !refImplViaStrPath(typePath, fn) {
 				sub = fb.collectTurboArgs(fn, last.Args, sub)
 				return fb.emitUserCall(fn, st, sub, nil, e.Args, want, e.Pos)
 			}
@@ -6224,6 +6238,11 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		}
 		if last == "from_raw" && len(args) == 1 {
 			ptrOp := fb.lowerExpr(args[0], nil)
+			// `Box::from_raw(ptr::slice_from_raw_parts_mut(p, n))`: MIR's
+			// Box<[T]> / Box<str> is the fat slice / str itself.
+			if pt := ptrOp.Type(); pt != nil && (pt.Kind == TySlice || pt.Kind == TyStr) {
+				return ptrOp, true
+			}
 			var elem *Type
 			if want != nil && want.Kind == TyBox {
 				elem = want.Elem
@@ -7104,6 +7123,18 @@ func isInherentPrimMethod(t *Type, name string) bool {
 		return t.Kind == TyU8 || t.Kind == TyChar
 	}
 	return false
+}
+
+// refImplViaStrPath reports whether `str::m` (typePath `str`) would reach fn
+// through an impl for `&str`: MIR's one TyStr is both, but the path names
+// `str`'s own methods (`str::len(self)` inside `impl Len for &str` is the
+// inherent len, not the impl's).
+func refImplViaStrPath(typePath *syntax.Path, fn *interp.FnDef) bool {
+	if len(typePath.Segments) != 1 || typePath.Segments[0].Name != "str" || fn == nil || fn.Impl == nil || fn.Impl.Item == nil {
+		return false
+	}
+	_, isRef := fn.Impl.Item.SelfTy.(*syntax.RefType)
+	return isRef
 }
 
 // boundParamOffers reports whether t (behind references) is the instantiation
@@ -14804,6 +14835,22 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			tmp := fb.newTemp(intT)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "float_to_bits", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: intT})
 			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "to_int_unchecked":
+		// In range (the caller's safety contract), the truncating cast.
+		if bty.IsFloat() && len(e.Args) == 0 {
+			var it *Type
+			if e.Turbo != nil && len(e.Turbo.Args) == 1 && e.Turbo.Args[0].Type != nil {
+				it = fb.l.resolveType(e.Turbo.Args[0].Type, fb.mod, fb.selfTy, fb.tyArgs)
+			} else if want != nil {
+				it = want
+			}
+			if it != nil && it.IsInt() {
+				tmp := fb.newTemp(it)
+				fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: base}, CastTy: it, Type: it})
+				return Operand{Kind: OpCopy, Place: tmp}
+			}
 		}
 
 	case "is_sign_negative", "is_sign_positive":

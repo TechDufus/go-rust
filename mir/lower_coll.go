@@ -137,6 +137,26 @@ Some(%[3]s) } }`, ref, arm, res)
 		vt := &Type{Kind: TyVec, Elem: item}
 		tt := &Type{Kind: TyTuple, Elems: []*Type{vt, vt}}
 		return fb.lowerTemplate(src, []tmplBind{{"__v", fb.seqView(base, bty)}}, closure(), tt, e.Pos), true
+	case "unzip":
+		// Owned pairs (a materialized iterator chain) split into two Vecs.
+		if len(e.Args) != 0 || isSlice || elem == nil || elem.Kind != TyTuple || len(elem.Elems) != 2 {
+			return Operand{}, false
+		}
+		if want != nil {
+			if want.Kind != TyTuple || len(want.Elems) != 2 {
+				return Operand{}, false
+			}
+			for _, w := range want.Elems {
+				if w != nil && w.Kind != TyVec {
+					return Operand{}, false
+				}
+			}
+		}
+		src := `{ let mut __a = Vec::new(); let mut __b = Vec::new(); __v.reverse();
+while let Some(__x) = __v.pop() { __a.push(__x.0); __b.push(__x.1); }
+(__a, __b) }`
+		tt := &Type{Kind: TyTuple, Elems: []*Type{{Kind: TyVec, Elem: elem.Elems[0]}, {Kind: TyVec, Elem: elem.Elems[1]}}}
+		return fb.lowerTemplate(src, []tmplBind{{"__v", fb.seqView(base, bty)}}, nil, tt, e.Pos), true
 	case "scan":
 		if len(e.Args) != 2 {
 			return Operand{}, false

@@ -70,6 +70,31 @@ func (l *lowerer) inferredExpr(fd *interp.FnDef, e syntax.Expr, tyArgs map[strin
 	return l.typeFromInterp(t, fnTypeMod(fd), tyArgs, 0)
 }
 
+// inferredFnItem is the checker-inferred signature of the fn item path e in
+// fd: its parameter types and result, each nil where inference left it
+// open. ok is false when the checker has nothing for e.
+func (l *lowerer) inferredFnItem(fd *interp.FnDef, e syntax.Expr, tyArgs map[string]*Type) (params []*Type, ret *Type, ok bool) {
+	if fd == nil || e == nil {
+		return nil, nil, false
+	}
+	t := l.bodyTypesOf(fd).exprs[e]
+	if t == nil || interp.TyShape(t) != "fnptr" || t.Closure != nil {
+		return nil, nil, false
+	}
+	mod := fnTypeMod(fd)
+	conv := func(a *interp.Ty) *Type {
+		if a == nil || hasLiteralFallback(a, 0) {
+			return nil
+		}
+		return l.typeFromInterp(a, mod, tyArgs, 0)
+	}
+	params = make([]*Type, len(t.Args))
+	for i, a := range t.Args {
+		params[i] = conv(a)
+	}
+	return params, conv(t.Assoc["Output"]), true
+}
+
 // inferredExprName names the nominal type the checker inferred for e in fd
 // (references stripped): "PathBuf" vs "OsString" where MIR has one String.
 func (l *lowerer) inferredExprName(fd *interp.FnDef, e syntax.Expr) string {

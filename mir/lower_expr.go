@@ -991,29 +991,30 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 		var sub map[string]*Type
 		if d.Item != nil && len(d.Item.Sig.Generics.Params) > 0 {
 			sub = fb.collectTurboArgs(d, p.Segments[len(p.Segments)-1].Args, nil)
-			if want == nil || want.Kind != TyFnPtr {
-				// `(self.by_ref(), eof)`: a generic fn item whose arguments
-				// come from where it is used, which the checker inferred.
-				if t := fb.l.inferredExpr(fb.def, x, fb.tyArgs); t != nil && t.Kind == TyFnPtr {
-					want = t
+			gset := map[string]bool{}
+			for _, gp := range d.Item.Sig.Generics.Params {
+				if gp.Kind == syntax.TypeParam && sub[gp.Name] == nil {
+					gset[gp.Name] = true
 				}
 			}
+			var wantParams []*Type
+			var wantRet *Type
 			if want != nil && want.Kind == TyFnPtr {
-				gset := map[string]bool{}
-				for _, gp := range d.Item.Sig.Generics.Params {
-					if gp.Kind == syntax.TypeParam && sub[gp.Name] == nil {
-						gset[gp.Name] = true
+				wantParams, wantRet = want.Elems, want.Ret
+			} else if len(gset) > 0 {
+				// `(self.by_ref(), eof)`: a generic fn item whose arguments
+				// come from where it is used, which the checker inferred
+				// (some parts may be open).
+				wantParams, wantRet, _ = fb.l.inferredFnItem(fb.def, x, fb.tyArgs)
+			}
+			if len(gset) > 0 {
+				for i, pm := range d.Item.Sig.Params {
+					if i < len(wantParams) && wantParams[i] != nil {
+						fb.inferTypeParamFromAST(pm.Type, wantParams[i], gset, sub)
 					}
 				}
-				if len(gset) > 0 {
-					for i, pm := range d.Item.Sig.Params {
-						if i < len(want.Elems) {
-							fb.inferTypeParamFromAST(pm.Type, want.Elems[i], gset, sub)
-						}
-					}
-					if d.Item.Sig.Ret != nil && want.Ret != nil {
-						fb.inferTypeParamFromAST(d.Item.Sig.Ret, want.Ret, gset, sub)
-					}
+				if d.Item.Sig.Ret != nil && wantRet != nil {
+					fb.inferTypeParamFromAST(d.Item.Sig.Ret, wantRet, gset, sub)
 				}
 			}
 		}
@@ -1209,11 +1210,16 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				return op
 			}
 		}
-		if len(p.Segments) >= 2 && t != nil {
+		if (len(p.Segments) >= 2 || p.QSelf != nil) && t != nil {
 			var fn *interp.FnDef
 			var st *Type
 			var sub map[string]*Type
-			if len(p.Segments) == 2 && fb.tyArgs != nil && fb.tyArgs[p.Segments[0].Name] != nil {
+			// `<T as Job>::execute` as a value (rayon-core's JobRef): the
+			// named trait's method for T.
+			if p.QSelf != nil && len(p.Segments) == 1 && p.QTrait != nil && len(p.QTrait.Segments) > 0 {
+				fn, st, sub = fb.l.lookupTraitMethod(t, p.QTrait.Segments[len(p.QTrait.Segments)-1].Name, constName)
+			}
+			if fn == nil && len(p.Segments) == 2 && fb.tyArgs != nil && fb.tyArgs[p.Segments[0].Name] != nil {
 				for _, b := range fb.typeParamBounds(p.Segments[0].Name) {
 					if f2, st2, sub2 := fb.l.lookupTraitMethodWithTraitArgs(t, b.traitName, constName, b.args); f2 != nil {
 						fn, st, sub = f2, st2, sub2

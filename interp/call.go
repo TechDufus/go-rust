@@ -1261,9 +1261,15 @@ func (in *Interp) findAssoc(t *Ty, name string, tr *TraitDef) (fn *FnDef, im *Im
 			}
 		}
 	}
+	// `str::len(s)` names str's own items: an `impl Len for &str` (registered
+	// on str's def) is `<&str>::len`, not `str::len`.
+	refImpl := func(i *Impl) bool {
+		_, isRef := i.SelfAST.(*syntax.RefType)
+		return isRef && t.K == TyDef && t.Def != refDef
+	}
 	var candidates []*Impl
 	for _, i := range def.Impls {
-		if i.Trait == nil || (tr != nil && i.Trait != tr && !traitInherits(i.Trait, tr)) {
+		if i.Trait == nil || (tr != nil && i.Trait != tr && !traitInherits(i.Trait, tr)) || refImpl(i) {
 			continue
 		}
 		if _, ok := i.Fns[name]; ok {
@@ -1288,7 +1294,7 @@ func (in *Interp) findAssoc(t *Ty, name string, tr *TraitDef) (fn *FnDef, im *Im
 	}
 	// trait default items
 	for _, i := range def.Impls {
-		if i.Trait == nil || (tr != nil && i.Trait != tr) {
+		if i.Trait == nil || (tr != nil && i.Trait != tr) || refImpl(i) {
 			continue
 		}
 		if f, ok := i.Trait.Fns[name]; ok && f.Item.Body != nil {
@@ -1642,7 +1648,10 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 				}
 				inner := in.derefPlace(cur, pos)
 				if typeDefOf(*inner) == t.Def {
-					if !(args[0].T == VRef && args[0].Ref() == inner) {
+					if inner.T == VStr {
+						// The interpreter's `&str` is the str value itself.
+						recv = *inner
+					} else if !(args[0].T == VRef && args[0].Ref() == inner) {
 						recv = refV(inner, args[0].T == VRef && args[0].K == 1)
 					}
 					break
@@ -1924,6 +1933,13 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 	if v := enumVariant(t, a.Name); v != nil {
 		return in.entityValue(v, &syntax.Path{Pos: pos, Segments: []syntax.PathSegment{{Name: a.Name}}}, fr, want, pos)
 	}
+	if !t.known() && t != nil && t.K == TyParam && fr != nil {
+		// `<T as Job>::execute` in `fn new<T: Job>(data: *const T)`: T is
+		// the pointee type of the argument.
+		if pt := in.paramTyFromArgs(fr, t.Name, pos); pt != nil {
+			t = pt
+		}
+	}
 	if !t.known() && want.known() && !(want.Def == fnPtrDef) {
 		t = want
 	}
@@ -1992,6 +2008,51 @@ func (in *Interp) assocValue(a *assocItem, fr *Frame, want *Ty, pos syntax.Pos) 
 	}
 	failCode(pos, "E0599", "no associated item named `%s` found for `%s`", a.Name, t)
 	return unitV
+}
+
+// paramTyFromArgs is the type the current fn's argument gives its type
+// parameter name when a parameter is declared `name`, `&name` or `*const
+// name` (the value's, or its pointee's, type), or nil.
+func (in *Interp) paramTyFromArgs(fr *Frame, name string, pos syntax.Pos) *Ty {
+	if fr == nil || fr.fn == nil || fr.fn.Item == nil {
+		return nil
+	}
+	for _, p := range fr.fn.Item.Sig.Params {
+		ip, ok := p.Pat.(*syntax.IdentPat)
+		if !ok {
+			continue
+		}
+		pt, indirect := p.Type, false
+		switch x := pt.(type) {
+		case *syntax.RefType:
+			pt, indirect = x.Elem, true
+		case *syntax.PtrType:
+			pt, indirect = x.Elem, true
+		}
+		path, ok := pt.(*syntax.PathType)
+		if !ok || path.Path == nil || path.Path.QSelf != nil || len(path.Path.Segments) != 1 || path.Path.Segments[0].Name != name {
+			continue
+		}
+		cell := in.lookupVar(fr, ip.Name, ip.Mark)
+		if cell == nil {
+			continue
+		}
+		v := *cell
+		if indirect {
+			if v.T != VRef && v.T != VPtr {
+				continue
+			}
+			inner := in.derefPlace(v, pos)
+			if inner == nil {
+				continue
+			}
+			v = *inner
+		}
+		if t := in.valueTy(v); fullyTyped(t) {
+			return t
+		}
+	}
+	return nil
 }
 
 // enumVariant returns the named variant when t is an enum type.
@@ -2192,6 +2253,9 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 		pt := p.Type
 		if rt, ok := pt.(*syntax.RefType); ok {
 			pt = rt.Elem
+		} else if pp, ok := pt.(*syntax.PtrType); ok {
+			// `fn set(this: *const Self)` given `&latch`.
+			pt = pp.Elem
 		}
 		v := unwrapRefs(args[i])
 		if st, ok := pt.(*syntax.SliceType); ok {

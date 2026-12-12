@@ -37,6 +37,13 @@ func (p *CheckedProgram) InferBody(fd *FnDef) (map[*syntax.IdentPat]*Ty, map[syn
 					ck.implSelf = im.Item.SelfTy
 					run()
 				})
+			} else if tr := fd.Trait; tr != nil && tr.Item != nil {
+				// A provided method: the trait's parameters are in scope.
+				if tr.Mod != nil {
+					ck.mod = tr.Mod
+				}
+				ck.scopeTrait = tr
+				ck.withGenerics(&tr.Item.Generics, run)
 			} else {
 				run()
 			}

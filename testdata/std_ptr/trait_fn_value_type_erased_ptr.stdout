@@ -1,0 +1,4 @@
+print 7
+twice 42
+print 3
+twice 42

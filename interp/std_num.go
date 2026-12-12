@@ -1819,6 +1819,17 @@ func init() {
 			}
 			return floatV(recv.K, math.Nextafter(recv.Float(), math.Inf(-1)))
 		},
+		"to_int_unchecked": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			// In range (the caller's safety contract): the truncating cast.
+			t := c.want
+			if c.turbo != nil && !c.turbo.Paren && len(c.turbo.Args) == 1 && c.turbo.Args[0].Type != nil {
+				t = in.resolveTy(c.turbo.Args[0].Type, c.fr)
+			}
+			if !t.known() {
+				fail(c.pos, "type annotations needed for `to_int_unchecked`")
+			}
+			return in.castTo(*recv, t, c.pos)
+		},
 		"to_bits": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			if recv.K == F32 {
 				return uintV(U32, uint64(math.Float32bits(float32(recv.Float()))))
