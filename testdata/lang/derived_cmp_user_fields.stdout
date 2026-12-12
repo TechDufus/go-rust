@@ -1,0 +1,9 @@
+Less
+Rev::cmp 5 9
+Greater
+Rev::cmp 5 5
+Rev::cmp 5 5
+Less Some(Less)
+None
+Rev::cmp 1 2
+Some(Greater)

@@ -4371,6 +4371,38 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 				}
 			}
 		}
+		// Autoref: a by-value `self` method of an impl for `&T` / `&mut T`
+		// called on a T receiver (`impl Foo for &S`, `s.foo()`), probed only
+		// after every by-value match failed, as rustc's autoref step is.
+		if recvTy.Kind != TyRef {
+			for _, mut := range []bool{false, true} {
+				self := &Type{Kind: TyRef, Elem: recvTy, Mut: mut}
+				for _, tr := range l.allTraits {
+					if requireScope && !l.traitInScope(tr, callerMod) {
+						continue
+					}
+					for _, im := range tr.Impls {
+						f := im.Fns[name]
+						if f == nil {
+							f = tr.Fns[name]
+						}
+						if f == nil || f.Item == nil || f.Item.Sig.SelfParam == nil || f.Item.Sig.SelfParam.Ref || f.Item.Sig.SelfParam.Type != nil {
+							continue
+						}
+						sub, ok := l.matchImplSelf(im, self)
+						if !ok {
+							continue
+						}
+						if fn, ok2 := im.Fns[name]; ok2 {
+							return fn, self, sub
+						}
+						if tf, ok2 := tr.Fns[name]; ok2 && tf.Item != nil && tf.Item.Body != nil {
+							return tf, self, l.withTraitArgs(im, tr, self, unshadowed(sub, tf))
+						}
+					}
+				}
+			}
+		}
 	}
 	// Deref/unsized method lookup: [T; N] / Vec<T> -> [T], String -> str
 	if (base.Kind == TyArray || base.Kind == TyVec) && base.Elem != nil {

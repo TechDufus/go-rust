@@ -8042,6 +8042,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 					}
 				} else if st != nil && TypeEq(recvPlace.Type, st) {
 					selfArg = Operand{Kind: OpCopy, Place: recvPlace}
+				} else if st != nil && st.Kind == TyRef && st.Elem != nil && recvPlace.Type != nil && TypeEq(recvPlace.Type, st.Elem) {
+					// Autoref: `impl Foo for &S`, `s.foo()` passes `&s`.
+					selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(recvPlace, st.Mut)}
 				} else {
 					base := fb.derefPlaceIfRef(recvPlace)
 					selfArg = Operand{Kind: OpCopy, Place: base}
@@ -8143,6 +8146,9 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			}
 		} else if st != nil && TypeEq(recvPlace.Type, st) {
 			selfArg = Operand{Kind: OpCopy, Place: recvPlace}
+		} else if st != nil && st.Kind == TyRef && st.Elem != nil && recvPlace.Type != nil && TypeEq(recvPlace.Type, st.Elem) {
+			// Autoref: `impl Foo for &S`, `s.foo()` passes `&s`.
+			selfArg = Operand{Kind: OpCopy, Place: fb.refOfPlace(recvPlace, st.Mut)}
 		} else {
 			base := fb.derefPlaceIfRef(recvPlace)
 			for base.Type != nil && (base.Type.Kind == TyRc || base.Type.Kind == TyBox || base.Type.Kind == TyMutexGuard || base.Type.Kind == TyRwGuard) {
@@ -14429,6 +14435,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			fb.cur = joinBB
 			return Operand{Kind: OpCopy, Place: res}
 		}
+		if len(e.Args) == 1 && bty.Kind == TyStruct {
+			if op, ok := fb.lowerDerivedCmp(base, bty, e); ok {
+				return op
+			}
+		}
 
 	case "eq", "ne":
 		// `a.eq(&b)` with no user `PartialEq` method (derived or builtin):
@@ -19124,4 +19135,37 @@ func (fb *fnBuilder) partialType(t syntax.Type, mod *interp.Module, selfTy *Type
 		}
 	}
 	return nil
+}
+
+// lowerDerivedCmp lowers `a.cmp(&b)` / `a.partial_cmp(&b)` for a struct
+// deriving Ord / PartialOrd whose fields are not all builtin-ordered: the
+// fields compared in declaration order by their own impls, the first
+// non-Equal result winning (so later fields are never compared).
+func (fb *fnBuilder) lowerDerivedCmp(base Place, bty *Type, e *syntax.MethodCallExpr) (Operand, bool) {
+	td := fb.l.structDefs[bty.Name]
+	sd := fb.l.structMap[bty.Name]
+	need := "Ord"
+	if e.Method == "partial_cmp" {
+		need = "PartialOrd"
+	}
+	if td == nil || sd == nil || !td.Derives[need] {
+		return Operand{}, false
+	}
+	ord := "::core::cmp::Ordering::Equal"
+	result := ord
+	if e.Method == "partial_cmp" {
+		result = "Some(" + ord + ")"
+	}
+	body := result
+	for i := len(sd.Fields) - 1; i >= 0; i-- {
+		f := sd.Fields[i].Name
+		if f == "" {
+			f = strconv.Itoa(i)
+		}
+		cmp := fmt.Sprintf("__gr_cmp_a.%s.%s(&__gr_cmp_b.%s)", f, e.Method, f)
+		body = fmt.Sprintf("match %s { %s => { %s } __gr_o => __gr_o }", cmp, result, body)
+	}
+	arg := fb.lowerExpr(e.Args[0], &Type{Kind: TyRef, Elem: bty})
+	self := Operand{Kind: OpCopy, Place: fb.refOfPlace(base, false)}
+	return fb.lowerTemplate("{ "+body+" }", []tmplBind{{"__gr_cmp_a", self}, {"__gr_cmp_b", fb.coerce(arg, &Type{Kind: TyRef, Elem: bty})}}, nil, nil, e.Pos), true
 }
