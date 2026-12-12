@@ -1735,6 +1735,491 @@ pub mod arch {
 }
 pub mod process {
     pub trait Termination {}
+
+    // std::process over a few leaf natives (`__gr_proc_*`: the interpreter's
+    // Go natives; natively the `__gorust_io::proc_*` shims): spawn with
+    // piped / inherited / null stdio, wait, kill, and fd reads and writes.
+    // Unix semantics: an ExitStatus is the raw wait status.
+
+    const INHERIT: i32 = 0;
+    const PIPED: i32 = 1;
+    const NULL: i32 = 2;
+    const UNSET: i32 = -1;
+
+    pub struct Stdio(i32);
+
+    impl Stdio {
+        pub fn piped() -> Stdio {
+            Stdio(PIPED)
+        }
+        pub fn inherit() -> Stdio {
+            Stdio(INHERIT)
+        }
+        pub fn null() -> Stdio {
+            Stdio(NULL)
+        }
+    }
+
+    impl crate::fmt::Debug for Stdio {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("Stdio").finish_non_exhaustive()
+        }
+    }
+
+    pub struct Command {
+        program: String,
+        args: Vec<String>,
+        envs: Vec<(String, Option<String>)>,
+        clear: bool,
+        cwd: Option<String>,
+        stdio: [i32; 3],
+    }
+
+    fn os_string<S: AsRef<crate::ffi::OsStr>>(s: S) -> String {
+        s.as_ref().to_string_lossy().into_owned()
+    }
+
+    impl Command {
+        pub fn new<S: AsRef<crate::ffi::OsStr>>(program: S) -> Command {
+            Command { program: os_string(program), args: Vec::new(), envs: Vec::new(), clear: false, cwd: None, stdio: [UNSET, UNSET, UNSET] }
+        }
+        pub fn arg<S: AsRef<crate::ffi::OsStr>>(&mut self, arg: S) -> &mut Command {
+            self.args.push(os_string(arg));
+            self
+        }
+        pub fn args<I: IntoIterator<Item = S>, S: AsRef<crate::ffi::OsStr>>(&mut self, args: I) -> &mut Command {
+            for a in args {
+                self.args.push(os_string(a));
+            }
+            self
+        }
+        pub fn env<K: AsRef<crate::ffi::OsStr>, V: AsRef<crate::ffi::OsStr>>(&mut self, key: K, val: V) -> &mut Command {
+            self.set_env(os_string(key), Some(os_string(val)));
+            self
+        }
+        pub fn envs<I: IntoIterator<Item = (K, V)>, K: AsRef<crate::ffi::OsStr>, V: AsRef<crate::ffi::OsStr>>(&mut self, vars: I) -> &mut Command {
+            for (k, v) in vars {
+                self.set_env(os_string(k), Some(os_string(v)));
+            }
+            self
+        }
+        pub fn env_remove<K: AsRef<crate::ffi::OsStr>>(&mut self, key: K) -> &mut Command {
+            self.set_env(os_string(key), None);
+            self
+        }
+        pub fn env_clear(&mut self) -> &mut Command {
+            self.clear = true;
+            self.envs.clear();
+            self
+        }
+        fn set_env(&mut self, key: String, val: Option<String>) {
+            self.envs.retain(|(k, _)| *k != key);
+            self.envs.push((key, val));
+        }
+        pub fn current_dir<P: AsRef<crate::path::Path>>(&mut self, dir: P) -> &mut Command {
+            self.cwd = Some(dir.as_ref().to_string_lossy().into_owned());
+            self
+        }
+        pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
+            self.stdio[0] = cfg.into().0;
+            self
+        }
+        pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
+            self.stdio[1] = cfg.into().0;
+            self
+        }
+        pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Command {
+            self.stdio[2] = cfg.into().0;
+            self
+        }
+        pub fn get_program(&self) -> &crate::ffi::OsStr {
+            crate::ffi::OsStr::new(&self.program)
+        }
+        pub fn get_args(&self) -> crate::vec::IntoIter<&crate::ffi::OsStr> {
+            let v: Vec<&crate::ffi::OsStr> = self.args.iter().map(|a| crate::ffi::OsStr::new(a)).collect();
+            v.into_iter()
+        }
+        pub fn get_current_dir(&self) -> Option<&crate::path::Path> {
+            self.cwd.as_ref().map(|d| crate::path::Path::new(d))
+        }
+        fn spawn_with(&mut self, defaults: [i32; 3]) -> crate::io::Result<Child> {
+            let mut argv = self.program.clone();
+            for a in &self.args {
+                argv.push('\0');
+                argv.push_str(a);
+            }
+            let mut env: Vec<(String, String)> = if self.clear { Vec::new() } else { crate::env::vars().collect() };
+            for (k, v) in &self.envs {
+                env.retain(|(ek, _)| ek != k);
+                if let Some(v) = v {
+                    env.push((k.clone(), v.clone()));
+                }
+            }
+            let mut envp = String::new();
+            for (k, v) in &env {
+                envp.push_str(k);
+                envp.push('=');
+                envp.push_str(v);
+                envp.push('\0');
+            }
+            let mut modes = defaults;
+            for i in 0..3 {
+                if self.stdio[i] != UNSET {
+                    modes[i] = self.stdio[i];
+                }
+            }
+            let cwd = match &self.cwd {
+                Some(d) => d.clone(),
+                None => String::new(),
+            };
+            let (pid, i, o, e) = crate::process::__gr_proc_spawn(&argv, &envp, &cwd, modes[0], modes[1], modes[2])?;
+            Ok(Child {
+                pid,
+                status: None,
+                stdin: if i >= 0 { Some(ChildStdin { fd: i }) } else { None },
+                stdout: if o >= 0 { Some(ChildStdout { fd: o }) } else { None },
+                stderr: if e >= 0 { Some(ChildStderr { fd: e }) } else { None },
+            })
+        }
+        pub fn spawn(&mut self) -> crate::io::Result<Child> {
+            self.spawn_with([INHERIT, INHERIT, INHERIT])
+        }
+        pub fn output(&mut self) -> crate::io::Result<Output> {
+            self.spawn_with([NULL, PIPED, PIPED])?.wait_with_output()
+        }
+        pub fn status(&mut self) -> crate::io::Result<ExitStatus> {
+            self.spawn_with([INHERIT, INHERIT, INHERIT])?.wait()
+        }
+    }
+
+    // std's unix Debug: `cd "dir" && env -i K="v" "prog" "arg"`.
+    impl crate::fmt::Debug for Command {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            if let Some(d) = &self.cwd {
+                write!(f, "cd {:?} && ", d)?;
+            }
+            if self.clear {
+                f.write_str("env -i ")?;
+            } else {
+                let mut removed = false;
+                for (k, v) in &self.envs {
+                    if v.is_none() {
+                        if !removed {
+                            f.write_str("env ")?;
+                            removed = true;
+                        }
+                        write!(f, "-u {} ", k)?;
+                    }
+                }
+            }
+            for (k, v) in &self.envs {
+                if let Some(v) = v {
+                    write!(f, "{}={:?} ", k, v)?;
+                }
+            }
+            write!(f, "{:?}", self.program)?;
+            for a in &self.args {
+                write!(f, " {:?}", a)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub struct Child {
+        pid: i64,
+        status: Option<ExitStatus>,
+        pub stdin: Option<ChildStdin>,
+        pub stdout: Option<ChildStdout>,
+        pub stderr: Option<ChildStderr>,
+    }
+
+    impl Child {
+        pub fn id(&self) -> u32 {
+            self.pid as u32
+        }
+        pub fn wait(&mut self) -> crate::io::Result<ExitStatus> {
+            drop(self.stdin.take());
+            if let Some(s) = self.status {
+                return Ok(s);
+            }
+            let raw = crate::process::__gr_proc_wait(self.pid, true)?;
+            let s = ExitStatus(raw as i32);
+            self.status = Some(s);
+            Ok(s)
+        }
+        pub fn try_wait(&mut self) -> crate::io::Result<Option<ExitStatus>> {
+            if let Some(s) = self.status {
+                return Ok(Some(s));
+            }
+            let raw = crate::process::__gr_proc_wait(self.pid, false)?;
+            if raw < 0 {
+                return Ok(None);
+            }
+            let s = ExitStatus(raw as i32);
+            self.status = Some(s);
+            Ok(Some(s))
+        }
+        pub fn kill(&mut self) -> crate::io::Result<()> {
+            if self.status.is_some() {
+                return Ok(());
+            }
+            crate::process::__gr_proc_kill(self.pid)
+        }
+        pub fn wait_with_output(mut self) -> crate::io::Result<Output> {
+            drop(self.stdin.take());
+            let o = match self.stdout.take() {
+                Some(s) => s.into_fd(),
+                None => -1,
+            };
+            let e = match self.stderr.take() {
+                Some(s) => s.into_fd(),
+                None => -1,
+            };
+            let (stdout, stderr) = crate::process::__gr_proc_read2(o, e)?;
+            let status = self.wait()?;
+            Ok(Output { status, stdout, stderr })
+        }
+    }
+
+    impl crate::fmt::Debug for Child {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("Child")
+                .field("stdin", &self.stdin)
+                .field("stdout", &self.stdout)
+                .field("stderr", &self.stderr)
+                .finish_non_exhaustive()
+        }
+    }
+
+    pub struct ChildStdin {
+        fd: i64,
+    }
+
+    impl ChildStdin {
+        pub fn write(&mut self, buf: &[u8]) -> crate::io::Result<usize> {
+            crate::process::__gr_proc_write(self.fd, buf)
+        }
+        pub fn write_all(&mut self, mut buf: &[u8]) -> crate::io::Result<()> {
+            while !buf.is_empty() {
+                let n = self.write(buf)?;
+                if n == 0 {
+                    return Err(crate::io::Error::new(crate::io::ErrorKind::WriteZero, "failed to write whole buffer"));
+                }
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+        pub fn flush(&mut self) -> crate::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl crate::io::Write for ChildStdin {}
+
+    impl Drop for ChildStdin {
+        fn drop(&mut self) {
+            crate::process::__gr_proc_close(self.fd);
+        }
+    }
+
+    impl crate::fmt::Debug for ChildStdin {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("ChildStdin").finish_non_exhaustive()
+        }
+    }
+
+    pub struct ChildStdout {
+        fd: i64,
+    }
+
+    pub struct ChildStderr {
+        fd: i64,
+    }
+
+    impl ChildStdout {
+        fn into_fd(self) -> i64 {
+            let fd = self.fd;
+            crate::mem::forget(self);
+            fd
+        }
+        pub fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            crate::process::__gr_proc_read(self.fd, buf)
+        }
+        pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> crate::io::Result<usize> {
+            let mut buf = [0u8; 4096];
+            let mut total = 0;
+            loop {
+                let n = self.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(total);
+                }
+                out.extend_from_slice(&buf[..n]);
+                total += n;
+            }
+        }
+        pub fn read_to_string(&mut self, out: &mut String) -> crate::io::Result<usize> {
+            let mut v = Vec::new();
+            let n = self.read_to_end(&mut v)?;
+            match String::from_utf8(v) {
+                Ok(s) => {
+                    out.push_str(&s);
+                    Ok(n)
+                }
+                Err(_) => Err(crate::io::Error::new(crate::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+    }
+
+    impl ChildStderr {
+        fn into_fd(self) -> i64 {
+            let fd = self.fd;
+            crate::mem::forget(self);
+            fd
+        }
+        pub fn read(&mut self, buf: &mut [u8]) -> crate::io::Result<usize> {
+            crate::process::__gr_proc_read(self.fd, buf)
+        }
+        pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> crate::io::Result<usize> {
+            let mut buf = [0u8; 4096];
+            let mut total = 0;
+            loop {
+                let n = self.read(&mut buf)?;
+                if n == 0 {
+                    return Ok(total);
+                }
+                out.extend_from_slice(&buf[..n]);
+                total += n;
+            }
+        }
+        pub fn read_to_string(&mut self, out: &mut String) -> crate::io::Result<usize> {
+            let mut v = Vec::new();
+            let n = self.read_to_end(&mut v)?;
+            match String::from_utf8(v) {
+                Ok(s) => {
+                    out.push_str(&s);
+                    Ok(n)
+                }
+                Err(_) => Err(crate::io::Error::new(crate::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")),
+            }
+        }
+    }
+
+    impl crate::io::Read for ChildStdout {}
+    impl crate::io::Read for ChildStderr {}
+
+    impl Drop for ChildStdout {
+        fn drop(&mut self) {
+            crate::process::__gr_proc_close(self.fd);
+        }
+    }
+
+    impl Drop for ChildStderr {
+        fn drop(&mut self) {
+            crate::process::__gr_proc_close(self.fd);
+        }
+    }
+
+    impl crate::fmt::Debug for ChildStdout {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("ChildStdout").finish_non_exhaustive()
+        }
+    }
+
+    impl crate::fmt::Debug for ChildStderr {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            f.debug_struct("ChildStderr").finish_non_exhaustive()
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct ExitStatus(i32);
+
+    impl ExitStatus {
+        pub fn success(&self) -> bool {
+            self.0 == 0
+        }
+        pub fn code(&self) -> Option<i32> {
+            if self.0 & 0x7f == 0 {
+                Some((self.0 >> 8) & 0xff)
+            } else {
+                None
+            }
+        }
+        fn signal(&self) -> Option<i32> {
+            let s = self.0 & 0x7f;
+            if s != 0 && s != 0x7f {
+                Some(s)
+            } else {
+                None
+            }
+        }
+    }
+
+    impl crate::fmt::Debug for ExitStatus {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            write!(f, "ExitStatus(unix_wait_status({}))", self.0)
+        }
+    }
+
+    fn signal_name(s: i32) -> &'static str {
+        match s {
+            1 => " (SIGHUP)",
+            2 => " (SIGINT)",
+            3 => " (SIGQUIT)",
+            4 => " (SIGILL)",
+            5 => " (SIGTRAP)",
+            6 => " (SIGABRT)",
+            7 => " (SIGBUS)",
+            8 => " (SIGFPE)",
+            9 => " (SIGKILL)",
+            10 => " (SIGUSR1)",
+            11 => " (SIGSEGV)",
+            12 => " (SIGUSR2)",
+            13 => " (SIGPIPE)",
+            14 => " (SIGALRM)",
+            15 => " (SIGTERM)",
+            _ => "",
+        }
+    }
+
+    impl crate::fmt::Display for ExitStatus {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            if let Some(c) = self.code() {
+                write!(f, "exit status: {}", c)
+            } else if let Some(s) = self.signal() {
+                if self.0 & 0x80 != 0 {
+                    write!(f, "signal: {}{} (core dumped)", s, signal_name(s))
+                } else {
+                    write!(f, "signal: {}{}", s, signal_name(s))
+                }
+            } else {
+                write!(f, "unrecognized wait status: {} {:#x}", self.0, self.0)
+            }
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct Output {
+        pub status: ExitStatus,
+        pub stdout: Vec<u8>,
+        pub stderr: Vec<u8>,
+    }
+
+    impl crate::fmt::Debug for Output {
+        fn fmt(&self, f: &mut crate::fmt::Formatter) -> crate::fmt::Result {
+            let mut d = f.debug_struct("Output");
+            d.field("status", &self.status);
+            match crate::str::from_utf8(&self.stdout) {
+                Ok(s) => d.field("stdout", &s),
+                Err(_) => d.field("stdout", &self.stdout),
+            };
+            match crate::str::from_utf8(&self.stderr) {
+                Ok(s) => d.field("stderr", &s),
+                Err(_) => d.field("stderr", &self.stderr),
+            };
+            d.finish()
+        }
+    }
 }
 pub mod io {
     pub trait Read {}
@@ -2849,6 +3334,10 @@ pub mod sync {
         // native builds lower these to C11 fences.
         pub fn fence(_order: Ordering) {}
         pub fn compiler_fence(_order: Ordering) {}
+        // Deprecated initializers (still used by older crates, e.g. autocfg).
+        pub const ATOMIC_BOOL_INIT: AtomicBool = AtomicBool::new(false);
+        pub const ATOMIC_ISIZE_INIT: AtomicIsize = AtomicIsize::new(0);
+        pub const ATOMIC_USIZE_INIT: AtomicUsize = AtomicUsize::new(0);
     }
     pub mod mpsc {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]

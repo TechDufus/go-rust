@@ -85,9 +85,6 @@ const (
 	TyJoinHandle   // std::thread::JoinHandle<T>
 	TyTcpListener  // std::net::TcpListener
 	TyTcpStream    // std::net::TcpStream
-	TyCommand      // std::process::Command
-	TyOutput       // std::process::Output
-	TyExitStatus   // std::process::ExitStatus
 	TyDebugBuilder // fmt::DebugStruct/DebugTuple/DebugList/DebugSet/DebugMap; Name is the runtime kind (GR_DBG_*)
 	TyHasher       // std::hash::DefaultHasher (SipHash-1-3)
 	TyRandomState  // std::hash::RandomState (zero-sized here: fixed keys)
@@ -176,9 +173,6 @@ var (
 	FormatterTy   = &Type{Kind: TyFormatter}
 	TcpListenerTy = &Type{Kind: TyTcpListener}
 	TcpStreamTy   = &Type{Kind: TyTcpStream}
-	CommandTy     = &Type{Kind: TyCommand}
-	OutputTy      = &Type{Kind: TyOutput}
-	ExitStatusTy  = &Type{Kind: TyExitStatus}
 	HasherTy      = &Type{Kind: TyHasher}
 	RandomStateTy = &Type{Kind: TyRandomState}
 	StdoutTy      = &Type{Kind: TyStdout}

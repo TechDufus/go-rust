@@ -5826,7 +5826,7 @@ var nativeNoDisplay = map[string]bool{
 	"BinaryHeap": true, "LinkedList": true, "RefCell": true, "Cell": true, "OnceCell": true,
 	"Mutex": true, "RwLock": true, "Weak": true, "Sender": true, "SyncSender": true,
 	"Receiver": true, "JoinHandle": true, "Instant": true, "Duration": true, "SystemTime": true,
-	"Path": true, "PathBuf": true, "File": true, "Command": true, "TypeId": true, "CString": true,
+	"Path": true, "PathBuf": true, "File": true, "TypeId": true, "CString": true,
 	"CStr": true, "Stdin": true, "Stdout": true, "Stderr": true, "AtomicUsize": true,
 	"AtomicIsize": true, "AtomicU64": true, "AtomicI64": true, "AtomicU32": true,
 	"AtomicI32": true, "AtomicBool": true,

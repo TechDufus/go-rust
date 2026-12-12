@@ -5723,19 +5723,6 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			}
 		}
 
-	case "Stdio":
-		if (last == "null" || last == "piped" || last == "inherit") && len(args) == 0 {
-			return fb.unitOp(), true
-		}
-
-	case "Command":
-		if last == "new" && len(args) == 1 {
-			prog := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			tmp := fb.newTemp(CommandTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_new", Elems: []Operand{prog}, Type: CommandTy})
-			return Operand{Kind: OpCopy, Place: tmp}, true
-		}
-
 	case "OsStr":
 		if last == "new" && len(args) == 1 {
 			return fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy), true
@@ -6373,6 +6360,13 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		}
 
 	case "process":
+		// The prelude's std::process leaves are the `__gorust_io::proc_*`
+		// shims natively.
+		if rest, ok := strings.CutPrefix(last, "__gr_proc_"); ok {
+			if op, ok := fb.callShimFn("proc_"+rest, args, want, pos); ok {
+				return op, true
+			}
+		}
 		if last == "exit" && len(args) == 1 {
 			c := fb.coerce(fb.lowerExpr(args[0], I32Ty), I32Ty)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "process_exit", Elems: []Operand{c}, Type: NeverTy})
@@ -11742,6 +11736,15 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			intr := map[string]string{"trim": "str_trim", "trim_start": "str_trim_start", "trim_left": "str_trim_start", "trim_end": "str_trim_end", "trim_right": "str_trim_end"}[e.Method]
 			tmp := fb.newTemp(StrTy)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{s}, Type: StrTy})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "into_owned":
+		// `os.to_string_lossy().into_owned()`: MIR's to_string_lossy hands
+		// back the (valid UTF-8) str itself rather than a Cow.
+		if bty.Kind == TyStr && len(e.Args) == 0 {
+			tmp := fb.newTemp(StringTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "string_from_str", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: StringTy})
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
@@ -17338,103 +17341,6 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 				cur = Operand{Kind: OpCopy, Place: tmp}
 			}
 			return cur
-		}
-
-	case "arg":
-		if bty.Kind == TyCommand && len(e.Args) == 1 {
-			a := fb.coerce(fb.lowerExpr(e.Args[0], StrTy), StrTy)
-			refP := fb.refOfPlace(base, true)
-			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_arg", Elems: []Operand{{Kind: OpCopy, Place: refP}, a}, Type: UnitTy})
-			return Operand{Kind: OpCopy, Place: refP}
-		}
-
-	case "args":
-		if bty.Kind == TyCommand && len(e.Args) == 1 {
-			col, _, _ := fb.resolveIterableCollection(e.Args[0])
-			refP := fb.refOfPlace(base, true)
-			if col.Type != nil && (col.Type.Kind == TySlice || col.Type.Kind == TyVec || col.Type.Kind == TyArray) {
-				lenP := fb.newTemp(UsizeTy)
-				fb.emitAssign(lenP, Rvalue{Kind: RvLen, Place: col, Type: UsizeTy})
-				idx := fb.newTemp(UsizeTy)
-				fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: fb.intOp(0, UsizeTy), Type: UsizeTy})
-				condBB, bodyBB, exitBB := fb.newBlock(), fb.newBlock(), fb.newBlock()
-				fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
-				fb.cur = condBB
-				cmp := fb.newTemp(BoolTy)
-				fb.emitAssign(cmp, Rvalue{Kind: RvBinary, Op: "<", Left: Operand{Kind: OpCopy, Place: idx}, Right: Operand{Kind: OpCopy, Place: lenP}, Type: BoolTy})
-				fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: cmp}, Targets: []SwitchTarget{{Value: 1, Target: bodyBB}}, Otherwise: exitBB})
-				fb.cur = bodyBB
-				elP := Place{Local: col.Local, Projs: append(append([]Projection{}, col.Projs...), Projection{Kind: ProjIndex, IndexLocal: idx.Local, Type: col.Type.Elem}), Type: col.Type.Elem}
-				a := fb.coerce(Operand{Kind: OpCopy, Place: elP}, StrTy)
-				fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_arg", Elems: []Operand{{Kind: OpCopy, Place: refP}, a}, Type: UnitTy})
-				nxt := fb.newTemp(UsizeTy)
-				fb.emitAssign(nxt, Rvalue{Kind: RvBinary, Op: "+", Left: Operand{Kind: OpCopy, Place: idx}, Right: fb.intOp(1, UsizeTy), Type: UsizeTy})
-				fb.emitAssign(idx, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: nxt}, Type: UsizeTy})
-				fb.terminate(Terminator{Kind: TermGoto, Target: condBB})
-				fb.cur = exitBB
-			}
-			return Operand{Kind: OpCopy, Place: refP}
-		}
-
-	case "env":
-		if bty.Kind == TyCommand && len(e.Args) == 2 {
-			k := fb.coerce(fb.lowerExpr(e.Args[0], StrTy), StrTy)
-			v := fb.coerce(fb.lowerExpr(e.Args[1], StrTy), StrTy)
-			refP := fb.refOfPlace(base, true)
-			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_env", Elems: []Operand{{Kind: OpCopy, Place: refP}, k, v}, Type: UnitTy})
-			return Operand{Kind: OpCopy, Place: refP}
-		}
-
-	case "current_dir":
-		if bty.Kind == TyCommand && len(e.Args) == 1 {
-			d := fb.coerce(fb.lowerExpr(e.Args[0], StrTy), StrTy)
-			refP := fb.refOfPlace(base, true)
-			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_cwd", Elems: []Operand{{Kind: OpCopy, Place: refP}, d}, Type: UnitTy})
-			return Operand{Kind: OpCopy, Place: refP}
-		}
-
-	case "stdin", "stdout", "stderr", "env_remove":
-		if bty.Kind == TyCommand && len(e.Args) == 1 {
-			_ = fb.lowerExpr(e.Args[0], nil)
-			return Operand{Kind: OpCopy, Place: fb.refOfPlace(base, true)}
-		}
-
-	case "env_clear":
-		if bty.Kind == TyCommand && len(e.Args) == 0 {
-			return Operand{Kind: OpCopy, Place: fb.refOfPlace(base, true)}
-		}
-
-	case "output":
-		if bty.Kind == TyCommand && len(e.Args) == 0 {
-			refP := fb.refOfPlace(base, true)
-			rt := &Type{Kind: TyResult, Ok: OutputTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_output", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
-	case "status":
-		if bty.Kind == TyCommand && len(e.Args) == 0 {
-			refP := fb.refOfPlace(base, true)
-			rt := &Type{Kind: TyResult, Ok: ExitStatusTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "cmd_status", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
-	case "success":
-		if bty.Kind == TyExitStatus && len(e.Args) == 0 {
-			tmp := fb.newTemp(BoolTy)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "exitstatus_success", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: BoolTy})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
-	case "code":
-		if bty.Kind == TyExitStatus && len(e.Args) == 0 {
-			ot := &Type{Kind: TyOption, Elem: I32Ty}
-			tmp := fb.newTemp(ot)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "exitstatus_code", Elems: []Operand{{Kind: OpCopy, Place: base}}, Type: ot})
-			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
 	case "display", "as_os_str", "to_string_lossy":

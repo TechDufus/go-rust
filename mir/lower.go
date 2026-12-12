@@ -1546,12 +1546,6 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		}
 	case "PathBuf", "OsString":
 		return StringTy
-	case "Command":
-		return CommandTy
-	case "Output":
-		return OutputTy
-	case "ExitStatus":
-		return ExitStatusTy
 	case "DefaultHasher", "SipHasher":
 		return HasherTy
 	case "RandomState":
@@ -1948,12 +1942,6 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return StrTy
 		case "PathBuf", "OsString":
 			return StringTy
-		case "Command":
-			return CommandTy
-		case "Output":
-			return OutputTy
-		case "ExitStatus":
-			return ExitStatusTy
 		case "DefaultHasher", "SipHasher":
 			return HasherTy
 		case "RandomState":

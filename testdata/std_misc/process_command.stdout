@@ -1,0 +1,12 @@
+Output { status: ExitStatus(unix_wait_status(768)), stdout: "out\n", stderr: "err\n" }
+false Some(3) exit status: 3
+"out\n"
+"tr" "a-z" "A-Z"
+"HELLO\nWORLD\nN=42\n" true
+["a", "b", "c"] Some(0)
+exit status: 7 Some(7)
+"bar\n/\n"
+"A=1\n"
+NotFound
+None
+signal: 9 (SIGKILL) None ExitStatus(unix_wait_status(9))

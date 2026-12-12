@@ -1204,4 +1204,74 @@ pub mod __gorust_io {
             d.finish()
         }
     }
+
+    // ---- std::process leaves ---------------------------------------------
+    // The prelude's std::process (Command, Child, pipes) calls these through
+    // `crate::process::__gr_proc_*`; fds are the parent's raw pipe ends.
+    extern "C" {
+        fn gr_sys_spawn(argv: *const u8, alen: usize, envp: *const u8, elen: usize, cwd: *const u8, clen: usize, m0: i32, m1: i32, m2: i32, out: *mut i64) -> i32;
+        fn gr_sys_waitpid(pid: i64, block: i32, out: *mut i64) -> i32;
+        fn gr_sys_kill(pid: i64) -> i32;
+        fn gr_sys_poll2(a: i64, b: i64, out: *mut i64) -> i32;
+    }
+
+    pub fn proc_spawn(argv: &str, envp: &str, cwd: &str, m0: i32, m1: i32, m2: i32) -> R<(i64, i64, i64, i64)> {
+        let mut out = [0i64; 4];
+        fd_res(unsafe { gr_sys_spawn(argv.as_ptr(), argv.len(), envp.as_ptr(), envp.len(), cwd.as_ptr(), cwd.len(), m0, m1, m2, out.as_mut_ptr()) })?;
+        Ok((out[0], out[1], out[2], out[3]))
+    }
+    pub fn proc_wait(pid: i64, block: bool) -> R<i64> {
+        let mut out = [0i64; 1];
+        fd_res(unsafe { gr_sys_waitpid(pid, if block { 1 } else { 0 }, out.as_mut_ptr()) })?;
+        Ok(out[0])
+    }
+    pub fn proc_kill(pid: i64) -> R<()> {
+        fd_res(unsafe { gr_sys_kill(pid) })
+    }
+    pub fn proc_read(fd: i64, buf: &mut [u8]) -> R<usize> {
+        let mut n = [0u64; 1];
+        fd_res(unsafe { gr_sys_fd_io(0, fd as i32, buf.as_mut_ptr(), buf.len(), n.as_mut_ptr()) })?;
+        Ok(n[0] as usize)
+    }
+    pub fn proc_write(fd: i64, buf: &[u8]) -> R<usize> {
+        let mut n = [0u64; 1];
+        fd_res(unsafe { gr_sys_fd_io(1, fd as i32, buf.as_ptr() as *mut u8, buf.len(), n.as_mut_ptr()) })?;
+        Ok(n[0] as usize)
+    }
+    pub fn proc_close(fd: i64) {
+        let mut out = [0u64; 4];
+        unsafe { gr_sys_fd(FD_CLOSE, fd as i32, 0, 0, out.as_mut_ptr()) };
+    }
+    // Drains both captured streams at once (poll), so a child filling one
+    // pipe while the other is read cannot deadlock.
+    pub fn proc_read2(a: i64, b: i64) -> R<(Vec<u8>, Vec<u8>)> {
+        let mut va: Vec<u8> = Vec::new();
+        let mut vb: Vec<u8> = Vec::new();
+        let mut fa = a;
+        let mut fb = b;
+        let mut buf = [0u8; 8192];
+        while fa >= 0 || fb >= 0 {
+            let mut m = [0i64; 1];
+            fd_res(unsafe { gr_sys_poll2(fa, fb, m.as_mut_ptr()) })?;
+            if m[0] & 1 != 0 {
+                let n = proc_read(fa, &mut buf)?;
+                if n == 0 {
+                    proc_close(fa);
+                    fa = -1;
+                } else {
+                    va.extend_from_slice(&buf[..n]);
+                }
+            }
+            if m[0] & 2 != 0 {
+                let n = proc_read(fb, &mut buf)?;
+                if n == 0 {
+                    proc_close(fb);
+                    fb = -1;
+                } else {
+                    vb.extend_from_slice(&buf[..n]);
+                }
+            }
+        }
+        Ok((va, vb))
+    }
 }

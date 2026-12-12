@@ -144,12 +144,6 @@ func (t *Type) String() string {
 		return "TcpListener"
 	case TyTcpStream:
 		return "TcpStream"
-	case TyCommand:
-		return "Command"
-	case TyOutput:
-		return "Output"
-	case TyExitStatus:
-		return "ExitStatus"
 	case TyDebugBuilder:
 		return "DebugBuilder"
 	case TyHasher:
@@ -307,12 +301,6 @@ func (t *Type) Mangle() string {
 		return "tcplistener"
 	case TyTcpStream:
 		return "tcpstream"
-	case TyCommand:
-		return "command"
-	case TyOutput:
-		return "cmdoutput"
-	case TyExitStatus:
-		return "exitstatus"
 	case TyDebugBuilder:
 		return "dbgb"
 	case TyHasher:

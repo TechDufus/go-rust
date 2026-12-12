@@ -385,12 +385,6 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_tcplistener"
 	case mir.TyTcpStream:
 		return "gr_tcpstream"
-	case mir.TyCommand:
-		return "gr_cmd"
-	case mir.TyOutput:
-		return "gr_cmd_output"
-	case mir.TyExitStatus:
-		return "gr_exitstatus"
 	case mir.TyDebugBuilder:
 		return "gr_dbgb"
 	case mir.TyRef, mir.TyPtr, mir.TyBox:
@@ -760,17 +754,6 @@ func (e *emitter) ensureType(t *mir.Type) {
 			elemC = "gr_unit"
 		}
 		fmt.Fprintf(&e.typeDecls, "typedef struct { pthread_t tid; %s *result; gr_thr_st *st; } %s;\n", elemC, cname)
-		e.emittedTys[cname] = true
-		return
-	case mir.TyOutput:
-		cname := "gr_cmd_output"
-		if e.emittedTys[cname] {
-			return
-		}
-		vu8 := &mir.Type{Kind: mir.TyVec, Elem: mir.U8Ty}
-		e.ensureType(vu8)
-		e.emitStructOpen(cname)
-		fmt.Fprintf(&e.typeDecls, "    gr_exitstatus f_status; %s f_stdout; %s f_stderr;\n};\n", e.cType(vu8), e.cType(vu8))
 		e.emittedTys[cname] = true
 		return
 	case mir.TyFnPtr:
@@ -2163,29 +2146,6 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = (%s).val;\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "path_exists":
 		fmt.Fprintf(out, "    %s = gr_path_exists(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "cmd_new":
-		fmt.Fprintf(out, "    %s = gr_cmd_new(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "cmd_arg":
-		fmt.Fprintf(out, "    gr_cmd_arg(*(%s), %s);\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
-	case "cmd_env":
-		fmt.Fprintf(out, "    gr_cmd_env(*(%s), %s, %s);\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2]))
-	case "cmd_cwd":
-		fmt.Fprintf(out, "    gr_cmd_cwd(*(%s), %s);\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
-	case "cmd_output":
-		tc, ts, top, tol, tep, tel := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "    { gr_cmd %s = *(%s); int32_t %s = -1; uint8_t *%s = NULL, *%s = NULL; size_t %s = 0, %s = 0; if (gr_cmd_exec_capture(%s, true, &%s, &%s, &%s, &%s, &%s)) { (%s).is_ok = true; (%s).u.ok.f_status = %s; (%s).u.ok.f_stdout.ptr = %s; (%s).u.ok.f_stdout.len = %s; (%s).u.ok.f_stdout.cap = %s; (%s).u.ok.f_stderr.ptr = %s; (%s).u.ok.f_stderr.len = %s; (%s).u.ok.f_stderr.cap = %s; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"command failed\", 14)); } }\n",
-			tc, e.emitOp(fn, rv.Elems[0]), ts, top, tep, tol, tel, tc, ts, top, tol, tep, tel,
-			dst, dst, ts, dst, top, dst, tol, dst, tol, dst, tep, dst, tel, dst, tel, dst, dst)
-	case "cmd_status":
-		tc, ts := e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "    { gr_cmd %s = *(%s); int32_t %s = -1; if (gr_cmd_exec_capture(%s, false, &%s, NULL, NULL, NULL, NULL)) { (%s).is_ok = true; (%s).u.ok = %s; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"command failed\", 14)); } }\n",
-			tc, e.emitOp(fn, rv.Elems[0]), ts, tc, ts, dst, dst, ts, dst, dst)
-	case "exitstatus_success":
-		fmt.Fprintf(out, "    %s = ((%s) == 0);\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "exitstatus_code":
-		ts := e.nextTmp()
-		fmt.Fprintf(out, "    { int32_t %s = %s; if (%s >= 0) { (%s).is_some = true; (%s).val = %s; } else { (%s).is_some = false; } }\n",
-			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, ts, dst)
 	case "path_is_absolute":
 		ps := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    %s = (%s).len > 0 && (%s).ptr[0] == '/';\n", dst, ps, ps)

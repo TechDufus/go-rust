@@ -192,7 +192,6 @@ var nativeTypeSpecs = []struct {
 	{"path", "Path", nil},
 	{"path", "PathBuf", nil},
 	{"fs", "File", nil},
-	{"process", "Command", nil},
 	{"process", "ExitCode", nil},
 	{"panic", "Location", nil},
 	{"ffi", "VaList", nil},

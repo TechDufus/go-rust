@@ -1809,18 +1809,6 @@ func (fb *fnBuilder) lowerPlace(e syntax.Expr) Place {
 				Type:  base.Type.Elem,
 			}
 		}
-		if base.Type != nil && base.Type.Kind == TyOutput {
-			switch x.Name {
-			case "status":
-				return Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "status", Type: ExitStatusTy}), Type: ExitStatusTy}
-			case "stdout":
-				vt := &Type{Kind: TyVec, Elem: U8Ty}
-				return Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 1, FieldName: "stdout", Type: vt}), Type: vt}
-			case "stderr":
-				vt := &Type{Kind: TyVec, Elem: U8Ty}
-				return Place{Local: base.Local, Projs: append(append([]Projection{}, base.Projs...), Projection{Kind: ProjField, FieldIdx: 2, FieldName: "stderr", Type: vt}), Type: vt}
-			}
-		}
 		if base.Type != nil && base.Type.Kind == TyTuple {
 			idx, _ := strconv.Atoi(x.Name)
 			if idx >= 0 && idx < len(base.Type.Elems) {
