@@ -5783,38 +5783,28 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 		}
 
 	case "fs":
+		// std::fs free functions are the prelude's `__gorust_io::fs_*` shims
+		// (io::Error results); paths lower to `&str`, contents to `&[u8]`.
+		var ops []Operand
 		switch last {
-		case "read_to_string":
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: StringTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fs_read_to_string", Elems: []Operand{pa}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
-		case "read":
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: &Type{Kind: TyVec, Elem: U8Ty}, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fs_read", Elems: []Operand{pa}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
+		case "read_to_string", "read", "exists", "metadata", "symlink_metadata", "canonicalize",
+			"create_dir", "create_dir_all", "remove_file", "remove_dir", "remove_dir_all":
+			if len(args) == 1 {
+				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)}
+			}
+		case "rename", "copy":
+			if len(args) == 2 {
+				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy), fb.coerce(fb.lowerExpr(args[1], StrTy), StrTy)}
+			}
 		case "write":
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			data := fb.coerce(fb.lowerExpr(args[1], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fs_write", Elems: []Operand{pa, data}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
-		case "exists":
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: BoolTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fs_exists", Elems: []Operand{pa}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
-		case "create_dir", "create_dir_all", "remove_file", "remove_dir", "remove_dir_all":
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "fs_" + last, Elems: []Operand{pa}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
+			if len(args) == 2 {
+				ops = []Operand{fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy), fb.bytesArg(fb.lowerExpr(args[1], nil))}
+			}
+		}
+		if ops != nil {
+			if op, ok := fb.callShimFnOps("fs_"+last, nil, ops, want, pos); ok {
+				return op, true
+			}
 		}
 
 	case "mem":
@@ -6220,15 +6210,6 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			return op, true
 		}
 
-	case "File":
-		if last == "open" || last == "create" {
-			pa := fb.coerce(fb.lowerExpr(args[0], StrTy), StrTy)
-			rt := &Type{Kind: TyResult, Ok: FileTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "file_" + last, Elems: []Operand{pa}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}, true
-		}
-
 	case "DefaultHasher":
 		if (last == "new" || last == "default") && len(args) == 0 {
 			return fb.lowerDefaultValue(HasherTy, pos), true
@@ -6274,6 +6255,12 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 			vt := &Type{Kind: TyVec, Elem: StringTy}
 			tmp := fb.newTemp(vt)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "env_args", Type: vt})
+			return Operand{Kind: OpCopy, Place: tmp}, true
+		}
+		if last == "temp_dir" && len(args) == 0 {
+			// PathBuf is a String in MIR.
+			tmp := fb.newTemp(StringTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "env_temp_dir", Type: StringTy})
 			return Operand{Kind: OpCopy, Place: tmp}, true
 		}
 		if (last == "var" || last == "var_os") && len(args) == 1 {
@@ -9741,7 +9728,7 @@ func (fb *fnBuilder) lowerIsTerminal(p Place) (Operand, bool) {
 	switch {
 	case t == nil:
 		return Operand{}, false
-	case t.Kind == TyFile || t.Kind == TyStdout || t.Kind == TyStderr:
+	case t.Kind == TyStdout || t.Kind == TyStderr:
 	case t.Kind == TyStruct && strings.Contains(t.Name, "Stdin"):
 	default:
 		return Operand{}, false
@@ -9749,19 +9736,6 @@ func (fb *fnBuilder) lowerIsTerminal(p Place) (Operand, bool) {
 	tmp := fb.newTemp(BoolTy)
 	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "is_terminal", Elems: []Operand{{Kind: OpCopy, Place: fb.refOfPlace(p, false)}}, Type: BoolTy})
 	return Operand{Kind: OpCopy, Place: tmp}, true
-}
-
-// lowerFileWrite lowers `file.write(buf)` / `file.write_all(buf)` on a
-// native File: Result<usize / (), _> (File writes are unbuffered in Rust:
-// the C stream is flushed so a later reopen sees the bytes).
-func (fb *fnBuilder) lowerFileWrite(base Place, intr string, arg syntax.Expr, okTy *Type) Operand {
-	sl := &Type{Kind: TySlice, Elem: U8Ty}
-	buf := fb.coerce(fb.lowerExpr(arg, sl), sl)
-	refP := fb.refOfPlace(base, true)
-	rt := &Type{Kind: TyResult, Ok: okTy, Err: StringTy}
-	tmp := fb.newTemp(rt)
-	fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: intr, Elems: []Operand{{Kind: OpCopy, Place: refP}, buf}, Type: rt})
-	return Operand{Kind: OpCopy, Place: tmp}
 }
 
 // boxOfType is MIR's Box<t>: the fat slice / str itself for Box<[T]> /
@@ -10530,8 +10504,18 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return fb.unitOp()
 		}
 		if bty.Kind == TyString && len(e.Args) == 1 {
-			c := fb.coerce(fb.lowerExpr(e.Args[0], CharTy), CharTy)
+			arg := fb.lowerExpr(e.Args[0], CharTy)
 			refP := fb.refOfPlace(base, true)
+			at := arg.Type()
+			for at != nil && at.Kind == TyRef && at.Elem != nil {
+				at = at.Elem
+			}
+			if at != nil && (at.Kind == TyStr || at.Kind == TyString) {
+				// A path argument: `PathBuf::push` (PathBuf is a String in MIR).
+				fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "path_push", Elems: []Operand{{Kind: OpCopy, Place: refP}, fb.coerce(arg, StrTy)}, Type: UnitTy})
+				return fb.unitOp()
+			}
+			c := fb.coerce(arg, CharTy)
 			fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "string_push_char", Elems: []Operand{{Kind: OpCopy, Place: refP}, c}, Type: UnitTy})
 			return fb.unitOp()
 		}
@@ -14095,40 +14079,7 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			}
 		}
 
-	case "read_to_string", "read_to_end":
-		if bty.Kind == TyFile && len(e.Args) == 1 {
-			// The rest of the file appended to the String / Vec<u8>: Ok(bytes read).
-			var into *Type = StringTy
-			if e.Method == "read_to_end" {
-				into = &Type{Kind: TyVec, Elem: U8Ty}
-			}
-			argTy := &Type{Kind: TyRef, Elem: into, Mut: true}
-			dstOp := fb.coerce(fb.lowerExpr(e.Args[0], argTy), argTy)
-			refP := fb.refOfPlace(base, true)
-			rt := &Type{Kind: TyResult, Ok: UsizeTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "file_" + e.Method, Elems: []Operand{{Kind: OpCopy, Place: refP}, dstOp}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
-	case "read_exact":
-		if (bty.Kind == TyFile || bty.Kind == TyBufReader) && len(e.Args) == 1 {
-			buf := fb.coerce(fb.lowerExpr(e.Args[0], &Type{Kind: TySlice, Elem: U8Ty, Mut: true}), &Type{Kind: TySlice, Elem: U8Ty, Mut: true})
-			refP := fb.refOfPlace(base, true)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "read_exact", Elems: []Operand{{Kind: OpCopy, Place: refP}, buf}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
-
 	case "flush":
-		if bty.Kind == TyFile && len(e.Args) == 0 {
-			refP := fb.refOfPlace(base, true)
-			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: StringTy}
-			tmp := fb.newTemp(rt)
-			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "file_flush", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: rt})
-			return Operand{Kind: OpCopy, Place: tmp}
-		}
 		if bty.Kind == TyTcpStream && len(e.Args) == 0 {
 			rt := &Type{Kind: TyResult, Ok: UnitTy, Err: fb.l.ioErrTy()}
 			tmp := fb.newTemp(rt)
@@ -15094,9 +15045,6 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "write":
-		if bty.Kind == TyFile && len(e.Args) == 1 {
-			return fb.lowerFileWrite(base, "file_write", e.Args[0], UsizeTy)
-		}
 		if bty.Kind == TyRwLock && len(e.Args) == 0 {
 			refP := fb.refOfPlace(base, true)
 			gt := &Type{Kind: TyRwGuard, Elem: bty.Elem, Mut: true}
@@ -15182,9 +15130,6 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 		}
 
 	case "write_all":
-		if bty.Kind == TyFile && len(e.Args) == 1 {
-			return fb.lowerFileWrite(base, "file_write_all", e.Args[0], UnitTy)
-		}
 		if (bty.Kind == TyStruct || bty.Kind == TyEnum) && len(e.Args) == 1 {
 			if wa, _, _ := fb.l.lookupMethod(bty, "write_all"); wa == nil {
 				byteSl := &Type{Kind: TySlice, Elem: U8Ty}
@@ -16015,6 +15960,20 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			ot := &Type{Kind: TyOption, Elem: StrTy}
 			tmp := fb.newTemp(ot)
 			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "path_" + e.Method, Elems: []Operand{a}, Type: ot})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
+	case "is_absolute", "is_relative", "has_root":
+		// Unix paths: absolute (and rooted) when they start with `/`.
+		if (bty.Kind == TyStr || bty.Kind == TyString) && len(e.Args) == 0 {
+			a := fb.coerce(Operand{Kind: OpCopy, Place: base}, StrTy)
+			tmp := fb.newTemp(BoolTy)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "path_is_absolute", Elems: []Operand{a}, Type: BoolTy})
+			if e.Method == "is_relative" {
+				neg := fb.newTemp(BoolTy)
+				fb.emitAssign(neg, Rvalue{Kind: RvUnary, Op: "!", Left: Operand{Kind: OpCopy, Place: tmp}, Type: BoolTy})
+				return Operand{Kind: OpCopy, Place: neg}
+			}
 			return Operand{Kind: OpCopy, Place: tmp}
 		}
 
@@ -19020,4 +18979,20 @@ func (fb *fnBuilder) dynOwnTraitImpl(recvTy *Type, fn *interp.FnDef) bool {
 	}
 	def := fb.l.dynMap[dt.Name]
 	return def != nil && def.Trait == fn.Impl.Trait.Name
+}
+
+// bytesArg lowers an `impl AsRef<[u8]>` argument (`&str`, `String`, `&[u8; N]`,
+// `Vec<u8>`, ..) to the `&[u8]` it views.
+func (fb *fnBuilder) bytesArg(op Operand) Operand {
+	byteSl := &Type{Kind: TySlice, Elem: U8Ty}
+	t := op.Type()
+	for t != nil && t.Kind == TyRef && t.Elem != nil {
+		t = t.Elem
+	}
+	if t != nil && (t.Kind == TyStr || t.Kind == TyString) {
+		bs := fb.newTemp(byteSl)
+		fb.emitAssign(bs, Rvalue{Kind: RvIntrinsic, Intrinsic: "str_as_bytes", Elems: []Operand{fb.coerce(op, StrTy)}, Type: byteSl})
+		return Operand{Kind: OpCopy, Place: bs}
+	}
+	return fb.coerce(op, byteSl)
 }

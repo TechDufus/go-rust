@@ -69,8 +69,6 @@ const (
 	TyRefCell      // std::cell::RefCell<T>
 	TyCell         // std::cell::Cell<T>
 	TyUnsafeCell   // std::cell::UnsafeCell<T>
-	TyFile         // std::fs::File
-	TyBufReader    // std::io::BufReader<T>
 	TyInstant      // std::time::Instant
 	TyRange        // Range<T> / RangeInclusive<T>
 	TyFnPtr        // fn(Args...) -> Ret
@@ -99,7 +97,7 @@ const (
 type Type struct {
 	Kind      TypeKind
 	Name      string  // for TyStruct / TyEnum
-	Elem      *Type   // for TyRef, TyPtr, TySlice, TyArray, TyVec, TyBox, TyOption, TyBufReader, TyRange
+	Elem      *Type   // for TyRef, TyPtr, TySlice, TyArray, TyVec, TyBox, TyOption, TyRange
 	Key       *Type   // for TyHashMap
 	Val       *Type   // for TyHashMap
 	Ok        *Type   // for TyResult
@@ -171,7 +169,6 @@ var (
 	F64Ty         = &Type{Kind: TyF64}
 	StrTy         = &Type{Kind: TyStr}
 	StringTy      = &Type{Kind: TyString}
-	FileTy        = &Type{Kind: TyFile}
 	InstantTy     = &Type{Kind: TyInstant}
 	FormatterTy   = &Type{Kind: TyFormatter}
 	TcpListenerTy = &Type{Kind: TyTcpListener}

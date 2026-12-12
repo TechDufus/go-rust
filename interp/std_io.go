@@ -913,13 +913,24 @@ func initEnv() {
 
 // FileObj is std::fs::File backed by *os.File.
 type FileObj struct {
-	f *os.File
+	f           *os.File
+	read, write bool // access mode, for Debug
 }
 
 func (*FileObj) TypeName() string { return "File" }
 
+// debug prints std's (Linux) `File { fd: 3, path: "/tmp/x", read: true, write: false }`,
+// the path resolved as readlink of /proc/self/fd does.
 func (f *FileObj) debug(in *Interp, sb *strings.Builder, st *fmtState, pos syntax.Pos) {
-	sb.WriteString("File { .. }")
+	p := f.f.Name()
+	if a, err := filepath.Abs(p); err == nil {
+		p = a
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		p = r
+	}
+	debugStructLike(in, sb, st, pos, "File", []string{"fd", "path", "read", "write"},
+		[]Value{intV(I32, int64(f.f.Fd())), strV(p), boolV(f.read), boolV(f.write)})
 }
 
 // fileSrc adapts *os.File to rsrc without over-reading past requested bytes.
@@ -1004,21 +1015,21 @@ func initFs() {
 			if err != nil {
 				return in.fsErr(err)
 			}
-			return okV(nativeV(&FileObj{f: f}))
+			return okV(nativeV(&FileObj{f: f, read: true}))
 		},
 		"create": func(in *Interp, args []Value, want *Ty) Value {
 			f, err := os.Create(fsPath(args[0]))
 			if err != nil {
 				return in.fsErr(err)
 			}
-			return okV(nativeV(&FileObj{f: f}))
+			return okV(nativeV(&FileObj{f: f, write: true}))
 		},
 		"create_new": func(in *Interp, args []Value, want *Ty) Value {
 			f, err := os.OpenFile(fsPath(args[0]), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
 			if err != nil {
 				return in.fsErr(err)
 			}
-			return okV(nativeV(&FileObj{f: f}))
+			return okV(nativeV(&FileObj{f: f, read: true, write: true}))
 		},
 	})
 	methods("File", map[string]NativeMethod{
@@ -1060,6 +1071,19 @@ func initFs() {
 				off, whence = sf.F[0].Int64(), io.SeekCurrent
 			}
 			n, err := recv.R.(*FileObj).f.Seek(off, whence)
+			if err != nil {
+				return in.fsErr(err)
+			}
+			return okV(uintV(U64, uint64(n)))
+		},
+		"rewind": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			if _, err := recv.R.(*FileObj).f.Seek(0, io.SeekStart); err != nil {
+				return in.fsErr(err)
+			}
+			return okV(unitV)
+		},
+		"stream_position": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			n, err := recv.R.(*FileObj).f.Seek(0, io.SeekCurrent)
 			if err != nil {
 				return in.fsErr(err)
 			}

@@ -841,4 +841,288 @@ pub mod __gorust_io {
             self.inner.flush()
         }
     }
+
+    // ---- std::fs free functions ----------------------------------------
+    // Paths are `&str` (MIR models Path / PathBuf as str / String); each
+    // C helper returns 0 or the errno, which becomes an `io::Error::Os`.
+    extern "C" {
+        fn gr_sys_fs(op: i32, p: *const u8, plen: usize, q: *const u8, qlen: usize, out: *mut u64) -> i32;
+        fn gr_sys_fs_read(p: *const u8, plen: usize, buf: *mut u8, cap: usize, out: *mut u64) -> i32;
+        fn gr_sys_fs_write(p: *const u8, plen: usize, data: *const u8, dlen: usize) -> i32;
+        fn gr_sys_fs_realpath(p: *const u8, plen: usize, buf: *mut u8, cap: usize, out: *mut u64) -> i32;
+    }
+
+    const FS_MKDIR: i32 = 0;
+    const FS_MKDIR_ALL: i32 = 1;
+    const FS_UNLINK: i32 = 2;
+    const FS_RMDIR: i32 = 3;
+    const FS_RMDIR_ALL: i32 = 4;
+    const FS_RENAME: i32 = 5;
+    const FS_COPY: i32 = 6;
+    const FS_STAT: i32 = 7;
+    const FS_LSTAT: i32 = 8;
+
+    fn fs_op(op: i32, p: &str, q: &str, out: &mut [u64; 4]) -> R<()> {
+        let code = unsafe { gr_sys_fs(op, p.as_ptr(), p.len(), q.as_ptr(), q.len(), out.as_mut_ptr()) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(IoError::from_raw_os_error(code))
+        }
+    }
+
+    // std::fs::Metadata (stat results the probes read).
+    pub struct FsMetadata {
+        kind: u64, // 1 dir, 2 file, 3 symlink, 0 other
+        size: u64,
+        mode: u64,
+    }
+
+    impl FsMetadata {
+        pub fn is_dir(&self) -> bool {
+            self.kind == 1
+        }
+        pub fn is_file(&self) -> bool {
+            self.kind == 2
+        }
+        pub fn is_symlink(&self) -> bool {
+            self.kind == 3
+        }
+        pub fn len(&self) -> u64 {
+            self.size
+        }
+        pub fn mode(&self) -> u32 {
+            self.mode as u32
+        }
+    }
+
+    impl fmt::Debug for FsMetadata {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Metadata")
+                .field("is_dir", &self.is_dir())
+                .field("is_file", &self.is_file())
+                .field("len", &self.size)
+                .finish_non_exhaustive()
+        }
+    }
+
+    fn fs_stat(op: i32, p: &str) -> R<FsMetadata> {
+        let mut out = [0u64; 4];
+        fs_op(op, p, "", &mut out)?;
+        Ok(FsMetadata { kind: out[0], size: out[1], mode: out[2] })
+    }
+
+    pub fn fs_metadata(p: &str) -> R<FsMetadata> {
+        fs_stat(FS_STAT, p)
+    }
+    pub fn fs_symlink_metadata(p: &str) -> R<FsMetadata> {
+        fs_stat(FS_LSTAT, p)
+    }
+    pub fn fs_exists(p: &str) -> R<bool> {
+        match fs_stat(FS_STAT, p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn fs_create_dir(p: &str) -> R<()> {
+        fs_op(FS_MKDIR, p, "", &mut [0u64; 4])
+    }
+    pub fn fs_create_dir_all(p: &str) -> R<()> {
+        fs_op(FS_MKDIR_ALL, p, "", &mut [0u64; 4])
+    }
+    pub fn fs_remove_file(p: &str) -> R<()> {
+        fs_op(FS_UNLINK, p, "", &mut [0u64; 4])
+    }
+    pub fn fs_remove_dir(p: &str) -> R<()> {
+        fs_op(FS_RMDIR, p, "", &mut [0u64; 4])
+    }
+    pub fn fs_remove_dir_all(p: &str) -> R<()> {
+        fs_op(FS_RMDIR_ALL, p, "", &mut [0u64; 4])
+    }
+    pub fn fs_rename(from: &str, to: &str) -> R<()> {
+        fs_op(FS_RENAME, from, to, &mut [0u64; 4])
+    }
+    pub fn fs_copy(from: &str, to: &str) -> R<u64> {
+        let mut out = [0u64; 4];
+        fs_op(FS_COPY, from, to, &mut out)?;
+        Ok(out[0])
+    }
+    pub fn fs_read(p: &str) -> R<Vec<u8>> {
+        let mut cap: usize = 4096;
+        loop {
+            let mut buf = crate::vec![0u8; cap];
+            let mut n = [0u64; 1];
+            let code = unsafe { gr_sys_fs_read(p.as_ptr(), p.len(), buf.as_mut_ptr(), cap, n.as_mut_ptr()) };
+            if code != 0 {
+                return Err(IoError::from_raw_os_error(code));
+            }
+            // n > cap: the file holds more than the buffer; read again bigger.
+            if (n[0] as usize) <= cap {
+                buf.truncate(n[0] as usize);
+                return Ok(buf);
+            }
+            cap = n[0] as usize;
+        }
+    }
+    pub fn fs_read_to_string(p: &str) -> R<String> {
+        let bytes = fs_read(p)?;
+        match String::from_utf8(bytes) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(invalid_utf8()),
+        }
+    }
+    pub fn fs_write(p: &str, data: &[u8]) -> R<()> {
+        let code = unsafe { gr_sys_fs_write(p.as_ptr(), p.len(), data.as_ptr(), data.len()) };
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(IoError::from_raw_os_error(code))
+        }
+    }
+    pub fn fs_canonicalize(p: &str) -> R<String> {
+        let mut buf = [0u8; 4096];
+        let mut n = [0u64; 1];
+        let code = unsafe { gr_sys_fs_realpath(p.as_ptr(), p.len(), buf.as_mut_ptr(), 4096, n.as_mut_ptr()) };
+        if code != 0 {
+            return Err(IoError::from_raw_os_error(code));
+        }
+        Ok(String::from_utf8_lossy(&buf[..n[0] as usize]).into_owned())
+    }
+
+    // ---- std::fs::File ---------------------------------------------------
+    // An owned file descriptor; reads and writes go straight to the fd
+    // (Rust's File is unbuffered).
+    extern "C" {
+        fn gr_sys_open(p: *const u8, plen: usize, how: i32, out: *mut i32) -> i32;
+        fn gr_sys_fd(op: i32, fd: i32, a: i64, b: i64, out: *mut u64) -> i32;
+        fn gr_sys_fd_io(write: i32, fd: i32, buf: *mut u8, len: usize, out: *mut u64) -> i32;
+    }
+
+    const FD_CLOSE: i32 = 0;
+    const FD_FSYNC: i32 = 1;
+    const FD_FDATASYNC: i32 = 2;
+    const FD_TRUNCATE: i32 = 3;
+    const FD_SEEK: i32 = 4;
+    const FD_STAT: i32 = 5;
+    const FD_ISATTY: i32 = 6;
+    const FD_ACCESS: i32 = 7;
+    const FD_PATH: i32 = 8;
+
+    pub struct File {
+        fd: i32,
+    }
+
+    fn fd_res(code: i32) -> R<()> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(IoError::from_raw_os_error(code))
+        }
+    }
+
+    impl File {
+        fn open_how(p: &str, how: i32) -> R<File> {
+            let mut fd = [0i32; 1];
+            fd_res(unsafe { gr_sys_open(p.as_ptr(), p.len(), how, fd.as_mut_ptr()) })?;
+            Ok(File { fd: fd[0] })
+        }
+        pub fn open(p: &str) -> R<File> {
+            File::open_how(p, 0)
+        }
+        pub fn create(p: &str) -> R<File> {
+            File::open_how(p, 1)
+        }
+        pub fn create_new(p: &str) -> R<File> {
+            File::open_how(p, 2)
+        }
+        fn fd_op(&self, op: i32, a: i64, b: i64) -> R<u64> {
+            let mut out = [0u64; 4];
+            fd_res(unsafe { gr_sys_fd(op, self.fd, a, b, out.as_mut_ptr()) })?;
+            Ok(out[0])
+        }
+        pub fn read(&mut self, buf: &mut [u8]) -> R<usize> {
+            let mut n = [0u64; 1];
+            fd_res(unsafe { gr_sys_fd_io(0, self.fd, buf.as_mut_ptr(), buf.len(), n.as_mut_ptr()) })?;
+            Ok(n[0] as usize)
+        }
+        pub fn write(&mut self, b: &[u8]) -> R<usize> {
+            let mut n = [0u64; 1];
+            fd_res(unsafe { gr_sys_fd_io(1, self.fd, b.as_ptr() as *mut u8, b.len(), n.as_mut_ptr()) })?;
+            Ok(n[0] as usize)
+        }
+        pub fn write_all(&mut self, mut b: &[u8]) -> R<()> {
+            while !b.is_empty() {
+                match self.write(b) {
+                    Ok(0) => return Err(IoError::msg(ErrorKind::WriteZero, "failed to write whole buffer")),
+                    Ok(n) => b = &b[n..],
+                    Err(e) if is_interrupted(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        pub fn flush(&mut self) -> R<()> {
+            Ok(())
+        }
+        pub fn sync_all(&self) -> R<()> {
+            self.fd_op(FD_FSYNC, 0, 0).map(|_| ())
+        }
+        pub fn sync_data(&self) -> R<()> {
+            self.fd_op(FD_FDATASYNC, 0, 0).map(|_| ())
+        }
+        pub fn set_len(&self, size: u64) -> R<()> {
+            self.fd_op(FD_TRUNCATE, size as i64, 0).map(|_| ())
+        }
+        pub fn metadata(&self) -> R<FsMetadata> {
+            let mut out = [0u64; 4];
+            fd_res(unsafe { gr_sys_fd(FD_STAT, self.fd, 0, 0, out.as_mut_ptr()) })?;
+            Ok(FsMetadata { kind: out[0], size: out[1], mode: out[2] })
+        }
+        pub fn seek(&mut self, pos: crate::io::SeekFrom) -> R<u64> {
+            let (off, whence) = match pos {
+                crate::io::SeekFrom::Start(n) => (n as i64, 0),
+                crate::io::SeekFrom::Current(n) => (n, 1),
+                crate::io::SeekFrom::End(n) => (n, 2),
+            };
+            self.fd_op(FD_SEEK, off, whence)
+        }
+        pub fn rewind(&mut self) -> R<()> {
+            self.fd_op(FD_SEEK, 0, 0).map(|_| ())
+        }
+        pub fn stream_position(&mut self) -> R<u64> {
+            self.fd_op(FD_SEEK, 0, 1)
+        }
+        pub fn is_terminal(&self) -> bool {
+            match self.fd_op(FD_ISATTY, 0, 0) {
+                Ok(t) => t != 0,
+                Err(_) => false,
+            }
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = self.fd_op(FD_CLOSE, 0, 0);
+        }
+    }
+
+    impl fmt::Debug for File {
+        // Rust (Linux): `File { fd: 3, path: "/tmp/x", read: true, write: false }`.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let mut d = f.debug_struct("File");
+            d.field("fd", &self.fd);
+            let mut buf = [0u8; 4096];
+            let mut n = [0u64; 1];
+            if unsafe { gr_sys_fd_io(FD_PATH, self.fd, buf.as_mut_ptr(), 4096, n.as_mut_ptr()) } == 0 {
+                let path = String::from_utf8_lossy(&buf[..n[0] as usize]).into_owned();
+                d.field("path", &path);
+            }
+            if let Ok(mode) = self.fd_op(FD_ACCESS, 0, 0) {
+                d.field("read", &(mode != 1));
+                d.field("write", &(mode != 0));
+            }
+            d.finish()
+        }
+    }
 }

@@ -1523,8 +1523,6 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return OutputTy
 	case "ExitStatus":
 		return ExitStatusTy
-	case "File":
-		return FileTy
 	case "DefaultHasher", "SipHasher":
 		return HasherTy
 	case "RandomState":
@@ -1632,7 +1630,7 @@ func (l *lowerer) resolvePathType(p *syntax.Path, mod *interp.Module, selfTy *Ty
 		return TcpListenerTy
 	case "TcpStream":
 		return TcpStreamTy
-	case "Duration", "Instant", "SystemTime", "BufReader", "BufWriter", "LineWriter", "Stdin", "StdinLock":
+	case "Duration", "Instant", "SystemTime", "BufReader", "BufWriter", "LineWriter", "Stdin", "StdinLock", "File":
 		if t := l.shimType(name, gargs); t != nil {
 			return t
 		}
@@ -1924,8 +1922,6 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			return OutputTy
 		case "ExitStatus":
 			return ExitStatusTy
-		case "File":
-			return FileTy
 		case "DefaultHasher", "SipHasher":
 			return HasherTy
 		case "RandomState":

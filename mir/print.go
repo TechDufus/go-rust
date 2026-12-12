@@ -51,8 +51,6 @@ func (t *Type) String() string {
 		return "&str"
 	case TyString:
 		return "String"
-	case TyFile:
-		return "File"
 	case TyInstant:
 		return "Instant"
 	case TyFormatter:
@@ -119,8 +117,6 @@ func (t *Type) String() string {
 		return "Cell<" + t.Elem.String() + ">"
 	case TyUnsafeCell:
 		return "UnsafeCell<" + t.Elem.String() + ">"
-	case TyBufReader:
-		return "BufReader<" + t.Elem.String() + ">"
 	case TyRange:
 		if t.Inclusive {
 			return "RangeInclusive<" + t.Elem.String() + ">"
@@ -215,8 +211,6 @@ func (t *Type) Mangle() string {
 		return "str"
 	case TyString:
 		return "String"
-	case TyFile:
-		return "File"
 	case TyInstant:
 		return "Instant"
 	case TyFormatter:
@@ -283,8 +277,6 @@ func (t *Type) Mangle() string {
 		return "cell_" + t.Elem.Mangle()
 	case TyUnsafeCell:
 		return "ucell_" + t.Elem.Mangle()
-	case TyBufReader:
-		return "bufr_" + t.Elem.Mangle()
 	case TyRange:
 		if t.Inclusive {
 			return "rngi_" + t.Elem.Mangle()
@@ -353,7 +345,7 @@ func TypeEq(a, b *Type) bool {
 		return a.Len == b.Len && TypeEq(a.Elem, b.Elem)
 	case TyVec:
 		return a.Deque == b.Deque && a.Heap == b.Heap && TypeEq(a.Elem, b.Elem)
-	case TyBox, TyOption, TyBufReader, TyHashSet, TyRc, TyWeak, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle:
+	case TyBox, TyOption, TyHashSet, TyRc, TyWeak, TyRefCell, TyCell, TyUnsafeCell, TyMutex, TyMutexGuard, TyRwLock, TyAtomic, TyJoinHandle:
 		return TypeEq(a.Elem, b.Elem)
 	case TyRwGuard:
 		return a.Mut == b.Mut && TypeEq(a.Elem, b.Elem)

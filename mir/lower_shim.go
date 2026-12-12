@@ -20,6 +20,7 @@ var stdShimNames = map[string]string{
 	"io::BufReader":    "BufReader",
 	"io::BufWriter":    "BufWriter",
 	"io::Lines":        "Lines",
+	"fs::File":         "File",
 }
 
 // shimModNames are the prelude modules holding shim definitions.

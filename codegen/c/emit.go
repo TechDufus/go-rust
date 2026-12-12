@@ -377,8 +377,6 @@ func (e *emitter) cType(t *mir.Type) string {
 		return "gr_str"
 	case mir.TyString:
 		return "gr_string"
-	case mir.TyFile:
-		return "gr_file"
 	case mir.TyInstant:
 		return "gr_instant"
 	case mir.TyHasher:
@@ -403,7 +401,7 @@ func (e *emitter) cType(t *mir.Type) string {
 		return e.cType(t.Elem) + " *"
 	case mir.TyStruct, mir.TyEnum, mir.TyDynTrait:
 		return t.Name
-	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyHashSet, mir.TyRefCell, mir.TyCell, mir.TyUnsafeCell, mir.TyBufReader, mir.TyRange, mir.TyFnPtr,
+	case mir.TySlice, mir.TyArray, mir.TyTuple, mir.TyVec, mir.TyOption, mir.TyResult, mir.TyHashMap, mir.TyHashSet, mir.TyRefCell, mir.TyCell, mir.TyUnsafeCell, mir.TyRange, mir.TyFnPtr,
 		mir.TyMutex, mir.TyMutexGuard, mir.TyRwLock, mir.TyRwGuard, mir.TyAtomic, mir.TyJoinHandle:
 		if t.Kind == mir.TyVec && (t.Deque || t.Heap) {
 			// VecDeque<T> has Vec<T>'s layout and runtime helpers.
@@ -632,15 +630,6 @@ func (e *emitter) ensureType(t *mir.Type) {
 		e.ensureType(t.Err)
 		e.emitStructOpen(cname)
 		fmt.Fprintf(&e.typeDecls, "    bool is_ok; union { %s ok; %s err; } u;\n};\n", e.cType(t.Ok), e.cType(t.Err))
-		e.emittedTys[cname] = true
-		return
-	case mir.TyBufReader:
-		cname := e.cType(t)
-		if e.emittedTys[cname] {
-			return
-		}
-		e.ensureType(t.Elem)
-		fmt.Fprintf(&e.typeDecls, "typedef struct { %s inner; } %s;\n", e.cType(t.Elem), cname)
 		e.emittedTys[cname] = true
 		return
 	case mir.TyRange:
@@ -2201,35 +2190,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		ts := e.nextTmp()
 		fmt.Fprintf(out, "    { int32_t %s = %s; if (%s >= 0) { (%s).is_some = true; (%s).val = %s; } else { (%s).is_some = false; } }\n",
 			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, ts, dst)
-	case "fs_exists":
-		fmt.Fprintf(out, "    (%s).is_ok = true; (%s).u.ok = gr_path_exists(%s);\n", dst, dst, e.emitOp(fn, rv.Elems[0]))
-	case "fs_read_to_string":
-		ts := e.nextTmp()
-		fmt.Fprintf(out, "    { gr_string %s; if (gr_fs_read_all(%s, &%s)) { (%s).is_ok = true; (%s).u.ok = %s; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } }\n",
-			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, ts, dst, dst)
-	case "fs_read":
-		ts := e.nextTmp()
-		vname := e.cType(rv.Type.Ok)
-		fmt.Fprintf(out, "    { gr_string %s; if (gr_fs_read_all(%s, &%s)) { (%s).is_ok = true; (%s).u.ok = %s_with_cap(%s.len); if (%s.len > 0) memcpy((%s).u.ok.ptr, %s.ptr, %s.len); (%s).u.ok.len = %s.len; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } }\n",
-			ts, e.emitOp(fn, rv.Elems[0]), ts, dst, dst, vname, ts, ts, dst, ts, ts, dst, ts, dst, dst)
-	case "fs_write":
-		fmt.Fprintf(out, "    if (gr_fs_write_all(%s, %s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"write failed\", 12)); }\n",
-			e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst, dst, dst, dst)
-	case "fs_create_dir":
-		fmt.Fprintf(out, "    if (gr_fs_create_dir(%s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"create_dir failed\", 17)); }\n",
-			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)
-	case "fs_create_dir_all":
-		fmt.Fprintf(out, "    if (gr_fs_create_dir_all(%s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"create_dir_all failed\", 21)); }\n",
-			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)
-	case "fs_remove_file":
-		fmt.Fprintf(out, "    if (gr_fs_remove_file(%s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"remove_file failed\", 18)); }\n",
-			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)
-	case "fs_remove_dir":
-		fmt.Fprintf(out, "    if (gr_fs_remove_dir(%s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"remove_dir failed\", 17)); }\n",
-			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)
-	case "fs_remove_dir_all":
-		fmt.Fprintf(out, "    if (gr_fs_remove_dir_all(%s)) { (%s).is_ok = true; (%s).u.ok = 0; } else { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"remove_dir_all failed\", 21)); }\n",
-			e.emitOp(fn, rv.Elems[0]), dst, dst, dst, dst)
+	case "path_is_absolute":
+		ps := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (%s).len > 0 && (%s).ptr[0] == '/';\n", dst, ps, ps)
 	case "str_matches", "str_rmatches", "str_match_indices", "str_rmatch_indices", "str_rsplit_pat":
 		// pattern (char or str) -> start offsets of its non-overlapping matches
 		ts, tp, tpos, tn := e.nextTmp(), e.nextTmp(), e.nextTmp(), e.nextTmp()
@@ -2653,6 +2616,9 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "cstr_from_ptr":
 		tp := e.nextTmp()
 		fmt.Fprintf(out, "    { const char *%s = (const char *)(%s); %s = gr_str_lit(%s, strlen(%s)); }\n", tp, e.emitOp(fn, rv.Elems[0]), dst, tp, tp)
+	case "env_temp_dir":
+		// std::env::temp_dir: $TMPDIR (TEMP on Windows), else /tmp.
+		fmt.Fprintf(out, "#ifdef _WIN32\n    { const char *_t = getenv(\"TEMP\"); if (!_t || !*_t) _t = \"C:\\\\Windows\\\\Temp\"; %s = gr_string_from_str(gr_str_lit(_t, strlen(_t))); }\n#else\n    { const char *_t = getenv(\"TMPDIR\"); if (!_t || !*_t) _t = \"/tmp\"; %s = gr_string_from_str(gr_str_lit(_t, strlen(_t))); }\n#endif\n", dst, dst)
 	case "env_var":
 		tk, tv := e.nextTmp(), e.nextTmp()
 		// Err: std::env::VarError::NotPresent (tag 0), or a message string.
@@ -2682,67 +2648,20 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    (%s).is_some = gr_path_name_part(%s, %d, &(%s).val);\n", dst, e.emitOp(fn, rv.Elems[0]), which, dst)
 	case "path_parent":
 		fmt.Fprintf(out, "    (%s).is_some = gr_path_parent(%s, &(%s).val);\n", dst, e.emitOp(fn, rv.Elems[0]), dst)
+	case "path_push":
+		fmt.Fprintf(out, "    gr_path_push(%s, %s);\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "path_with_extension":
 		fmt.Fprintf(out, "    %s = gr_path_with_extension(%s, %s);\n", dst, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
-	case "file_open", "file_create":
-		mode := `"rb"`
-		if rv.Intrinsic == "file_create" {
-			mode = `"wb"`
-		}
-		ps := e.emitOp(fn, rv.Elems[0])
-		ts, tb, tf := e.nextTmp(), e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "    { gr_str %s = %s; char *%s = (char *)malloc(%s.len + 1); memcpy(%s, %s.ptr, %s.len); %s[%s.len] = '\\0'; FILE *%s = fopen(%s, %s); free(%s); if (!%s) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"file open failed\", 16)); } else { (%s).is_ok = true; (%s).u.ok.fp = %s; } }\n",
-			ts, ps, tb, ts, tb, ts, ts, tb, ts, tf, tb, mode, tb, tf, dst, dst, dst, dst, tf)
-	case "bufreader_new":
-		fmt.Fprintf(out, "    (%s).inner = %s;\n", dst, e.emitOp(fn, rv.Elems[0]))
-	case "file_write", "file_write_all":
-		// Rust's File is unbuffered: flush so the bytes are visible to a
-		// later open of the same path.
-		fp := fmt.Sprintf("(%s)->fp", e.emitOp(fn, rv.Elems[0]))
-		tb, tn := e.nextTmp(), e.nextTmp()
-		// write: a short count is Ok(n), only writing nothing of a non-empty
-		// buffer fails; write_all: any short write fails.
-		okV, failC := tn, fmt.Sprintf("%s == 0 && %s.len > 0", tn, tb)
-		if rv.Intrinsic == "file_write_all" {
-			okV, failC = "0", fmt.Sprintf("%s != %s.len", tn, tb)
-		}
-		fmt.Fprintf(out, "    { %s %s = %s; size_t %s = %s.len ? fwrite(%s.ptr, 1, %s.len, %s) : 0; fflush(%s); if (%s) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"failed to write whole buffer\", 28)); } else { (%s).is_ok = true; (%s).u.ok = %s; } }\n",
-			e.cType(rv.Elems[1].Type()), tb, e.emitOp(fn, rv.Elems[1]), tn, tb, tb, tb, fp, fp, failC, dst, dst, dst, dst, okV)
 	case "is_terminal":
 		rop := e.emitOp(fn, rv.Elems[0])
 		fd := "0" // Stdin / StdinLock
 		switch rv.Elems[0].Type().Elem.Kind {
-		case mir.TyFile:
-			fd = fmt.Sprintf("fileno((%s)->fp)", rop)
 		case mir.TyStdout:
 			fd = "1"
 		case mir.TyStderr:
 			fd = "2"
 		}
 		fmt.Fprintf(out, "    (void)(%s); %s = isatty(%s) == 1;\n", rop, dst, fd)
-	case "file_flush":
-		fmt.Fprintf(out, "    fflush((%s)->fp); (%s).is_ok = true; (%s).u.ok = 0;\n", e.emitOp(fn, rv.Elems[0]), dst, dst)
-	case "file_read_to_string", "file_read_to_end":
-		// Read the rest of the stream in chunks, appending to *dst-arg.
-		fp := fmt.Sprintf("(%s)->fp", e.emitOp(fn, rv.Elems[0]))
-		into := e.emitOp(fn, rv.Elems[1])
-		push := fmt.Sprintf("gr_string_push_bytes(%s, _buf, _n);", into)
-		if rv.Intrinsic == "file_read_to_end" {
-			push = fmt.Sprintf("for (size_t _i = 0; _i < _n; _i++) %s_push(%s, (uint8_t)_buf[_i]);", e.cType(rv.Elems[1].Type().Elem), into)
-		}
-		fmt.Fprintf(out, "    { char _buf[8192]; size_t _n, _tot = 0; while ((_n = fread(_buf, 1, sizeof(_buf), %s)) > 0) { %s _tot += _n; } if (ferror(%s)) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"read failed\", 11)); } else { (%s).is_ok = true; (%s).u.ok = _tot; } }\n",
-			fp, push, fp, dst, dst, dst, dst)
-	case "read_exact":
-		rop := e.emitOp(fn, rv.Elems[0])
-		bop := e.emitOp(fn, rv.Elems[1])
-		rty := rv.Elems[0].Type().Elem
-		fpExpr := fmt.Sprintf("(%s)->fp", rop)
-		if rty != nil && rty.Kind == mir.TyBufReader {
-			fpExpr = fmt.Sprintf("(%s)->inner.fp", rop)
-		}
-		tb, tn := e.nextTmp(), e.nextTmp()
-		fmt.Fprintf(out, "    { %s %s = %s; size_t %s = fread(%s.ptr, 1, %s.len, %s); if (%s != %s.len) { (%s).is_ok = false; (%s).u.err = gr_string_from_str(gr_str_lit(\"unexpected eof\", 14)); } else { (%s).is_ok = true; (%s).u.ok = 0; } }\n",
-			e.cType(rv.Elems[1].Type()), tb, bop, tn, tb, tb, fpExpr, tn, tb, dst, dst, dst, dst)
 	case "instant_now":
 		fmt.Fprintf(out, "    %s = gr_instant_now();\n", dst)
 	case "system_time_now":

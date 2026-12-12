@@ -282,7 +282,7 @@ func (l *lowerer) typeNeedsDropGlue(t *Type, seen map[string]bool) bool {
 		return false
 	}
 	switch t.Kind {
-	case TyString, TyVec, TyBox, TyRc, TyWeak, TyHashMap, TyHashSet, TyFile, TyMutex, TyRwLock, TyJoinHandle:
+	case TyString, TyVec, TyBox, TyRc, TyWeak, TyHashMap, TyHashSet, TyMutex, TyRwLock, TyJoinHandle:
 		return true
 	case TyDynTrait:
 		return t.DynOwned || t.DynRc
