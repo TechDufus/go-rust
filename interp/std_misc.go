@@ -423,6 +423,25 @@ func init() {
 			return isSome(in.callValue(f, nil, w, syntax.Pos{}))
 		}})
 	}
+	// `array::from_fn(|i| ..)`: N calls in index order; N and the element
+	// type come from the wanted `[T; N]` or the turbofish `from_fn::<T, N, _>`.
+	freeFns["std::array::from_fn"] = func(in *Interp, args []Value, want *Ty) Value {
+		n, elem := -1, (*Ty)(nil)
+		if want.known() && want.Def == arrayDef && want.Len >= 0 {
+			n, elem = want.Len, want.arg(0)
+		}
+		if n < 0 {
+			fail(syntax.Pos{}, "type annotations needed for `[_; _]`")
+		}
+		items := make([]Value, n)
+		for i := range items {
+			items[i] = in.callValue(args[0], []Value{usizeV(i)}, elem, syntax.Pos{})
+			if in.ctl != ctlNone {
+				return unitV
+			}
+		}
+		return arrayV(items)
+	}
 	freeFns["std::iter::successors"] = func(in *Interp, args []Value, want *Ty) Value {
 		next, ok := isSome(args[0])
 		f := args[1]

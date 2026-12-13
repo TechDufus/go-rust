@@ -290,6 +290,8 @@ type Interp struct {
 	staticCells   map[*Value]*ConstDef
 	externCells   map[*Value]string
 	freedCells    map[*Value]bool
+	// co is the async body this interpreter runs (nil outside one).
+	co *coroutine
 }
 
 // matchHasRefMut reports whether any arm binds the scrutinee by `ref mut`.
@@ -2707,12 +2709,27 @@ func (in *Interp) evalRange(e *syntax.RangeExpr, fr *Frame, want *Ty) Value {
 
 func (in *Interp) evalTry(e *syntax.TryExpr, fr *Frame, want *Ty) Value {
 	var inner *Ty
-	if fr.retTy.known() {
-		switch fr.retTy.Def {
+	retTy := fr.retTy
+	// `r?` in a fn returning `Poll<Result<T, E>>` / `Poll<Option<Result<..>>>`:
+	// the residual returns as `Ready(Err(e))` / `Ready(Some(Err(e)))`.
+	var pollDef *TypeDef
+	pollRet, someWrap := false, false
+	if retTy.known() && retTy.Def.Name == "Poll" && retTy.Def == in.stdType("task", "Poll") {
+		pollDef = retTy.Def
+		if r := retTy.arg(0); r.known() && r.Def == resultDef {
+			retTy, pollRet = r, true
+		} else if r.known() && r.Def == optionDef {
+			if rr := r.arg(0); rr.known() && rr.Def == resultDef {
+				retTy, pollRet, someWrap = rr, true, true
+			}
+		}
+	}
+	if retTy.known() {
+		switch retTy.Def {
 		case optionDef:
 			inner = defTy(optionDef, want)
 		case resultDef:
-			inner = defTy(resultDef, want, fr.retTy.arg(1))
+			inner = defTy(resultDef, want, retTy.arg(1))
 		}
 	}
 	v := in.eval(e.X, fr, inner)
@@ -2737,11 +2754,17 @@ func (in *Interp) evalTry(e *syntax.TryExpr, fr *Frame, want *Ty) Value {
 			return en.F[0]
 		}
 		errV := en.F[0]
-		if fr.retTy.known() && fr.retTy.Def == resultDef {
-			errV = in.convertFrom(errV, fr.retTy.arg(1), e.Pos)
+		if retTy.known() && retTy.Def == resultDef {
+			errV = in.convertFrom(errV, retTy.arg(1), e.Pos)
 		}
 		in.ctl = ctlReturn
 		in.ctlVal = errV2(errV)
+		if pollRet {
+			if someWrap {
+				in.ctlVal = someV(in.ctlVal)
+			}
+			in.ctlVal = Value{T: VEnum, R: &Enum{Def: pollDef, V: 0, F: []Value{in.ctlVal}}}
+		}
 		return unitV
 	}
 	if en.Def == controlFlowDef {

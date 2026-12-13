@@ -1,0 +1,9 @@
+registered
+drop waker 1
+registered
+drop waker 101
+drop waker 2
+registered
+drop waker 102
+end
+drop waker 102

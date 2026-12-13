@@ -49,6 +49,8 @@ type memState struct {
 	lenDepth int             // array length evaluations in progress
 	reg      map[uint64]Value
 	strs     map[any]*List // u8 views of str data (see strBytes)
+	// strRanges are the string allocations with a u8 view, by address.
+	strRanges []strAlloc
 }
 
 var unionInactive = Value{T: VUnit, K: 2}

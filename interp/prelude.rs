@@ -8,6 +8,18 @@ macro_rules! pin {
     };
 }
 
+// std::task::ready! (named only through its path or an import).
+macro_rules! ready {
+    ($e:expr $(,)?) => {
+        match $e {
+            $crate::task::Poll::Ready(t) => t,
+            $crate::task::Poll::Pending => {
+                return $crate::task::Poll::Pending;
+            }
+        }
+    };
+}
+
 macro_rules! is_x86_feature_detected {
     ($f:tt) => {
         $crate::arch::__gorust_x86_feature($f)
@@ -34,14 +46,95 @@ pub mod task {
             }
         }
     }
-    #[derive(Debug)]
-    pub struct Waker;
-    impl Waker {
-        pub const fn noop() -> &'static Waker {
-            &Waker
+    // A waker is a data pointer and a vtable of the four operations
+    // (std::task::RawWaker): executors (tokio) build their own.
+    #[derive(Copy, Clone, Debug, PartialEq)]
+    pub struct RawWakerVTable {
+        clone: unsafe fn(*const ()) -> RawWaker,
+        wake: unsafe fn(*const ()),
+        wake_by_ref: unsafe fn(*const ()),
+        drop: unsafe fn(*const ()),
+    }
+    impl RawWakerVTable {
+        pub const fn new(
+            clone: unsafe fn(*const ()) -> RawWaker,
+            wake: unsafe fn(*const ()),
+            wake_by_ref: unsafe fn(*const ()),
+            drop: unsafe fn(*const ()),
+        ) -> RawWakerVTable {
+            RawWakerVTable { clone, wake, wake_by_ref, drop }
         }
-        pub fn wake(self) {}
-        pub fn wake_by_ref(&self) {}
+    }
+    #[derive(Debug, PartialEq)]
+    pub struct RawWaker {
+        data: *const (),
+        vtable: &'static RawWakerVTable,
+    }
+    impl RawWaker {
+        pub const fn new(data: *const (), vtable: &'static RawWakerVTable) -> RawWaker {
+            RawWaker { data, vtable }
+        }
+        pub fn data(&self) -> *const () {
+            self.data
+        }
+        pub fn vtable(&self) -> &'static RawWakerVTable {
+            self.vtable
+        }
+    }
+    unsafe fn noop_clone(_p: *const ()) -> RawWaker {
+        RawWaker::new(crate::ptr::null(), &NOOP_VTABLE)
+    }
+    unsafe fn noop_op(_p: *const ()) {}
+    static NOOP_VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop_op, noop_op, noop_op);
+    static NOOP_WAKER: Waker = Waker { waker: RawWaker { data: crate::ptr::null(), vtable: &NOOP_VTABLE } };
+
+    pub struct Waker {
+        waker: RawWaker,
+    }
+    impl Waker {
+        pub const unsafe fn from_raw(waker: RawWaker) -> Waker {
+            Waker { waker }
+        }
+        pub const unsafe fn new(data: *const (), vtable: &'static RawWakerVTable) -> Waker {
+            Waker { waker: RawWaker { data, vtable } }
+        }
+        pub fn noop() -> &'static Waker {
+            &NOOP_WAKER
+        }
+        pub fn wake(self) {
+            let w = crate::mem::ManuallyDrop::new(self);
+            unsafe { (w.waker.vtable.wake)(w.waker.data) }
+        }
+        pub fn wake_by_ref(&self) {
+            unsafe { (self.waker.vtable.wake_by_ref)(self.waker.data) }
+        }
+        pub fn will_wake(&self, other: &Waker) -> bool {
+            self.waker.data == other.waker.data && crate::ptr::eq(self.waker.vtable, other.waker.vtable)
+        }
+        pub fn data(&self) -> *const () {
+            self.waker.data
+        }
+        pub fn vtable(&self) -> &'static RawWakerVTable {
+            self.waker.vtable
+        }
+    }
+    impl Clone for Waker {
+        fn clone(&self) -> Waker {
+            Waker { waker: unsafe { (self.waker.vtable.clone)(self.waker.data) } }
+        }
+    }
+    impl Drop for Waker {
+        fn drop(&mut self) {
+            unsafe { (self.waker.vtable.drop)(self.waker.data) }
+        }
+    }
+    impl crate::fmt::Debug for Waker {
+        fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
+            f.debug_struct("Waker")
+                .field("data", &self.waker.data)
+                .field("vtable", &(self.waker.vtable as *const RawWakerVTable))
+                .finish()
+        }
     }
     pub trait Wake {
         fn wake(self: crate::sync::Arc<Self>);
@@ -49,9 +142,37 @@ pub mod task {
             self.clone().wake();
         }
     }
+    // `Waker::from(arc)`: the data is a boxed clone of the Arc (each waker
+    // owns one), the vtable leaked per waker.
+    unsafe fn arc_clone<W: Wake + Send + Sync + 'static>(p: *const ()) -> RawWaker {
+        let a: &crate::sync::Arc<W> = unsafe { &*(p as *const crate::sync::Arc<W>) };
+        arc_raw_waker(a.clone())
+    }
+    unsafe fn arc_wake<W: Wake + Send + Sync + 'static>(p: *const ()) {
+        let a: crate::boxed::Box<crate::sync::Arc<W>> = unsafe { crate::boxed::Box::from_raw(p as *mut crate::sync::Arc<W>) };
+        W::wake(*a);
+    }
+    unsafe fn arc_wake_by_ref<W: Wake + Send + Sync + 'static>(p: *const ()) {
+        let a: &crate::sync::Arc<W> = unsafe { &*(p as *const crate::sync::Arc<W>) };
+        W::wake_by_ref(a);
+    }
+    unsafe fn arc_drop<W: Wake + Send + Sync + 'static>(p: *const ()) {
+        let a: crate::boxed::Box<crate::sync::Arc<W>> = unsafe { crate::boxed::Box::from_raw(p as *mut crate::sync::Arc<W>) };
+        drop(a);
+    }
+    fn arc_raw_waker<W: Wake + Send + Sync + 'static>(a: crate::sync::Arc<W>) -> RawWaker {
+        let vt: &'static RawWakerVTable = crate::boxed::Box::leak(crate::boxed::Box::new(RawWakerVTable::new(
+            arc_clone::<W>,
+            arc_wake::<W>,
+            arc_wake_by_ref::<W>,
+            arc_drop::<W>,
+        )));
+        let p = crate::boxed::Box::into_raw(crate::boxed::Box::new(a)) as *const ();
+        RawWaker::new(p, vt)
+    }
     impl<W: Wake + Send + Sync + 'static> From<crate::sync::Arc<W>> for Waker {
-        fn from(_w: crate::sync::Arc<W>) -> Waker {
-            Waker
+        fn from(w: crate::sync::Arc<W>) -> Waker {
+            Waker { waker: arc_raw_waker(w) }
         }
     }
     #[derive(Debug)]
@@ -80,6 +201,13 @@ pub mod future {
         type Output;
         type IntoFuture: Future<Output = Self::Output>;
         fn into_future(self) -> Self::IntoFuture;
+    }
+    impl<F: Future> IntoFuture for F {
+        type Output = F::Output;
+        type IntoFuture = F;
+        fn into_future(self) -> F {
+            self
+        }
     }
 
     pub struct Ready<T>(Option<T>);
@@ -1184,6 +1312,16 @@ pub mod iter {
         type Item = T;
         fn next(&mut self) -> Option<T> {
             (self.f)()
+        }
+    }
+    // `iter::repeat_with(f)` in native builds: f called for each item, forever.
+    pub struct RepeatWith<F> {
+        f: F,
+    }
+    impl<T, F: FnMut() -> T> Iterator for RepeatWith<F> {
+        type Item = T;
+        fn next(&mut self) -> Option<T> {
+            Some((self.f)())
         }
     }
     // `a.chain(&mut it)` in native builds, where `it` is a std iterator in a

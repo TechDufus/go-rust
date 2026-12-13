@@ -1364,6 +1364,14 @@ func (fb *fnBuilder) resolveLoopIter(base Place, stages []iterStage, pos syntax.
 			return p, nil, nil, nil, true
 		}
 	}
+	// A `dyn Iterator` (`impl Iterator` returns, `Box<dyn Iterator>`): its
+	// vtable `next`, called lazily, so short-circuiting consumers (`find_map`,
+	// `any`) stop where rustc's do.
+	if p := fb.derefRefsAndGuards(base); p.Type != nil && p.Type.Kind == TyDynTrait {
+		if def := fb.l.dynMap[p.Type.Name]; def != nil && def.Trait == "Iterator" {
+			return p, nil, nil, nil, true
+		}
+	}
 	return Place{}, nil, nil, nil, false
 }
 
@@ -1493,7 +1501,26 @@ func (fb *fnBuilder) runCustomIterLoop(
 		fb.emitAssign(rem, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: dec}, Type: UsizeTy})
 	}
 	var optOp Operand
-	if nextFn == nil {
+	if nextFn == nil && iterPlace.Type != nil && iterPlace.Type.Kind == TyDynTrait {
+		var optT *Type
+		if def := fb.l.dynMap[iterPlace.Type.Name]; def != nil {
+			for _, m := range def.Methods {
+				if m.Name == "next" && m.Ret != nil && m.Ret.Kind == TyOption {
+					optT = m.Ret
+				}
+			}
+		}
+		if optT == nil {
+			fb.fail(pos, "dyn iterator without next in MIR (in %s)", fb.fn.Name)
+			return
+		}
+		optP := fb.newTemp(optT)
+		afterBB := fb.newBlock()
+		dynVal := Operand{Kind: OpCopy, Place: iterPlace}
+		fb.terminate(Terminator{Kind: TermCall, DynRecv: &dynVal, DynMethod: "next", Dest: &optP, Next: afterBB})
+		fb.cur = afterBB
+		optOp = Operand{Kind: OpCopy, Place: optP}
+	} else if nextFn == nil {
 		// A std iterator place (`it.by_ref()` over a slice / vec / range
 		// iterator): its native `next` advances it in place.
 		optOp = fb.lowerStdMethod(iterPlace, &syntax.MethodCallExpr{ExprBase: syntax.ExprBase{Pos: pos}, Method: "next"}, nil)
@@ -2041,6 +2068,35 @@ func (fb *fnBuilder) lowerCustomIterTerminal(base Place, stages []iterStage, mod
 			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: pred, Targets: []SwitchTarget{{Value: 1, Target: foundBB}}, Otherwise: stepBB})
 			fb.cur = foundBB
 			fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{item}, Type: res.Type})
+			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
+		})
+		return Operand{Kind: OpCopy, Place: res}, true
+	case "find_map":
+		// The first item the closure maps to Some, stopping there.
+		initOptTy := &Type{Kind: TyOption, Elem: I32Ty}
+		var mapWant *Type
+		if want != nil && want.Kind == TyOption && want.Elem != nil {
+			initOptTy, mapWant = want, want
+		}
+		res := fb.newTemp(initOptTy)
+		initBlock := fb.cur
+		initStmtIdx := len(fb.fn.Blocks[initBlock].Stmts)
+		fb.emitAssign(res, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: initOptTy})
+		fb.runCustomIterLoop(iterP, nextFn, nextSelf, nextSub, stages, nil, pos, func(item Operand, stepBB, exitBB BlockID) {
+			r := fb.applyMapper(arg, item, mapWant, pos)
+			if rt := r.Type(); rt != nil && rt.Kind == TyOption && !TypeEq(res.Type, rt) {
+				res.Type = rt
+				fb.fn.Locals[res.Local].Type = rt
+				fb.fn.Blocks[initBlock].Stmts[initStmtIdx].Place.Type = rt
+				fb.fn.Blocks[initBlock].Stmts[initStmtIdx].Rvalue.Type = rt
+			}
+			rp := fb.toPlace(r)
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: rp, Type: I32Ty})
+			foundBB := fb.newBlock()
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: foundBB}}, Otherwise: stepBB})
+			fb.cur = foundBB
+			fb.emitAssign(res, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: rp}, Type: res.Type})
 			fb.terminate(Terminator{Kind: TermGoto, Target: exitBB})
 		})
 		return Operand{Kind: OpCopy, Place: res}, true

@@ -309,7 +309,9 @@ func (in *inferer) derefTarget(s *term) *term {
 	if s.k != tCon || s.def == nil || s.def.Mod == nil {
 		return nil
 	}
-	if s.def.Mod.Crate == in.ck.in.g.std && (s.def.Name == "Box" || s.def.Name == "Rc" || s.def.Name == "Arc") && len(s.args) > 0 {
+	// Pin<P> derefs through P (the next autoderef step strips P's own
+	// reference or box): `node.waker` on a `Pin<&mut Waiter>` (tokio).
+	if s.def.Mod.Crate == in.ck.in.g.std && (s.def.Name == "Box" || s.def.Name == "Rc" || s.def.Name == "Arc" || s.def.Name == "Pin") && len(s.args) > 0 {
 		return s.args[0]
 	}
 	if !in.ck.ownCrate(s.def.Mod.Crate) {

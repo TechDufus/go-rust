@@ -101,6 +101,22 @@ func mayHoldDrop(v Value, depth int) bool {
 				return true
 			}
 		}
+	case VNative:
+		// A cell whose content is replaced in place (`*cell.get() = Some(w)`,
+		// `Cell::set`, `RefCell::replace`): an empty one may hold a value
+		// with a destructor by the time its owner goes out of scope.
+		switch c := v.R.(type) {
+		case *UnsafeCellObj:
+			return mayHoldDrop(c.val, depth+1)
+		case *CellObj:
+			return c.place == nil && mayHoldDrop(c.val, depth+1)
+		case *RefCellObj:
+			return mayHoldDrop(c.val, depth+1)
+		case *MutexObj:
+			return mayHoldDrop(c.val, depth+1)
+		case *RwObj:
+			return mayHoldDrop(c.val, depth+1)
+		}
 	}
 	return false
 }

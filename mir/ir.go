@@ -303,7 +303,10 @@ type DynTraitDef struct {
 	Name      string  // mangled C struct name: e.g. gr_dyn_Foo
 	Trait     string  // Rust trait name
 	TraitArgs []*Type // concrete trait type arguments (e.g. [isize] for `dyn Foo<isize>`)
-	Methods   []DynMethodSig
+	// Assoc holds the written associated type bindings (`dyn Future<Output
+	// = i32>`): Output -> i32.
+	Assoc   map[string]*Type
+	Methods []DynMethodSig
 	// Upcasts lists the trait objects (DynTraitDef names) this one is
 	// coerced to (`&dyn Sub` as `&dyn Super`): every vtable of this dyn
 	// carries a pointer to the target's vtable for the same type.

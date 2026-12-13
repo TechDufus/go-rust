@@ -1055,7 +1055,12 @@ func (in *Interp) registerImpl(im *Impl) {
 			tr.dynImpls = append(tr.dynImpls, im)
 		}
 	default:
-		in.g.blanketImpls = append(in.g.blanketImpls, im)
+		// The prelude's own blanket impls (`impl<F: Future> IntoFuture for F`)
+		// stay on their trait only: the checker treats every blanket impl as
+		// possibly supplying any method, which would silence E0599.
+		if im.Mod == nil || im.Mod.Crate != in.g.std {
+			in.g.blanketImpls = append(in.g.blanketImpls, im)
+		}
 	}
 	if im.Trait != nil && im.Trait.Name == "Drop" && im.Trait.Mod.Crate == in.g.std {
 		// The prelude's own Drop impls (native-backend shims such as the

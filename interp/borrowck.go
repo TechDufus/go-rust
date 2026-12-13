@@ -280,9 +280,24 @@ func (ck *checker) unpromotable(e syntax.Expr, depth int) bool {
 			return false
 		}
 		// std's #[rustc_promotable] functions (the integer types'
-		// max_value / min_value, ptr::null / null_mut), however imported.
+		// max_value / min_value, ptr::null / null_mut, RawWakerVTable::new),
+		// however imported.
 		segs := pe.Path.Segments
-		switch segs[len(segs)-1].Name {
+		last := segs[len(segs)-1].Name
+		if last == "new" && len(segs) >= 2 && segs[len(segs)-2].Name == "RawWakerVTable" {
+			var td any
+			tp := &syntax.Path{Pos: pe.Path.Pos, Global: pe.Path.Global, Segments: segs[:len(segs)-1]}
+			ck.quiet(func() { td = ck.in.resolvePathIn(tp, nsType, ck.mod, nil) })
+			if d, ok := td.(*TypeDef); ok && d.Mod != nil && d.Mod.Crate == ck.in.g.std {
+				for _, a := range x.Args {
+					if ck.unpromotable(a, depth+1) {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		switch last {
 		case "max_value", "min_value", "null", "null_mut":
 			if fd, ok := ent.(*FnDef); !ok || fd.Mod == nil || fd.Mod.Crate != ck.in.g.main {
 				return false

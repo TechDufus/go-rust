@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -365,18 +366,20 @@ func (in *Interp) castPtr(v Value, t *Ty) Value {
 			*cell = Value{T: VStruct, R: &Struct{Def: elem.Def, F: f, Ty: elem}}
 			return Value{T: VPtr, R: cell}
 		}
-		if p := v.Ref0(); p != nil && elemKnown {
-			if p.T == VNative {
-				if m, ok := p.R.(*MaybeUninitObj); ok && !isNativeDef(elem, "MaybeUninit") {
-					mt := m.ty
-					if !mt.known() {
-						mt = in.valueTy(m.val)
-					}
-					if mt.known() && mt.Def == elem.Def {
-						return Value{T: VPtr, R: &m.val}
-					}
+		// `*mut MaybeUninit<T> as *mut T` points at the payload, also when T
+		// is only partly known (`[_; 3]` of untyped literals).
+		if p := v.Ref0(); p != nil && p.T == VNative && elem != nil && elem.Def != nil && !isNativeDef(elem, "MaybeUninit") {
+			if m, ok := p.R.(*MaybeUninitObj); ok {
+				mt := m.ty
+				if !mt.known() || mt.Def == nil {
+					mt = in.valueTy(m.val)
+				}
+				if mt != nil && mt.Def == elem.Def {
+					return Value{T: VPtr, R: &m.val}
 				}
 			}
+		}
+		if p := v.Ref0(); p != nil && elemKnown {
 			switch p.T {
 			case VArray, VVec, VSlice:
 				l := p.List()
@@ -567,7 +570,10 @@ func canonPlace(p *Value) *Value {
 }
 
 // strBytes is the u8 view of a string's data, one per backing allocation so
-// that pointers into the same str compare and print equal.
+// that pointers into the same str compare and print equal: a substring
+// (`&t[1..]`, `chars.as_str()`) is a view into its parent's bytes when the
+// parent's were taken first (icu_normalizer compares `s.as_ptr()` of
+// pass-through slices with the input's).
 func (in *Interp) strBytes(s string) *List {
 	type strKey struct {
 		p *byte
@@ -576,6 +582,27 @@ func (in *Interp) strBytes(s string) *List {
 	k := strKey{unsafe.StringData(s), len(s)}
 	if l, ok := in.g.mem.strs[k]; ok {
 		return l
+	}
+	if len(s) > 0 {
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		rs := in.g.mem.strRanges
+		// The last range starting at or below p.
+		i := sort.Search(len(rs), func(i int) bool { return rs[i].base > p }) - 1
+		for ; i >= 0; i-- {
+			r := rs[i]
+			if p+uintptr(len(s)) <= r.base+uintptr(len(r.l.E)) {
+				off := int(p - r.base)
+				cell := new(Value)
+				*cell = sliceV(r.l.E[off:off+len(s)], false)
+				sub := cell.List()
+				sub.Base, sub.Off, sub.Elem = r.l, off, r.l.Elem
+				in.g.mem.strs[k] = sub
+				return sub
+			}
+			if r.base+uintptr(len(r.l.E)) <= p {
+				break
+			}
+		}
 	}
 	e := make([]Value, len(s))
 	for i := range e {
@@ -586,7 +613,38 @@ func (in *Interp) strBytes(s string) *List {
 		in.g.mem.strs = map[any]*List{}
 	}
 	in.g.mem.strs[k] = l
+	if len(s) > 0 {
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		end := p + uintptr(len(s))
+		// Views made earlier for substrings of s (a slice's pointer taken
+		// before its parent's) become views into s's bytes, so pointers
+		// already handed out compare equal to ones into s.
+		kept := in.g.mem.strRanges[:0]
+		for _, r := range in.g.mem.strRanges {
+			if r.base >= p && r.base+uintptr(len(r.l.E)) <= end {
+				off := int(r.base - p)
+				r.l.E = e[off : off+len(r.l.E) : off+len(r.l.E)]
+				r.l.Base, r.l.Off = l, off
+				continue
+			}
+			kept = append(kept, r)
+		}
+		rs := kept
+		i := sort.Search(len(rs), func(i int) bool { return rs[i].base > p })
+		rs = append(rs, strAlloc{})
+		copy(rs[i+1:], rs[i:])
+		rs[i] = strAlloc{base: p, l: l, s: s}
+		in.g.mem.strRanges = rs
+	}
 	return l
+}
+
+// strAlloc is a string allocation whose u8 view strBytes made; s keeps the
+// allocation alive, so its address is never reused for other data.
+type strAlloc struct {
+	base uintptr
+	l    *List
+	s    string
 }
 
 // Ref0Nil reports a null raw pointer.
@@ -1955,12 +2013,7 @@ func init() {
 			}
 			return in.elemPtr(l, 0)
 		case VStr, VString:
-			s := recv.Str()
-			e := make([]Value, len(s))
-			for i := range e {
-				e[i] = Value{T: VInt, K: uint8(U8), N: uint64(s[i])}
-			}
-			return in.elemPtr(&List{E: e, Elem: defTy(intDefs[U8])}, 0)
+			return in.elemPtr(in.strBytes(recv.Str()), 0)
 		}
 		return Value{T: VPtr, R: recv}
 	}
@@ -2177,6 +2230,11 @@ func init() {
 				target = c.want.arg(0)
 			}
 			if !target.known() {
+				// `NonNull<[T]>::cast()` with U fixed only later (allocator_api2's
+				// RawVec): the data pointer, not the fat pointer's own cell.
+				if p, ok := recv.R.(*NonNullObj).p.R.(*Value); ok && p != nil && p.T == VSlice {
+					return nn(in.elemPtr(p.List(), 0))
+				}
 				return *recv
 			}
 			return nn(in.castPtr(recv.R.(*NonNullObj).p, defTy(ptrDef, target)))

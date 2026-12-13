@@ -11,6 +11,76 @@ pub mod __gorust_std {
         fn gr_sys_park_timeout(secs: u64, nanos: u32);
     }
 
+    extern "C" {
+        fn gr_co_cx() -> *mut crate::task::Context<'static>;
+        fn gr_co_yield();
+        fn gr_co_new(entry: fn(*mut u8), arg: *mut u8) -> *mut u8;
+        fn gr_co_resume(co: *mut u8, cx: *mut u8) -> i32;
+        fn gr_co_free(co: *mut u8);
+    }
+
+    // The future of an async fn or block (mir lowerAsyncBody): its body,
+    // a closure, runs on a coroutine stack of its own, started by the first
+    // poll and resumed by each later one until it returns.
+    pub struct Coroutine<F, T> {
+        f: Option<F>,
+        out: Option<T>,
+        co: *mut u8,
+    }
+
+    pub fn __gr_async<T, F: FnOnce() -> T>(f: F) -> Coroutine<F, T> {
+        Coroutine { f: Some(f), out: None, co: crate::ptr::null_mut() }
+    }
+
+    fn __gr_co_entry<T, F: FnOnce() -> T>(p: *mut u8) {
+        let this = unsafe { &mut *(p as *mut Coroutine<F, T>) };
+        let f = this.f.take().unwrap();
+        this.out = Some(f());
+    }
+
+    impl<T, F: FnOnce() -> T> crate::future::Future for Coroutine<F, T> {
+        type Output = T;
+        fn poll(
+            self: crate::pin::Pin<&mut Self>,
+            cx: &mut crate::task::Context<'_>,
+        ) -> crate::task::Poll<T> {
+            let this = unsafe { crate::pin::Pin::into_inner_unchecked(self) };
+            if this.co.is_null() {
+                if this.f.is_none() {
+                    panic!("`async fn` resumed after completion");
+                }
+                let p = this as *mut Coroutine<F, T> as *mut u8;
+                this.co = unsafe { gr_co_new(__gr_co_entry::<T, F>, p) };
+            }
+            let cxp = cx as *mut crate::task::Context<'_> as *mut u8;
+            if unsafe { gr_co_resume(this.co, cxp) } == 0 {
+                return crate::task::Poll::Pending;
+            }
+            unsafe { gr_co_free(this.co) };
+            this.co = crate::ptr::null_mut();
+            crate::task::Poll::Ready(this.out.take().unwrap())
+        }
+    }
+
+    impl<F, T> Drop for Coroutine<F, T> {
+        fn drop(&mut self) {
+            unsafe { gr_co_free(self.co) };
+        }
+    }
+
+    // `x.await` inside an async body (mir lowerAwait): poll x with the
+    // Context the body was resumed with; on Pending, yield to the poller
+    // (the body's coroutine resumes here on the next poll).
+    pub fn __gr_await<F: crate::future::Future>(mut f: F) -> F::Output {
+        loop {
+            let cx = unsafe { &mut *gr_co_cx() };
+            if let crate::task::Poll::Ready(v) = unsafe { crate::pin::Pin::new_unchecked(&mut f) }.poll(cx) {
+                return v;
+            }
+            unsafe { gr_co_yield() };
+        }
+    }
+
     const NANOS_PER_SEC: u32 = 1_000_000_000;
     const NANOS_PER_MILLI: u32 = 1_000_000;
     const NANOS_PER_MICRO: u32 = 1_000;

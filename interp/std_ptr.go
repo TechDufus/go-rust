@@ -2,6 +2,7 @@ package interp
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/TechDufus/go-rust/syntax"
 )
@@ -389,6 +390,32 @@ type rcInner struct {
 	weak   int
 }
 
+// rcRaw maps the address handed out by Rc/Arc::as_ptr and into_raw (the
+// value's own cell) back to its shared box, for from_raw and the
+// increment/decrement_strong_count functions.
+var rcRaw sync.Map // *Value -> *RcPtr (box + Rc/Arc flavour)
+
+func rawRcPtr(r *RcPtr) Value {
+	rcRaw.Store(&r.b.val, &RcPtr{b: r.b, arc: r.arc})
+	return Value{T: VPtr, R: &r.b.val}
+}
+
+// rcFromRaw is the box behind a raw pointer from rawRcPtr, or fails.
+func rcFromRaw(v Value) *RcPtr {
+	p, ok := v.R.(*Value)
+	if bp, isB := v.R.(*BytePtr); isB && bp.Root != nil && bp.List == nil && bp.Off == 0 {
+		// `Arc::as_ptr(&a).cast::<()>()` came back through `data.cast()`.
+		p, ok = bp.Root, true
+	}
+	if ok {
+		if r, ok := rcRaw.Load(p); ok {
+			return r.(*RcPtr)
+		}
+	}
+	fail(syntax.Pos{}, "pointer passed to Arc::from_raw was not created by Arc::into_raw / as_ptr")
+	return nil
+}
+
 // RcPtr is one Rc<T> or Arc<T> handle. Clones are distinct handles sharing
 // an rcInner; dropping a handle twice is a no-op.
 type RcPtr struct {
@@ -462,10 +489,17 @@ func peelPointers(v Value) Value {
 
 func asRc(v Value) *RcPtr {
 	v = unwrapRefs(v)
-	if v.T == VNative {
-		if r, ok := v.R.(*RcPtr); ok {
+	for v.T == VNative {
+		switch r := v.R.(type) {
+		case *RcPtr:
 			return r
+		case *ManuallyDropObj:
+			// `&ManuallyDrop<Arc<W>>` deref-coerced to `&Arc<W>` (tokio's
+			// wake_by_ref_arc_raw).
+			v = unwrapRefs(r.val)
+			continue
 		}
+		panic(&CompileError{Msg: "expected an Rc/Arc argument"})
 	}
 	panic(&CompileError{Msg: "expected an Rc/Arc argument"})
 }
@@ -527,7 +561,26 @@ var rcAssocFns = map[string]NativeFn{
 		return boolV(asRc(args[0]).b == asRc(args[1]).b)
 	},
 	"as_ptr": func(in *Interp, args []Value, want *Ty) Value {
-		return Value{T: VPtr, R: &asRc(args[0]).b.val}
+		return rawRcPtr(asRc(args[0]))
+	},
+	// `Arc::into_raw(a)`: the handle is given up without touching the count.
+	"into_raw": func(in *Interp, args []Value, want *Ty) Value {
+		r := asRc(args[0])
+		r.dead = true
+		return rawRcPtr(r)
+	},
+	"from_raw": func(in *Interp, args []Value, want *Ty) Value {
+		r := rcFromRaw(args[0])
+		return nativeV(&RcPtr{b: r.b, arc: r.arc})
+	},
+	"increment_strong_count": func(in *Interp, args []Value, want *Ty) Value {
+		rcFromRaw(args[0]).b.strong++
+		return unitV
+	},
+	"decrement_strong_count": func(in *Interp, args []Value, want *Ty) Value {
+		r := rcFromRaw(args[0])
+		in.dropValue(nativeV(&RcPtr{b: r.b, arc: r.arc}))
+		return unitV
 	},
 	"try_unwrap": func(in *Interp, args []Value, want *Ty) Value {
 		r := asRc(args[0])

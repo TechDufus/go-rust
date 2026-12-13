@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -27,10 +28,16 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		return fb.lowerPathExpr(x, want)
 
 	case *syntax.BlockExpr:
+		if x.Async {
+			return fb.lowerAsyncBlock(x, want)
+		}
 		if x.Label != "" {
 			return fb.lowerLabeledBlock(x, want)
 		}
 		return fb.lowerBlock(x, want)
+
+	case *syntax.AwaitExpr:
+		return fb.lowerAwait(x, want)
 
 	case *syntax.UnaryExpr:
 		if x.Op == "*" {
@@ -99,7 +106,7 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		// `&(42,).0` returned as `&'static u32`: rustc promotes a borrowed
 		// constant rvalue to a static. Done when the pointee type is known
 		// and sized, so the static's type is final.
-		if !x.Mut && !x.Raw && !fb.inStaticInit && want != nil && isPromotable(x.X) {
+		if !x.Mut && !x.Raw && !fb.inStaticInit && want != nil && fb.isPromotableExpr(x.X) {
 			var pointee *Type
 			switch {
 			case want.Kind == TyRef && want.Elem != nil && want.Elem.Kind != TySlice && want.Elem.Kind != TyStr && want.Elem.Kind != TyDynTrait:
@@ -351,8 +358,9 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 					}
 					n, _ := fb.l.evalConstInt(at.Len, fb.mod, fb.selfTy, fb.tyArgs)
 					toTy = &Type{Kind: TyPtr, Elem: &Type{Kind: TyArray, Elem: elem, Len: n}, Mut: tx.Mut}
-				} else if _, isInf := tx.Elem.(*syntax.InferType); isInf && want != nil && want.Kind == TyPtr && want.Elem != nil && want.Elem.Kind != TyUnit {
-					// `p as *const _` passed where `*const T` is expected: `_` is T.
+				} else if _, isInf := tx.Elem.(*syntax.InferType); isInf && want != nil && want.Kind == TyPtr && want.Elem != nil && (want.Elem.Kind != TyUnit || want.RawPtr) {
+					// `p as *const _` passed where `*const T` is expected: `_` is T,
+					// also a written `*mut ()` (tokio's vtable `try_read_output`).
 					toTy = &Type{Kind: TyPtr, Elem: want.Elem, Mut: tx.Mut}
 				} else if it := fb.l.inferredExpr(fb.def, x, fb.tyArgs); isInf && it != nil && it.Kind == TyPtr && it.Elem != nil && it.Elem.Kind != TyUnit {
 					// `let p = v.as_ptr() as *const _;` then `&*p` returned as
@@ -593,7 +601,15 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		if len(fb.closureRets) > 0 {
 			ct := fb.closureRets[len(fb.closureRets)-1]
 			if x.X != nil {
-				v := fb.lowerExpr(x.X, ct.retTy)
+				w := ct.retTy
+				if w == nil || fb.l.holdsPlaceholder(w, 0) || tupleHasNilElem(w) {
+					// `return Ready(None)` before the `Ready(Some(out))` that
+					// fixes T (tokio's current_thread block_on): the checker
+					// typed the value with every return in view; else the value
+					// keeps its own type and the merge refines the placeholder.
+					w = fb.l.inferredExpr(fb.def, x.X, fb.tyArgs)
+				}
+				v := fb.lowerExpr(x.X, w)
 				fb.markMoved(v)
 				fb.emitClosureReturnVal(ct, v)
 			}
@@ -637,6 +653,8 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		fb.dropGuardTemps(0)
 		fb.emitScopeDropsExcept(lt.dropDepth, keep)
 		fb.terminate(Terminator{Kind: TermGoto, Target: lt.breakBB})
+		// Re-found: lowering the value may have grown fb.loops under lt.
+		fb.findLoop(x.Label).broke = true
 		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
 
 	case *syntax.ContinueExpr:
@@ -719,6 +737,10 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 		return fb.unitOp()
 
 	case *syntax.ClosureExpr:
+		if x.Async {
+			fb.fail(x.Pos, "async closures are unsupported in MIR")
+			return fb.unitOp()
+		}
 		return fb.lowerCapturingClosure(x, want)
 
 	default:
@@ -3167,6 +3189,24 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 						consts[k] = v
 					}
 				}
+				// `Thing { a: 1, .. }` with `struct Thing<F: Foo> { a: F }` and Foo
+				// implemented only for isize: rustc types the literal (and F)
+				// through the bound, not as the i32 fallback.
+				if si, ok := td.Item.(*syntax.StructItem); ok {
+					for _, fiInit := range x.Fields {
+						lit, ok := unwrapParens(fiInit.Value).(*syntax.LitExpr)
+						if !ok || lit.Suffix != "" || (lit.Kind != syntax.LitInt && lit.Kind != syntax.LitFloat) {
+							continue
+						}
+						for _, f := range td.Fields {
+							if pt, ok := f.Type.(*syntax.PathType); ok && f.Name == fiInit.Name && pt.Path != nil && len(pt.Path.Segments) == 1 && gset[pt.Path.Segments[0].Name] {
+								if h := fb.litBoundHint(boundTraitNames(si.Generics, pt.Path.Segments[0].Name), lit.Kind == syntax.LitFloat); h != nil {
+									inferred[pt.Path.Segments[0].Name] = h
+								}
+							}
+						}
+					}
+				}
 				if len(inferred) < len(gset) || len(consts) < len(cset) {
 					preFieldOps = map[string]Operand{}
 					for _, fiInit := range x.Fields {
@@ -3797,6 +3837,11 @@ func refineMergedType(a, b *Type) *Type {
 		if (a.Elem == nil || a.Elem.Kind == TyUnit || (isDefaultGenericTy(a) && !isDefaultGenericTy(b))) && b.Elem != nil && b.Elem.Kind != TyUnit {
 			return b
 		}
+		// `None` (the Option<i32> placeholder) then `Some(())`: a real unit
+		// payload replaces the placeholder.
+		if isDefaultGenericTy(a) && b.Elem != nil && b.Elem.Kind == TyUnit {
+			return b
+		}
 		return a
 	}
 	if a.Kind == TyResult && b.Kind == TyResult {
@@ -3828,6 +3873,26 @@ func refineMergedType(a, b *Type) *Type {
 		}
 	}
 	return a
+}
+
+// holdsPlaceholder reports t containing the Option<i32> a bare `None`
+// lowers to (isDefaultGenericTy), also inside an enum's generic arguments
+// (`Poll<Option<i32>>`).
+func (l *lowerer) holdsPlaceholder(t *Type, depth int) bool {
+	if t == nil || depth > 4 {
+		return false
+	}
+	if isDefaultGenericTy(t) {
+		return true
+	}
+	if t.Kind == TyEnum {
+		for _, a := range l.enumSubs[t.Name] {
+			if l.holdsPlaceholder(a, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // refineMerged is refineMergedType plus user generic enums: an arm built as
@@ -3864,7 +3929,14 @@ func (l *lowerer) refineMergedEnum(a, b *Type) *Type {
 			gargs[i] = tb
 			changed = true
 		case !unknown(ta) && !unknown(tb) && !TypeEq(ta, tb):
-			return nil
+			// `Ready(None)` (Poll<Option<i32>> placeholder) then
+			// `Ready(Some(out))`: the placeholder argument is refined.
+			r := refineMergedType(ta, tb)
+			if TypeEq(r, ta) {
+				return nil
+			}
+			gargs[i] = r
+			changed = true
 		default:
 			gargs[i] = ta
 		}
@@ -4031,6 +4103,11 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		elseWant := resTy
 		if elseWant == nil || (want == nil && isDefaultGenericTy(elseWant)) {
 			elseWant = want
+		} else if want == nil && elseWant.Kind == TyResult && elseWant.Ok != nil && elseWant.Ok.Kind == TyUnit && armIsBareErr(x.Then) {
+			// `if c { Err(e) } else { parse(s).and_then(..) }`: the Err arm
+			// left Ok unknown, so it does not type the other arm (the arms
+			// merge afterwards).
+			elseWant = nil
 		} else if want == nil {
 			elseWant = fb.loosenArmWant(elseWant)
 		}
@@ -4086,6 +4163,30 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: resPlace}
 	}
 	return fb.unitOp()
+}
+
+// armIsBareErr reports whether e's value is an `Err(..)` constructor (the
+// tail of its blocks): a Result whose Ok type the arm itself leaves open.
+func armIsBareErr(e syntax.Expr) bool {
+	for i := 0; i < 16; i++ {
+		switch x := unwrapParens(e).(type) {
+		case *syntax.BlockExpr:
+			if x == nil || len(x.Stmts) == 0 {
+				return false
+			}
+			es, ok := x.Stmts[len(x.Stmts)-1].(*syntax.ExprStmt)
+			if !ok || es.Semi {
+				return false
+			}
+			e = es.Expr
+		case *syntax.CallExpr:
+			pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+			return ok && pe.Path != nil && len(pe.Path.Segments) > 0 && pe.Path.Segments[len(pe.Path.Segments)-1].Name == "Err" && len(x.Args) == 1
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // branchResultType returns the Result type that the Ok(..)/Err(..) tails of
@@ -4869,6 +4970,20 @@ func (fb *fnBuilder) lowerWhile(x *syntax.WhileExpr) Operand {
 		letScrut = fb.toPlace(fb.lowerExpr(le.X, patHint))
 		restoreStmt()
 		loopTemps = fb.takeStmtTemps(first)
+		// Lock / RefCell guards among them (`while let Some(w) =
+		// self.deferred.borrow_mut().pop()`, tokio's Defer::wake) live for
+		// one iteration too, not until the enclosing statement ends.
+		for id := len(fb.fn.Locals) - 1; id >= first; id-- {
+			loc := fb.fn.Locals[id]
+			if loc.Name != "" || loc.Type == nil || fb.movedLocals[LocalID(id)] || slices.Contains(loopTemps, LocalID(id)) {
+				continue
+			}
+			if isGuardTy(loc.Type) || (loc.Type.Kind == TyResult && isGuardTy(loc.Type.Ok)) || (loc.Type.Kind == TyOption && isGuardTy(loc.Type.Elem)) {
+				loopTemps = append(loopTemps, LocalID(id))
+			}
+		}
+		// Innermost (latest created) first, as temporaries drop.
+		slices.SortFunc(loopTemps, func(a, b LocalID) int { return int(b) - int(a) })
 		fb.matchPatBranch(letPat, letScrut, bodyBB, exitBB)
 	} else {
 		cond := fb.lowerCondExpr(x.Cond)
@@ -4929,8 +5044,16 @@ func (fb *fnBuilder) lowerLoop(x *syntax.LoopExpr, want *Type) Operand {
 	if !fb.termSet(fb.cur) {
 		fb.terminate(Terminator{Kind: TermGoto, Target: bodyBB})
 	}
+	broke := fb.loops[len(fb.loops)-1].broke
 	fb.loops = fb.loops[:len(fb.loops)-1]
 	fb.cur = exitBB
+	if !broke {
+		// `'outer: loop { .. return .. continue 'outer .. }` (tokio's
+		// current_thread block_on): no break, so the loop is `!` and its
+		// exit is unreachable; a closure tail must not assign it.
+		fb.terminate(Terminator{Kind: TermUnreachable})
+		return Operand{Kind: OpConst, Const: ConstVal{Kind: ConstUnit, Type: NeverTy}}
+	}
 	if resPlace.Type != nil && resPlace.Type.Kind != TyUnit {
 		return Operand{Kind: OpCopy, Place: resPlace}
 	}
@@ -5903,6 +6026,12 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 		if len(fb.closureRets) > 0 && fb.closureRets[len(fb.closureRets)-1].retTy != nil {
 			retTy = fb.closureRets[len(fb.closureRets)-1].retTy
 		}
+		if inner, _ := fb.pollReadyPayload(retTy); inner != nil {
+			retTy = inner
+			if retTy.Kind == TyOption && retTy.Elem != nil && retTy.Elem.Kind == TyResult {
+				retTy = retTy.Elem
+			}
+		}
 		if retTy != nil && retTy.Kind == TyOption {
 			tryWant = &Type{Kind: TyOption, Elem: want}
 		} else if retTy != nil && retTy.Kind == TyResult {
@@ -5953,6 +6082,29 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 			ct.retTy = retTy
 		}
 	}
+	// `r?` in a fn returning `Poll<Result<T, E>>` (or `Poll<Option<Result<..>>>`,
+	// a poll_next): the residual returns as `Ready(Err(e))` / `Ready(Some(Err(e)))`
+	// (tokio's Acquire::poll).
+	wrap := func(op Operand) Operand { return op }
+	if inner, vi := fb.pollReadyPayload(retTy); inner != nil {
+		pollTy := retTy
+		retTy = inner
+		someWrap := false
+		if v.Type.Kind == TyResult && retTy.Kind == TyOption && retTy.Elem != nil && retTy.Elem.Kind == TyResult {
+			someWrap, retTy = true, retTy.Elem
+		}
+		optTy := inner
+		wrap = func(op Operand) Operand {
+			if someWrap {
+				st := fb.newTemp(optTy)
+				fb.emitAssign(st, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_some", Elems: []Operand{op}, Type: optTy})
+				op = Operand{Kind: OpCopy, Place: st}
+			}
+			pt := fb.newTemp(pollTy)
+			fb.emitAssign(pt, Rvalue{Kind: RvAggregate, AggKind: AggEnum, AggName: pollTy.Name, VariantIdx: vi, Elems: []Operand{op}, Type: pollTy})
+			return Operand{Kind: OpCopy, Place: pt}
+		}
+	}
 	if v.Type.Kind == TyResult {
 		errField := Place{
 			Local: v.Local,
@@ -5971,18 +6123,20 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 		}
 		retErr := fb.newTemp(retTy)
 		fb.emitAssign(retErr, Rvalue{Kind: RvIntrinsic, Intrinsic: "result_err", Elems: []Operand{errOp}, Type: retTy})
+		res := wrap(Operand{Kind: OpCopy, Place: retErr})
 		if ct != nil {
-			fb.emitClosureReturnVal(ct, Operand{Kind: OpCopy, Place: retErr})
+			fb.emitClosureReturnVal(ct, res)
 		} else {
-			fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: retErr}, Type: fb.fn.RetType})
+			fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: res, Type: fb.fn.RetType})
 		}
 	} else if v.Type.Kind == TyOption {
 		retNone := fb.newTemp(retTy)
 		fb.emitAssign(retNone, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_none", Type: retTy})
+		res := wrap(Operand{Kind: OpCopy, Place: retNone})
 		if ct != nil {
-			fb.emitClosureReturnVal(ct, Operand{Kind: OpCopy, Place: retNone})
+			fb.emitClosureReturnVal(ct, res)
 		} else {
-			fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: retNone}, Type: fb.fn.RetType})
+			fb.emitAssign(Place{Local: 0, Type: fb.fn.RetType}, Rvalue{Kind: RvUse, Left: res, Type: fb.fn.RetType})
 		}
 	}
 	if ct != nil {
@@ -6014,6 +6168,24 @@ func (fb *fnBuilder) lowerTry(x *syntax.TryExpr, want *Type) Operand {
 		return Operand{Kind: OpCopy, Place: valField}
 	}
 	return Operand{Kind: OpCopy, Place: v}
+}
+
+// pollReadyPayload is the payload type and variant index of `Ready` when t
+// is std's `Poll<..>`, else nil.
+func (fb *fnBuilder) pollReadyPayload(t *Type) (*Type, int) {
+	if t == nil || t.Kind != TyEnum || !strings.HasPrefix(t.Name, "gr_ty_std__Poll__") {
+		return nil, 0
+	}
+	en := fb.l.enumMap[t.Name]
+	if en == nil {
+		return nil, 0
+	}
+	for vi, vr := range en.Variants {
+		if vr.Name == "Ready" && len(vr.Fields) == 1 && vr.Fields[0].Type != nil {
+			return vr.Fields[0].Type, vi
+		}
+	}
+	return nil, 0
 }
 
 func (fb *fnBuilder) lowerFormatArgs(fa *syntax.FormatArgsExpr) Operand {
@@ -6055,6 +6227,10 @@ func (fb *fnBuilder) lowerFormatArgs(fa *syntax.FormatArgsExpr) Operand {
 }
 
 func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) Operand {
+	if sig := fb.l.dynFnSig(want); sig != nil && want.Kind == TyDynTrait {
+		// Signature only: the closure's own type is still the fn item.
+		want = sig
+	}
 	fb.l.closureSeq++
 	closureID := fb.l.closureSeq
 	mangled := fmt.Sprintf("gr_closure_%d", fb.l.closureSeq)
@@ -6412,6 +6588,77 @@ func isPromotable(e syntax.Expr) bool {
 	return false
 }
 
+// isPromotableExpr is isPromotable plus struct literals (no `..base`)
+// whose fields are promotable, fn items, and const items or associated
+// consts: tokio's `vtable::<T, S>()` returns `&Vtable { poll: poll::<T, S>,
+// .., trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }` as `&'static`.
+func (fb *fnBuilder) isPromotableExpr(e syntax.Expr) bool {
+	if isPromotable(e) {
+		return true
+	}
+	switch x := unwrapParens(e).(type) {
+	case *syntax.StructExpr:
+		if x.Base != nil || len(x.Fields) == 0 {
+			return false
+		}
+		for _, f := range x.Fields {
+			if f.Value == nil || !fb.isPromotableOperand(f.Value) {
+				return false
+			}
+		}
+		return true
+	case *syntax.CallExpr:
+		// `&RawWakerVTable::new(clone::<W>, wake::<W>, ..)`: a
+		// #[rustc_promotable] const fn (tokio's waker_vtable).
+		pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+		if !ok || pe.Path == nil || len(pe.Path.Segments) < 2 {
+			return false
+		}
+		segs := pe.Path.Segments
+		if segs[len(segs)-1].Name != "new" || segs[len(segs)-2].Name != "RawWakerVTable" {
+			return false
+		}
+		for _, a := range x.Args {
+			if !fb.isPromotableOperand(a) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (fb *fnBuilder) isPromotableOperand(e syntax.Expr) bool {
+	if isPromotable(e) {
+		return true
+	}
+	switch x := unwrapParens(e).(type) {
+	case *syntax.StructExpr:
+		return fb.isPromotableExpr(x)
+	case *syntax.PathExpr:
+		if x.Path == nil || x.Path.QSelf != nil || len(x.Path.Segments) == 0 {
+			return false
+		}
+		if len(x.Path.Segments) == 1 {
+			seg := x.Path.Segments[0]
+			if _, isLocal := fb.lookupLocalMarked(seg.Name, seg.Mark); isLocal {
+				return false
+			}
+		}
+		switch ent := fb.l.cp.ResolveValue(x.Path, fb.mod).(type) {
+		case *interp.FnDef:
+			return ent != nil
+		case *interp.ConstDef:
+			return ent != nil && !ent.Static
+		case nil:
+			// `OffsetHelper::<T, S>::TRAILER_OFFSET`: an associated const.
+			last := x.Path.Segments[len(x.Path.Segments)-1].Name
+			return len(x.Path.Segments) >= 2 && last != "" && strings.ToUpper(last) == last && last[0] >= 'A' && last[0] <= 'Z'
+		}
+	}
+	return false
+}
+
 // promoKey identifies a promoted constant: its expression and type.
 type promoKey struct {
 	e syntax.Expr
@@ -6524,7 +6771,9 @@ func (l *lowerer) isFreezeTy(t *Type, depth int) bool {
 		}
 		return true
 	}
-	return t.IsNumeric() || t.Kind == TyBool || t.Kind == TyChar || t.Kind == TyStr
+	// Pointers, references and fn pointers are Freeze whatever they point to.
+	return t.IsNumeric() || t.Kind == TyBool || t.Kind == TyChar || t.Kind == TyStr || t.Kind == TyUnit ||
+		t.Kind == TyFnPtr || t.Kind == TyPtr || t.Kind == TyRef
 }
 
 // promoteRef lowers `&e` for a promotable e as a reference to a static
@@ -6543,16 +6792,28 @@ func (fb *fnBuilder) promoteRef(e syntax.Expr, want *Type) (Operand, bool) {
 		}
 	}
 	key := promoKey{e: e, t: want.Mangle()}
+	generic := !isPromotable(e)
+	if generic {
+		// Fn items and associated consts depend on this instance's type
+		// arguments: one static per monomorphized function.
+		key.t += "|" + fb.fn.Name
+	}
 	sd := fb.l.promoted[key]
 	if sd == nil {
 		t := want
 		// A placeholder part (`&[_]` partially inferred as `[(); 3]`) is not
 		// the literal's type: lower it the ordinary way.
-		if fb.l.needsDrop(t) || hasUnitPart(t) {
+		if fb.l.needsDrop(t) || hasUnitPart(t) || (generic && !fb.l.isFreezeTy(t, 0)) {
 			return Operand{}, false
 		}
 		cd := &interp.ConstDef{Name: fmt.Sprintf("promoted%d", len(fb.l.promoted)), Expr: e, Mod: fb.mod}
-		fnName, err := fb.l.ensureConstFn(cd, t)
+		var fnName string
+		var err error
+		if generic {
+			fnName, err = fb.l.ensureConstFnIn(cd, t, fb.selfTy, fb.tyArgs, fb.l.curConstArgs)
+		} else {
+			fnName, err = fb.l.ensureConstFn(cd, t)
+		}
 		if err != nil {
 			return Operand{}, false
 		}

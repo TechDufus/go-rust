@@ -1,0 +1,7 @@
+strong=2
+b=7 strong=2
+strong=1
+strong=2 same=true
+strong=1
+drop 7
+end

@@ -1294,7 +1294,7 @@ var builtinMacroNames = []string{
 
 // pathOnlyStdMacros are std macros not in the prelude: they are found only
 // through a path or import (`use core::arch::asm;`, `std::arch::asm!`).
-var pathOnlyStdMacros = map[string]bool{"asm": true, "global_asm": true, "naked_asm": true}
+var pathOnlyStdMacros = map[string]bool{"asm": true, "global_asm": true, "naked_asm": true, "ready": true}
 
 func splitArgs(toks []syntax.Token) [][]syntax.Token {
 	var args [][]syntax.Token

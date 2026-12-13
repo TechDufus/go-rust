@@ -319,7 +319,9 @@ func (in *Interp) nativeOperator(op string, a, b Value, pos syntax.Pos) (Value, 
 
 // Future is a lazily evaluated async block or async fn call.
 type Future struct {
-	run      func() Value
+	// run evaluates the body with the coroutine's interpreter.
+	run      func(*Interp) Value
+	co       *coroutine // the suspended body, between polls
 	done     bool
 	val      Value
 	args     []Value // captured arguments of an async fn (for size_of_val)
@@ -343,6 +345,9 @@ func blockHasAwait(b *syntax.BlockExpr) bool {
 		case *syntax.AwaitExpr:
 			found = true
 		case *syntax.BlockExpr:
+			if x == nil {
+				return
+			}
 			for _, st := range x.Stmts {
 				switch s := st.(type) {
 				case *syntax.ExprStmt:
@@ -416,7 +421,7 @@ func (in *Interp) makeFuture(b *syntax.BlockExpr, fr *Frame) Value {
 		}
 	}
 	mod, selfTy, impl, tyEnv, fn := fr.mod, fr.selfTy, fr.impl, fr.tyEnv, fr.fn
-	return nativeV(&Future{run: func() Value {
+	return nativeV(&Future{run: func(in *Interp) Value {
 		f := &Frame{vars: captured, mod: mod, selfTy: selfTy, impl: impl, tyEnv: tyEnv, fn: fn}
 		v := in.evalBlock(b, f, nil)
 		if in.ctl == ctlReturn {
@@ -442,11 +447,12 @@ func (in *Interp) await(v Value, pos syntax.Pos) Value {
 	}
 	if v.T == VNative {
 		if f, ok := v.R.(*Future); ok {
-			if !f.done {
-				f.val = f.run()
-				f.done = true
+			for {
+				if r, ready := in.pollFuture(f); ready {
+					return r
+				}
+				in.coYield(pos)
 			}
-			return f.val
 		}
 	}
 	// A user type implementing Future: poll it until it is ready.
@@ -454,8 +460,9 @@ func (in *Interp) await(v Value, pos syntax.Pos) Value {
 		pollFn, _ := in.stdModule("future").Values["__gorust_poll"].(*FnDef)
 		cell := new(Value)
 		*cell = v
-		// There is no executor: a future still pending after this many
-		// polls is waiting on a waker that will never fire.
+		// Outside an async body there is no executor: a future still
+		// pending after this many polls is waiting on a waker that will
+		// never fire.
 		for range 1 << 20 {
 			r := in.callFn(&Callable{Kind: CUser, Fn: pollFn}, []Value{refV(cell, true)}, nil, syntax.Pos{})
 			if in.ctl != ctlNone {
@@ -464,10 +471,86 @@ func (in *Interp) await(v Value, pos syntax.Pos) Value {
 			if en := r.Enum(); en.V == 0 {
 				return en.F[0]
 			}
+			if in.co != nil {
+				in.coYield(pos)
+			}
 		}
 		fail(pos, "future never completed: gorust has no executor to wake a pending future")
 	}
 	return v
+}
+
+// coroutine runs an async body (a Future's run) on a goroutine of its own,
+// interpreted by its own Interp. Control passes back and forth over the
+// channels, so only one side runs at a time: a poll resumes the body, and
+// the body hands control back when it finishes or an awaited future is
+// pending (coYield), as rustc's generated state machine returns Pending.
+type coroutine struct {
+	in     *Interp
+	resume chan struct{}
+	yield  chan coEvent
+}
+
+// coEvent is what a coroutine hands back to its poller: nothing while
+// suspended; the body's value, or the panic it raised, once finished.
+type coEvent struct {
+	finished bool
+	val      Value
+	panic    any
+}
+
+// pollFuture polls an async body once: its value and true when it has
+// finished, else false (it is suspended at a pending `.await`).
+func (in *Interp) pollFuture(f *Future) (Value, bool) {
+	if f.done {
+		return f.val, true
+	}
+	if f.co == nil {
+		co := &coroutine{in: &Interp{g: in.g}, resume: make(chan struct{}), yield: make(chan coEvent)}
+		co.in.co = co
+		f.co = co
+		go func() {
+			<-co.resume
+			var ev coEvent
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						ev = coEvent{finished: true, panic: r}
+					}
+				}()
+				ev = coEvent{finished: true, val: f.run(co.in)}
+			}()
+			co.yield <- ev
+		}()
+	}
+	// The body runs on behalf of the poller's thread (its blocking calls
+	// park that thread).
+	if sv, ok := scheds.Load(in.g); ok {
+		s := sv.(*sched)
+		s.byIn[f.co.in] = s.cur(in)
+	}
+	f.co.resume <- struct{}{}
+	ev := <-f.co.yield
+	if !ev.finished {
+		return Value{}, false
+	}
+	f.co = nil
+	if ev.panic != nil {
+		panic(ev.panic)
+	}
+	f.done, f.val = true, ev.val
+	return ev.val, true
+}
+
+// coYield suspends the running async body until its next poll; outside one
+// (no executor), it returns at once and the caller polls again.
+func (in *Interp) coYield(pos syntax.Pos) {
+	co := in.co
+	if co == nil {
+		return
+	}
+	co.yield <- coEvent{}
+	<-co.resume
 }
 
 // CStrObj is a C string literal value.

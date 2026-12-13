@@ -139,7 +139,7 @@ func (in *Interp) callUser(fn *FnDef, args []Value, tyArgs map[string]*Ty, selfT
 		return nativeV(&Future{
 			args:     argsCopy,
 			hasAwait: blockHasAwait(fn.Item.Body),
-			run: func() Value {
+			run: func(in *Interp) Value {
 				return in.callUserSync(fn, argsCopy, tyCopy, selfTy, want, pos)
 			},
 		})
@@ -205,6 +205,9 @@ func (in *Interp) callUserSync(fn *FnDef, args []Value, tyArgs map[string]*Ty, s
 					in.bindConstParam(fr, g, sig)
 				}
 			}
+		}
+		if fn.Impl != nil {
+			in.bindTraitDefaultArgs(fn.Impl, fr.tyEnv)
 		}
 	}
 	if sig.SelfParam == nil && fn.Impl != nil && fn.Impl.SelfDef != nil && fr.tyEnv != nil {
@@ -1156,6 +1159,18 @@ func (in *Interp) callEntity(ent any, path *syntax.Path, argExprs []syntax.Expr,
 			// `ptr::read(p.cast())` wanted as W reads a W through a `*const W`.
 			if want.known() && len(argExprs) == 1 {
 				argWants = []*Ty{defTy(ptrDef, want)}
+			}
+		}
+		// `array::from_fn::<T, N, _>(f)` with no expected type: the turbofish
+		// spells the array type, N included.
+		if d.Path == "std::array::from_fn" && !want.known() {
+			if ga := path.Segments[len(path.Segments)-1].Args; ga != nil && len(ga.Args) >= 2 && ga.Args[0].Type != nil && ga.Args[1].Const != nil {
+				n := in.eval(ga.Args[1].Const, fr, usizeTy)
+				if in.ctl != ctlNone {
+					return unitV
+				}
+				want = defTy(arrayDef, in.resolveTy(ga.Args[0].Type, fr))
+				want.Len = n.Int()
 			}
 		}
 		args := in.evalArgs(argExprs, fr, argWants)
@@ -2130,11 +2145,28 @@ func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Fra
 		}
 		// `Trait::m(x)` names the trait: use x's impl of it, not whatever
 		// method lookup would find first (an inherent `len`, say).
-		if def := typeDefOf(unwrapRefs(args[0])); def != nil {
-			var traitArgs []*Ty // `Bar::<bool>::bar(&s)`: the impl of Bar<bool>
-			if r.TraitArgs != nil && !r.TraitArgs.Paren {
-				traitArgs = in.genericArgTys(r.TraitArgs, fr)
+		var traitArgs []*Ty // `Bar::<bool>::bar(&s)`: the impl of Bar<bool>
+		if r.TraitArgs != nil && !r.TraitArgs.Paren {
+			traitArgs = in.genericArgTys(r.TraitArgs, fr)
+		}
+		// A `&self` method given `&&X`: Self is the reference `&X`, whose
+		// impl (`impl<T: Tr> Tr for &T`) is the one called, not X's.
+		if sp := tf.Item.Sig.SelfParam; sp != nil && sp.Ref && sp.Type == nil && args[0].T == VRef && args[0].Ref() != nil && args[0].Ref().T == VRef {
+			st := in.valueTy(*args[0].Ref())
+			for _, im := range r.Trait.Impls {
+				if _, isRef := im.SelfAST.(*syntax.RefType); !isRef {
+					continue
+				}
+				f, ok := im.Fns[r.Name]
+				if !ok {
+					f = in.traitDefaultFn(r.Trait, r.Name)
+				}
+				if f != nil && in.implMatchesTy(im, st) && in.implMatchesTraitArgs(im, traitArgs) {
+					return in.invokeMethod(&methodRef{fn: f, impl: im}, args[0], args[1:], want, pos)
+				}
 			}
+		}
+		if def := typeDefOf(unwrapRefs(args[0])); def != nil {
 			for _, im := range def.Impls {
 				if im.Trait != r.Trait {
 					continue
@@ -2291,8 +2323,9 @@ func (in *Interp) traitItemValue(r *traitItemRef, fr *Frame, want *Ty, pos synta
 }
 
 // selfArgTy returns the Self type of a trait function call from the first
-// argument whose declared type is Self, &Self, &mut Self, or a slice of Self
-// (`fn slice_as_bytes(s: &[Self])`, typed by its first element).
+// argument whose declared type is Self, &Self, &mut Self, a slice of Self
+// (`fn slice_as_bytes(s: &[Self])`, typed by its first element), or a
+// smart pointer to Self (`fn wake(arc_self: Arc<Self>)`, tokio's Wake).
 func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 	if tf == nil || tf.HasSelf() {
 		return nil
@@ -2320,6 +2353,21 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 				}
 			default:
 				continue
+			}
+		}
+		if path, ok := pt.(*syntax.PathType); ok && path.Path.QSelf == nil && len(path.Path.Segments) >= 1 {
+			last := path.Path.Segments[len(path.Path.Segments)-1]
+			if last.Args != nil && len(last.Args.Args) == 1 && last.Args.Args[0].Type != nil {
+				switch last.Name {
+				case "Rc", "Arc":
+					if r, ok := v.R.(*RcPtr); ok && v.T == VNative {
+						pt, v = last.Args.Args[0].Type, unwrapRefs(r.b.val)
+					}
+				case "Box":
+					if v.T == VBox {
+						pt, v = last.Args.Args[0].Type, unwrapRefs(v.R.(*Box).V)
+					}
+				}
 			}
 		}
 		if path, ok := pt.(*syntax.PathType); ok && path.Path.QSelf == nil && len(path.Path.Segments) == 1 && path.Path.Segments[0].Name == "Self" {
@@ -2686,6 +2734,16 @@ func (in *Interp) findMethodPlace(p *Value, name string) (*methodRef, *Value) {
 		}
 		if def := typeDefOf(v); def != nil {
 			if m := in.methodOf(def, name, v); m != nil && in.methodVisible(m) {
+				// rustc's by-value probe at a receiver &X: X's `&self`
+				// method (receiver type &X) comes before the `&self` method
+				// of an impl for &X itself, which needs an autoref.
+				if v.T == VRef && v.Ref() != nil && autorefRefImpl(m) {
+					if pd := typeDefOf(*v.Ref()); pd != nil {
+						if m2 := in.methodOf(pd, name, *v.Ref()); m2 != nil && in.methodVisible(m2) && m2.fn != nil && m2.fn.Item != nil && m2.fn.Item.Sig.SelfParam != nil && m2.fn.Item.Sig.SelfParam.Ref && m2.fn.Item.Sig.SelfParam.Type == nil {
+							return m2, v.Ref()
+						}
+					}
+				}
 				return m, p
 			}
 			// OsString and OsStr share VString/VStr runtime values on Linux;
@@ -3790,4 +3848,18 @@ func (in *Interp) paramFnBoundOutput(fr *Frame, name string) *Ty {
 		}
 	}
 	return nil
+}
+
+// autorefRefImpl reports whether m is the `&self` method of an impl for a
+// reference type (`impl<T: Tr> Tr for &T`): called on a receiver &X it
+// matches only after an autoref.
+func autorefRefImpl(m *methodRef) bool {
+	if m == nil || m.fn == nil || m.impl == nil || m.fn.Item == nil {
+		return false
+	}
+	if _, isRef := m.impl.SelfAST.(*syntax.RefType); !isRef {
+		return false
+	}
+	sp := m.fn.Item.Sig.SelfParam
+	return sp != nil && sp.Ref && sp.Type == nil
 }

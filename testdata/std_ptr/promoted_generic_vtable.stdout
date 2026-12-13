@@ -1,0 +1,5 @@
+read a Some(40)
+Some(40)
+read b Some(60.0)
+read c Some(40)
+Some(60.0) Some(40)

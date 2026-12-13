@@ -128,6 +128,14 @@ func (l *lowerer) ensureDynTrait(dt *syntax.DynTraitType, mod *interp.Module, se
 			Trait:     tname,
 			TraitArgs: traitArgs,
 		}
+		for k, v := range sub {
+			if an, ok := strings.CutPrefix(k, "Self::"); ok {
+				if def.Assoc == nil {
+					def.Assoc = map[string]*Type{}
+				}
+				def.Assoc[an] = v
+			}
+		}
 		// Register early before resolving method signatures so recursive traits
 		// like `Error::source(&self) -> Option<&(dyn Error + 'static)>` terminate cleanly!
 		l.dynMap[dynName] = def
@@ -808,6 +816,9 @@ func collectFreeVars(e syntax.Expr, bound map[string]bool) ([]string, map[string
 			use(x.X, scope)
 		case *syntax.TryExpr:
 			walk(x.X, scope)
+		case *syntax.AwaitExpr:
+			// `fut.await` consumes the future.
+			use(x.X, scope)
 		case *syntax.ClosureExpr:
 			sc := copyMap(scope)
 			for _, p := range x.Params {
@@ -945,9 +956,9 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	// Determine parameter and return types from annotations or `want` (TyFnPtr or TyDynTrait Fn).
 	var wantParams []*Type
 	var wantRet *Type
-	if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) {
-		wantParams = want.Elems
-		wantRet = want.Ret
+	if sig := fb.l.dynFnSig(want); sig != nil {
+		wantParams = sig.Elems
+		wantRet = sig.Ret
 	}
 	var paramTys []*Type
 	for i, p := range cl.Params {
@@ -1911,4 +1922,24 @@ func selfSizedWhere(g syntax.Generics) bool {
 		}
 	}
 	return false
+}
+
+// dynFnSig is the signature a closure wanted as t takes: t itself for a fn
+// pointer, the call method's for a `dyn Fn(A) -> R` (whose Type carries no
+// Elems/Ret: `Arc<dyn Fn() -> String>` from `|| "x".into()`), else nil.
+func (l *lowerer) dynFnSig(t *Type) *Type {
+	if t == nil {
+		return nil
+	}
+	if t.Kind == TyFnPtr || t.Kind == TyDynTrait && (t.Ret != nil || len(t.Elems) > 0) {
+		return t
+	}
+	if t.Kind != TyDynTrait {
+		return nil
+	}
+	def := l.dynMap[t.Name]
+	if def == nil || (def.Trait != "Fn" && def.Trait != "FnMut" && def.Trait != "FnOnce") || len(def.Methods) != 1 {
+		return nil
+	}
+	return &Type{Kind: TyFnPtr, Elems: def.Methods[0].Params, Ret: def.Methods[0].Ret}
 }

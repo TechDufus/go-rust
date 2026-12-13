@@ -1,0 +1,4 @@
+Pending Pending Ready(None)
+Ready(Err(AcquireError(9))) Ready(Err(Wrapped("wrapped 9"))) Ready(Some(Err(AcquireError(9))))
+got 4
+Ready(Ok(())) Ready(Ok(5)) Ready(Some(Ok(4)))

@@ -12,7 +12,7 @@ import (
 // it cannot type itself (inferredLocals). Its reports are held until
 // finishInfer.
 func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer {
-	if body == nil || declaresTypes(body) {
+	if body == nil || ck.declaresTypes(body) {
 		return nil
 	}
 	in := &inferer{ck: ck, sub: map[string]*term{}, buffer: &[]CheckError{}, patTerms: map[*syntax.IdentPat]*term{}, exprTerms: map[syntax.Expr]*term{}, sig: sig}
@@ -551,22 +551,57 @@ func isDefaultCall(e syntax.Expr) bool {
 }
 
 // declaresTypes reports a body that declares types or imports locally:
-// block-scoped names the checker's resolution may not see.
-func declaresTypes(body *syntax.BlockExpr) bool {
+// block-scoped names the checker's resolution may not see. A block-scoped
+// `use` of names the module does not otherwise know (tokio::main's
+// `use tokio::runtime::Builder;`) cannot change what the inferer resolves:
+// those paths just stay unknown, so it does not count.
+func (ck *checker) declaresTypes(body *syntax.BlockExpr) bool {
 	found := false
 	visitSyntax(body, func(n any) bool {
 		if found {
 			return false
 		}
 		if is, ok := n.(*syntax.ItemStmt); ok {
-			switch is.Item.(type) {
-			case *syntax.TypeAliasItem, *syntax.StructItem, *syntax.EnumItem, *syntax.UseItem, *syntax.TraitItem, *syntax.MacroRulesItem:
+			switch it := is.Item.(type) {
+			case *syntax.TypeAliasItem, *syntax.StructItem, *syntax.EnumItem, *syntax.TraitItem, *syntax.MacroRulesItem:
 				found = true
+			case *syntax.UseItem:
+				found = ck.useShadows(it.Tree)
 			}
 		}
 		return true
 	})
 	return found
+}
+
+// preludeNames are std prelude names a block-scoped `use` could shadow.
+var preludeNames = words("Option Some None Result Ok Err Vec String Box ToString ToOwned Clone Copy Default Drop Fn FnMut FnOnce Iterator IntoIterator DoubleEndedIterator ExactSizeIterator Extend FromIterator From Into TryFrom TryInto Eq PartialEq Ord PartialOrd Send Sync Sized Unpin AsRef AsMut")
+
+// useShadows reports a use tree that is a glob or imports a name already
+// visible in ck.mod (or the prelude), which the block would shadow.
+func (ck *checker) useShadows(t *syntax.UseTree) bool {
+	if t == nil || t.Glob {
+		return true
+	}
+	if len(t.Children) > 0 || t.Nested {
+		for _, c := range t.Children {
+			if ck.useShadows(c) {
+				return true
+			}
+		}
+		return false
+	}
+	name := t.Rename
+	if name == "" && len(t.Path) > 0 {
+		name = t.Path[len(t.Path)-1]
+	}
+	if name == "" || name == "_" {
+		return false
+	}
+	if name == "self" || preludeNames[name] || ck.mod == nil {
+		return true
+	}
+	return ck.in.lookupName(ck.mod, name, nsType) != nil || ck.in.lookupName(ck.mod, name, nsValue) != nil
 }
 
 // destructuring reports an assignment target that is a pattern.
@@ -2064,35 +2099,55 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 }
 
 func (in *inferer) field(e *syntax.FieldExpr) *term {
-	x := in.autoderef(in.expr(e.X))
-	switch x.k {
-	case tTuple:
-		if i, err := strconvAtoi(e.Name); err == nil && i < len(x.args) {
-			return x.args[i]
-		}
-	case tCon:
-		d := x.def
-		if d.Kind != TDStruct || d.Mod == nil || !in.ck.ownCrate(d.Mod.Crate) {
+	t := in.expr(e.X)
+	// Field access autoderefs: references, then Deref targets (std's Box /
+	// Rc / Arc / Pin, user Deref impls) when the type has no such field
+	// (`node.waker` on tokio's `Pin<&mut Waiter>`).
+	for depth := 0; depth < 8; depth++ {
+		x := in.autoderef(t)
+		switch x.k {
+		case tTuple:
+			if i, err := strconvAtoi(e.Name); err == nil && i < len(x.args) {
+				return x.args[i]
+			}
 			return errT
-		}
-		i, ok := d.FieldIdx[e.Name]
-		if !ok {
-			return errT
-		}
-		if f := &d.Fields[i]; f.Private && !in.ck.mod.within(d.Mod) {
-			// Inaccessible here: autoderef may go on to a Deref target's
-			// field of that name (and without one the checker reports E0616).
-			return errT
-		}
-		sub := map[string]*term{}
-		for j, g := range d.Generics {
-			if j < len(x.args) {
-				sub[g] = x.args[j]
+		case tCon:
+			if ft := in.structField(x, e.Name); ft != nil {
+				return ft
+			}
+			if dt := in.derefTarget(x); dt != nil {
+				t = dt
+				continue
 			}
 		}
-		return in.fieldTerm(d, &d.Fields[i], sub)
+		return errT
 	}
 	return errT
+}
+
+// structField is the type of the field name of x, an own-crate struct
+// instance, or nil when x has no such field visible here (autoderef may
+// go on to a Deref target's field of that name, and without one the
+// checker reports E0616).
+func (in *inferer) structField(x *term, name string) *term {
+	d := x.def
+	if d.Kind != TDStruct || d.Mod == nil || !in.ck.ownCrate(d.Mod.Crate) {
+		return nil
+	}
+	i, ok := d.FieldIdx[name]
+	if !ok {
+		return nil
+	}
+	if f := &d.Fields[i]; f.Private && !in.ck.mod.within(d.Mod) {
+		return nil
+	}
+	sub := map[string]*term{}
+	for j, g := range d.Generics {
+		if j < len(x.args) {
+			sub[g] = x.args[j]
+		}
+	}
+	return in.fieldTerm(d, &d.Fields[i], sub)
 }
 
 func strconvAtoi(s string) (int, error) {

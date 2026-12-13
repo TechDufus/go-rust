@@ -370,6 +370,13 @@ func (in *Interp) resolvePathFull(path *syntax.Path, ns int, m *Module, fr *Fram
 		}
 		// <T as Trait>::Assoc::method
 		at := in.assocType(qty, segs[0].Name, tr)
+		if segs[0].Args != nil && !segs[0].Args.Paren && fr != nil {
+			// `<S as Tr>::Rotator::<{3}>::default()`: a generic
+			// associated type's own arguments.
+			if gt := in.assocTypeGAT(qty, segs[0].Name, tr, in.genericArgTys(segs[0].Args, fr)); gt != nil {
+				at = gt
+			}
+		}
 		return in.typeRelative(at, segs[1:]), false
 	}
 	var cur any
@@ -1009,6 +1016,47 @@ func (in *Interp) assocType(t *Ty, name string, tr *TraitDef) *Ty {
 	return inferTy
 }
 
+// assocTypeGAT resolves T::Name<args> for a generic associated type of an
+// impl of tr (`type Rotator<const N: u32> = Rotator<N>;`): the impl's
+// parameters bind from t, the alias's own from args. nil when no impl
+// declares Name with parameters.
+func (in *Interp) assocTypeGAT(t *Ty, name string, tr *TraitDef, args []*Ty) *Ty {
+	if !t.known() || len(args) == 0 {
+		return nil
+	}
+	for _, im := range t.Def.Impls {
+		if (tr != nil && im.Trait != tr) || im.Item == nil {
+			continue
+		}
+		at, ok := im.Types[name]
+		if !ok {
+			continue
+		}
+		for _, it := range im.Item.Items {
+			ta, isTA := it.(*syntax.TypeAliasItem)
+			if !isTA || ta.Type != at || len(ta.Generics.Params) == 0 {
+				continue
+			}
+			env := in.implEnvFor(im, t)
+			if env == nil {
+				env = map[string]*Ty{}
+			}
+			i := 0
+			for _, gp := range ta.Generics.Params {
+				if gp.Kind == syntax.LifetimeParam {
+					continue
+				}
+				if i < len(args) && args[i] != nil {
+					env[gp.Name] = args[i]
+				}
+				i++
+			}
+			return in.resolveTyIn(at, im.Mod, env, t)
+		}
+	}
+	return nil
+}
+
 // blanketAssocType resolves T::Name through a blanket impl of tr
 // (`impl<F: FnOnce(Marker) -> T, T: Token> Peek for F { type Token = T; }`):
 // the self parameter binds to t, and parameters named in an Fn-family bound's
@@ -1092,12 +1140,72 @@ func (in *Interp) implEnvFor(im *Impl, t *Ty) map[string]*Ty {
 		env[p] = nil
 	}
 	in.unifyAST(im.SelfAST, t, im.Mod, env)
+	in.bindTraitDefaultArgs(im, env)
 	for k, v := range env {
 		if v == nil {
 			env[k] = &Ty{K: TyParam, Name: k}
 		}
 	}
 	return env
+}
+
+// bindTraitDefaultArgs binds impl params that appear only as trait arguments
+// (`impl<E: Error> IntoDeserializer<'de, E> for u32`) to the trait's concrete
+// declared default (serde's `E = value::Error`) when nothing bound them.
+// A default naming Self or another trait parameter (`Rhs = Self`) is left
+// to the call's argument types.
+func (in *Interp) bindTraitDefaultArgs(im *Impl, env map[string]*Ty) {
+	if im.Trait == nil || im.Trait.Item == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil {
+		return
+	}
+	tnames := map[string]bool{"Self": true}
+	var tparams []syntax.GenericParam
+	for _, gp := range im.Trait.Item.Generics.Params {
+		tnames[gp.Name] = true
+		if gp.Kind == syntax.TypeParam {
+			tparams = append(tparams, gp)
+		}
+	}
+	i := 0
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" || a.Const != nil {
+			continue
+		}
+		if i >= len(tparams) {
+			break
+		}
+		gp := tparams[i]
+		i++
+		ap, ok := a.Type.(*syntax.PathType)
+		if !ok || ap.Path == nil || len(ap.Path.Segments) != 1 || ap.Path.Segments[0].Args != nil || gp.Default == nil || syntaxMentions(gp.Default, tnames) {
+			continue
+		}
+		name := ap.Path.Segments[0].Name
+		if cur, isParam := env[name]; !isParam || cur != nil {
+			continue
+		}
+		t := in.resolveTyIn(gp.Default, im.Trait.Mod, nil, nil)
+		if t.known() {
+			env[name] = t
+		}
+	}
+}
+
+// syntaxMentions reports whether type t names any of names as a path's
+// first segment.
+func syntaxMentions(t syntax.Type, names map[string]bool) bool {
+	found := false
+	visitSyntax(t, func(n any) bool {
+		if pt, ok := n.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) > 0 && names[pt.Path.Segments[0].Name] {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // unifyAST binds generic parameters (keys of env with nil values) by
@@ -1604,12 +1712,57 @@ func (in *Interp) coerce(v Value, t *Ty) Value {
 				}
 			}
 		}
+	case VPtr:
+		if d == ptrDef {
+			if nv, ok := in.retypePtr(v, t.arg(0)); ok {
+				return nv
+			}
+		}
 	case VNative:
+		if nn, ok := v.R.(*NonNullObj); ok && isNativeDef(t, "NonNull") {
+			if nv, ok := in.retypePtr(nn.p, t.arg(0)); ok {
+				return nativeV(&NonNullObj{p: nv})
+			}
+		}
 		if c, ok := v.R.(interface{ coerceElems(*Interp, *Ty) }); ok {
 			c.coerceElems(in, t)
 		}
 	}
 	return v
+}
+
+// retypePtr is a pointer to a struct stored where a pointer to another
+// concrete type is declared: the earlier `.cast()` had no target yet
+// (`NonNull::new_unchecked(ptr.cast())` kept as `NonNull<Header>`, tokio's
+// RawTask::new), so the cast happens now, reading the struct's leading
+// bytes as the declared pointee (a repr(C) prefix).
+func (in *Interp) retypePtr(p Value, elem *Ty) (Value, bool) {
+	if p.T != VPtr || !isConcrete(elem) || elem.K != TyDef || elem.Def == nil || elem.Def.Kind != TDStruct {
+		return p, false
+	}
+	q, ok := p.R.(*Value)
+	if !ok || q == nil || q.T != VStruct {
+		return p, false
+	}
+	pt := in.valueTy(*q)
+	if !pt.known() || !isConcrete(pt) || pt.Def == elem.Def {
+		return p, false
+	}
+	// The declared pointee is the struct's leading field (a repr(C)
+	// header): point at that field's place, so `as_ref` / `as_mut` and
+	// writes reach the struct itself.
+	for depth, cur := 0, q; depth < 4 && cur.T == VStruct; depth++ {
+		s := cur.Struct()
+		if len(s.F) == 0 {
+			break
+		}
+		f := &s.F[0]
+		if ft := in.valueTy(*f); ft.known() && ft.Def == elem.Def {
+			return Value{T: VPtr, R: f}, true
+		}
+		cur = f
+	}
+	return in.castPtr(p, defTy(ptrDef, elem)), true
 }
 
 // coerceUntypedFields types the untyped numeric literals stored in the

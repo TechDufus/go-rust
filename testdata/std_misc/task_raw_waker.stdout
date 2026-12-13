@@ -1,0 +1,3 @@
+[(1, "async ready"), (0, "open")] polls=3 woken=1
+flag=21 strong=1
+noop will_wake self=true

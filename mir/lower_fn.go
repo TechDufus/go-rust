@@ -20,6 +20,9 @@ type loopTarget struct {
 	dropDepth int
 	// block marks a labeled block (`'a: { .. }`): only `break 'a` targets it.
 	block bool
+	// broke is set once a `break` targets this loop: a loop without one
+	// never yields a value (its type is `!`).
+	broke bool
 }
 
 type closureRetPatch struct {
@@ -95,6 +98,13 @@ type fnBuilder struct {
 	// open const parameter of the init's array type (`Foo::<_>::make_arr()`).
 	slicePatInit syntax.Expr
 	slicePatLen  int64
+	// cloneHint is set when a let's lookahead hint came from a `x.clone()`
+	// use, which types x as T and &T alike.
+	cloneHint bool
+	// ptrCastLet is set while a let's lookahead hint is computed for an
+	// init that yields an untyped pointer (`NonNull::dangling()`,
+	// `p.cast()`, possibly in if arms): a later `x.as_ptr()` argument types it.
+	ptrCastLet bool
 	// constTemps are temporaries dropped at the end of their statement: a
 	// dropping const's value used as a place (`BAR.0`), or an owned receiver
 	// a `&self` method borrows (`make().vals()`).
@@ -209,7 +219,12 @@ func (l *lowerer) lowerFn(w monoWork) error {
 	if fb.l.cp.BlockModule(w.fn.Item.Body, fb.mod) == nil {
 		fb.canonVariantAliases(w.fn.Item.Body, fb.mod)
 	}
-	val := fb.lowerBlock(w.fn.Item.Body, mfn.RetType)
+	var val Operand
+	if w.fn.Item.Sig.Async {
+		val = fb.lowerAsyncBody(w.fn.Item.Body, w.fn.Item.Sig.Ret, true, mfn.RetType)
+	} else {
+		val = fb.lowerBlock(w.fn.Item.Body, mfn.RetType)
+	}
 	if fb.err != nil {
 		return fb.err
 	}
@@ -1607,11 +1622,22 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 				fb.hintRecvDef = fb.untypedCtorDef(x.Init)
 				fb.emptyVecLet = isUntypedEmptyVec(x.Init)
 				fb.syncVecWrap = syncVecWrapper(x.Init)
+				fb.cloneHint = false
+				fb.ptrCastLet = isPtrCastInit(x.Init)
 				initHint = fb.inferLetHintFromStmts(pat.Name, rest, blockWant)
 				fb.arrayLitInit = false
+				fb.ptrCastLet = false
 				fb.hintRecvDef = nil
 				fb.emptyVecLet = false
 				fb.syncVecWrap = nil
+				// `let lit = match &nv.value { Expr::Lit(ExprLit { lit, .. }) =>
+				// lit, .. }; f(lit.clone())` (tokio-macros): a clone use says T
+				// for a binding that may be &T, and arms binding through a
+				// reference are &T.
+				if fb.cloneHint && initHint != nil && initHint.Kind != TyRef && bindsThroughRef(x.Init) {
+					initHint = nil
+				}
+				fb.cloneHint = false
 				// `let mut v = vec![1, 2]; f(&mut v)` with `f(&mut [usize])`:
 				// the use shows the slice; the binding itself is the Vec. So
 				// for a collect (no FromIterator for slices): clap_derive's
@@ -3334,7 +3360,8 @@ func (fb *fnBuilder) inferGenericBuilderHint(varName string, initExpr syntax.Exp
 // (e.g. `let i = &Cell::new(0); r(i);` or `let state = Rc::new(Cell::new(0)); Field::new(1, state.clone());`).
 func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, blockWant *Type) *Type {
 	// Match how `e` references `varName`:
-	// kind: 0 = no match, 1 = direct `x` or `x.clone()`, 2 = `&x` / `&mut x`, 3 = `&*x`
+	// kind: 0 = no match, 1 = direct `x`, 2 = `&x` / `&mut x`, 3 = `&*x`,
+	// 6 = `x.clone()` (x is T or &T: the hint is T, flagged in cloneHint)
 	matchVarUse := func(e syntax.Expr) int {
 		e = unwrapParens(e)
 		if pe, ok := e.(*syntax.PathExpr); ok && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == varName {
@@ -3342,7 +3369,14 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 		}
 		if mc, ok := e.(*syntax.MethodCallExpr); ok && mc.Method == "clone" && len(mc.Args) == 0 {
 			if pe, ok2 := unwrapParens(mc.Recv).(*syntax.PathExpr); ok2 && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == varName {
-				return 1
+				return 6
+			}
+		}
+		// 7 = `x.as_ptr()` / `x.as_mut_ptr()` of a NonNull/raw-pointer binding
+		// whose init only casts (fb.ptrCastLet): the pointer param's type.
+		if mc, ok := e.(*syntax.MethodCallExpr); ok && fb.ptrCastLet && (mc.Method == "as_ptr" || mc.Method == "as_mut_ptr") && len(mc.Args) == 0 {
+			if pe, ok2 := unwrapParens(mc.Recv).(*syntax.PathExpr); ok2 && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == varName {
+				return 7
 			}
 		}
 		if re, ok := e.(*syntax.RefExpr); ok {
@@ -3389,6 +3423,13 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 		switch kind {
 		case 1:
 			return paramTy
+		case 6:
+			fb.cloneHint = true
+			return paramTy
+		case 7:
+			if paramTy.Kind == TyPtr && paramTy.Elem != nil {
+				return paramTy
+			}
 		case 2:
 			if paramTy.Kind == TyRef && paramTy.Elem != nil {
 				return paramTy.Elem
@@ -3729,7 +3770,7 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 				// `Cursor::new(v)` / `Cursor::new(&mut v)`: Cursor<Vec<T>> only
 				// implements Read/Write/Seek for u8, so v is a Vec<u8>.
 				if segs := pe.Path.Segments; len(x.Args) == 1 && len(segs) >= 2 && segs[len(segs)-1].Name == "new" && segs[len(segs)-2].Name == "Cursor" {
-					if kind := matchVarUse(x.Args[0]); kind == 1 || kind == 2 {
+					if kind := matchVarUse(x.Args[0]); kind == 1 || kind == 2 || kind == 6 {
 						return &Type{Kind: TyVec, Elem: U8Ty}
 					}
 				}
@@ -3783,6 +3824,12 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 									}
 								}
 							}
+						}
+					} else if len(pe.Path.Segments) == 2 && pe.Path.Segments[0].Name == "Self" && pe.Path.Segments[0].Args == nil && fb.selfTy != nil {
+						// `Self::store(ptr.as_ptr(), v)` in an impl: the enclosing
+						// impl's Self (allocator_api2's `Self::from_raw_in`).
+						if fd, fs, sub := fb.l.lookupMethod(fb.selfTy, last); fd != nil {
+							fn, fnSelf, fnSub = fd, fs, sub
 						}
 					} else if len(pe.Path.Segments) == 2 && fb.tyArgs != nil && fb.tyArgs[pe.Path.Segments[0].Name] != nil {
 						// `T::f(args)` with T a generic param bound to a concrete type.
@@ -4147,7 +4194,10 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			return h
 		case *syntax.IfExpr:
 			if le, ok := x.Cond.(*syntax.LetExpr); ok {
-				if kind := matchVarUse(le.X); kind == 1 || kind == 2 {
+				if kind := matchVarUse(le.X); kind == 1 || kind == 2 || kind == 6 {
+					if kind == 6 {
+						fb.cloneHint = true
+					}
 					if ep := fb.inferEnumTypeFromPat(le.Pat); ep != nil {
 						return ep
 					}
@@ -4156,8 +4206,12 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			if h := scanExpr(x.Cond); h != nil {
 				return h
 			}
-			if h := fb.scanWithLetBinds(x.Cond, func() *Type { return scanExpr(x.Then) }); h != nil {
-				return h
+			// `if let Some(waker) = waker { push(waker) }` (tokio's
+			// Semaphore::close): the body's name is the new binding.
+			if !condBindsName(x.Cond, varName) {
+				if h := fb.scanWithLetBinds(x.Cond, func() *Type { return scanExpr(x.Then) }); h != nil {
+					return h
+				}
 			}
 			if x.Else != nil {
 				return scanExpr(x.Else)
@@ -4168,14 +4222,23 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			if h := scanExpr(x.Cond); h != nil {
 				return h
 			}
+			if condBindsName(x.Cond, varName) {
+				return nil
+			}
 			return scanExpr(x.Body)
 		case *syntax.ForExpr:
 			if h := scanExpr(x.Iter); h != nil {
 				return h
 			}
+			if patBindsName(x.Pat, varName) {
+				return nil
+			}
 			return scanExpr(x.Body)
 		case *syntax.MatchExpr:
-			if kind := matchVarUse(x.X); kind == 1 || kind == 2 {
+			if kind := matchVarUse(x.X); kind == 1 || kind == 2 || kind == 6 {
+				if kind == 6 {
+					fb.cloneHint = true
+				}
 				hasSomeIdentity := false
 				var otherArmTy *Type
 				for _, arm := range x.Arms {
@@ -4287,7 +4350,10 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 			// Vec at a Vec-building let).
 			if x.Name == "assert_cmp" && len(x.Args) == 2 {
 				for i := range 2 {
-					if kind := matchVarUse(x.Args[i]); kind == 1 {
+					if kind := matchVarUse(x.Args[i]); kind == 1 || kind == 6 {
+						if kind == 6 {
+							fb.cloneHint = true
+						}
 						ot := fb.syntacticExprType(x.Args[1-i])
 						if ot == nil {
 							ot = laterLetTy(x.Args[1-i])
@@ -4363,6 +4429,18 @@ func (fb *fnBuilder) inferLetHintFromStmts(varName string, rest []syntax.Stmt, b
 		return nil
 	}
 	return h
+}
+
+// condBindsName reports an `if` / `while` condition whose `let` patterns
+// (`let P = e`, `let A = a && let B = b`) bind name.
+func condBindsName(cond syntax.Expr, name string) bool {
+	switch c := unwrapParens(cond).(type) {
+	case *syntax.LetExpr:
+		return patBindsName(c.Pat, name)
+	case *syntax.BinaryExpr:
+		return c.Op == "&&" && (condBindsName(c.L, name) || condBindsName(c.R, name))
+	}
+	return false
 }
 
 func patBindsName(pat syntax.Pat, name string) bool {
@@ -4763,6 +4841,10 @@ func (fb *fnBuilder) syntacticExprType(e syntax.Expr) *Type {
 					}
 				}
 			}
+		}
+		// `MAX_SAFE_MILLIS_DURATION`: a const or static item's declared type.
+		if cd, ok := fb.l.cp.ResolveValue(x.Path, fb.mod).(*interp.ConstDef); ok && cd.Type != nil {
+			return fb.l.resolveType(cd.Type, cd.Mod, nil, nil)
 		}
 		return nil
 	case *syntax.CallExpr:
@@ -5592,4 +5674,50 @@ func isCollectInit(e syntax.Expr) bool {
 	}
 	mc, ok := e.(*syntax.MethodCallExpr)
 	return ok && mc.Method == "collect" && len(mc.Args) == 0
+}
+
+// bindsThroughRef reports whether e is a `match &x { .. }` / `if let P =
+// &x { .. }`: its arms' bindings are references (default binding mode).
+func bindsThroughRef(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.MatchExpr:
+		_, ok := unwrapParens(x.X).(*syntax.RefExpr)
+		return ok
+	case *syntax.IfExpr:
+		if le, ok := x.Cond.(*syntax.LetExpr); ok {
+			_, isRef := unwrapParens(le.X).(*syntax.RefExpr)
+			return isRef
+		}
+	}
+	return false
+}
+
+// isPtrCastInit reports whether e yields a pointer whose pointee only later
+// uses fix: `NonNull::dangling()`, `ptr::null()`, `p.cast()`, or an if /
+// block whose results all are.
+func isPtrCastInit(e syntax.Expr) bool {
+	switch x := unwrapParens(e).(type) {
+	case *syntax.MethodCallExpr:
+		return x.Method == "cast" && x.Turbo == nil && len(x.Args) == 0
+	case *syntax.CallExpr:
+		pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr)
+		if !ok || pe.Path == nil || len(pe.Path.Segments) == 0 || len(x.Args) != 0 {
+			return false
+		}
+		last := pe.Path.Segments[len(pe.Path.Segments)-1]
+		return last.Args == nil && (last.Name == "dangling" || last.Name == "null" || last.Name == "null_mut")
+	case *syntax.IfExpr:
+		if x.Else == nil || x.Then == nil || len(x.Then.Stmts) == 0 {
+			return false
+		}
+		es, ok := x.Then.Stmts[len(x.Then.Stmts)-1].(*syntax.ExprStmt)
+		return ok && !es.Semi && isPtrCastInit(es.Expr) && isPtrCastInit(x.Else)
+	case *syntax.BlockExpr:
+		if len(x.Stmts) == 0 {
+			return false
+		}
+		es, ok := x.Stmts[len(x.Stmts)-1].(*syntax.ExprStmt)
+		return ok && !es.Semi && isPtrCastInit(es.Expr)
+	}
+	return false
 }

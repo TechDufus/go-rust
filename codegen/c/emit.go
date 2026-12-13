@@ -597,7 +597,14 @@ func (e *emitter) ensureType(t *mir.Type) {
 		}
 		elemC := e.cType(t.Elem)
 		e.emitStructOpen(cname)
-		fmt.Fprintf(&e.typeDecls, "    %s *ptr; size_t len; size_t cap;\n};\n", elemC)
+		if isCharsElem(t.Elem) {
+			// A Vec of chars may be a `Chars` / `CharIndices` iterator over a
+			// str (src, srclen: the remaining source bytes), so `as_str()`
+			// returns a slice of the source, not a copy (see chars_as_str).
+			fmt.Fprintf(&e.typeDecls, "    %s *ptr; size_t len; size_t cap; const char *src; size_t srclen;\n};\n", elemC)
+		} else {
+			fmt.Fprintf(&e.typeDecls, "    %s *ptr; size_t len; size_t cap;\n};\n", elemC)
+		}
 		e.emittedTys[cname] = true
 		e.emitVecHelpers(t, cname, elemC)
 		return
@@ -1048,6 +1055,11 @@ func (e *emitter) emitOp(fn *mir.Function, o mir.Operand) string {
 	if o.Kind == mir.OpConst {
 		return e.emitConst(o.Const)
 	}
+	// Reading `()` through a pointer loads nothing (rustc: a ZST read never
+	// touches memory, so `*NonNull::<()>::dangling().as_ptr()` is fine).
+	if derefsUnit(fn, o.Place) {
+		return "((gr_unit)0)"
+	}
 	return e.emitPlace(fn, o.Place)
 }
 
@@ -1058,7 +1070,7 @@ func (e *emitter) emitStmt(out *strings.Builder, fn *mir.Function, st mir.Stmt) 
 	case mir.StmtEval:
 		return e.emitIntrinsic(out, fn, nil, st.Rvalue)
 	case mir.StmtAssign:
-		if st.Place.Type != nil && (st.Place.Type.Kind == mir.TyUnit || st.Place.Type.Kind == mir.TyNever) && st.Rvalue.Kind != mir.RvIntrinsic {
+		if (st.Place.Type != nil && (st.Place.Type.Kind == mir.TyUnit || st.Place.Type.Kind == mir.TyNever) || derefsUnit(fn, st.Place)) && st.Rvalue.Kind != mir.RvIntrinsic {
 			return nil
 		}
 		dst := e.emitPlace(fn, st.Place)
@@ -2036,6 +2048,10 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = %s; if (%s) __atomic_add_fetch(&(%s)->strong, 1, __ATOMIC_RELAXED);\n", dst, rop, dst, dst)
 	case "rc_as_ptr":
 		fmt.Fprintf(out, "    %s = &((%s)->val);\n", dst, e.emitOp(fn, rv.Elems[0]))
+	case "rc_from_ptr":
+		// `Arc::from_raw(p)`: p is `&box->val`; the box holds it.
+		boxName := "gr_t_" + rv.Type.Mangle()
+		fmt.Fprintf(out, "    %s = (%s *)((char *)(%s) - offsetof(%s, val));\n", dst, boxName, e.emitOp(fn, rv.Elems[0]), boxName)
 	case "rc_strong_count":
 		rop := e.emitOp(fn, rv.Elems[0])
 		if t := rv.Elems[0].Type(); t != nil && (t.Kind == mir.TyDynTrait || t.Kind == mir.TyRef && t.Elem != nil && t.Elem.Kind == mir.TyDynTrait) {
@@ -2245,6 +2261,10 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		vname := e.cType(rv.Type)
 		fmt.Fprintf(out, "    { gr_str %s = %s; %s = %s_new(); for (size_t %s = 0; %s < %s.len; ) { uint8_t _b = (uint8_t)%s.ptr[%s]; uint32_t _cp = _b; size_t _step = 1; if ((_b & 0xE0) == 0xC0 && %s+1 < %s.len) { _cp = ((_b & 0x1F) << 6) | ((uint8_t)%s.ptr[%s+1] & 0x3F); _step = 2; } else if ((_b & 0xF0) == 0xE0 && %s+2 < %s.len) { _cp = ((_b & 0x0F) << 12) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+2] & 0x3F); _step = 3; } else if ((_b & 0xF8) == 0xF0 && %s+3 < %s.len) { _cp = ((_b & 0x07) << 18) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 12) | (((uint8_t)%s.ptr[%s+2] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+3] & 0x3F); _step = 4; } %s_push(&%s, _cp); %s += _step; } }\n",
 			ts, e.emitOp(fn, rv.Elems[0]), dst, vname, ti, ti, ts, ts, ti, ti, ts, ts, ti, ti, ts, ts, ti, ts, ti, ti, ts, ts, ti, ts, ti, ts, ti, vname, dst, ti)
+		if isCharsElem(rv.Type.Elem) {
+			src := e.emitOp(fn, rv.Elems[0])
+			fmt.Fprintf(out, "    (%s).src = (%s).ptr; (%s).srclen = (%s).len;\n", dst, src, dst, src)
+		}
 	case "str_bytes":
 		ts, ti := e.nextTmp(), e.nextTmp()
 		vname := e.cType(rv.Type)
@@ -2256,15 +2276,23 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		elemC := e.cType(rv.Type.Elem)
 		fmt.Fprintf(out, "    { gr_str %s = %s; %s = %s_new(); for (size_t %s = 0; %s < %s.len; ) { uint8_t _b = (uint8_t)%s.ptr[%s]; uint32_t _cp = _b; size_t _step = 1; if ((_b & 0xE0) == 0xC0 && %s+1 < %s.len) { _cp = ((_b & 0x1F) << 6) | ((uint8_t)%s.ptr[%s+1] & 0x3F); _step = 2; } else if ((_b & 0xF0) == 0xE0 && %s+2 < %s.len) { _cp = ((_b & 0x0F) << 12) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+2] & 0x3F); _step = 3; } else if ((_b & 0xF8) == 0xF0 && %s+3 < %s.len) { _cp = ((_b & 0x07) << 18) | (((uint8_t)%s.ptr[%s+1] & 0x3F) << 12) | (((uint8_t)%s.ptr[%s+2] & 0x3F) << 6) | ((uint8_t)%s.ptr[%s+3] & 0x3F); _step = 4; } %s _ci = { %s, _cp }; %s_push(&%s, _ci); %s += _step; } }\n",
 			ts, e.emitOp(fn, rv.Elems[0]), dst, vname, ti, ti, ts, ts, ti, ti, ts, ts, ti, ti, ts, ts, ti, ts, ti, ti, ts, ts, ti, ts, ti, ts, ti, elemC, ti, vname, dst, ti)
-	case "chars_as_string":
-		// Chars (Vec<char>) or CharIndices (Vec<(usize, char)>): the rest.
-		tv, ti := e.nextTmp(), e.nextTmp()
+		if isCharsElem(rv.Type.Elem) {
+			src := e.emitOp(fn, rv.Elems[0])
+			fmt.Fprintf(out, "    (%s).src = (%s).ptr; (%s).srclen = (%s).len;\n", dst, src, dst, src)
+		}
+	case "chars_as_str":
+		// `chars.as_str()`: the remaining source bytes when the iterator still
+		// tracks them (pointer identity with the source, as icu_normalizer's
+		// pass-through check needs), else a fresh copy of the remaining chars.
+		tv, ti, ts := e.nextTmp(), e.nextTmp(), e.nextTmp()
 		field := ""
 		if et := rv.Elems[0].Type(); et != nil && et.Elem != nil && et.Elem.Kind == mir.TyTuple {
 			field = ".f1"
 		}
-		fmt.Fprintf(out, "    { %s %s = %s; %s = gr_string_new(); for (size_t %s = 0; %s < %s.len; %s++) { gr_string_push_char(&%s, %s.ptr[%s]%s); } }\n",
-			e.cType(rv.Elems[0].Type()), tv, e.emitOp(fn, rv.Elems[0]), dst, ti, ti, tv, ti, dst, tv, ti, field)
+		fmt.Fprintf(out, "    { %s %s = %s; gr_string %s = gr_string_new(); for (size_t %s = 0; %s < %s.len; %s++) { gr_string_push_char(&%s, %s.ptr[%s]%s); } "+
+			"if (%s.src && %s.srclen == %s.len && memcmp(%s.src, %s.ptr, %s.len) == 0) { %s = (gr_str){ %s.src, %s.srclen }; free(%s.ptr); } else { %s = (gr_str){ %s.ptr, %s.len }; } }\n",
+			e.cType(rv.Elems[0].Type()), tv, e.emitOp(fn, rv.Elems[0]), ts, ti, ti, tv, ti, ts, tv, ti, field,
+			tv, tv, ts, tv, ts, ts, dst, tv, tv, ts, dst, ts, ts)
 	case "char_escape_debug", "char_escape_default", "char_escape_unicode", "str_escape_debug", "str_escape_default", "str_escape_unicode":
 		e.emitEscape(out, fn, dst, rv)
 	case "str_find_str":
@@ -2936,6 +2964,7 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		v := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s).is_some = true; (%s).val = (%s)->ptr[0]; (%s)->len--; if ((%s)->len > 0) memmove((%s)->ptr, (%s)->ptr + 1, (%s)->len * sizeof((%s)->ptr[0])); }\n",
 			v, dst, dst, dst, v, v, v, v, v, v, v)
+		e.emitCharsSrcStep(out, fn, rv, dst, true)
 	case "vec_skip_front":
 		// An iterator held as a Vec gave its first n elements away (moved
 		// out, not dropped): close the gap.
@@ -2946,6 +2975,7 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		v := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    if ((%s)->len == 0) { (%s).is_some = false; } else { (%s)->len--; (%s).is_some = true; (%s).val = (%s)->ptr[(%s)->len]; }\n",
 			v, dst, v, dst, dst, v, v)
+		e.emitCharsSrcStep(out, fn, rv, dst, false)
 	case "mutex_new":
 		fmt.Fprintf(out, "    pthread_mutex_init(&(%s).mu.m, NULL); (%s).mu.poisoned = false; (%s).val = %s;\n", dst, dst, dst, e.emitOp(fn, rv.Elems[0]))
 	case "mutex_lock":
@@ -3099,6 +3129,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 	case "maybe_uninit":
 		fmt.Fprintf(out, "    memset(&(%s), 0, sizeof(%s));\n", dst, dst)
 	case "ptr_write":
+		if pt := rv.Elems[0].Type(); pt != nil && pt.Elem != nil && pt.Elem.Kind == mir.TyUnit {
+			// A ZST write touches no memory (the pointer may dangle).
+			fmt.Fprintf(out, "    (void)(%s);\n", e.emitOp(fn, rv.Elems[1]))
+			break
+		}
 		fmt.Fprintf(out, "    *(%s) = %s;\n", e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]))
 	case "ptr_write_unaligned":
 		tv := e.nextTmp()
@@ -3107,6 +3142,10 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		dp := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    memset(%s, (int)(%s), (size_t)(%s) * sizeof(*(%s)));\n", dp, e.emitOp(fn, rv.Elems[1]), e.emitOp(fn, rv.Elems[2]), dp)
 	case "ptr_read":
+		if pt := rv.Elems[0].Type(); pt != nil && pt.Elem != nil && pt.Elem.Kind == mir.TyUnit {
+			fmt.Fprintf(out, "    %s = 0;\n", dst)
+			break
+		}
 		fmt.Fprintf(out, "    %s = *(%s);\n", dst, e.emitOp(fn, rv.Elems[0]))
 	case "ptr_read_unaligned":
 		fmt.Fprintf(out, "    memcpy(&(%s), %s, sizeof(%s));\n", dst, e.emitOp(fn, rv.Elems[0]), dst)
@@ -4303,4 +4342,46 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// isCharsElem reports whether a Vec of t may be a `Chars` (t = char) or
+// `CharIndices` (t = (usize, char)) iterator over a str.
+func isCharsElem(t *mir.Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.Kind == mir.TyChar {
+		return true
+	}
+	return t.Kind == mir.TyTuple && len(t.Elems) == 2 && t.Elems[0].Kind == mir.TyUsize && t.Elems[1].Kind == mir.TyChar
+}
+
+// emitCharsSrcStep keeps a chars Vec's source bytes in step with the char a
+// vec_iter_next (front) or vec_iter_next_back just yielded into dst.
+func (e *emitter) emitCharsSrcStep(out *strings.Builder, fn *mir.Function, rv mir.Rvalue, dst string, front bool) {
+	rt := rv.Elems[0].Type()
+	if rt == nil || rt.Kind != mir.TyRef || rt.Elem == nil || rt.Elem.Kind != mir.TyVec || !isCharsElem(rt.Elem.Elem) {
+		return
+	}
+	v := e.emitOp(fn, rv.Elems[0])
+	field := ""
+	if rt.Elem.Elem.Kind == mir.TyTuple {
+		field = ".f1"
+	}
+	step := fmt.Sprintf("(%s)->srclen -= _w;", v)
+	if front {
+		step = fmt.Sprintf("(%s)->src += _w; (%s)->srclen -= _w;", v, v)
+	}
+	fmt.Fprintf(out, "    if ((%s).is_some && (%s)->src) { uint32_t _c = (uint32_t)(%s).val%s; size_t _w = _c < 0x80 ? 1 : _c < 0x800 ? 2 : _c < 0x10000 ? 3 : 4; if ((%s)->srclen < _w) { (%s)->src = NULL; } else { %s } }\n",
+		dst, v, dst, field, v, v, step)
+}
+
+// derefsUnit reports whether p is `*q` with q a pointer or reference to
+// `()`: a ZST place, which loads and stores never touch (it may dangle).
+func derefsUnit(fn *mir.Function, p mir.Place) bool {
+	if len(p.Projs) != 1 || p.Projs[0].Kind != mir.ProjDeref || int(p.Local) >= len(fn.Locals) {
+		return false
+	}
+	lt := fn.Locals[p.Local].Type
+	return lt != nil && (lt.Kind == mir.TyPtr || lt.Kind == mir.TyRef) && lt.Elem != nil && lt.Elem.Kind == mir.TyUnit
 }

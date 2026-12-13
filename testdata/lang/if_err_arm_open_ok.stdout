@@ -1,0 +1,3 @@
+Config { flavor: "multi", workers: 2 }
+error Error("the main function cannot accept arguments")
+error Error("no args")

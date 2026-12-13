@@ -5158,6 +5158,10 @@ func (ck *checker) expr0(e syntax.Expr) *Ty {
 				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used on `Result`s, not `Option`s, in a function that returns `Result`")
 			} else if r.known() && x.Def == resultDef && r.Def == optionDef {
 				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used on `Option`s, not `Result`s, in a function that returns `Option`")
+			} else if r.known() && r.Def.Name == "Poll" && r.Def == ck.in.stdType("task", "Poll") && pollTryMismatch(x, r) {
+				// Poll implements FromResidual only for `Poll<Result<T, F>>`
+				// and `Poll<Option<Result<T, F>>>`, from a Result.
+				ck.errorf(e.Pos, "E0277", "the `?` operator can only be used in a function that returns `Result` or `Option`")
 			}
 			return x.arg(0)
 		}
@@ -6460,4 +6464,25 @@ func isCallExpr(e syntax.Expr) bool {
 		return true
 	}
 	return false
+}
+
+// pollTryMismatch reports `x?` (x an Option or Result) in a function
+// returning Poll r that has no FromResidual impl for it: certain only when
+// r's payload is known.
+func pollTryMismatch(x, r *Ty) bool {
+	a := r.arg(0)
+	if !a.known() {
+		return false
+	}
+	if x.Def == optionDef {
+		return true
+	}
+	switch a.Def {
+	case resultDef:
+		return false
+	case optionDef:
+		b := a.arg(0)
+		return b.known() && b.Def != resultDef
+	}
+	return true
 }

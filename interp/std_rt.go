@@ -718,7 +718,16 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 				}
 				f[i] = in.defaultFor(ft, pos)
 			}
-			return Value{T: VStruct, R: &Struct{Def: d, F: f}}
+			s := &Struct{Def: d, F: f}
+			// Const arguments (`Rotator::<3>::default()`) are not in the
+			// fields: the value carries its full type.
+			for _, a := range t.Args {
+				if a != nil && a.Const != nil {
+					s.Ty = t
+					break
+				}
+			}
+			return Value{T: VStruct, R: s}
 		case TDEnum:
 			for _, v := range d.Item.(*syntax.EnumItem).Variants {
 				if hasAttr(v.Attrs, "default") {
@@ -752,7 +761,57 @@ func universalMethod(in *Interp, name string, v Value) *methodRef {
 	if m := universalExtra[name]; m != nil {
 		return &methodRef{native: m}
 	}
+	if m := interpOnlyUniversal[name]; m != nil {
+		return &methodRef{native: m}
+	}
 	return nil
+}
+
+// interpOnlyUniversal holds methods the interpreter finds on any value
+// because it erases the wrapper (Pin<P> is P) or dispatches Index by name;
+// unlike universalTable, the checker does not take them as existing on
+// every type, so E0599 for `x.set(..)` / `t.get_ref()` stays reported.
+var interpOnlyUniversal = map[string]NativeMethod{}
+
+func init() {
+	interpOnlyUniversal = map[string]NativeMethod{
+		// `Pin<P>` is P in the interpreter: its projections are the pointer
+		// (a reference receiver) or a borrow of the place.
+		"get_unchecked_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return pinProject(recv, true)
+		},
+		"get_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return pinProject(recv, true)
+		},
+		"get_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return pinProject(recv, false)
+		},
+		"into_ref": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return pinProject(recv, false)
+		},
+		// `arr.index(i)` / `v.index_mut(1..3)`: Index called by name on a std
+		// collection (user Index impls are found first).
+		"index": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return indexByName(in, recv, args, c, false)
+		},
+		"index_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			return indexByName(in, recv, args, c, true)
+		},
+		// `pin.set(v)`: the pointee is replaced and the old value dropped.
+		"set": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+			tgt := recv
+			if tgt.T == VRef {
+				tgt = tgt.Ref()
+			}
+			if tgt.T == VBox {
+				tgt = &tgt.R.(*Box).V
+			}
+			old := *tgt
+			*tgt = args[0]
+			in.dropValue(old)
+			return unitV
+		},
+	}
 }
 
 var universalTable = map[string]NativeMethod{}
@@ -852,11 +911,22 @@ func init() {
 		"as_mut": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			return refV(recv, true)
 		},
-		// Futures complete synchronously (async fns run when called): poll
-		// of a pinned future or its result is immediately Ready.
+		// Polling an async body runs it until it finishes or an awaited
+		// future is pending.
 		"poll": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
-			v := in.await(unwrapRefs(*recv), c.pos)
-			return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 0, F: []Value{v}}}
+			v := unwrapRefs(*recv)
+			for v.T == VBox {
+				v = unwrapRefs(v.R.(*Box).V)
+			}
+			if f, ok := v.R.(*Future); ok && v.T == VNative {
+				r, ready := in.pollFuture(f)
+				if !ready {
+					return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 1}}
+				}
+				return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 0, F: []Value{r}}}
+			}
+			r := in.await(v, c.pos)
+			return Value{T: VEnum, R: &Enum{Def: in.stdType("task", "Poll"), V: 0, F: []Value{r}}}
 		},
 		"hash": func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
 			h := deref(args[0])
@@ -876,6 +946,32 @@ func init() {
 			return nativeV(&TypeID{name: typeIdName(in.valueTy(*recv))})
 		},
 	}
+}
+
+// pinProject is a Pin projection (`get_unchecked_mut`, `get_ref`, ..) of a
+// receiver holding P: a reference receiver is the pointee's reference
+// itself, any other place is borrowed.
+func pinProject(recv *Value, mut bool) Value {
+	if recv.T == VRef {
+		if mut {
+			return *recv
+		}
+		return refV(recv.Ref(), false)
+	}
+	return refV(recv, mut)
+}
+
+// indexByName is `x.index(i)` / `x.index_mut(i)`: a reference to x[i]
+// (a range gives the subslice itself).
+func indexByName(in *Interp, recv *Value, args []Value, c *callCtx, mut bool) Value {
+	if len(args) != 1 {
+		fail(c.pos, "this method takes 1 argument but %d arguments were supplied", len(args))
+	}
+	p := in.indexAt(recv, args[0], c.pos)
+	if p.T == VSlice || p.T == VStr {
+		return *p
+	}
+	return refV(p, mut)
 }
 
 // TypeID is std::any::TypeId.
