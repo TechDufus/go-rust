@@ -157,8 +157,17 @@ func tokensToSource(toks []syntax.Token) string {
 		if t.Kind == syntax.EOF {
 			break
 		}
-		if i > 0 && !toks[i-1].Joint {
+		// Only a joint punctuation pair keeps its tokens together: words
+		// substituted by a macro (`$($s:tt)*` of `_ _ _`, tokio's select!)
+		// carry meaningless Joint flags and would re-lex as one.
+		if i > 0 && !(toks[i-1].Joint && toks[i-1].Kind == syntax.Punct && t.Kind == syntax.Punct) {
 			b.WriteByte(' ')
+		}
+		if t.Kind == syntax.Interp {
+			// A `$bind:pat` fragment passed on to a proc macro
+			// (tokio's select! into select_priv_clean_pattern!): its tokens.
+			b.WriteString(tokensToSource(t.Orig))
+			continue
 		}
 		b.WriteString(t.Text)
 	}

@@ -1,6 +1,9 @@
 package mir
 
-import "github.com/TechDufus/go-rust/syntax"
+import (
+	"github.com/TechDufus/go-rust/interp"
+	"github.com/TechDufus/go-rust/syntax"
+)
 
 // Async bodies run as stackful coroutines: an async fn or block is a closure
 // over its body handed to the prelude's `__gr_async`, whose Coroutine future
@@ -27,7 +30,17 @@ func asyncFutureType(pos syntax.Pos, ret syntax.Type) syntax.Type {
 func (fb *fnBuilder) lowerAsyncBody(body *syntax.BlockExpr, ret syntax.Type, move bool, want *Type) Operand {
 	pos := body.Pos
 	cl := &syntax.ClosureExpr{ExprBase: syntax.ExprBase{Pos: pos}, Move: move, Ret: ret, Body: body}
-	f := fb.lowerExpr(cl, nil)
+	var clWant *Type
+	if ret == nil && len(body.Stmts) > 0 {
+		// The output the checker settled (`let body: Pin<&mut dyn Future<Output
+		// = Result<(), Box<dyn Error>>>> = body;`, tokio::main) is the tail's.
+		if es, ok := body.Stmts[len(body.Stmts)-1].(*syntax.ExprStmt); ok && !es.Semi {
+			if t := fb.l.inferredExpr(fb.def, es.Expr, fb.tyArgs); t != nil {
+				clWant = &Type{Kind: TyFnPtr, Ret: t}
+			}
+		}
+	}
+	f := fb.lowerExpr(cl, clWant)
 	if fb.err != nil {
 		return fb.unitOp()
 	}
@@ -84,7 +97,24 @@ func (fb *fnBuilder) lowerPinMethod(e *syntax.MethodCallExpr) (Operand, bool) {
 	if (e.Method == "set") != (len(e.Args) == 1) || len(e.Args) > 1 {
 		return Operand{}, false
 	}
-	// Only a place receiver: deciding needs its type before lowering it.
+	// A Pin projection receiver (`p.as_mut().get_mut()`): the projection is
+	// already the pointer, a reference into the pointee.
+	if mc, ok := unwrapParens(e.Recv).(*syntax.MethodCallExpr); ok && len(mc.Args) == 0 && (mc.Method == "as_mut" || mc.Method == "as_ref" || mc.Method == "into_ref") && fb.recvIsPin(mc.Recv) {
+		v := fb.lowerExpr(e.Recv, nil)
+		if vt := v.Type(); vt != nil && vt.Kind == TyRef && vt.Elem != nil {
+			dp := fb.derefPlace(fb.toPlace(v))
+			if e.Method == "set" {
+				nv := fb.coerce(fb.lowerExpr(e.Args[0], dp.Type), dp.Type)
+				fb.markMoved(nv)
+				fb.emitDropPlace(dp)
+				fb.emitAssign(dp, Rvalue{Kind: RvUse, Left: nv, Type: dp.Type})
+				return fb.unitOp(), true
+			}
+			return Operand{Kind: OpCopy, Place: fb.refOfPlace(dp, mut)}, true
+		}
+		return v, true
+	}
+	// Otherwise only a place receiver: deciding needs its type before lowering it.
 	switch unwrapParens(e.Recv).(type) {
 	case *syntax.PathExpr, *syntax.FieldExpr:
 	default:
@@ -93,6 +123,14 @@ func (fb *fnBuilder) lowerPinMethod(e *syntax.MethodCallExpr) (Operand, bool) {
 	rt := fb.syntacticExprType(e.Recv)
 	if rt == nil {
 		return Operand{}, false
+	}
+	// `Pin<&mut dyn Future<..>>`: MIR's borrowed trait object is the fat
+	// pointer itself, so Pin's projections are that pointer.
+	if rt.Kind == TyDynTrait && !rt.DynOwned && e.Method != "set" && fb.recvIsPin(e.Recv) {
+		p := fb.lowerPlace(e.Recv)
+		tmp := fb.newTemp(rt)
+		fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: Operand{Kind: OpCopy, Place: p}, Type: rt})
+		return Operand{Kind: OpCopy, Place: tmp}, true
 	}
 	// A reference to the Pin (`&mut Pin<&mut T>`): P is behind it.
 	peel := 0
@@ -106,6 +144,11 @@ func (fb *fnBuilder) lowerPinMethod(e *syntax.MethodCallExpr) (Operand, bool) {
 	pointee := rt.Elem
 	unique := e.Method == "get_unchecked_mut" || e.Method == "into_ref"
 	boxConv := rt.Kind == TyBox && (e.Method == "as_mut" || e.Method == "as_ref")
+	// A receiver the checker typed `Pin<P>` (`p.as_mut()` on Pin<&mut
+	// Option<T>>): Pin's inherent methods come before the pointee's.
+	if !unique && !boxConv && fb.recvIsPin(e.Recv) {
+		unique = true
+	}
 	if !unique && !boxConv {
 		switch pointee.Kind {
 		case TyStruct, TyEnum:
@@ -119,6 +162,12 @@ func (fb *fnBuilder) lowerPinMethod(e *syntax.MethodCallExpr) (Operand, bool) {
 						return Operand{}, false
 					}
 				}
+			}
+		case TyOption, TyResult:
+			// Neither has a `set`: `slot.set(v)` on `Pin<&mut Option<T>>`
+			// (tokio's Sleep) is Pin's. Their own as_mut / as_ref stay theirs.
+			if e.Method != "set" {
+				return Operand{}, false
 			}
 		default:
 			return Operand{}, false
@@ -146,4 +195,14 @@ func (fb *fnBuilder) lowerPinMethod(e *syntax.MethodCallExpr) (Operand, bool) {
 		return Operand{Kind: OpCopy, Place: tmp}, true
 	}
 	return Operand{Kind: OpCopy, Place: fb.refOfPlace(dp, mut)}, true
+}
+
+// recvIsPin reports whether the checker typed e as std's Pin<P> (or a
+// reference to one).
+func (fb *fnBuilder) recvIsPin(e syntax.Expr) bool {
+	t := fb.l.bodyTypesOf(fb.def).exprs[unwrapParens(e)]
+	for i := 0; i < 4 && t != nil && t.Def != nil && interp.TyShape(t) == "ref" && len(t.Args) == 1; i++ {
+		t = t.Args[0]
+	}
+	return t != nil && t.Def != nil && t.Def.Name == "Pin" && t.Def.Mod != nil && fb.l.cp.Std != nil && t.Def.Mod.Crate == fb.l.cp.Std
 }

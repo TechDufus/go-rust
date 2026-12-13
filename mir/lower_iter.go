@@ -1,6 +1,7 @@
 package mir
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/TechDufus/go-rust/interp"
@@ -458,13 +459,32 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 		case "into_iter":
 			if len(mc.Args) == 0 {
 				// `(&v).into_iter()` / `slice.into_iter()` yield references.
-				rp := fb.lowerPlace(mc.Recv)
+				var rp Place
+				if h := fb.ownedSourceHint(mc.Recv); h != nil {
+					rp = fb.toPlace(fb.lowerExpr(mc.Recv, h))
+				} else {
+					rp = fb.lowerPlace(mc.Recv)
+				}
 				p := fb.derefPlaceIfRef(rp)
 				if isIndexableColl(p.Type) {
 					if rp.Type != nil && rp.Type.Kind == TyRef {
 						return p, true, rp.Type.Mut, true
 					}
 					return p, p.Type.Kind == TySlice, p.Type.Kind == TySlice && p.Type.Mut, true
+				}
+				if len(rp.Projs) == 0 && !isPlaceExpr(mc.Recv) {
+					// The receiver is evaluated already (`side().into_iter()`):
+					// call into_iter on that value, not on a second evaluation.
+					synName := fmt.Sprintf("__gr_iter_src_%d", rp.Local)
+					fb.pushScope()
+					fb.bindName(synName, rp.Local)
+					res := fb.lowerMethodCall(&syntax.MethodCallExpr{
+						ExprBase: mc.ExprBase,
+						Recv:     &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: synName}}}},
+						Method:   mc.Method,
+					}, nil)
+					fb.popScope()
+					return fb.iterSourceTail(fb.toPlace(res))
 				}
 			}
 		}
@@ -532,7 +552,11 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 		fb.cur = exitBB
 		return vecP, false, false, true
 	}
-	p := fb.lowerPlace(src)
+	return fb.iterSourceTail(fb.lowerPlace(src))
+}
+
+// iterSourceTail classifies p, an evaluated iterator source, as resolveIterSource does.
+func (fb *fnBuilder) iterSourceTail(p Place) (base Place, yieldRef bool, yieldMut bool, ok bool) {
 	if p.Type != nil && p.Type.Kind == TyRef && isIndexableColl(p.Type.Elem) {
 		return fb.derefPlace(p), true, p.Type.Mut, true
 	}
@@ -560,6 +584,144 @@ func (fb *fnBuilder) resolveIterSource(src syntax.Expr) (base Place, yieldRef bo
 		}
 	}
 	return p, false, false, false
+}
+
+// ownedSourceHint is the type wanted of an owned pipeline source when the
+// collect target fixed the items (fb.iterItemHint): `Some(x)` is Option<A>,
+// `vec![..]` Vec<A>, an array literal [A; N].
+func (fb *fnBuilder) ownedSourceHint(e syntax.Expr) *Type {
+	a := fb.iterItemHint
+	if a == nil {
+		return nil
+	}
+	switch x := unwrapParens(e).(type) {
+	case *syntax.CallExpr:
+		if pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == "Some" && len(x.Args) == 1 {
+			return &Type{Kind: TyOption, Elem: a}
+		}
+	case *syntax.MacroExpr:
+		if x.Mac != nil && x.Mac.Path != nil && len(x.Mac.Path.Segments) > 0 && x.Mac.Path.Segments[len(x.Mac.Path.Segments)-1].Name == "vec" {
+			return &Type{Kind: TyVec, Elem: a}
+		}
+	case *syntax.ArrayExpr:
+		return &Type{Kind: TyArray, Elem: a, Len: int64(len(x.Elems))}
+	}
+	return nil
+}
+
+// collectItemHint is the item type A of `impl FromIterator<A> for C` when
+// want is such a user collection C and stages keep the source's item type.
+// With several impls (syn's Punctuated collects T and Pair<T, P>), the one
+// whose A is the nominal type the source's first item constructs is chosen.
+func (fb *fnBuilder) collectItemHint(want *Type, root syntax.Expr, stages []iterStage) *Type {
+	if want == nil || (want.Kind != TyStruct && want.Kind != TyEnum) {
+		return nil
+	}
+	for _, st := range stages {
+		switch st.kind {
+		case "into_iter", "filter", "take", "skip", "take_while", "skip_while", "rev", "peekable", "fuse", "inspect", "step_by":
+		default:
+			return nil
+		}
+	}
+	var cands []*Type
+	for _, tr := range fb.l.allTraits {
+		if tr.Name != "FromIterator" {
+			continue
+		}
+		for _, im := range tr.Impls {
+			if im.TraitPath == nil || im.Item == nil || len(im.TraitPath.Segments) == 0 {
+				continue
+			}
+			sub, ok := fb.l.matchImplSelf(im, want)
+			if !ok {
+				continue
+			}
+			ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+			if ga == nil || len(ga.Args) != 1 || ga.Args[0].Type == nil {
+				continue
+			}
+			gset := map[string]bool{}
+			for _, gp := range im.Item.Generics.Params {
+				if gp.Kind == syntax.TypeParam {
+					gset[gp.Name] = true
+				}
+			}
+			if mentionsUnboundParam(ga.Args[0].Type, gset, sub) {
+				continue
+			}
+			if a := fb.l.resolveType(ga.Args[0].Type, im.Mod, want, sub); a != nil && a.Kind != TyUnit {
+				cands = append(cands, a)
+			}
+		}
+	}
+	if len(cands) == 1 {
+		return cands[0]
+	}
+	head := fb.sourceItemHead(root)
+	if head == "" {
+		return nil
+	}
+	var pick *Type
+	for _, a := range cands {
+		name := ""
+		if a.Kind == TyEnum {
+			if ed := fb.l.enumDefs[a.Name]; ed != nil {
+				name = ed.Name
+			}
+		} else if a.Kind == TyStruct {
+			if sd := fb.l.structDefs[a.Name]; sd != nil {
+				name = sd.Name
+			}
+		}
+		if name == head {
+			if pick != nil {
+				return nil
+			}
+			pick = a
+		}
+	}
+	return pick
+}
+
+// sourceItemHead names the type the first item of an owned source literal
+// constructs (`Some(Pair::End(x))`, `[Pair::End(x), ..]` -> "Pair"), or "".
+func (fb *fnBuilder) sourceItemHead(root syntax.Expr) string {
+	if mc, ok := unwrapParens(root).(*syntax.MethodCallExpr); ok && mc.Method == "into_iter" {
+		root = mc.Recv
+	}
+	var item syntax.Expr
+	switch x := unwrapParens(root).(type) {
+	case *syntax.CallExpr:
+		if pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr); ok && pe.Path != nil && len(pe.Path.Segments) == 1 && pe.Path.Segments[0].Name == "Some" && len(x.Args) == 1 {
+			item = x.Args[0]
+		}
+	case *syntax.ArrayExpr:
+		if len(x.Elems) > 0 {
+			item = x.Elems[0]
+		}
+	}
+	var p *syntax.Path
+	switch x := unwrapParens(item).(type) {
+	case *syntax.CallExpr:
+		if pe, ok := unwrapParens(x.Fn).(*syntax.PathExpr); ok {
+			p = pe.Path
+		}
+	case *syntax.PathExpr:
+		p = x.Path
+	}
+	if p == nil {
+		return ""
+	}
+	switch d := fb.l.cp.ResolveValue(p, fb.mod).(type) {
+	case *interp.VariantDef:
+		if d.Def != nil {
+			return d.Def.Name
+		}
+	case *interp.TypeDef:
+		return d.Name
+	}
+	return ""
 }
 
 func isIndexableColl(t *Type) bool {
@@ -610,7 +772,10 @@ func (fb *fnBuilder) lowerChainedCollect(recv syntax.Expr, want *Type, pos synta
 	if p, ok := fb.byRefStdRoot(root, stages); ok {
 		return fb.lowerCustomIterCollect(p, stages, want, pos)
 	}
+	savedHint := fb.iterItemHint
+	fb.iterItemHint = fb.collectItemHint(want, root, stages)
 	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
+	fb.iterItemHint = savedHint
 	if !ok {
 		if base.Type != nil {
 			if op, cok := fb.lowerCustomIterCollect(base, stages, want, pos); cok {

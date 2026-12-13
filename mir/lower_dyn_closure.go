@@ -975,6 +975,14 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	retTy := UnitTy
 	if cl.Ret != nil {
 		retTy = fb.l.resolveType(cl.Ret, fb.mod, fb.selfTy, fb.tyArgs)
+	} else if t := fb.l.inferredExpr(fb.def, cl.Body, fb.tyArgs); (wantRet == nil || wantRet.Kind == TyUnit) && t != nil && t.Kind != TyUnit && t.Kind != TyNever && !fb.l.holdsPlaceholder(t, 0) {
+		// No annotation and no usable wanted result (tokio's poll_delay:
+		// `let delay_poll = || match delay.poll(cx) { .. }` called in one
+		// branch, passed to `impl FnOnce() -> R` in the other, whose open
+		// R reads as `()`): the checker's type of the body is the result. A
+		// truly `()`-wanted closure has a `()` body, so this never overrides
+		// a real unit signature.
+		retTy, wantRet = t, t
 	} else if wantRet != nil {
 		retTy = wantRet
 	}

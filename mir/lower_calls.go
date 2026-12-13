@@ -4516,6 +4516,86 @@ func (fb *fnBuilder) patchClosureRetType(ct *closureReturnTarget, finalTy *Type)
 			}
 		}
 	}
+	fb.retypePartialInstances(finalTy)
+}
+
+// retypePartialInstances retypes the locals of the function being built
+// whose type is an instance of one of final's enums (final or an enum
+// argument of it, recursively) built before some of its type arguments were
+// known (a nil argument): tokio's select! returns `Ready(Out::_0(v))`,
+// `Ready(Out::_1(()))` and a tail `if p { Pending } else { Ready(Out::Disabled) }`
+// from one closure, each a partial `Out`, all of them the final `Out<i32, ()>`.
+func (fb *fnBuilder) retypePartialInstances(final *Type) {
+	var targets []*Type
+	var collect func(t *Type, depth int)
+	collect = func(t *Type, depth int) {
+		if t == nil || t.Kind != TyEnum || depth > 4 {
+			return
+		}
+		targets = append(targets, t)
+		for _, a := range fb.l.enumSubs[t.Name] {
+			collect(a, depth+1)
+		}
+	}
+	collect(final, 0)
+	if len(targets) == 0 {
+		return
+	}
+	retyped := map[LocalID]*Type{}
+	for id := range fb.fn.Locals {
+		lt := fb.fn.Locals[id].Type
+		for _, c := range targets {
+			if fb.l.partialInstanceOf(lt, c, 0) {
+				fb.fn.Locals[id].Type = c
+				retyped[LocalID(id)] = c
+				break
+			}
+		}
+	}
+	if len(retyped) == 0 {
+		return
+	}
+	for _, bb := range fb.fn.Blocks {
+		for si := range bb.Stmts {
+			st := &bb.Stmts[si]
+			c, ok := retyped[st.Place.Local]
+			if !ok || st.Kind != StmtAssign || len(st.Place.Projs) != 0 {
+				continue
+			}
+			st.Place.Type = c
+			st.Rvalue.Type = c
+			if st.Rvalue.Kind == RvAggregate && st.Rvalue.AggKind == AggEnum {
+				st.Rvalue.AggName = c.Name
+			}
+		}
+	}
+}
+
+// partialInstanceOf reports whether t is a different instance of c's enum
+// whose type arguments are c's except for some that are still nil (or are
+// themselves partial instances of c's).
+func (l *lowerer) partialInstanceOf(t, c *Type, depth int) bool {
+	if t == nil || c == nil || t.Kind != TyEnum || c.Kind != TyEnum || t.Name == c.Name || depth > 4 {
+		return false
+	}
+	td := l.enumDefs[c.Name]
+	if td == nil || l.enumDefs[t.Name] != td || len(td.Generics) == 0 {
+		return false
+	}
+	st, sc := l.enumSubs[t.Name], l.enumSubs[c.Name]
+	for _, g := range td.Generics {
+		a, b := st[g], sc[g]
+		switch {
+		case a == nil:
+		case b == nil:
+			return false
+		case TypeEq(a, b):
+		case l.partialInstanceOf(a, b, depth+1):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // retypeNoneFields gives the payload operands of the enum aggregate at
@@ -4534,7 +4614,19 @@ func (fb *fnBuilder) retypeNoneFields(bb *BasicBlock, idx int, final *Type) {
 			continue
 		}
 		ft := fields[i].Type
-		if ft == nil || ft.Kind != TyOption || TypeEq(op.Place.Type, ft) {
+		if ft == nil || TypeEq(op.Place.Type, ft) {
+			continue
+		}
+		if ft.Kind == TyResult {
+			// `return Ready(o.err().map(Result::Err).unwrap())` before the
+			// `Ready(Ok((a, b)))` that fixes the Ok type (tokio's
+			// try_join!): the temps the value went through take it too.
+			if fb.retypeLocalDeep(op.Place.Local, ft, 0) {
+				bb.Stmts[idx].Rvalue.Elems[i].Place.Type = ft
+			}
+			continue
+		}
+		if ft.Kind != TyOption && ft.Kind != TyEnum {
 			continue
 		}
 		for j := idx - 1; j >= 0; j-- {
@@ -4542,15 +4634,90 @@ func (fb *fnBuilder) retypeNoneFields(bb *BasicBlock, idx int, final *Type) {
 			if s.Kind != StmtAssign || s.Place.Local != op.Place.Local || len(s.Place.Projs) != 0 {
 				continue
 			}
-			if s.Rvalue.Kind == RvIntrinsic && s.Rvalue.Intrinsic == "option_none" {
+			retype := func() {
 				fb.fn.Locals[op.Place.Local].Type = ft
 				s.Place.Type = ft
 				s.Rvalue.Type = ft
 				bb.Stmts[idx].Rvalue.Elems[i].Place.Type = ft
 			}
+			switch {
+			case ft.Kind == TyOption && s.Rvalue.Kind == RvIntrinsic && s.Rvalue.Intrinsic == "option_none":
+				retype()
+			case ft.Kind == TyEnum && s.Rvalue.Kind == RvAggregate && s.Rvalue.AggKind == AggEnum && s.Rvalue.AggName != ft.Name &&
+				fb.l.enumDefs[s.Rvalue.AggName] != nil && fb.l.enumDefs[s.Rvalue.AggName] == fb.l.enumDefs[ft.Name]:
+				// `Ready(Out::_0(v))` built while Out's other argument was
+				// open (tokio's select!): the inner instance is the final one.
+				retype()
+				s.Rvalue.AggName = ft.Name
+				fb.retypeNoneFields(bb, j, ft)
+			}
 			break
 		}
 	}
+}
+
+// retypeLocalDeep gives local id type t when t refines its current type
+// (a `()` Ok / Option payload placeholder filled in), along with every
+// statement assigning it and, through option_unwrap / option_some /
+// result_ok / result_err / plain copies, the temps its value came from.
+func (fb *fnBuilder) retypeLocalDeep(id LocalID, t *Type, depth int) bool {
+	if depth > 8 || int(id) >= len(fb.fn.Locals) || t == nil {
+		return false
+	}
+	old := fb.fn.Locals[id].Type
+	if TypeEq(old, t) {
+		return true
+	}
+	if old == nil || old.Kind != t.Kind || !TypeEq(fb.refineMerged(old, t), t) {
+		return false
+	}
+	fb.fn.Locals[id].Type = t
+	src := func(op Operand, want *Type) {
+		if op.Kind == OpCopy && len(op.Place.Projs) == 0 && want != nil {
+			fb.retypeLocalDeep(op.Place.Local, want, depth+1)
+		}
+	}
+	for _, bb := range fb.fn.Blocks {
+		for si := range bb.Stmts {
+			st := &bb.Stmts[si]
+			if st.Kind != StmtAssign || st.Place.Local != id || len(st.Place.Projs) != 0 {
+				continue
+			}
+			st.Place.Type = t
+			st.Rvalue.Type = t
+			rv := &st.Rvalue
+			switch {
+			case rv.Kind == RvUse:
+				src(rv.Left, t)
+				if rv.Left.Kind == OpCopy && len(rv.Left.Place.Projs) == 0 {
+					rv.Left.Place.Type = fb.fn.Locals[rv.Left.Place.Local].Type
+				}
+			case rv.Kind == RvIntrinsic && len(rv.Elems) > 0:
+				switch rv.Intrinsic {
+				case "option_unwrap", "option_expect":
+					src(rv.Elems[0], &Type{Kind: TyOption, Elem: t})
+				case "option_some":
+					if t.Kind == TyOption {
+						src(rv.Elems[0], t.Elem)
+					}
+				case "result_ok":
+					if t.Kind == TyResult {
+						src(rv.Elems[0], t.Ok)
+					}
+				case "result_err":
+					if t.Kind == TyResult {
+						src(rv.Elems[0], t.Err)
+					}
+				}
+				for k := range rv.Elems {
+					if op := rv.Elems[k]; op.Kind == OpCopy && len(op.Place.Projs) == 0 {
+						rv.Elems[k].Place.Type = fb.fn.Locals[op.Place.Local].Type
+					}
+				}
+			}
+		}
+	}
+	return true
 }
 
 // sliceToVec builds a Vec from an array or slice operand v (place vp): an
@@ -6783,7 +6950,7 @@ func (fb *fnBuilder) tryLowerStdCall(p *syntax.Path, args []syntax.Expr, want *T
 					cp.Mut = true
 					cp.FatPtr = last == "into_raw"
 					tmp := fb.newTemp(&cp)
-					fb.emitAssign(tmp, Rvalue{Kind: RvUse, Left: bOp, Type: &cp})
+					fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: bOp, CastTy: &cp, Type: &cp})
 					return Operand{Kind: OpCopy, Place: tmp}, true
 				}
 				return bOp, true
@@ -12776,6 +12943,11 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			var elemW *Type
 			if want != nil && want.Kind == TyOption {
 				elemW = want.Elem
+			} else if t := fb.l.inferredExpr(fb.def, e, fb.tyArgs); t != nil && t.Kind == TyOption && t.Elem != nil && !fb.l.holdsPlaceholder(t.Elem, 0) {
+				// `o.err().map(Result::Err).unwrap()` (tokio's try_join!): the
+				// ctor's other type parameter is fixed only by a later use,
+				// which the checker saw.
+				elemW = t.Elem
 			}
 			mapped := fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: valF}, elemW, e.Pos)
 			outOpt := &Type{Kind: TyOption, Elem: mapped.Type()}
@@ -12801,6 +12973,8 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			var okW *Type
 			if want != nil && want.Kind == TyResult {
 				okW = want.Ok
+			} else if t := fb.l.inferredExpr(fb.def, e, fb.tyArgs); t != nil && t.Kind == TyResult && t.Ok != nil && !fb.l.holdsPlaceholder(t.Ok, 0) {
+				okW = t.Ok
 			}
 			mapped := fb.applyMapper(e.Args[0], Operand{Kind: OpCopy, Place: okF}, okW, e.Pos)
 			outRes := &Type{Kind: TyResult, Ok: mapped.Type(), Err: bty.Err}
@@ -16484,6 +16658,22 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			return Operand{Kind: OpCopy, Place: res}
 		}
 
+	case "as_pin_mut", "as_pin_ref":
+		// `Pin<&mut Option<T>>::as_pin_mut` -> Option<Pin<&mut T>>: MIR's Pin is
+		// its pointer, so a receiver already reborrowed by Option's own
+		// `as_mut()` (Option<&mut T>, tokio's Sleep) is the result itself.
+		if bty.Kind == TyOption && len(e.Args) == 0 {
+			if bty.Elem != nil && bty.Elem.Kind == TyRef {
+				return Operand{Kind: OpCopy, Place: base}
+			}
+			isMut := e.Method == "as_pin_mut"
+			ot := &Type{Kind: TyOption, Elem: &Type{Kind: TyRef, Elem: bty.Elem, Mut: isMut}}
+			refP := fb.refOfPlace(base, isMut)
+			tmp := fb.newTemp(ot)
+			fb.emitAssign(tmp, Rvalue{Kind: RvIntrinsic, Intrinsic: "option_as_ref", Elems: []Operand{{Kind: OpCopy, Place: refP}}, Type: ot})
+			return Operand{Kind: OpCopy, Place: tmp}
+		}
+
 	case "as_mut":
 		if bty.Kind == TyPtr && bty.RawPtr && len(e.Args) == 0 {
 			return fb.lowerRawPtrAsRef(base, true)
@@ -17670,6 +17860,14 @@ func (fb *fnBuilder) lowerStdMethod(recvPlace Place, e *syntax.MethodCallExpr, w
 			}
 			if (want.Kind == TyHashSet || want.Kind == TyHashMap) && (bty.Kind == TyArray || bty.Kind == TyVec) {
 				return fb.fillMapSet(Operand{Kind: OpCopy, Place: base}, want, e.Pos)
+			}
+			if rt := recvPlace.Type; rt != nil && rt.Kind == TyRef && rt.Elem != nil && want.Kind == TyPtr && !want.RawPtr && TypeEq(want, nonNullTy(rt.Elem)) {
+				// std's `From<&T> / From<&mut T> for NonNull<T>` (tokio's
+				// `(&self.inner).into()` for a timer entry): the reference's
+				// address.
+				tmp := fb.newTemp(want)
+				fb.emitAssign(tmp, Rvalue{Kind: RvCast, Left: Operand{Kind: OpCopy, Place: recvPlace}, CastTy: want, Type: want})
+				return Operand{Kind: OpCopy, Place: tmp}
 			}
 			if !TypeEq(bty, want) {
 				if fn, st, sub := fb.l.lookupTraitMethodMatching(want, "From", "from", []*Type{bty}, want); fn != nil {

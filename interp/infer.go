@@ -197,7 +197,15 @@ func isFloatCon(t *term) bool { return t.k == tCon && isFloatDef(t.def) }
 
 func (in *inferer) unify(a, b *term) bool {
 	a, b = find(a), find(b)
-	if a == b || a.k == tErr || b.k == tErr {
+	if a == b {
+		return true
+	}
+	if a.k == tErr || b.k == tErr {
+		// `let body: Pin<&mut dyn Future<Output = u64>> = body;` (tokio::main):
+		// the async block's output is the trait object's Output.
+		if a.futureOut != nil && b.futureOut != nil {
+			in.unify(a.futureOut, b.futureOut)
+		}
 		return true
 	}
 	if a.k == tVar {
@@ -992,6 +1000,11 @@ func (in *inferer) fromTyOpt(t *Ty, sub map[string]*term, useDefaults bool) *ter
 		if in.ck.allCrates && len(t.TraitArgs) == 0 && len(t.Assoc) == 0 {
 			return &term{k: tErr, id: t}
 		}
+		if len(t.Traits) == 1 && t.Traits[0] != nil && t.Traits[0].Name == "Future" && t.Traits[0].Mod != nil && t.Traits[0].Mod.Crate == in.ck.in.g.std {
+			if out := t.Assoc["Output"]; out != nil {
+				return &term{k: tErr, futureOut: in.fromTy(out, sub)}
+			}
+		}
 		return errT
 	default:
 		return errT
@@ -1222,6 +1235,10 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 			if it, ok := p.Type.(*syntax.ImplTraitType); ok {
 				if ft := in.fnBound(it.Bounds, fd, sub); ft != nil {
 					params[off+i] = ft
+				} else if find(params[off+i]).k == tErr && boundsHaveTypeArgs(it.Bounds) {
+					// The argument's own type, so a bound with type arguments
+					// (an obligation, see boundObligations) can be selected on it.
+					params[off+i] = newVar(litNone)
 				}
 			} else if len(names) == 0 && len(own) == 0 && inferTypeHasFnPtr(p.Type) {
 				params[off+i] = in.resolveTerm(p.Type)
@@ -1331,4 +1348,22 @@ func (in *inferer) resolve(t syntax.Type) *term {
 		return errT
 	}
 	return in.resolveTerm(t)
+}
+
+// boundsHaveTypeArgs reports whether some bound names a trait with
+// angle-bracketed type arguments (`impl IntoResettable<ValueRange>`).
+func boundsHaveTypeArgs(bs []syntax.Bound) bool {
+	for _, b := range bs {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		if ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args; ga != nil && !ga.Paren {
+			for _, a := range ga.Args {
+				if a.Type != nil && a.AssocName == "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

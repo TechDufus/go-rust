@@ -1395,6 +1395,31 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 			}
 			in.rangeElems[e] = lo
 		}
+		// A numeric range is its Range* struct over the end type (`num_args(1..)`
+		// selects `impl From<RangeFrom<usize>>` through it); others stay open.
+		var elem *term
+		switch {
+		case lo != nil && numeric(lo) && (hi == nil || numeric(hi)):
+			elem = lo
+		case lo == nil && hi != nil && numeric(hi):
+			elem = hi
+		}
+		if elem != nil {
+			name := "Range"
+			switch {
+			case e.Lo == nil && e.Inclusive:
+				name = "RangeToInclusive"
+			case e.Lo == nil:
+				name = "RangeTo"
+			case e.Hi == nil:
+				name = "RangeFrom"
+			case e.Inclusive:
+				name = "RangeInclusive"
+			}
+			if d := rangeDefs[name]; d != nil {
+				return con(d, elem)
+			}
+		}
 		return errT
 	case *syntax.MacroExpr:
 		var x syntax.Expr
@@ -1645,7 +1670,7 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			t.abi = normABI(d.Item.Sig.ABI)
 		}
 		in.unconstrainedParams(d, last, startPos(e), sub)
-		if obls := in.boundObligations(d, sub); len(obls) > 0 {
+		if obls := in.boundObligations(d, sub, params...); len(obls) > 0 {
 			if in.fnObls == nil {
 				in.fnObls = map[*term][]*obligation{}
 			}
@@ -1697,6 +1722,10 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			if t := in.siblingTraitImplFn(p, d); t != nil {
 				return t
 			}
+			// `Arg::default()` of a type deriving Default: a fn returning it.
+			if d.Trait == nil && d.Name == "default" && d.Ty.known() && (d.Ty.Def.Kind == TDStruct || d.Ty.Def.Kind == TDEnum) && d.Ty.Def.Derives["Default"] && d.Ty.Def.Mod != nil && ck.ownCrate(d.Ty.Def.Mod.Crate) {
+				return &term{k: tFn, args: []*term{in.fromTyNoDefaults(d.Ty, nil)}}
+			}
 			return errT
 		}
 		if fd.Item == nil || fd.Item.Sig.Async {
@@ -1717,7 +1746,7 @@ func (in *inferer) path(e *syntax.PathExpr) *term {
 			t.unsafeFn = fd.Item.Sig.Unsafe
 			t.abi = normABI(fd.Item.Sig.ABI)
 		}
-		if obls := in.boundObligations(fd, sub); len(obls) > 0 {
+		if obls := in.boundObligations(fd, sub, params...); len(obls) > 0 {
 			if in.fnObls == nil {
 				in.fnObls = map[*term][]*obligation{}
 			}
@@ -1927,6 +1956,11 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			if e.Turbo == nil && exp != nil {
 				if t := find(exp); t.k == tCon && t.def == vecDef && len(t.args) == 1 {
 					in.try(t.args[0], it.args[0])
+				} else if t.k == tCon && t.def == boxDef && len(t.args) == 1 {
+					// `Box<[T]>` (tokio's local run queue buffer).
+					if s := find(t.args[0]); s.k == tSlice && len(s.args) == 1 {
+						in.try(s.args[0], it.args[0])
+					}
 				}
 			} else if e.Turbo != nil && !e.Turbo.Paren && len(e.Turbo.Args) == 1 && e.Turbo.Args[0].Type != nil {
 				if t := in.vecTurbo(e.Turbo.Args[0].Type); t != nil {
@@ -2027,7 +2061,7 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		// Only the user's own signatures: gorust's std is written to run,
 		// not to match std's signatures.
 		if m != nil && m.fn != nil && m.fn.Impl != nil && m.fn.Item != nil && !m.fn.Item.Sig.Async && m.fn.Mod != nil && ck.ownCrate(m.fn.Mod.Crate) {
-			if m.fn.Impl.Trait == nil && !m.fn.Item.Vis.Pub && !ck.mod.within(m.fn.Mod) {
+			if m.fn.Impl.Trait == nil && (!m.fn.Item.Vis.Pub && !ck.mod.within(m.fn.Mod) || !ck.visAllows(ck.mod, m.fn.Mod, m.fn.Item.Vis)) {
 				fd = in.pickInScopeTraitMethod(base.def, e.Method)
 			} else {
 				fd = m.fn
@@ -2053,6 +2087,18 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 		}
 		if t := in.stdMethod(e, recv); t != nil {
 			return t
+		}
+		// Through a RefCell / lock guard (derefTarget above), which has no
+		// methods of its own: `cell.borrow_mut().take()` is Option::take on
+		// the cell's value. (Pin, Box and Rc keep their own: `p.as_mut()` on
+		// a `Pin<&mut Option<T>>` is Pin's.)
+		if b := in.autoderef(recv); b != base && b.k == tCon && b.def != nil && b.def.Kind == TDNative {
+			switch b.def.Name {
+			case "Ref", "RefMut", "MutexGuard", "RwLockReadGuard", "RwLockWriteGuard":
+				if t := in.stdMethod(e, base); t != nil {
+					return t
+				}
+			}
 		}
 		in.exprs(e.Args)
 		return errT
@@ -2091,7 +2137,7 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	}
 	// `head.store(shared)` with `fn store<P: Pointer<T>>(&self, p: P)`: the
 	// impl selected for the argument's type fixes the bound's arguments.
-	if obls := in.boundObligations(fd, sub); len(obls) > 0 {
+	if obls := in.boundObligations(fd, sub, params...); len(obls) > 0 {
 		in.selectImpls(obls)
 	}
 	in.checkMethodArgAmbig(e, fd, params, sub)
@@ -2138,7 +2184,7 @@ func (in *inferer) structField(x *term, name string) *term {
 	if !ok {
 		return nil
 	}
-	if f := &d.Fields[i]; f.Private && !in.ck.mod.within(d.Mod) {
+	if f := &d.Fields[i]; f.Private && !in.ck.mod.within(d.Mod) || !in.ck.visAllows(in.ck.mod, d.Mod, fieldVis(d, i)) {
 		return nil
 	}
 	sub := map[string]*term{}

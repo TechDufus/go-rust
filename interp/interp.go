@@ -2683,6 +2683,10 @@ func (in *Interp) evalRange(e *syntax.RangeExpr, fr *Frame, want *Ty) Value {
 	var et *Ty
 	if want.known() && len(want.Args) == 1 {
 		et = want.arg(0)
+	} else if t := in.g.exprTypes[e]; t.known() && len(t.Args) == 1 && t.arg(0).known() {
+		// `num_args(1..)`: the checker fixed the end type through the
+		// callee's bound (`impl From<RangeFrom<usize>>`).
+		et = t.arg(0)
 	}
 	var lo, hi Value
 	hasLo, hasHi := e.Lo != nil, e.Hi != nil

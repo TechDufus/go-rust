@@ -1981,7 +1981,36 @@ func (in *Interp) collect(it Iter, t *Ty, pos syntax.Pos) Value {
 	if f := collectors[t.Def.Name]; f != nil && t.Def.Kind == TDNative {
 		return f(in, it, t, pos)
 	}
-	// User FromIterator impls.
+	// User FromIterator impls. With several (syn's Punctuated collects T and
+	// Pair<T, P>), the items are gathered first and the impl whose trait
+	// argument the first item's type matches builds the value.
+	var fromImpls []*Impl
+	for _, im := range t.Def.Impls {
+		if im.Trait != nil && im.Trait.Name == "FromIterator" && im.Fns["from_iter"] != nil && in.implMatchesTy(im, t) {
+			fromImpls = append(fromImpls, im)
+		}
+	}
+	if len(fromImpls) > 1 {
+		var items []Value
+		for {
+			v, ok := it.Next(in, nil)
+			if !ok {
+				break
+			}
+			items = append(items, v)
+		}
+		pick := fromImpls[0]
+		if len(items) > 0 {
+			vt := in.valueTy(items[0])
+			for _, im := range fromImpls {
+				if in.implMatchesTraitArgs(im, []*Ty{vt}) {
+					pick = im
+					break
+				}
+			}
+		}
+		return in.callUser(pick.Fns["from_iter"], []Value{iterV(newSliceIter(items, iterValue))}, in.implTyArgs(pick, t, nil), t, t, pos)
+	}
 	if f, im, _, _ := in.findAssoc(t, "from_iter", nil); f != nil {
 		return in.callUser(f, []Value{iterV(it)}, in.implTyArgs(im, t, nil), t, t, pos)
 	}

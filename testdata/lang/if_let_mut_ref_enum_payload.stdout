@@ -1,0 +1,3 @@
+Ident(PatIdent { by_ref: None, mutability: Some(2), name: "v" })
+Ident(PatIdent { by_ref: None, mutability: None, name: "w" })
+Ident(PatIdent { by_ref: Some(1), mutability: None, name: "x!" }) Wild

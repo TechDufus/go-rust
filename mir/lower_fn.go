@@ -105,6 +105,10 @@ type fnBuilder struct {
 	// init that yields an untyped pointer (`NonNull::dangling()`,
 	// `p.cast()`, possibly in if arms): a later `x.as_ptr()` argument types it.
 	ptrCastLet bool
+	// iterItemHint is the item type a collect target fixes (a user
+	// FromIterator<A> collection), set while the pipeline's source is lowered
+	// so an owned source (`Some(Pair::End(x))`, `vec![..]`) takes A.
+	iterItemHint *Type
 	// constTemps are temporaries dropped at the end of their statement: a
 	// dropping const's value used as a place (`BAR.0`), or an owned receiver
 	// a `&self` method borrows (`make().vals()`).

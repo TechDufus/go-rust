@@ -1,0 +1,5 @@
+side 3
+[3]
+Pred { name: "T", bounds: Punctuated { inner: [], last: Some(7) } }
+Punctuated { inner: [(1, Plus)], last: Some(2) }
+Punctuated { inner: [(4, Plus), (5, Plus)], last: None }

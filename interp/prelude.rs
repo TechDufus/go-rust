@@ -525,6 +525,19 @@ pub mod option {
                 None => None,
             }
         }
+        // `Pin<&mut Option<T>>::as_pin_mut` (Pin is its pointer here).
+        pub fn as_pin_mut(&mut self) -> Option<&mut T> {
+            match self {
+                Some(x) => Some(x),
+                None => None,
+            }
+        }
+        pub fn as_pin_ref(&self) -> Option<&T> {
+            match self {
+                Some(x) => Some(x),
+                None => None,
+            }
+        }
         pub fn as_deref(&self) -> Option<&T> {
             match self {
                 Some(x) => Some(&**x),

@@ -327,6 +327,21 @@ func (in *inferer) extraStdPath(p *syntax.Path) *term {
 		tv := &term{k: tVar, gen: true}
 		f := &term{k: tFn, args: []*term{tv}, id: fnBoundTag{}}
 		return &term{k: tFn, args: []*term{f, con(jDef, tv)}, id: "std::thread::spawn"}
+	case "repeat_with", "from_fn":
+		// `iter::repeat_with(f)` (`f: FnMut() -> T`) / `iter::from_fn(f)`
+		// (`f: FnMut() -> Option<T>`) iterate T: a closure whose result is
+		// fixed only by the later `collect()` target (tokio's
+		// `repeat_with(|| UnsafeCell::new(MaybeUninit::uninit()))`).
+		if qual != "iter" && (qual != "" || !in.importedFromStd(last.Name, "iter")) {
+			return nil
+		}
+		tv := &term{k: tVar, gen: true}
+		out := tv
+		if last.Name == "from_fn" {
+			out = con(optionDef, tv)
+		}
+		f := &term{k: tFn, args: []*term{out}, id: fnBoundTag{}}
+		return &term{k: tFn, args: []*term{f, con(iterDef, tv)}, id: "std::iter::" + last.Name}
 	}
 	return nil
 }

@@ -181,6 +181,12 @@ impl<T, E> Result<T, E> {
 
 impl<T> Box<T> {
     fn new(x: T) -> Box<T>;
+    fn pin(x: T) -> Pin<Box<T>>;
+}
+
+impl<P> Pin<P> {
+    fn new(pointer: P) -> Pin<P>;
+    unsafe fn new_unchecked(pointer: P) -> Pin<P>;
 }
 
 impl<T> Rc<T> {
@@ -198,6 +204,17 @@ impl<T> RefCell<T> {
     fn new(value: T) -> RefCell<T>;
     fn borrow(&self) -> Ref<T>;
     fn borrow_mut(&self) -> RefMut<T>;
+}
+
+impl<T> UnsafeCell<T> {
+    fn new(value: T) -> UnsafeCell<T>;
+    fn get(&self) -> *mut T;
+}
+
+impl<T> MaybeUninit<T> {
+    fn new(val: T) -> MaybeUninit<T>;
+    fn uninit() -> MaybeUninit<T>;
+    fn zeroed() -> MaybeUninit<T>;
 }
 
 impl AtomicBool {

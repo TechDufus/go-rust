@@ -3317,8 +3317,10 @@ func (l *lowerer) implBoundsMatch(im *interp.Impl, sub map[string]*Type) bool {
 				if !isFn && ct.Kind == TyStruct {
 					isFn = l.closureTypes[ct.Name] != nil
 				}
-				if !isFn && ct.Kind == TyBox {
-					isFn = l.isDynFnType(ct.Elem)
+				if !isFn && ct.Kind == TyBox && ct.Elem != nil {
+					// `Box<F>` with F a closure, fn pointer or `dyn Fn*` is
+					// itself Fn* (tokio's BlockingTask<Box<closure>>).
+					isFn = l.isDynFnType(ct.Elem) || ct.Elem.Kind == TyFnPtr || ct.Elem.Kind == TyStruct && l.closureTypes[ct.Elem.Name] != nil
 				}
 				if !isFn {
 					return false

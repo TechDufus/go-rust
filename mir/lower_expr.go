@@ -3842,6 +3842,13 @@ func refineMergedType(a, b *Type) *Type {
 		if isDefaultGenericTy(a) && b.Elem != nil && b.Elem.Kind == TyUnit {
 			return b
 		}
+		// `Option<Result<(), E>>` then `Option<Result<T, E>>`: the payload's
+		// own placeholder is refined.
+		if a.Elem != nil && b.Elem != nil && a.Elem.Kind == b.Elem.Kind && (a.Elem.Kind == TyResult || a.Elem.Kind == TyOption || a.Elem.Kind == TyTuple) {
+			if e := refineMergedType(a.Elem, b.Elem); !TypeEq(e, a.Elem) {
+				return &Type{Kind: TyOption, Elem: e}
+			}
+		}
 		return a
 	}
 	if a.Kind == TyResult && b.Kind == TyResult {
@@ -3886,7 +3893,18 @@ func (l *lowerer) holdsPlaceholder(t *Type, depth int) bool {
 		return true
 	}
 	if t.Kind == TyEnum {
-		for _, a := range l.enumSubs[t.Name] {
+		subs := l.enumSubs[t.Name]
+		if td := l.enumDefs[t.Name]; td != nil {
+			for _, g := range td.Generics {
+				// A missing argument is an instance built before that
+				// parameter was known (tokio's select! `Out::_0(v)` while
+				// `_1` is still open).
+				if subs[g] == nil {
+					return true
+				}
+			}
+		}
+		for _, a := range subs {
 			if l.holdsPlaceholder(a, depth+1) {
 				return true
 			}
@@ -3925,6 +3943,11 @@ func (l *lowerer) refineMergedEnum(a, b *Type) *Type {
 	for i, g := range td.Generics {
 		ta, tb := sa[g], sb[g]
 		switch {
+		case ta == nil && tb != nil:
+			// A missing argument (the instance was built before it was known)
+			// takes the other's, `()` included (tokio's select! `Out<_0, ()>`).
+			gargs[i] = tb
+			changed = true
 		case unknown(ta) && !unknown(tb):
 			gargs[i] = tb
 			changed = true
@@ -3932,6 +3955,13 @@ func (l *lowerer) refineMergedEnum(a, b *Type) *Type {
 			// `Ready(None)` (Poll<Option<i32>> placeholder) then
 			// `Ready(Some(out))`: the placeholder argument is refined.
 			r := refineMergedType(ta, tb)
+			if TypeEq(r, ta) && ta.Kind == TyEnum && tb.Kind == TyEnum {
+				// `Poll<Out<i32, _>>` then `Poll<Out<_, ()>>`: the inner
+				// enum's arguments merge.
+				if e := l.refineMergedEnum(ta, tb); e != nil {
+					r = e
+				}
+			}
 			if TypeEq(r, ta) {
 				return nil
 			}
@@ -4034,7 +4064,7 @@ func (fb *fnBuilder) lowerIf(x *syntax.IfExpr, want *Type) Operand {
 			if scrutWant == nil {
 				scrutWant = fb.inferEnumTypeFromPat(le.Pat)
 			}
-			scrutOp = fb.lowerExpr(le.X, scrutWant)
+			scrutOp = fb.lowerExpr(le.X, refScrutWant(le.X, scrutWant))
 		}
 		letScrut = fb.toPlace(scrutOp)
 		fb.matchPatBranch(letPat, letScrut, thenBB, elseBB)
@@ -4967,7 +4997,7 @@ func (fb *fnBuilder) lowerWhile(x *syntax.WhileExpr) Operand {
 		}
 		first := len(fb.fn.Locals)
 		restoreStmt := fb.enterStmt()
-		letScrut = fb.toPlace(fb.lowerExpr(le.X, patHint))
+		letScrut = fb.toPlace(fb.lowerExpr(le.X, refScrutWant(le.X, patHint)))
 		restoreStmt()
 		loopTemps = fb.takeStmtTemps(first)
 		// Lock / RefCell guards among them (`while let Some(w) =
@@ -5133,6 +5163,19 @@ func (fb *fnBuilder) lowerRangeExpr(x *syntax.RangeExpr, want *Type) Operand {
 					ew = f.Type
 					break
 				}
+			}
+		}
+	}
+	if ew == nil {
+		// `num_args(1..)`: the checker settled the end type through the
+		// callee's bound (`impl From<RangeFrom<usize>> for ValueRange`).
+		end := x.Lo
+		if end == nil {
+			end = x.Hi
+		}
+		if end != nil {
+			if t := fb.l.inferredExpr(fb.def, end, fb.tyArgs); t != nil && t.IsNumeric() {
+				ew = t
 			}
 		}
 	}
@@ -6252,14 +6295,23 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 	// `fn(&str) -> Result<T, E>` parameter with E open) guides the body; the
 	// closure's result type is then the body's.
 	var partialRet *Type
+	checkerRet := false
 	if cl.Ret != nil {
 		retTy = fb.l.resolveType(cl.Ret, fb.mod, fb.selfTy, fb.tyArgs)
-	} else if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) && want.Ret != nil {
+	} else if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) && want.Ret != nil && want.Ret.Kind != TyUnit {
 		if tupleHasNilElem(want.Ret) {
 			partialRet = want.Ret
 		} else {
 			retTy = want.Ret
 		}
+	} else if t := fb.l.inferredExpr(fb.def, cl.Body, fb.tyArgs); t != nil && t.Kind != TyUnit && t.Kind != TyNever && !fb.l.holdsPlaceholder(t, 0) {
+		// No annotation and no usable wanted result: the checker's type of
+		// the body (tokio's `repeat_with(|| UnsafeCell::new(MaybeUninit::uninit()))`,
+		// whose T only the later `collect()` target fixes). A closure
+		// truly wanted as `-> ()` has a `()` body.
+		retTy, checkerRet = t, true
+	} else if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) && want.Ret != nil {
+		retTy = want.Ret
 	}
 	mfn.RetType = retTy
 	mfn.Locals = append(mfn.Locals, Local{ID: 0, Name: "_ret", Type: retTy, Mut: true})
@@ -6293,7 +6345,7 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 		sub.bindPat(p.Pat, Place{Local: pid, Type: mfn.Locals[pid].Type})
 	}
 	bodyWant := retTy
-	if cl.Ret == nil && (want == nil || want.Ret == nil || partialRet != nil) {
+	if cl.Ret == nil && !checkerRet && (want == nil || want.Ret == nil || partialRet != nil) {
 		bodyWant = nil
 	}
 	tailWant := bodyWant
@@ -7135,4 +7187,14 @@ func hasDerefProj(p Place) bool {
 		}
 	}
 	return false
+}
+
+// refScrutWant puts a pattern's hinted type behind the reference a `&x` /
+// `&mut x` scrutinee makes (`if let Pat::Ident(i) = &mut p`): wanting the
+// enum itself would lower a copy, and writes through `i` would miss p.
+func refScrutWant(x syntax.Expr, want *Type) *Type {
+	if re, ok := unwrapParens(x).(*syntax.RefExpr); ok && !re.Raw && want != nil && want.Kind != TyRef {
+		return &Type{Kind: TyRef, Elem: want, Mut: re.Mut}
+	}
+	return want
 }

@@ -1429,6 +1429,14 @@ func (in *Interp) blanketApplies(im *Impl, t *Ty) bool {
 			if !ok {
 				continue
 			}
+			// `I: Into<X>` (clap's `impl<I: Into<ValueRange>>
+			// IntoResettable<ValueRange> for I`): X's From<I> impls decide.
+			if last := b.Trait.Segments[len(b.Trait.Segments)-1]; tr.Name == "Into" && tr.Mod != nil && tr.Mod.Crate == in.g.std && last.Args != nil && !last.Args.Paren && len(last.Args.Args) == 1 && last.Args.Args[0].Type != nil {
+				if x := in.quietResolveTy(last.Args.Args[0].Type, im.Mod); x.known() && !in.intoHolds(t, x) {
+					return false
+				}
+				continue
+			}
 			if !in.typeImplements(t, tr) {
 				return false
 			}
@@ -1448,6 +1456,39 @@ func (in *Interp) blanketApplies(im *Impl, t *Ty) bool {
 		}
 	}
 	return true
+}
+
+// intoHolds reports whether `t: Into<x>`: t is x, t's own Into impl, or one
+// of x's From impls takes t (numeric conversions are built in).
+func (in *Interp) intoHolds(t, x *Ty) bool {
+	if !t.known() || t.Def == x.Def {
+		return true
+	}
+	if (t.Def.IntK != IUnk || t.Def.FloatK != 0) && (x.Def.IntK != IUnk || x.Def.FloatK != 0) {
+		return true
+	}
+	for _, im := range t.Def.Impls {
+		if im.Trait != nil && im.Trait.Name == "Into" && in.implMatchesTraitArgs(im, []*Ty{x}) {
+			return true
+		}
+	}
+	for _, im := range x.Def.Impls {
+		if im.Trait != nil && im.Trait.Name == "From" && in.implMatchesTraitArgs(im, []*Ty{t}) {
+			return true
+		}
+	}
+	return false
+}
+
+// quietResolveTy resolves a type written in module m with no generic
+// parameters in scope, or nil when it does not resolve.
+func (in *Interp) quietResolveTy(t syntax.Type, m *Module) (r *Ty) {
+	defer func() {
+		if recover() != nil {
+			r = nil
+		}
+	}()
+	return in.resolveTyIn(t, m, nil, nil)
 }
 
 func (in *Interp) typeImplementsDirect(d *TypeDef, tr *TraitDef) bool {
@@ -2432,6 +2473,21 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	savedKeep := in.cloneKeepsRef
 	in.cloneKeepsRef = want.known() && want.Def == refDef
 	m, selfPlace := in.lookupMethodPlace(recvPlace, e.Method, e.Pos)
+	// `p.as_mut()` with `p: Pin<&mut Option<T>>` (the checker typed it): Pin's
+	// inherent method, not the pointee's (Option::as_mut).
+	if pinMethodNames[e.Method] && in.isPinExpr(e.Recv) {
+		switch e.Method {
+		case "as_mut", "as_ref":
+			mut := e.Method == "as_mut"
+			m, selfPlace = &methodRef{native: func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+				return pinProject(recv, mut)
+			}}, recvPlace
+		default:
+			if pm := interpOnlyUniversal[e.Method]; pm != nil {
+				m, selfPlace = &methodRef{native: pm}, recvPlace
+			}
+		}
+	}
 	in.cloneKeepsRef = savedKeep
 	in.dynArgs = savedDyn
 	in.mutPlace = savedMut
@@ -3862,4 +3918,30 @@ func autorefRefImpl(m *methodRef) bool {
 	}
 	sp := m.fn.Item.Sig.SelfParam
 	return sp != nil && sp.Ref && sp.Type == nil
+}
+
+var pinMethodNames = map[string]bool{"as_mut": true, "as_ref": true, "get_mut": true, "get_ref": true, "get_unchecked_mut": true, "into_ref": true, "set": true}
+
+// isPinTy reports whether t is std's Pin<P> (or a reference to one).
+func (in *Interp) isPinTy(t *Ty) bool {
+	for i := 0; i < 4 && t.known() && t.Def == refDef && len(t.Args) == 1; i++ {
+		t = t.Args[0]
+	}
+	return t.known() && t.Def.Name == "Pin" && t.Def.Mod != nil && t.Def.Mod.Crate == in.g.std
+}
+
+// isPinExpr reports whether e is a Pin: typed so by the checker, or a Pin
+// projection (`p.as_mut()`, `p.as_ref()`) of one.
+func (in *Interp) isPinExpr(e syntax.Expr) bool {
+	for i := 0; i < 8; i++ {
+		if in.isPinTy(in.g.exprTypes[e]) {
+			return true
+		}
+		mc, ok := e.(*syntax.MethodCallExpr)
+		if !ok || len(mc.Args) != 0 || (mc.Method != "as_mut" && mc.Method != "as_ref" && mc.Method != "into_ref") {
+			return false
+		}
+		e = mc.Recv
+	}
+	return false
 }

@@ -1,0 +1,4 @@
+Ready(Err("bad"))
+Ready(Ok((1, 2)))
+Err("e")
+Ok([3])

@@ -1,0 +1,8 @@
+Some(7)
+Some(8)
+Some(7)
+None
+Some(11)
+Some(12)
+Some(12)
+Some(Timer { ticks: 12 })
