@@ -434,6 +434,93 @@ fn main() {
 	}
 }
 
+// A `$bind:pat` fragment forwarded to a function-like proc macro in pattern
+// position (tokio's select! calling select_priv_clean_pattern!) reaches the
+// macro as the fragment's tokens, not as nothing.
+func TestCargoProcMacroReceivesFragmentTokens(t *testing.T) {
+	ws := t.TempDir()
+	writeFile(t, filepath.Join(ws, "Cargo.toml"), `
+[workspace]
+members = ["mac", "app"]
+`)
+	writeFile(t, filepath.Join(ws, "mac", "Cargo.toml"), `
+[package]
+name = "mac"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+`)
+	writeFile(t, filepath.Join(ws, "mac", "src", "lib.rs"), `
+extern crate proc_macro;
+use proc_macro::TokenStream;
+
+#[proc_macro]
+pub fn clean(input: TokenStream) -> TokenStream {
+    input
+}
+
+#[proc_macro]
+pub fn count_group(input: TokenStream) -> TokenStream {
+    let n = match input.into_iter().next() {
+        Some(proc_macro::TokenTree::Group(g)) => g.stream().into_iter().count(),
+        _ => 999,
+    };
+    format!("{}usize", n).parse().unwrap()
+}
+`)
+	writeFile(t, filepath.Join(ws, "app", "Cargo.toml"), `
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+mac = { path = "../mac" }
+`)
+	writeFile(t, filepath.Join(ws, "app", "src", "main.rs"), `
+#[doc(hidden)]
+pub use mac::{clean, count_group};
+
+macro_rules! cnt {
+    ($($s:tt)*) => { $crate::count_group!(($($s)*)) };
+}
+
+macro_rules! sel {
+    ($bind:pat = $e:expr => $body:expr) => {{
+        let out = $e;
+        #[allow(unused_variables)]
+        match &out {
+            $crate::clean!($bind) => {}
+            _ => println!("no match"),
+        }
+        match out {
+            $bind => $body,
+            #[allow(unreachable_patterns)]
+            _ => -1,
+        }
+    }};
+}
+
+fn main() {
+    let v = sel!(Some(x) = Some(4) => x * 2);
+    println!("{}", v);
+    let w = sel!(Some(x) = None::<i32> => x);
+    println!("{}", w);
+    println!("{} {}", cnt!(_ _ _), count_group!((a b)));
+}
+`)
+	want := "8\nno match\n-1\n3 2\n"
+	var outBuf, errBuf bytes.Buffer
+	if code := cargo.RunCommand("run", []string{"--manifest-path", filepath.Join(ws, "Cargo.toml"), "-p", "app"}, strings.NewReader(""), &outBuf, &errBuf); code != 0 {
+		t.Fatalf("cargo run failed (%d):\nstdout: %s\nstderr: %s", code, outBuf.String(), errBuf.String())
+	}
+	if outBuf.String() != want {
+		t.Fatalf("output:\ngot:  %q\nwant: %q", outBuf.String(), want)
+	}
+}
+
 func TestCargoRealCStaticLibFFI(t *testing.T) {
 	if _, err := exec.LookPath("cc"); err != nil {
 		t.Skip("cc not found")
