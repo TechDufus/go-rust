@@ -85,7 +85,7 @@ func (in *inferer) resolveTerm(t syntax.Type) *term {
 						continue
 					}
 					if k < len(res.args) && a.Type != nil {
-						if inferTypeHasFnPtr(a.Type) || (find(res.args[k]).k == tVar && !hasInferType(a.Type)) {
+						if inferTypeHasFnPtr(a.Type) || (find(res.args[k]).k == tVar && !hasInferType(a.Type)) || in.hasParamLenArray(a.Type, 0) {
 							res.args[k] = in.resolveTerm(a.Type)
 						}
 					}
@@ -100,6 +100,47 @@ func (in *inferer) resolveTerm(t syntax.Type) *term {
 		return errT
 	}
 	return in.fromTy(ty, nil)
+}
+
+// hasParamLenArray reports whether t contains an array whose length is a
+// const parameter in scope (`Option<&[i32; N]>`): resolveTerm keeps its
+// lenParam, which resolving through *Ty (length -1) loses.
+func (in *inferer) hasParamLenArray(t syntax.Type, depth int) bool {
+	if t == nil || depth > 8 {
+		return false
+	}
+	switch t := t.(type) {
+	case *syntax.ParenType:
+		return in.hasParamLenArray(t.Elem, depth+1)
+	case *syntax.RefType:
+		return in.hasParamLenArray(t.Elem, depth+1)
+	case *syntax.PtrType:
+		return in.hasParamLenArray(t.Elem, depth+1)
+	case *syntax.SliceType:
+		return in.hasParamLenArray(t.Elem, depth+1)
+	case *syntax.ArrayType:
+		if pe, ok := unparenExpr(t.Len).(*syntax.PathExpr); ok && pe.Path != nil && pe.Path.QSelf == nil && !pe.Path.Global && len(pe.Path.Segments) == 1 && in.ck.isConstParam(pe.Path.Segments[0].Name) {
+			return true
+		}
+		return in.hasParamLenArray(t.Elem, depth+1)
+	case *syntax.TupleType:
+		for _, e := range t.Elems {
+			if in.hasParamLenArray(e, depth+1) {
+				return true
+			}
+		}
+	case *syntax.PathType:
+		if t.Path != nil && len(t.Path.Segments) > 0 {
+			if ga := t.Path.Segments[len(t.Path.Segments)-1].Args; ga != nil && !ga.Paren {
+				for _, a := range ga.Args {
+					if a.Type != nil && in.hasParamLenArray(a.Type, depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 // dstWrapper reports whether t is a std container that forwards unsizing
@@ -144,11 +185,13 @@ func (in *inferer) defaultGenericArg(def *TypeDef, idx int, prior []*term) *term
 	}
 	var typeParams []syntax.GenericParam
 	for _, p := range gp {
-		if p.Kind == syntax.TypeParam && in.ck.in.cfgAttrs(p.Attrs) {
+		// For lowering (allCrates), const params count too: def.Generics
+		// lists them in order (`struct Foo<const N: usize, T = [u8; N]>`).
+		if (p.Kind == syntax.TypeParam || p.Kind == syntax.ConstParam && in.ck.allCrates) && in.ck.in.cfgAttrs(p.Attrs) {
 			typeParams = append(typeParams, p)
 		}
 	}
-	if len(typeParams) != len(def.Generics) || idx >= len(typeParams) || typeParams[idx].Default == nil {
+	if len(typeParams) != len(def.Generics) || idx >= len(typeParams) || typeParams[idx].Kind != syntax.TypeParam || typeParams[idx].Default == nil {
 		return nil
 	}
 	env := map[string]*Ty{}

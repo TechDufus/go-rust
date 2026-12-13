@@ -2160,7 +2160,12 @@ func (l *lowerer) instantiateTypeDefWithConsts(d *interp.TypeDef, gargs []*Type,
 			suffix.WriteString(gargs[ti].Mangle())
 			ti++
 		} else if defAst, hasDef := gpDefaults[gp]; hasDef {
-			if dt := l.resolveType(defAst, d.Mod, nil, sub); dt != nil {
+			// `T = [u8; N]` evaluates N with this instance's const args.
+			saved := l.curConstArgs
+			l.curConstArgs = cargs
+			dt := l.resolveType(defAst, d.Mod, nil, sub)
+			l.curConstArgs = saved
+			if dt != nil {
 				sub[gp] = dt
 				suffix.WriteString("__")
 				suffix.WriteString(dt.Mangle())

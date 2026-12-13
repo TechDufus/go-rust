@@ -71,9 +71,34 @@ type term struct {
 	lenVar   *term
 	// wildPtr marks a `*const _` / `*mut _` pointer created by an explicit cast.
 	wildPtr bool
+	// hasConst / constVal: a `usize` term that is also a const generic
+	// argument's known value (a length fixed by a later `[a, b, c]` pattern
+	// or a comparison with `[0; 4]`), exported to lowering as Ty.Const.
+	hasConst bool
+	constVal int
+}
+
+// constValT is the value term of a const generic argument n.
+func constValT(n int) *term {
+	t := con(intDefs[Usize])
+	t.hasConst, t.constVal = true, n
+	return t
 }
 
 var errT = &term{k: tErr}
+
+// lenValT is the const term an array length variable binds to when matched
+// against a: its known length as a value, else (a rigid `N`) plain usize.
+func lenValT(a *term) *term {
+	if a.n >= 0 {
+		return constValT(a.n)
+	}
+	if a.lenParam != "" {
+		// A rigid `[T; K]` in a body generic over const K: N is K.
+		return &term{k: tParam, name: a.lenParam}
+	}
+	return con(intDefs[Usize])
+}
 
 func newVar(lit uint8) *term { return &term{k: tVar, lit: lit} }
 
@@ -216,10 +241,10 @@ func (in *inferer) unify(a, b *term) bool {
 		// Resolve a const-generic array length variable when matched against
 		// a known length or another length variable.
 		if a.lenVar != nil && (b.n >= 0 || b.lenParam != "") {
-			in.try(a.lenVar, con(intDefs[Usize]))
+			in.try(a.lenVar, lenValT(b))
 		}
 		if b.lenVar != nil && (a.n >= 0 || a.lenParam != "") {
-			in.try(b.lenVar, con(intDefs[Usize]))
+			in.try(b.lenVar, lenValT(a))
 		}
 		if a.lenVar != nil && b.lenVar != nil {
 			in.try(a.lenVar, b.lenVar)
@@ -777,7 +802,14 @@ func (in *inferer) report(pos syntax.Pos, code, format string, args ...any) {
 
 // toTy converts a fully resolved term to a checker type, or nil when any
 // part is unresolved, erroneous, a fn item or closure, or `!`.
-func toTy(t *term, depth int) *Ty {
+func toTy(t *term, depth int) *Ty { return toTyOpt(t, depth, false) }
+
+// toTyLowering is toTy for lowering only (InferBody): an array whose length
+// is a const parameter (`[i32; N]`) exports as Len -1 with Name N, which
+// lowering binds per instantiation.
+func toTyLowering(t *term) *Ty { return toTyOpt(t, 0, true) }
+
+func toTyOpt(t *term, depth int, paramLen bool) *Ty {
 	t = find(t)
 	if depth > 16 {
 		return nil
@@ -785,7 +817,7 @@ func toTy(t *term, depth int) *Ty {
 	args := func() ([]*Ty, bool) {
 		out := make([]*Ty, len(t.args))
 		for i, x := range t.args {
-			if out[i] = toTy(x, depth+1); out[i] == nil {
+			if out[i] = toTyOpt(x, depth+1, paramLen); out[i] == nil {
 				return nil, false
 			}
 		}
@@ -828,7 +860,19 @@ func toTy(t *term, depth int) *Ty {
 			return defTy(sliceDef, a...)
 		case tArray:
 			if t.n < 0 {
-				return nil
+				if paramLen && t.lenVar != nil {
+					if v := find(t.lenVar); v.hasConst {
+						r := defTy(arrayDef, a...)
+						r.Len = v.constVal
+						return r
+					}
+				}
+				if !paramLen || t.lenParam == "" {
+					return nil
+				}
+				r := defTy(arrayDef, a...)
+				r.Len, r.Name = -1, t.lenParam
+				return r
 			}
 			r := defTy(arrayDef, a...)
 			r.Len = t.n
@@ -838,6 +882,14 @@ func toTy(t *term, depth int) *Ty {
 		}
 		if t.def == nil {
 			return nil
+		}
+		if t.hasConst {
+			// A const generic argument's value is no type: lowering only.
+			if !paramLen {
+				return nil
+			}
+			v := usizeV(t.constVal)
+			return &Ty{K: TyDef, Def: t.def, Const: &v}
 		}
 		return defTy(t.def, a...)
 	}
@@ -963,7 +1015,18 @@ func (in *inferer) fromTyOpt(t *Ty, sub map[string]*term, useDefaults bool) *ter
 		}
 		return &term{k: tTuple, args: args}
 	case arrayDef:
-		return &term{k: tArray, args: []*term{conv(0)}, n: t.Len}
+		r := &term{k: tArray, args: []*term{conv(0)}, n: t.Len}
+		// `[u8; N]` instantiated with N a const generic variable (a struct's
+		// default `T = [u8; N]`, an impl's `-> [u8; N]`): a later known length
+		// fixes N.
+		if t.Len < 0 && t.Name != "" && in.ck.allCrates {
+			if v, ok := sub[t.Name]; ok {
+				if fv := find(v); fv.k == tVar && fv.constGen {
+					r.lenVar = v
+				}
+			}
+		}
+		return r
 	case sliceDef:
 		return &term{k: tSlice, args: []*term{conv(0)}}
 	case fnPtrDef:
@@ -1071,6 +1134,18 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 		}
 	}
 	sub = fresh(append(names, own...))
+	// For lowering, the impl's const params (`impl<const N: usize> Foo<N>`)
+	// are const generic variables too, so `[u8; N]` in the self type or
+	// signature tracks them (a later `== [0; 4]` fixes N).
+	if in.ck.allCrates && fd.Impl != nil && fd.Impl.Item != nil {
+		for _, gp := range fd.Impl.Item.Generics.Params {
+			if gp.Kind == syntax.ConstParam {
+				if v, ok := sub[gp.Name]; ok {
+					v.constGen = true
+				}
+			}
+		}
+	}
 	if turbo != nil && !turbo.Paren && suppliedArgs(turbo) == len(own) { // a wrong count is E0107; rustc binds nothing then
 		k := 0
 		for _, a := range turbo.Args {
@@ -1082,7 +1157,11 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 					in.unify(sub[own[k]], in.fromTy(in.ck.resolve(a.Type), nil))
 				} else if a.Const != nil {
 					if _, isUnder := unparenExpr(a.Const).(*syntax.UnderscoreExpr); !isUnder {
-						in.unify(sub[own[k]], con(intDefs[Usize]))
+						ct := con(intDefs[Usize])
+						if l, isLit := unparenExpr(a.Const).(*syntax.LitExpr); isLit && l.Kind == syntax.LitInt && l.UOK {
+							ct = constValT(int(l.U))
+						}
+						in.unify(sub[own[k]], ct)
 					}
 				}
 			}

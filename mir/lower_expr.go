@@ -354,6 +354,10 @@ func (fb *fnBuilder) lowerExpr(e syntax.Expr, want *Type) Operand {
 				} else if _, isInf := tx.Elem.(*syntax.InferType); isInf && want != nil && want.Kind == TyPtr && want.Elem != nil && want.Elem.Kind != TyUnit {
 					// `p as *const _` passed where `*const T` is expected: `_` is T.
 					toTy = &Type{Kind: TyPtr, Elem: want.Elem, Mut: tx.Mut}
+				} else if it := fb.l.inferredExpr(fb.def, x, fb.tyArgs); isInf && it != nil && it.Kind == TyPtr && it.Elem != nil && it.Elem.Kind != TyUnit {
+					// `let p = v.as_ptr() as *const _;` then `&*p` returned as
+					// `&[i32; N]`: the checker fixed `_` from that later use.
+					toTy = &Type{Kind: TyPtr, Elem: it.Elem, Mut: tx.Mut}
 				} else if vt != nil && vt.Kind == TySlice {
 					toTy = &Type{Kind: TySlice, Elem: vt.Elem, Mut: tx.Mut, FatPtr: true}
 				} else if vt != nil && vt.Kind == TyStr {

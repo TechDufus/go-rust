@@ -90,6 +90,11 @@ type fnBuilder struct {
 	// (`collect::<Vec<_>>()`), from collectTurboArgs to the call site,
 	// which fills them through the parameter's bounds (turboFromBound).
 	turboHoles map[*interp.FnDef]map[string]syntax.Type
+	// slicePatInit / slicePatLen: the initializer of `let [a, b, c] = init;`
+	// (no rest, no annotation) and the pattern's length, which fixes an
+	// open const parameter of the init's array type (`Foo::<_>::make_arr()`).
+	slicePatInit syntax.Expr
+	slicePatLen  int64
 	// constTemps are temporaries dropped at the end of their statement: a
 	// dropping const's value used as a place (`BAR.0`), or an owned receiver
 	// a `&self` method borrows (`make().vals()`).
@@ -1707,7 +1712,11 @@ func (fb *fnBuilder) lowerStmtWithRest(s syntax.Stmt, rest []syntax.Stmt, blockW
 			fb.extendRefTemp = true
 		}
 		fb.markExtended(x.Init)
+		if sp, isSl := x.Pat.(*syntax.SlicePat); isSl && annTy == nil && initHint == nil && !slicePatHasRest(sp) {
+			fb.slicePatInit, fb.slicePatLen = unwrapParens(x.Init), int64(len(sp.Elems))
+		}
 		val := fb.lowerExpr(x.Init, initHint)
+		fb.slicePatInit = nil
 		fb.extendRefTemp = false
 		if annTy == nil && fb.err == nil {
 			val = fb.collectKindFix(x.Type, x.Init, val)

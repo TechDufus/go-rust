@@ -1096,6 +1096,14 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 								}
 							}
 						}
+						if want == nil {
+							// `Foo::new().0 == [0; 4]`: no expected type, but the
+							// checker fixed the instance (const args included) from
+							// later uses; only an instance of this same type.
+							if it := fb.l.inferredExpr(fb.def, e, fb.tyArgs); it != nil && it.Kind == TyStruct && fb.l.structDefs[it.Name] == td {
+								want = it
+							}
+						}
 						if want != nil {
 							if want.Kind == TyStruct && fb.l.structDefs[want.Name] == td {
 								if ws := fb.l.structSubs[want.Name]; ws != nil {
@@ -1153,6 +1161,33 @@ func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
 								}
 								if inst.Kind == TyStruct && fb.l.structDefs[inst.Name] == td || inst.Kind == TyEnum && fb.l.enumDefs[inst.Name] == td {
 									fb.inferTypeParamFromAST(im.SelfAST, inst, gset, inferred)
+								}
+							}
+						}
+						// `Foo::<_>::make_arr()` with `fn make_arr() -> [u8; N]`
+						// wanted as `[u8; 4]` (or, unannotated, typed by the
+						// checker from a later slice pattern): the impl's const
+						// params come from the return type, not their defaults.
+						if fn.Item.Sig.Ret != nil && im.Item != nil && inferredConsts == nil {
+							cset := map[string]bool{}
+							for _, gp := range im.Item.Generics.Params {
+								if gp.Kind == syntax.ConstParam {
+									cset[gp.Name] = true
+								}
+							}
+							cw := want
+							if cw == nil {
+								cw = fb.l.inferredExpr(fb.def, e, fb.tyArgs)
+							}
+							if cw == nil && fb.slicePatInit == syntax.Expr(e) {
+								// `let [a, b, c] = Foo::<_>::make_arr();`
+								cw = &Type{Kind: TyArray, Len: fb.slicePatLen}
+							}
+							if len(cset) > 0 && cw != nil {
+								out := map[string]int64{}
+								inferConstParamsFromAST(fn.Item.Sig.Ret, cw, cset, out)
+								if len(out) > 0 {
+									inferredConsts = out
 								}
 							}
 						}

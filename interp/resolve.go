@@ -696,7 +696,8 @@ func (in *Interp) resolveTyCtx(t syntax.Type, m *Module, fr *Frame, env map[stri
 				case c != nil && c.Const != nil:
 					r.Len = c.Const.Int()
 				case c == nil || c.K == TyParam || c.K == TyInfer:
-					r.Len = -1
+					// Named, so an instantiation can attach its const variable.
+					r.Len, r.Name = -1, pe.Path.Segments[0].Name
 				}
 			}
 		}

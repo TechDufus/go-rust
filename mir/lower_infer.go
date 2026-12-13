@@ -154,8 +154,34 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 		return l.dynFromInterp(t.Args[0])
 	}
 	args := make([]*Type, len(t.Args))
+	var consts map[int]int64 // const generic arguments (`A<3>`), by position
 	for i, a := range t.Args {
+		if a != nil && a.Const != nil {
+			if consts == nil {
+				consts = map[int]int64{}
+			}
+			consts[i] = int64(a.Const.Int())
+			continue
+		}
+		// A const parameter in a const position (`Builder<K, u8>` in a body
+		// generic over const K): this instantiation's value.
+		if a != nil && a.K == interp.TyParam && tyArgs[a.Name] == nil {
+			if c, ok := l.curConstArgs[a.Name]; ok {
+				if consts == nil {
+					consts = map[int]int64{}
+				}
+				consts[i] = c
+				continue
+			}
+		}
 		if args[i] = l.typeFromInterp(a, mod, tyArgs, depth+1); args[i] == nil {
+			return nil
+		}
+	}
+	if consts != nil && interp.TyShape(t) != "" {
+		// Only nominal types carry const arguments.
+		switch interp.TyShape(t) {
+		case "array", "slice", "ref", "ptr", "tuple", "fnptr", "int", "float":
 			return nil
 		}
 	}
@@ -174,6 +200,14 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	case "array":
 		if len(args) != 1 {
 			return nil
+		}
+		if t.Len < 0 {
+			// `[i32; N]` over the impl's const N: this instantiation's value.
+			n, ok := l.curConstArgs[t.Name]
+			if t.Name == "" || !ok {
+				return nil
+			}
+			return &Type{Kind: TyArray, Elem: args[0], Len: n}
 		}
 		return &Type{Kind: TyArray, Elem: args[0], Len: int64(t.Len)}
 	case "slice":
@@ -234,6 +268,10 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	if len(args) > 0 {
 		ga := &syntax.GenericArgs{}
 		for i, a := range args {
+			if c, isConst := consts[i]; isConst {
+				ga.Args = append(ga.Args, syntax.GenericArg{Const: &syntax.LitExpr{Kind: syntax.LitInt, U: uint64(c), UOK: true}})
+				continue
+			}
 			n := fmt.Sprintf("__inferarg%d_%d", depth, i)
 			ph[n] = a
 			ga.Args = append(ga.Args, syntax.GenericArg{Type: &syntax.PathType{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: n}}}}})

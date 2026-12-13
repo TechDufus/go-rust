@@ -65,6 +65,10 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	for p, pt := range in.patTerms {
 		if ty := toTy(pt, 0); ty != nil {
 			ck.inferredLocals[p] = ty
+		} else if ck.allCrates {
+			if ty := toTyLowering(pt); ty != nil {
+				ck.inferredLocals[p] = ty
+			}
 		}
 	}
 	if ck.inferredExprs == nil {
@@ -82,8 +86,11 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 			}
 		} else if ck.allCrates {
 			// For lowering only (InferBody): a fn item's signature as a fn
-			// pointer type, so `(p, eof)` instantiates the generic `eof`.
+			// pointer type, so `(p, eof)` instantiates the generic `eof`;
+			// a type with `[T; N]` over a const parameter N.
 			if ty := fnItemTy(et); ty != nil {
+				ck.inferredExprs[e] = ty
+			} else if ty := toTyLowering(et); ty != nil {
 				ck.inferredExprs[e] = ty
 			}
 		}
@@ -756,6 +763,11 @@ func (in *inferer) pat(p syntax.Pat, t *term, mode int) {
 		if r.k == tArray || r.k == tSlice {
 			elem = r.args[0]
 		}
+		// `let [x, y, z] = a.arr;` with `arr: [u8; N]` of a still-open N: the
+		// pattern fixes N (an irrefutable array pattern has exactly N items).
+		if r.k == tArray && r.n < 0 && r.lenVar != nil && !hasRest(p.Elems) {
+			in.try(r.lenVar, constValT(len(p.Elems)))
+		}
 		for _, e := range p.Elems {
 			if isRestPat(e) {
 				if ip, ok := e.(*syntax.IdentPat); ok && ck.in.identIsBinding(ip, ck.frame()) {
@@ -1151,6 +1163,12 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 		}
 		res := in.resolve(e.Type)
 		if pt, ok := e.Type.(*syntax.PtrType); ok && hasInferType(pt.Elem) && res.k == tPtr {
+			// For lowering (allCrates), a bare `_` pointee is settled by
+			// later uses, as in rustc (`let p = v.as_ptr() as *const _;`
+			// then `&*p` returned as `&[i32; N]`).
+			if _, bare := pt.Elem.(*syntax.InferType); bare && in.ck.allCrates {
+				res = &term{k: tPtr, args: []*term{newVar(litNone)}, mut: res.mut}
+			}
 			res.wildPtr = true
 		}
 		return res
@@ -1465,6 +1483,15 @@ func (in *inferer) binary(e *syntax.BinaryExpr) *term {
 			in.try(l, r)
 		} else {
 			in.checkCmpMismatch(e.Op, l, r, startPos(e.R))
+			// For lowering: `[A; N] == [B; N]` shares N (only the length;
+			// PartialEq lets the elements differ): `Foo::new().0 == [0; 4]`.
+			if fl, fr := find(l), find(r); in.ck.allCrates && fl.k == tArray && fr.k == tArray {
+				if fl.lenVar != nil && fr.n >= 0 {
+					in.try(fl.lenVar, constValT(fr.n))
+				} else if fr.lenVar != nil && fl.n >= 0 {
+					in.try(fr.lenVar, constValT(fl.n))
+				}
+			}
 		}
 		return con(boolDef)
 	case "<<", ">>":
