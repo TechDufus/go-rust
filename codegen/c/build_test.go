@@ -2321,3 +2321,613 @@ fn main() {
 		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
+
+// `(self.by_ref(), eof).parse_next(..)` in a trait's provided method (winnow's
+// `Parser::parse`): Self's provided `by_ref` and the scope bound `Self: Parser<I,
+// O, E>` type the tuple impl, so `eof`'s E is the caller's error type.
+func TestBuildProvidedMethodOnSelfInTraitBody(t *testing.T) {
+	src := `#[derive(Debug, PartialEq)]
+struct CtxError(&'static str);
+
+trait ParserError<I>: Sized {
+    fn from_input(input: &I) -> Self;
+}
+
+impl<I> ParserError<I> for CtxError {
+    fn from_input(_: &I) -> Self {
+        CtxError("eof expected")
+    }
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+    fn by_ref(&mut self) -> ByRef<'_, Self>
+    where
+        Self: Sized,
+    {
+        ByRef { p: self }
+    }
+    fn parse(&mut self, mut input: I) -> Result<O, E>
+    where
+        Self: Sized,
+        I: Stream,
+        E: ParserError<I>,
+    {
+        let (o, _) = (self.by_ref(), eof).parse_next(&mut input)?;
+        Ok(o)
+    }
+}
+
+struct ByRef<'p, P> {
+    p: &'p mut P,
+}
+
+impl<I, O, E, P: Parser<I, O, E>> Parser<I, O, E> for ByRef<'_, P> {
+    fn parse_next(&mut self, i: &mut I) -> Result<O, E> {
+        self.p.parse_next(i)
+    }
+}
+
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn parse_next(&mut self, i: &mut I) -> Result<O, E> {
+        self(i)
+    }
+}
+
+impl<I, O1, O2, E, P1: Parser<I, O1, E>, P2: Parser<I, O2, E>> Parser<I, (O1, O2), E> for (P1, P2) {
+    fn parse_next(&mut self, i: &mut I) -> Result<(O1, O2), E> {
+        let a = self.0.parse_next(i)?;
+        let b = self.1.parse_next(i)?;
+        Ok((a, b))
+    }
+}
+
+trait Stream: Copy {
+    fn empty(&self) -> bool;
+}
+
+impl Stream for &str {
+    fn empty(&self) -> bool {
+        self.is_empty()
+    }
+}
+
+fn eof<I: Stream, E: ParserError<I>>(input: &mut I) -> Result<I, E> {
+    if input.empty() {
+        Ok(*input)
+    } else {
+        Err(E::from_input(input))
+    }
+}
+
+fn num(s: &mut &'static str) -> Result<u32, CtxError> {
+    let n = s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (d, rest) = s.split_at(n);
+    *s = rest;
+    d.parse().map_err(|_| CtxError("digits"))
+}
+
+fn main() {
+    println!("{:?}", num.parse("42"));
+    println!("{:?}", num.parse("4x"));
+}
+`
+	out, code := buildAndRun(t, "testbuildprovidedmethodonselfintraitbody", src, false)
+	if want := "Ok(42)\nErr(CtxError(\"eof expected\"))\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// `S: Parser<I, O2, E>` with S = char (winnow's separated): O2 is fixed only by
+// the impl `Parser<I, char, E> for char`, whose I and E stay open.
+func TestBuildImplArgFixedByBoundOnly(t *testing.T) {
+	src := `#[derive(Debug)]
+struct Ctx(u32);
+
+trait PErr<I>: Sized {
+    fn mk(i: &I) -> Self;
+}
+
+impl<I> PErr<I> for Ctx {
+    fn mk(_: &I) -> Self {
+        Ctx(7)
+    }
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+}
+
+fn lit<E: PErr<&'static str>>(c: char, i: &mut &'static str) -> Result<char, E> {
+    if i.starts_with(c) {
+        *i = &i[c.len_utf8()..];
+        Ok(c)
+    } else {
+        Err(E::mk(i))
+    }
+}
+
+trait Stream {
+    fn eat(&mut self, c: char) -> bool;
+}
+
+impl Stream for &'static str {
+    fn eat(&mut self, c: char) -> bool {
+        if self.starts_with(c) {
+            *self = &self[c.len_utf8()..];
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn lit2<I: Stream, E: PErr<I>>(c: char, i: &mut I) -> Result<char, E> {
+    if i.eat(c) { Ok(c) } else { Err(E::mk(i)) }
+}
+
+impl<I, E> Parser<I, char, E> for char
+where
+    I: Stream,
+    E: PErr<I>,
+{
+    fn parse_next(&mut self, i: &mut I) -> Result<char, E> {
+        lit2(*self, i)
+    }
+}
+
+fn twice_<I, O, E, P: Parser<I, O, E>>(p: &mut P, i: &mut I) -> Result<(O, O), E> {
+    let a = match p.parse_next(i) {
+        Err(e) => return Err(e),
+        Ok(o) => o,
+    };
+    match p.parse_next(i) {
+        Err(e) => Err(e),
+        Ok(b) => Ok((a, b)),
+    }
+}
+
+fn sep_<I, O, O2, E, P: Parser<I, O, E>, S: Parser<I, O2, E>>(p: &mut P, s: &mut S, i: &mut I) -> Result<(O, O), E> {
+    let a = match p.parse_next(i) {
+        Err(e) => return Err(e),
+        Ok(o) => o,
+    };
+    match s.parse_next(i) {
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    match p.parse_next(i) {
+        Err(e) => Err(e),
+        Ok(b) => Ok((a, b)),
+    }
+}
+
+fn twice<I, O, E, P: Parser<I, O, E>>(mut p: P, i: &mut I) -> Result<(O, O), E> {
+    twice_(&mut p, i)
+}
+
+fn sep<I, O, O2, E, P: Parser<I, O, E>, S: Parser<I, O2, E>>(mut p: P, mut s: S, i: &mut I) -> Result<(O, O), E> {
+    sep_(&mut p, &mut s, i)
+}
+
+fn main() {
+    let mut s = "a,ab";
+    let r: Result<(char, char), Ctx> = sep('a', ',', &mut s);
+    println!("{:?} {:?}", r, s);
+    let r: Result<(char, char), Ctx> = sep('a', ',', &mut s);
+    println!("{:?} {:?}", r, s);
+    let mut s = "aab";
+    let r: Result<(char, char), Ctx> = twice('a', &mut s);
+    println!("{:?} {:?}", r, s);
+    let r: Result<(char, char), Ctx> = twice('a', &mut s);
+    println!("{:?} {:?}", r, s);
+}
+`
+	out, code := buildAndRun(t, "testbuildimplargfixedbyboundonly", src, false)
+	if want := "Ok(('a', 'a')) \"b\"\nErr(Ctx(7)) \"b\"\nOk(('a', 'a')) \"b\"\nErr(Ctx(7)) \"b\"\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// `any.map(AsChar::as_char).parse_next(input)?` in a fn returning `Result<_, E>`
+// (E a parameter): the `?` conversion's only candidate `From<T> for T` makes the
+// fn item's error E.
+func TestBuildFnItemMapErrorFromTry(t *testing.T) {
+	src := `trait Stream {
+    type Token;
+    fn next_token(&mut self) -> Option<Self::Token>;
+}
+
+impl<'a> Stream for &'a str {
+    type Token = char;
+    fn next_token(&mut self) -> Option<char> {
+        let c = self.chars().next()?;
+        *self = &self[c.len_utf8()..];
+        Some(c)
+    }
+}
+
+trait PErr<I>: Sized {
+    fn from_input(i: &I) -> Self;
+}
+
+#[derive(Debug)]
+struct Ctx;
+
+impl<I> PErr<I> for Ctx {
+    fn from_input(_: &I) -> Self {
+        Ctx
+    }
+}
+
+trait AsChar {
+    fn as_char(self) -> char;
+}
+
+impl AsChar for char {
+    fn as_char(self) -> char {
+        self
+    }
+}
+
+struct Map<P, G, O> {
+    p: P,
+    g: G,
+    o: std::marker::PhantomData<O>,
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+    fn map<G, O2>(self, g: G) -> Map<Self, G, O>
+    where
+        G: FnMut(O) -> O2,
+        Self: Sized,
+    {
+        Map { p: self, g, o: std::marker::PhantomData }
+    }
+}
+
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn parse_next(&mut self, i: &mut I) -> Result<O, E> {
+        self(i)
+    }
+}
+
+impl<I, O, O2, E, P: Parser<I, O, E>, G: FnMut(O) -> O2> Parser<I, O2, E> for Map<P, G, O> {
+    fn parse_next(&mut self, i: &mut I) -> Result<O2, E> {
+        self.p.parse_next(i).map(&mut self.g)
+    }
+}
+
+fn any<I: Stream, E: PErr<I>>(input: &mut I) -> Result<I::Token, E> {
+    match input.next_token() {
+        Some(t) => Ok(t),
+        None => Err(E::from_input(input)),
+    }
+}
+
+fn sign<I: Stream, E: PErr<I>>(input: &mut I) -> Result<bool, E>
+where
+    I::Token: AsChar,
+{
+    let c = any.map(AsChar::as_char).parse_next(input)?;
+    Ok(c == '-')
+}
+
+fn main() {
+    let mut s = "-1";
+    let r: Result<bool, Ctx> = sign(&mut s);
+    println!("{:?} {:?}", r, s);
+    let mut e = "";
+    let r: Result<bool, Ctx> = sign(&mut e);
+    println!("{:?}", r);
+}
+`
+	out, code := buildAndRun(t, "testbuildfnitemmaperrorfromtry", src, false)
+	if want := "Ok(true) \"1\"\nErr(Ctx)\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// A closure `move |i: &mut _|` (winnow's dispatch!) passed through `impl Parser`:
+// its parameter takes the checker's type, and the `?` error the closure's.
+func TestBuildClosureInferHoleParam(t *testing.T) {
+	src := `trait Stream {
+    type Token;
+    fn next_token(&mut self) -> Option<Self::Token>;
+}
+
+impl<'a> Stream for &'a str {
+    type Token = char;
+    fn next_token(&mut self) -> Option<char> {
+        let c = self.chars().next()?;
+        *self = &self[c.len_utf8()..];
+        Some(c)
+    }
+}
+
+trait PErr<I>: Sized {
+    fn from_input(i: &I) -> Self;
+}
+
+#[derive(Debug)]
+struct Ctx;
+
+impl<I> PErr<I> for Ctx {
+    fn from_input(_: &I) -> Self {
+        Ctx
+    }
+}
+
+trait AsChar {
+    fn as_char(self) -> char;
+}
+
+impl AsChar for char {
+    fn as_char(self) -> char {
+        self
+    }
+}
+
+struct Map<P, G, O> {
+    p: P,
+    g: G,
+    o: std::marker::PhantomData<O>,
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+    fn map<G, O2>(self, g: G) -> Map<Self, G, O>
+    where
+        G: FnMut(O) -> O2,
+        Self: Sized,
+    {
+        Map { p: self, g, o: std::marker::PhantomData }
+    }
+}
+
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn parse_next(&mut self, i: &mut I) -> Result<O, E> {
+        self(i)
+    }
+}
+
+impl<I, O, O2, E, P: Parser<I, O, E>, G: FnMut(O) -> O2> Parser<I, O2, E> for Map<P, G, O> {
+    fn parse_next(&mut self, i: &mut I) -> Result<O2, E> {
+        self.p.parse_next(i).map(&mut self.g)
+    }
+}
+
+fn any<I: Stream, E: PErr<I>>(input: &mut I) -> Result<I::Token, E> {
+    match input.next_token() {
+        Some(t) => Ok(t),
+        None => Err(E::from_input(input)),
+    }
+}
+
+fn trace<I, O, E>(_name: &str, mut p: impl Parser<I, O, E>) -> impl Parser<I, O, E> {
+    move |i: &mut I| p.parse_next(i)
+}
+
+fn sign<I: Stream, E: PErr<I>>(input: &mut I) -> Result<bool, E>
+where
+    I::Token: AsChar,
+{
+    trace("dispatch", move |i: &mut _| {
+        let initial = any.map(AsChar::as_char).parse_next(i)?;
+        match initial {
+            '-' => Ok(true),
+            _ => Ok(false),
+        }
+    })
+    .parse_next(input)
+}
+
+fn main() {
+    let mut s = "-1";
+    let r: Result<bool, Ctx> = sign(&mut s);
+    println!("{:?} {:?}", r, s);
+    let mut e = "";
+    let r: Result<bool, Ctx> = sign(&mut e);
+    println!("{:?}", r);
+}
+`
+	out, code := buildAndRun(t, "testbuildclosureinferholeparam", src, false)
+	if want := "Ok(true) \"1\"\nErr(Ctx)\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// `self.0.parse_next(i)` in `impl<.., A: Parser<I, O, E>, ..> Alt<I, O, E> for (A,
+// B)` (winnow's alt): the element's bound gives the char impl's open E.
+func TestBuildTupleSelfFieldBounds(t *testing.T) {
+	src := `#[derive(Debug)]
+struct Ctx(u32);
+
+trait PErr<I>: Sized {
+    fn mk(i: &I) -> Self;
+}
+
+impl<I> PErr<I> for Ctx {
+    fn mk(_: &I) -> Self {
+        Ctx(7)
+    }
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+}
+
+fn lit<E: PErr<&'static str>>(c: char, i: &mut &'static str) -> Result<char, E> {
+    if i.starts_with(c) {
+        *i = &i[c.len_utf8()..];
+        Ok(c)
+    } else {
+        Err(E::mk(i))
+    }
+}
+
+trait Stream {
+    fn eat(&mut self, c: char) -> bool;
+}
+
+impl Stream for &'static str {
+    fn eat(&mut self, c: char) -> bool {
+        if self.starts_with(c) {
+            *self = &self[c.len_utf8()..];
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn lit2<I: Stream, E: PErr<I>>(c: char, i: &mut I) -> Result<char, E> {
+    if i.eat(c) { Ok(c) } else { Err(E::mk(i)) }
+}
+
+impl<I, E> Parser<I, char, E> for char
+where
+    I: Stream,
+    E: PErr<I>,
+{
+    fn parse_next(&mut self, i: &mut I) -> Result<char, E> {
+        lit2(*self, i)
+    }
+}
+
+trait Alt<I, O, E> {
+    fn choice(&mut self, i: &mut I) -> Result<O, E>;
+}
+
+impl<I, O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B) {
+    fn choice(&mut self, i: &mut I) -> Result<O, E> {
+        match self.0.parse_next(i) {
+            Err(_) => {}
+            res => return res,
+        }
+        match self.1.parse_next(i) {
+            Err(e) => Err(e),
+            res => res,
+        }
+    }
+}
+
+fn alt<I, O, E, T: Alt<I, O, E>>(mut t: T, i: &mut I) -> Result<O, E> {
+    t.choice(i)
+}
+
+fn twice<I, O, E, P: Parser<I, O, E>>(mut p: P, i: &mut I) -> Result<(O, O), E> {
+    let a = p.parse_next(i)?;
+    let b = p.parse_next(i)?;
+    Ok((a, b))
+}
+
+fn main() {
+    let mut s = "ba";
+    let r: Result<char, Ctx> = alt(('a', 'b'), &mut s);
+    println!("{:?} {:?}", r, s);
+    let r: Result<char, Ctx> = alt(('a', 'b'), &mut s);
+    println!("{:?} {:?}", r, s);
+    let r: Result<char, Ctx> = alt(('x', 'y'), &mut s);
+    println!("{:?} {:?}", r, s);
+    let mut s = "aab";
+    let r: Result<(char, char), Ctx> = twice('a', &mut s);
+    println!("{:?} {:?}", r, s);
+    let r: Result<(char, char), Ctx> = twice('a', &mut s);
+    println!("{:?} {:?}", r, s);
+}
+`
+	out, code := buildAndRun(t, "testbuildtupleselffieldbounds", src, false)
+	if want := "Ok('b') \"a\"\nOk('a') \"\"\nErr(Ctx(7)) \"\"\nOk(('a', 'a')) \"b\"\nErr(Ctx(7)) \"b\"\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// `cut(".".void())`: the argument position `P: Parser<I, O, E>` hints a fn
+// pointer (the trait's `FnMut` blanket impl), but a provided generic-trait
+// method's struct result is typed by the checker (winnow's `cut_err`), so
+// the closure inside cut sees E = Ctx, which only the later
+// `.parse_next(i)` against the fn's return type fixes. The interpreter does
+// not yet resolve `E::from` there, so this is native-only.
+func TestBuildProvidedMethodUnderFnPtrHint(t *testing.T) {
+	src := `use std::marker::PhantomData;
+
+#[derive(Debug)]
+struct Ctx(u32);
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+    fn void(self) -> Void<Self, I, O, E>
+    where
+        Self: Sized,
+    {
+        Void { p: self, m: PhantomData }
+    }
+}
+
+struct Void<P, I, O, E> {
+    p: P,
+    m: PhantomData<(I, O, E)>,
+}
+
+impl<P: Parser<I, O, E>, I, O, E> Parser<I, (), E> for Void<P, I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<(), E> {
+        self.p.parse_next(input).map(|_| ())
+    }
+}
+
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E> {
+        self(input)
+    }
+}
+
+trait Wrap {
+    fn wrap(self) -> Self;
+}
+
+impl Wrap for Ctx {
+    fn wrap(self) -> Self {
+        Ctx(self.0 + 100)
+    }
+}
+
+impl<'s, E: From<u32>> Parser<&'s str, &'s str, E> for &'static str {
+    fn parse_next(&mut self, input: &mut &'s str) -> Result<&'s str, E> {
+        if input.starts_with(*self) {
+            let (a, b) = input.split_at(self.len());
+            *input = b;
+            Ok(a)
+        } else {
+            Err(E::from(input.len() as u32))
+        }
+    }
+}
+
+impl From<u32> for Ctx {
+    fn from(n: u32) -> Self {
+        Ctx(n)
+    }
+}
+
+fn cut<I, O, E: Wrap, P: Parser<I, O, E>>(mut p: P) -> impl Parser<I, O, E> {
+    move |i: &mut I| p.parse_next(i).map_err(|e| e.wrap())
+}
+
+fn d(i: &mut &str) -> Result<(), Ctx> {
+    cut(".".void()).parse_next(i)
+}
+
+fn main() {
+    let mut s = ".x";
+    println!("{:?} {:?}", d(&mut s), s);
+    let mut t = "abc";
+    println!("{:?} {:?}", d(&mut t), t);
+}
+`
+	out, code := buildAndRun(t, "provided_method_fnptr_hint", src, false)
+	if want := "Ok(()) \"x\"\nErr(Ctx(103)) \"abc\"\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}

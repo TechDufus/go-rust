@@ -2,6 +2,7 @@ package mir
 
 import (
 	"fmt"
+	"strconv"
 
 	"github.com/TechDufus/go-rust/interp"
 	"github.com/TechDufus/go-rust/syntax"
@@ -222,13 +223,13 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 	case interp.TyDyn:
 		// A trait object as a type argument (`Box<dyn Any>`): the containing
 		// type's resolution decides ownership (Box) or reference.
-		return l.dynFromInterp(t)
+		return l.dynFromInterp(t, mod, tyArgs, depth)
 	default:
 		return nil // inference variable, impl Trait
 	}
 	// `&dyn SelectHandle`: MIR's trait object is the fat reference itself.
 	if interp.TyShape(t) == "ref" && len(t.Args) == 1 && t.Args[0] != nil && t.Args[0].K == interp.TyDyn {
-		return l.dynFromInterp(t.Args[0])
+		return l.dynFromInterp(t.Args[0], mod, tyArgs, depth)
 	}
 	args := make([]*Type, len(t.Args))
 	var consts map[int]int64 // const generic arguments (`A<3>`), by position
@@ -363,11 +364,36 @@ func (l *lowerer) typeFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[st
 }
 
 // dynFromInterp is the MIR trait object for a checker `dyn Trait` (auto
-// traits ignored), or nil when it has trait arguments or associated type
-// bindings (`dyn Iterator<Item = u8>`), which are left to lowering.
-func (l *lowerer) dynFromInterp(t *interp.Ty) *Type {
-	if len(t.TraitArgs) > 0 || len(t.Assoc) > 0 {
+// traits ignored), also with known trait arguments (an opaque `impl
+// Parser<&str, (), E>` exported as one: winnow's `cut_err(p)` whose E a
+// later `.parse_next` fixes), or nil when it has associated type bindings
+// (`dyn Iterator<Item = u8>`), which are left to lowering.
+func (l *lowerer) dynFromInterp(t *interp.Ty, mod *interp.Module, tyArgs map[string]*Type, depth int) *Type {
+	if len(t.Assoc) > 0 {
 		return nil
+	}
+	var gargs *syntax.GenericArgs
+	var argEnv map[string]*Type
+	if len(t.TraitArgs) > 0 {
+		// Nested in another type (`Context<impl Parser<..>, C>`, the
+		// checker's opaque term) it stands for the callee's concrete
+		// type, which has no trait-object form: unknown.
+		if depth > 0 {
+			return nil
+		}
+		gargs = &syntax.GenericArgs{}
+		argEnv = map[string]*Type{}
+		for i, a := range t.TraitArgs {
+			mt := l.typeFromInterp(a, mod, tyArgs, depth+1)
+			if mt == nil {
+				return nil
+			}
+			// The converted argument is passed through a placeholder type
+			// parameter, as typeFromInterp does for nominal arguments.
+			name := "__gr_dynarg" + strconv.Itoa(i)
+			argEnv[name] = mt
+			gargs.Args = append(gargs.Args, syntax.GenericArg{Type: &syntax.PathType{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: name}}}}})
+		}
 	}
 	var main *interp.TraitDef
 	for _, tr := range t.Traits {
@@ -383,8 +409,8 @@ func (l *lowerer) dynFromInterp(t *interp.Ty) *Type {
 	if main == nil || main.Mod == nil {
 		return nil
 	}
-	dt := &syntax.DynTraitType{Bounds: []syntax.Bound{{Trait: &syntax.Path{Segments: []syntax.PathSegment{{Name: main.Name}}}}}}
-	r := l.ensureDynTrait(dt, main.Mod, nil, nil)
+	dt := &syntax.DynTraitType{Bounds: []syntax.Bound{{Trait: &syntax.Path{Segments: []syntax.PathSegment{{Name: main.Name, Args: gargs}}}}}}
+	r := l.ensureDynTrait(dt, main.Mod, nil, argEnv)
 	if r == nil || r.Kind != TyDynTrait {
 		return nil
 	}

@@ -1436,6 +1436,34 @@ func (in *Interp) transmuteValue(v Value, src, dst *Ty) Value {
 	if !dst.known() {
 		return v
 	}
+	// `transmute::<&[u8], &BStr>(slice)` with `struct BStr([u8])` (winnow's
+	// BStr::from_bytes) and back: the reference to the unsized newtype
+	// wraps the slice, as the pointer casts do (see std_mem_bytes).
+	if dst.Def == refDef && dst.arg(0).known() {
+		pt := dst.arg(0)
+		if pt.Def.Kind == TDStruct && len(pt.Def.Fields) == 1 && in.unsized(pt) {
+			s := v
+			// A `&[u8]` argument that still holds the array or Vec it
+			// borrows (`bytes.as_ref()` on `&[u8; 2]`): its elements.
+			for s.T == VRef && s.Ref() != nil {
+				s = *s.Ref()
+			}
+			if s.T == VArray || s.T == VVec {
+				s = sliceV(s.List().E, false)
+			}
+			if s.T == VSlice || s.T == VStr {
+				cell := &Value{T: VStruct, R: &Struct{Def: pt.Def, F: []Value{s}}}
+				return refV(cell, false)
+			}
+		}
+		if (pt.Def == sliceDef || pt.Def == strDef) && v.T == VRef {
+			if p := v.Ref(); p != nil && p.T == VStruct {
+				if s := p.Struct(); s.Def.Kind == TDStruct && len(s.F) == 1 && (s.F[0].T == VSlice || s.F[0].T == VStr) {
+					return s.F[0]
+				}
+			}
+		}
+	}
 	if v.T == VFn && dst.Def == fnPtrDef {
 		// `transmute::<fn() -> Foo, fn() -> u32>`: the call's result is
 		// reinterpreted as the new return type.

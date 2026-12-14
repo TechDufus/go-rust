@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/TechDufus/go-rust/syntax"
@@ -1011,14 +1012,40 @@ func (in *Interp) assocType(t *Ty, name string, tr *TraitDef) *Ty {
 	if !t.known() {
 		return inferTy
 	}
-	for _, im := range t.Def.Impls {
+	impls := t.Def.Impls
+	// `impl Stream for &'i str` is registered on str (see addImpl): a
+	// reference's projection also looks there, among impls written for a
+	// reference self type that t matches.
+	for inner := t; inner.known() && inner.Def == refDef && len(inner.Args) > 0 && inner.Args[0].known(); {
+		inner = inner.Args[0]
+		for _, im := range inner.Def.Impls {
+			if refDepth(im.SelfAST) > 0 && in.implMatchesTy(im, t) {
+				impls = append(slices.Clip(impls), im)
+			}
+		}
+	}
+	var fallback *Impl
+	for _, im := range impls {
 		if tr != nil && im.Trait != tr {
 			continue
 		}
-		if at, ok := im.Types[name]; ok {
-			env := in.implEnvFor(im, t)
-			return in.resolveTyIn(at, im.Mod, env, t)
+		if _, ok := im.Types[name]; !ok {
+			continue
 		}
+		// Several impls for one constructor (winnow's `Stream for &'i
+		// str` and `for &'i [u8]`): the one whose self type is t's.
+		if len(t.Args) > 0 && !in.implMatchesTy(im, t) {
+			if fallback == nil {
+				fallback = im
+			}
+			continue
+		}
+		env := in.implEnvFor(im, t)
+		return in.resolveTyIn(im.Types[name], im.Mod, env, t)
+	}
+	if fallback != nil {
+		env := in.implEnvFor(fallback, t)
+		return in.resolveTyIn(fallback.Types[name], fallback.Mod, env, t)
 	}
 	if r := nativeAssocType(t, name); r != nil {
 		return r

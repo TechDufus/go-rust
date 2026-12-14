@@ -108,6 +108,11 @@ type fnBuilder struct {
 	// callee is the function expression of the call being lowered (see
 	// emitUserCallWithConsts: the checker's type of a generic callee path).
 	callee syntax.Expr
+	// opaqueRetHint is the checker's `dyn Tr<..>` type of the call whose
+	// callee is opaqueRetHintFor, a generic fn returning `impl Tr<..>`:
+	// it binds the callee's generics the call's arguments leave open.
+	opaqueRetHint    *Type
+	opaqueRetHintFor syntax.Expr
 	// iterItemHint is the item type a collect target fixes (a user
 	// FromIterator<A> collection), set while the pipeline's source is lowered
 	// so an owned source (`Some(Pair::End(x))`, `vec![..]`) takes A.

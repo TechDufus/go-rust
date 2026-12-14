@@ -281,6 +281,10 @@ type Interp struct {
 	// methodWant is the wanted result type of the method call being looked
 	// up (nil when unknown); it picks among several impls of one trait.
 	methodWant *Ty
+	// methodArgTys are the checker's types of the arguments of the method
+	// call being looked up (nil entries unknown); they pick among several
+	// impls of one generic trait for the same self type.
+	methodArgTys []*Ty
 	// cloneKeepsRef is set while looking up a `clone` wanted as a reference
 	// type: the receiver reference is copied (see findMethodPlace).
 	cloneKeepsRef bool

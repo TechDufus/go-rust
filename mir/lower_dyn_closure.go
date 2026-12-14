@@ -502,6 +502,23 @@ func (l *lowerer) writeAllShim(implTy *Type) string {
 	return l.shimFn("gr_shim_"+implTy.Mangle()+"__write_all", implTy, m, es.Expr)
 }
 
+// closureParamType is the type of an annotated closure parameter. One with
+// inference holes (winnow's dispatch!: `move |i: &mut _|`) takes the
+// checker's type of the binding when it has one.
+func (fb *fnBuilder) closureParamType(p syntax.ClosureParam) *Type {
+	if ip, ok := p.Pat.(*syntax.IdentPat); ok && containsInfer(p.Type) {
+		if t, _ := fb.l.inferredLocal(fb.def, ip, fb.tyArgs); t != nil && !fb.l.holdsPlaceholder(t, 0) {
+			// The checker records an annotated reference binding by its
+			// pointee (`&mut _` filled as `&str`).
+			if rt, isRef := p.Type.(*syntax.RefType); isRef && t.Kind != TyRef {
+				return &Type{Kind: TyRef, Elem: t, Mut: rt.Mut}
+			}
+			return t
+		}
+	}
+	return fb.l.resolveType(p.Type, fb.mod, fb.selfTy, fb.tyArgs)
+}
+
 // coerceToDynTrait converts `&T`, `&mut T`, `Box<T>`, or `Rc<T>` into a `TyDynTrait` fat pointer.
 func (fb *fnBuilder) coerceToDynTrait(op Operand, dynTy *Type) Operand {
 	got := op.Type()
@@ -964,7 +981,7 @@ func (fb *fnBuilder) lowerCapturingClosure(cl *syntax.ClosureExpr, want *Type) O
 	for i, p := range cl.Params {
 		var pt *Type
 		if p.Type != nil {
-			pt = fb.l.resolveType(p.Type, fb.mod, fb.selfTy, fb.tyArgs)
+			pt = fb.closureParamType(p)
 		} else if i < len(wantParams) && wantParams[i] != nil {
 			pt = wantParams[i]
 		} else {

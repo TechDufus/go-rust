@@ -176,6 +176,8 @@ type lowerer struct {
 	traitNames     map[*interp.TraitDef]string
 	usedTraitNames map[string]int
 	dynMap         map[string]*DynTraitDef
+	// providedGeneric caches isProvidedGenericTraitMethod.
+	providedGeneric map[string]bool
 	// canonDone marks blocks whose renamed-variant patterns are rewritten.
 	canonDone     map[*syntax.BlockExpr]bool
 	vtMap         map[string]*VTableDef
@@ -1002,6 +1004,13 @@ func (l *lowerer) resolveTypeInner(t syntax.Type, mod *interp.Module, selfTy *Ty
 		mutParamRef := false
 		if pt, isPT := x.Elem.(*syntax.PathType); isPT && x.Mut && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && tyArgs[pt.Path.Segments[0].Name] != nil {
 			mutParamRef = true
+		}
+		// Likewise `&mut Input<'i>` with `type Input<'i> = &'i str`
+		// (toml_edit): any path but `str` itself naming a str is `&str`.
+		if pt, isPT := x.Elem.(*syntax.PathType); isPT && x.Mut && pt.Path != nil && len(pt.Path.Segments) > 0 && pt.Path.Segments[len(pt.Path.Segments)-1].Name != "str" {
+			if _, isAlias := l.cp.ResolveType(pt.Path, mod).(*interp.TypeAlias); isAlias {
+				mutParamRef = true
+			}
 		}
 		if elem != nil && elem.Kind == TyStr {
 			if x.Mut {
@@ -3293,6 +3302,16 @@ func (l *lowerer) bindTraitDefaultArgs(im *interp.Impl, target *Type, sub map[st
 		if !bound || sub[name] != nil {
 			continue
 		}
+		// A bound on a fixed parameter decides it first (winnow's
+		// `impl<I, C, E: AddContext<I, C>> AddContext<I, C> for ErrMode<E>`
+		// with E = ContextError<StrContext>: C is StrContext, not the
+		// trait's default `&'static str`).
+		if im.Item != nil {
+			(&fnBuilder{l: l, mod: im.Mod}).inferFromBounds(im.Mod, im.Item.Generics, map[string]bool{name: true}, sub, 1)
+			if sub[name] != nil {
+				continue
+			}
+		}
 		if t := l.resolveType(gp.Default, im.Trait.Mod, target, nil); t != nil && t.Kind != TyUnit {
 			sub[name] = t
 		}
@@ -3460,6 +3479,19 @@ func (l *lowerer) typeImplementsTrait(ty *Type, tr *interp.TraitDef) bool {
 				continue
 			}
 			if sub, ok := l.matchImplSelf(im, ty); ok && l.implBoundsMatch(im, sub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// blanketImplDefines reports whether some blanket impl (`impl<F: ..> Tr for
+// F`) defines method name itself.
+func (l *lowerer) blanketImplDefines(name string) bool {
+	for _, tr := range l.allTraits {
+		for _, im := range tr.Impls {
+			if _, ok := im.Fns[name]; ok && isBlanketImpl(im) {
 				return true
 			}
 		}
@@ -4325,8 +4357,8 @@ func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type
 	// arguments. They only resolve those arguments: the method's own
 	// generics may reuse the names (`fn map<G, O2>`).
 	rsub := sub
+	open := map[string]bool{}
 	if im.Item != nil {
-		open := map[string]bool{}
 		for _, gp := range im.Item.Generics.Params {
 			if gp.Kind == syntax.TypeParam && sub[gp.Name] == nil {
 				open[gp.Name] = true
@@ -4351,7 +4383,17 @@ func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type
 		}
 		gp := params[i]
 		i++
-		if gp.Kind != syntax.TypeParam || a.Type == nil || sub[gp.Name] != nil {
+		// A binding of the same name is kept unless it is the impl's own
+		// parameter: winnow's `impl<P, I, O, C, E> Parser<I, C, E> for
+		// Repeat<P, I, O, C, E>` gives the provided `map` the trait's O = C,
+		// not the impl's O.
+		if gp.Kind != syntax.TypeParam || a.Type == nil || (sub[gp.Name] != nil && !implHasParam(im, gp.Name)) {
+			continue
+		}
+		// An argument naming an impl param nothing fixed stays open for
+		// the call's arguments (winnow's `impl<I: Stream, C>
+		// ParserError<I> for ContextError<C>`: the default `append`'s I).
+		if len(open) > 0 && mentionsUnboundParam(a.Type, open, rsub) {
 			continue
 		}
 		t := l.resolveType(a.Type, im.Mod, self, rsub)
@@ -4370,6 +4412,84 @@ func (l *lowerer) withTraitArgs(im *interp.Impl, tr *interp.TraitDef, self *Type
 		return sub
 	}
 	return out
+}
+
+// dynSuperTraitArgs is the arguments with which the trait of def, at its
+// arguments, has supertrait tr directly, or nil.
+func (l *lowerer) dynSuperTraitArgs(def *DynTraitDef, tr *interp.TraitDef) []*Type {
+	var sub *interp.TraitDef
+	for _, t := range l.allTraits {
+		if t.Name == def.Trait && t.Item != nil && len(t.Params) == len(def.TraitArgs) {
+			if sub != nil {
+				return nil
+			}
+			sub = t
+		}
+	}
+	if sub == nil {
+		return nil
+	}
+	env := map[string]*Type{}
+	for i, p := range sub.Params {
+		env[p] = def.TraitArgs[i]
+	}
+	for _, b := range sub.Item.Supertraits {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		if btr, ok := l.cp.ResolveType(b.Trait, sub.Mod).(*interp.TraitDef); !ok || btr != tr {
+			continue
+		}
+		ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+		if ga == nil || ga.Paren {
+			return nil
+		}
+		var out []*Type
+		for _, a := range ga.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if a.Type == nil {
+				return nil
+			}
+			t := l.resolveType(a.Type, sub.Mod, nil, env)
+			if t == nil {
+				return nil
+			}
+			out = append(out, t)
+		}
+		return out
+	}
+	return nil
+}
+
+// isProvidedGenericTraitMethod reports whether some user trait with type
+// parameters provides a method named name.
+func (l *lowerer) isProvidedGenericTraitMethod(name string) bool {
+	if l.providedGeneric == nil {
+		l.providedGeneric = map[string]bool{}
+		for _, tr := range l.allTraits {
+			if len(tr.Params) == 0 || tr.Mod == nil || tr.Mod.Crate == l.cp.Std {
+				continue
+			}
+			for n, f := range tr.Fns {
+				if f != nil && f.Item != nil && f.Item.Body != nil && f.Item.Sig.SelfParam != nil {
+					l.providedGeneric[n] = true
+				}
+			}
+		}
+	}
+	return l.providedGeneric[name]
+}
+
+// implHasParam reports whether im declares a type parameter named name.
+func implHasParam(im *interp.Impl, name string) bool {
+	for _, p := range im.Params {
+		if p == name {
+			return true
+		}
+	}
+	return false
 }
 
 // unshadowed drops from an impl's parameter bindings the names fn's own
@@ -4464,6 +4584,23 @@ type fromCand struct {
 	fn  *interp.FnDef
 	st  *Type
 	sub map[string]*Type
+}
+
+// traitImplsForSelf counts the impls of tr written for self's type (not
+// blanket impls, whose bounds the caller does not check: equivalent's
+// `impl<Q: Ord, K: Borrow<Q>> Comparable<K> for Q`) that define method
+// name.
+func (l *lowerer) traitImplsForSelf(tr *interp.TraitDef, self *Type, name string) int {
+	n := 0
+	for _, im := range tr.Impls {
+		if _, ok := im.Fns[name]; !ok || isBlanketImpl(im) {
+			continue
+		}
+		if _, ok := l.matchImplSelf(im, self); ok {
+			n++
+		}
+	}
+	return n
 }
 
 // hasMultipleTraitImpls reports whether `target` has no inherent method `name` and has 2+ trait impls providing `name`

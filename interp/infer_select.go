@@ -180,6 +180,116 @@ func (in *inferer) boundObls(mod *Module, res func(syntax.Type) *term, self *ter
 	return out
 }
 
+// superTraitArgs is the arguments with which trait sub, instantiated with
+// args, has supertrait tr (directly), or nil.
+func (in *inferer) superTraitArgs(sub *TraitDef, args []*term, tr *TraitDef) []*term {
+	if sub == nil || sub.Item == nil || len(args) != len(sub.Params) {
+		return nil
+	}
+	ti := sub.Item
+	tsub := map[string]*term{}
+	env := map[string]*Ty{}
+	for i, p := range sub.Params {
+		tsub[p] = args[i]
+		env[p] = nil
+	}
+	for _, b := range ti.Supertraits {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		var btr *TraitDef
+		in.ck.quiet(func() { btr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, sub.Mod, nil).(*TraitDef) })
+		if btr != tr {
+			continue
+		}
+		ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+		if ga == nil || ga.Paren {
+			return nil
+		}
+		var out []*term
+		for _, a := range ga.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if a.Type == nil {
+				return nil
+			}
+			var r *Ty
+			in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, sub.Mod, env, nil) })
+			out = append(out, in.fromTy(r, tsub))
+		}
+		return out
+	}
+	return nil
+}
+
+// scopeBoundArgs is the trait arguments of the in-scope bound `name: tr<..>`
+// (the enclosing fn's generics; `Self` in a trait's own body is bounded by
+// the trait with its parameters), or nil.
+func (in *inferer) scopeBoundArgs(name string, tr *TraitDef) []*term {
+	ck := in.ck
+	if name == "Self" && ck.scopeTrait == tr {
+		var out []*term
+		for _, p := range tr.Params {
+			t, ok := in.sub[p]
+			if !ok {
+				return nil
+			}
+			out = append(out, t)
+		}
+		return out
+	}
+	if in.sig == nil {
+		return nil
+	}
+	env := map[string]*Ty{}
+	for n := range in.sub {
+		env[n] = nil
+	}
+	var found []*term
+	check := func(bs []syntax.Bound) {
+		for _, b := range bs {
+			if found != nil || b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			var btr *TraitDef
+			ck.quiet(func() { btr, _ = ck.in.resolvePathIn(b.Trait, nsType, ck.mod, nil).(*TraitDef) })
+			if btr != tr {
+				continue
+			}
+			ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+			if ga == nil || ga.Paren {
+				continue
+			}
+			var args []*term
+			for _, a := range ga.Args {
+				if a.Lifetime != "" || a.AssocName != "" {
+					continue
+				}
+				if a.Type == nil {
+					return
+				}
+				var r *Ty
+				ck.quiet(func() { r = ck.in.resolveTyIn(a.Type, ck.mod, env, nil) })
+				args = append(args, in.fromTy(r, in.sub))
+			}
+			found = args
+		}
+	}
+	g := &in.sig.Generics
+	for _, p := range g.Params {
+		if p.Kind == syntax.TypeParam && p.Name == name {
+			check(p.Bounds)
+		}
+	}
+	for _, w := range g.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name {
+			check(w.Bounds)
+		}
+	}
+	return found
+}
+
 // implBoundObls is the obligations of a selected impl's own bounds on its
 // instantiated parameters sub: winnow's `impl<P: Parser<I, O, E>, ..>
 // Parser<I, O2, E> for ParseTo<P, I, O, O2, E>` puts `digit1: Parser<I, ..>`
@@ -311,6 +421,9 @@ func (in *inferer) selectFnBlanket(o *obligation, s *term) {
 
 // selectImpls resolves the obligations whose self type is now known.
 func (in *inferer) selectImpls(obls []*obligation) {
+	if len(in.pendingProjs) > 0 && in.selDepth == 0 {
+		in.retryProjs()
+	}
 	if len(in.pendingObls) > 0 && in.selDepth == 0 {
 		obls = append(append([]*obligation(nil), obls...), in.pendingObls...)
 	}
@@ -321,6 +434,14 @@ func (in *inferer) selectImpls(obls []*obligation) {
 			for _, o := range obls {
 				if s := find(o.self); !o.done && s.k == tFn {
 					o.done = true
+					if bi := in.soleNonFnBlanket(o.tr); bi != nil && !in.hasFnBlanket(o.tr) {
+						// A callable through a trait whose one blanket impl
+						// is over another bound (a closure returned as
+						// winnow's `impl ModalParser<..>`: `P: Parser<I, O,
+						// ErrMode<E>>`, then Parser's Fn blanket).
+						in.applyImplArgs(o, bi, s, false)
+						continue
+					}
 					in.selectFnBlanket(o, s)
 				}
 			}
@@ -345,12 +466,72 @@ func (in *inferer) selectImpls(obls []*obligation) {
 			}
 			continue
 		}
+		if s.k == tParam && in.ck.allCrates {
+			// A rigid parameter: the bound in scope names the arguments
+			// (`Self: Parser<I, O, E>` in Parser's provided `parse`, the
+			// trait's own I, O, E; or `P: Parser<I, O, E>` on the fn).
+			if args := in.scopeBoundArgs(s.name, o.tr); len(args) == len(o.args) {
+				o.done = true
+				for i := range o.args {
+					in.try(o.args[i], args[i])
+				}
+			}
+			continue
+		}
 		if s.k == tErr && s.dynTr == o.tr && len(s.dynArgs) == len(o.args) {
 			// An opaque `impl Tr<A..>` (winnow's `separated(..)` passed to
 			// `delimited`) implements Tr with its own arguments.
 			o.done = true
 			for i := range o.args {
 				in.try(o.args[i], s.dynArgs[i])
+			}
+			continue
+		}
+		if s.k == tErr && s.dynTr != nil && in.ck.allCrates {
+			// An opaque `impl Sub<A..>` implements Sub's supertraits with
+			// the arguments Sub's declaration gives them (winnow's
+			// `ModalParser<I, O, E>: Parser<I, O, ErrMode<E>>`).
+			if args := in.superTraitArgs(s.dynTr, s.dynArgs, o.tr); len(args) == len(o.args) {
+				o.done = true
+				for i := range o.args {
+					in.try(o.args[i], args[i])
+				}
+			}
+			continue
+		}
+		if (s.k == tTuple || s.k == tRef) && in.ck.allCrates {
+			// A tuple self (winnow's `alt((a, b))`: `(A, B): Alt<I, O, E>`
+			// through the macro-generated impl for that arity), or a
+			// reference (`"#": Parser<I, O, E>` through `impl<'s, I, E>
+			// Parser<I, <I as Stream>::Slice, E> for &'s str`).
+			var cand *Impl
+			for _, im := range in.ck.in.g.userImpls {
+				if im.Trait != o.tr {
+					continue
+				}
+				if s.k == tTuple {
+					tt, ok := im.SelfAST.(*syntax.TupleType)
+					if !ok || len(tt.Elems) != len(s.args) {
+						continue
+					}
+				} else if _, ok := im.SelfAST.(*syntax.RefType); !ok {
+					continue
+				}
+				snap := in.snapshot()
+				_, _, ok := in.implInstance(im, s)
+				in.rollback(snap)
+				if !ok {
+					continue
+				}
+				if cand != nil {
+					cand = nil
+					break
+				}
+				cand = im
+			}
+			if cand != nil {
+				o.done = true
+				in.applyImplArgs(o, cand, s, false)
 			}
 			continue
 		}
@@ -405,10 +586,120 @@ func (in *inferer) selectImpls(obls []*obligation) {
 				cands = []*Impl{fit}
 			}
 		}
+		if len(cands) == 0 && in.ck.allCrates {
+			// No direct impl: the trait's one blanket impl over a bounded
+			// parameter (winnow's `impl<I, O, E, P: Parser<I, O, ErrMode<E>>>
+			// ModalParser<I, O, E> for P`), whose bound the impl's own
+			// obligations then select. Fn-bounded blankets cover callables,
+			// not nominal types.
+			if pick := in.soleNonFnBlanket(o.tr); pick != nil {
+				cands = []*Impl{pick}
+			}
+		}
 		if len(cands) == 1 {
 			in.applyImplArgs(o, cands[0], s, false)
 		}
 	}
+}
+
+// pendingProj is an impl's trait argument awaiting the impl parameters it
+// projects from (see applyImplArgs).
+type pendingProj struct {
+	arg *term
+	im  *Impl
+	ast syntax.Type
+	sub map[string]*term
+}
+
+// retryProjs resolves the pending projections whose impl parameters are now
+// known, reporting whether any did.
+func (in *inferer) retryProjs() bool {
+	progress := false
+	kept := in.pendingProjs[:0]
+	for _, p := range in.pendingProjs {
+		env := map[string]*Ty{}
+		for n, t := range p.sub {
+			env[n] = toTy(t, 0)
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(p.ast, p.im.Mod, env, nil) })
+		if !r.known() {
+			kept = append(kept, p)
+			continue
+		}
+		in.try(p.arg, in.fromTy(r, p.sub))
+		progress = true
+	}
+	in.pendingProjs = kept
+	return progress
+}
+
+// soleNonFnBlanket is tr's one blanket impl whose self parameter has bounds
+// and none of the Fn family, or nil.
+func (in *inferer) soleNonFnBlanket(tr *TraitDef) *Impl {
+	var pick *Impl
+	for _, bi := range in.ck.in.g.blanketImpls {
+		if bi.Trait != tr || bi.Item == nil {
+			continue
+		}
+		if b := blanketSelfBounds(bi); b == nil || boundsAreFn(b) {
+			continue
+		}
+		if pick != nil {
+			return nil
+		}
+		pick = bi
+	}
+	return pick
+}
+
+// hasFnBlanket reports whether tr has a blanket impl over an Fn-bounded
+// parameter.
+func (in *inferer) hasFnBlanket(tr *TraitDef) bool {
+	for _, bi := range in.ck.in.g.blanketImpls {
+		if bi.Trait == tr && bi.Item != nil {
+			if b := blanketSelfBounds(bi); b != nil && boundsAreFn(b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// blanketSelfBounds is the bounds on the self parameter of blanket impl bi
+// (`impl<P: Tr> X for P`), nil when its self is no bare parameter.
+func blanketSelfBounds(bi *Impl) []syntax.Bound {
+	pt, ok := bi.SelfAST.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
+		return nil
+	}
+	self := pt.Path.Segments[0].Name
+	var bs []syntax.Bound
+	for _, gp := range bi.Item.Generics.Params {
+		if gp.Kind == syntax.TypeParam && gp.Name == self {
+			bs = append(bs, gp.Bounds...)
+		}
+	}
+	for _, w := range bi.Item.Generics.Where {
+		if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self {
+			bs = append(bs, w.Bounds...)
+		}
+	}
+	return bs
+}
+
+// boundsAreFn reports whether bs names an Fn-family trait.
+func boundsAreFn(bs []syntax.Bound) bool {
+	for _, b := range bs {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+		case "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce":
+			return true
+		}
+	}
+	return false
 }
 
 // applyImplArgs unifies obligation o (self s) with impl im: its self type,
@@ -427,6 +718,7 @@ func (in *inferer) applyImplArgs(o *obligation, im *Impl, s *term, strict bool) 
 		return !strict
 	}
 	var implArgs []*term
+	var projs []int
 	for _, a := range ga.Args {
 		if a.Lifetime != "" || a.AssocName != "" {
 			continue
@@ -436,10 +728,30 @@ func (in *inferer) applyImplArgs(o *obligation, im *Impl, s *term, strict bool) 
 		}
 		var r *Ty
 		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, im.Mod, env, nil) })
+		if !r.known() && in.ck.allCrates {
+			projs = append(projs, len(implArgs))
+		}
 		implArgs = append(implArgs, in.fromTy(r, implSub))
 	}
 	if len(implArgs) != len(o.args) {
 		return false
+	}
+	if !strict {
+		// An argument naming a projection of an impl parameter (winnow's
+		// `impl<'s, I, E> Parser<I, <I as Stream>::Slice, E> for &'s str`)
+		// resolves once the parameter is known.
+		k := 0
+		for _, a := range ga.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			for _, p := range projs {
+				if p == k {
+					in.pendingProjs = append(in.pendingProjs, &pendingProj{arg: o.args[k], im: im, ast: a.Type, sub: implSub})
+				}
+			}
+			k++
+		}
 	}
 	all := true
 	for i := range implArgs {

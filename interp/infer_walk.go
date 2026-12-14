@@ -87,7 +87,14 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 	}
 	if declaredOpaque != nil {
 		in.try(declaredOpaque, in.ret)
+		// A nominal value returned as `impl Tr<A..>` (winnow's
+		// `take_while(..).void()` as an `impl ModalParser<..>`): its impl
+		// of Tr ties A.
+		if r := find(in.ret); (r.k == tCon || r.k == tTuple || r.k == tFn) && declaredOpaque.dynTr != nil {
+			in.selectImpls([]*obligation{{self: r, tr: declaredOpaque.dynTr, args: declaredOpaque.dynArgs}})
+		}
 	}
+	in.settleTryConvs()
 	if ck.inferredLocals == nil {
 		ck.inferredLocals = map[*syntax.IdentPat]*Ty{}
 	}
@@ -121,6 +128,12 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 				ck.inferredExprs[e] = ty
 			} else if ty := toTyLowering(et); ty != nil {
 				ck.inferredExprs[e] = ty
+			} else if x := find(et); x.k == tErr && x.dynTr != nil {
+				// An opaque `impl Tr<A..>` value with some arguments
+				// still open (`opt("#")` whose Output projects from I).
+				if ty := toTyPartial(x, 0); ty != nil {
+					ck.inferredExprs[e] = ty
+				}
 			}
 		}
 	}
@@ -1404,6 +1417,13 @@ func (in *inferer) exprExp0(e syntax.Expr, exp *term) *term {
 	case *syntax.TryExpr:
 		x := find(in.expr(e.X))
 		if x.k == tCon && (x.def == resultDef || x.def == optionDef) && len(x.args) > 0 {
+			// `any.map(..).parse_next(input)?` in a fn returning
+			// `Result<_, E>` with E a type parameter (winnow's dec_int): the
+			// residual's open error type converts through `E: From<?>`, whose
+			// only candidate is `impl<T> From<T> for T`, so it is E.
+			if in.ck.allCrates && x.def == resultDef && len(x.args) == 2 {
+				in.tryConvs = append(in.tryConvs, [2]*term{x.args[1], in.ret})
+			}
 			return x.args[0]
 		}
 		return errT
@@ -2115,6 +2135,19 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	}
 	if fd == nil && ck.allCrates && base.k == tTuple {
 		fd = in.tupleImplMethod(base, e.Method)
+		if fd == nil {
+			if t := in.tupleProvidedMethod(e, base, exp); t != nil {
+				return t
+			}
+		}
+	}
+	if (fd == nil || (fd.Impl == nil && fd.Trait != nil && len(fd.Trait.Params) > 0)) && ck.allCrates && find(recv).k == tRef && in.ck.in.g.userMethods[e.Method] {
+		// A user trait's provided method on a reference (winnow's
+		// `".".void()` through `impl<'s, I, E> Parser<I, .., E> for &'s
+		// str`).
+		if t := in.providedMethodVia(e, find(recv), exp, in.ck.in.g.userImpls); t != nil {
+			return t
+		}
 	}
 	// For lowering: `self.by_ref()` inside a provided method of the trait
 	// (`Self` is the trait's own parameter there).
@@ -2160,8 +2193,22 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	var ret *term
 	var sub map[string]*term
 	var ok bool
-	if fd.Impl == nil && fd.Trait != nil && base.k == tCon && base.def != nil {
-		ps, r, sok := ck.sigTypesAs(fd, e.Turbo, defTy(base.def))
+	if ck.allCrates && fd.Impl == nil && fd.Trait != nil && base.k == tCon && base.def != nil && base.def.Mod != nil && ck.ownCrate(base.def.Mod.Crate) && len(fd.Trait.Params) > 0 {
+		// A provided method of a generic trait on a user type: the impl
+		// for the type fixes the trait's arguments.
+		if t := in.providedMethodVia(e, base, exp, base.def.Impls); t != nil {
+			return t
+		}
+	}
+	if fd.Impl == nil && fd.Trait != nil && ((base.k == tCon && base.def != nil) || (base.k == tParam && base.name == "Self")) {
+		// A provided trait method on a nominal receiver, or on `Self` in
+		// the trait's own body (`self.by_ref()` in winnow's `parse`: the
+		// signature's Self and trait parameters are the scope's).
+		selfTy := &Ty{K: TyParam, Name: "Self"}
+		if base.k == tCon {
+			selfTy = defTy(base.def)
+		}
+		ps, r, sok := ck.sigTypesAs(fd, e.Turbo, selfTy)
 		if sok {
 			sub = map[string]*term{}
 			for _, p := range ps {
@@ -2196,6 +2243,74 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	in.bindIterItemBounds(fd, sub)
 	in.checkMethodArgAmbig(e, fd, params, sub)
 	return ret
+}
+
+// settleTryConvs unifies the open error type of each `?` operand with its
+// function's (or closure's) error type once that is a type parameter: the
+// conversion `E: From<?>` then has `impl<T> From<T> for T` as its only
+// candidate (winnow's dispatch! closure: `any.map(..).parse_next(i)?`).
+func (in *inferer) settleTryConvs() {
+	for changed := true; changed; {
+		changed = in.retryProjs()
+		if len(in.pendingObls) > 0 {
+			in.selectImpls(nil)
+		}
+		for _, c := range in.tryConvs {
+			xe := find(c[0])
+			if xe.k != tVar || xe.lit != litNone {
+				continue
+			}
+			r := find(c[1])
+			if r.k != tCon || r.def != resultDef || len(r.args) != 2 {
+				continue
+			}
+			re := find(r.args[1])
+			// A user ADT without `From` impls of its own (winnow's
+			// ContextError) has the same single candidate.
+			if (re.k == tParam && !in.paramHasFromBound(re.name)) || (re.k == tCon && re.def != nil && re.def.Mod != nil && re.def.Mod.Crate != in.ck.in.g.std && !defHasFromImpl(re.def)) {
+				in.unify(xe, re)
+				changed = true
+			}
+		}
+	}
+}
+
+// defHasFromImpl reports whether def has a `From` impl of its own.
+func defHasFromImpl(def *TypeDef) bool {
+	for _, im := range def.Impls {
+		if im.Trait != nil && im.Trait.Name == "From" {
+			return true
+		}
+	}
+	return false
+}
+
+// paramHasFromBound reports whether the scope bounds type parameter name
+// by a `From` trait (then `?`'s conversion has another candidate).
+func (in *inferer) paramHasFromBound(name string) bool {
+	if in.sig == nil {
+		return true
+	}
+	has := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 && b.Trait.Segments[len(b.Trait.Segments)-1].Name == "From" {
+				return true
+			}
+		}
+		return false
+	}
+	g := &in.sig.Generics
+	for _, p := range g.Params {
+		if p.Name == name && has(p.Bounds) {
+			return true
+		}
+	}
+	for _, w := range g.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == name && has(w.Bounds) {
+			return true
+		}
+	}
+	return false
 }
 
 // fnBlanketMethod types, for lowering, a method call on a fn item through
@@ -2278,18 +2393,131 @@ func (in *inferer) fnBlanketMethod(e *syntax.MethodCallExpr, base *term, exp *te
 	})
 }
 
+// tupleProvidedMethod types, for lowering, a provided trait method called
+// on a tuple through the one user impl of the trait for tuples of its arity
+// (`(sign, one_of(..)).void()` with winnow's `impl<..> Parser<I, (O1, O2),
+// E> for (P1, P2)`): Self is the tuple, the trait's parameters the impl's
+// trait arguments, and the impl's bounds tie its element parsers.
+func (in *inferer) tupleProvidedMethod(e *syntax.MethodCallExpr, base *term, exp *term) *term {
+	return in.providedMethodVia(e, base, exp, in.ck.in.g.userImpls)
+}
+
+// providedMethodVia is tupleProvidedMethod over impls: the one impl whose
+// self type base is an instance of, of a trait providing the method (also a
+// nominal self: `alt(..).take().void()` on winnow's `Take<F, I, O, E>`,
+// whose `Parser<I, <I as Stream>::Slice, E>` impl gives void's I, O, E).
+func (in *inferer) providedMethodVia(e *syntax.MethodCallExpr, base *term, exp *term, impls []*Impl) *term {
+	var im *Impl
+	var fd *FnDef
+	for _, cand := range impls {
+		if cand.Trait == nil || cand.Fns[e.Method] != nil {
+			continue
+		}
+		f := cand.Trait.Fns[e.Method]
+		if f == nil || f.Item == nil || f.Item.Body == nil || f.Item.Sig.SelfParam == nil {
+			continue
+		}
+		if base.k == tTuple {
+			tt, ok := cand.SelfAST.(*syntax.TupleType)
+			if !ok || len(tt.Elems) != len(base.args) {
+				continue
+			}
+		} else if base.k == tRef {
+			if _, ok := cand.SelfAST.(*syntax.RefType); !ok {
+				continue
+			}
+		} else if cand.SelfDef != base.def {
+			continue
+		}
+		ok := false
+		snap := in.snapshot()
+		_, _, ok = in.implInstance(cand, base)
+		in.rollback(snap)
+		if !ok {
+			continue
+		}
+		if im != nil {
+			return nil
+		}
+		im, fd = cand, f
+	}
+	if im == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return nil
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return nil
+	}
+	sub, env, ok := in.implInstance(im, base)
+	if !ok {
+		return nil
+	}
+	var targs []*term
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" {
+			continue
+		}
+		if a.Type == nil {
+			return nil
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, im.Mod, env, nil) })
+		if !r.known() {
+			// A projection of an impl parameter (`<I as Stream>::Slice`
+			// for winnow's `&str` parser): resolved once I is known.
+			v := newVar(litNone)
+			in.pendingProjs = append(in.pendingProjs, &pendingProj{arg: v, im: im, ast: a.Type, sub: sub})
+			targs = append(targs, v)
+			continue
+		}
+		targs = append(targs, in.fromTy(r, sub))
+	}
+	tr := im.Trait
+	if len(targs) != len(tr.Params) {
+		return nil
+	}
+	binds := map[string]*term{}
+	for i, p := range tr.Params {
+		binds[p] = targs[i]
+	}
+	obls := in.implBoundObls(im, sub, env)
+	if len(obls) > 0 {
+		in.selectImpls(obls)
+	}
+	return in.traitMethodOn(e, base, fd, tr.Params, "Self", binds, exp, nil)
+}
+
 // opaqueMethod types, for lowering, a method call on an opaque `impl Tr<A..>`
 // value (dynTr): Tr's method with Tr's parameters bound to the value's trait
 // arguments (winnow's `twice(p).parse_next(s)` fixes twice's I).
 func (in *inferer) opaqueMethod(e *syntax.MethodCallExpr, base *term, exp *term) *term {
 	tr := base.dynTr
+	args := base.dynArgs
 	fd := tr.Fns[e.Method]
-	if fd == nil || fd.Item == nil || len(base.dynArgs) != len(tr.Params) {
+	if fd == nil && tr.Item != nil {
+		// A supertrait's method (`word(..).parse_next(i)` on an `impl
+		// ModalParser<I, O, E>`: Parser's, at `Parser<I, O, ErrMode<E>>`).
+		for _, b := range tr.Item.Supertraits {
+			if b.Trait == nil {
+				continue
+			}
+			var st *TraitDef
+			in.ck.quiet(func() { st, _ = in.ck.in.resolvePathIn(b.Trait, nsType, tr.Mod, nil).(*TraitDef) })
+			if st == nil || st.Fns[e.Method] == nil {
+				continue
+			}
+			if sa := in.superTraitArgs(tr, base.dynArgs, st); len(sa) == len(st.Params) {
+				tr, args, fd = st, sa, st.Fns[e.Method]
+			}
+			break
+		}
+	}
+	if fd == nil || fd.Item == nil || len(args) != len(tr.Params) {
 		return nil
 	}
 	binds := map[string]*term{}
 	for i, p := range tr.Params {
-		binds[p] = base.dynArgs[i]
+		binds[p] = args[i]
 	}
 	return in.traitMethodOn(e, base, fd, tr.Params, "Self", binds, exp, nil)
 }
@@ -2370,6 +2598,23 @@ func (in *inferer) traitMethodOn(e *syntax.MethodCallExpr, base *term, fd *FnDef
 	ret := in.fromTy(r, sub)
 	if link != nil {
 		link(sub)
+	}
+	// The method's own Fn-bounded parameters (`map<G: FnMut(O) -> O2,
+	// O2>`) are fn terms over the bound's types, as fnInstance makes them:
+	// `dec_int.map(Expr::Num)` fixes O, dec_int's Output, from the mapper.
+	for _, gp := range sig.Generics.Params {
+		if gp.Kind != syntax.TypeParam {
+			continue
+		}
+		bs := append([]syntax.Bound(nil), gp.Bounds...)
+		for _, w := range sig.Generics.Where {
+			if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && pt.Path.Segments[0].Name == gp.Name {
+				bs = append(bs, w.Bounds...)
+			}
+		}
+		if ft := in.fnBound(bs, fd, sub); ft != nil {
+			in.try(sub[gp.Name], ft)
+		}
 	}
 	if exp != nil {
 		in.try(ret, exp)

@@ -2552,6 +2552,14 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	if want.known() {
 		in.methodWant = want
 	}
+	savedArgTys := in.methodArgTys
+	in.methodArgTys = nil
+	if len(e.Args) > 0 && in.g.exprTypes != nil {
+		in.methodArgTys = make([]*Ty, len(e.Args))
+		for i, a := range e.Args {
+			in.methodArgTys[i] = in.g.exprTypes[a]
+		}
+	}
 	// `self.t.clone()` wanted as T = &isize (a bound `T: Clone` resolves to
 	// <&isize as Clone>): the reference is copied, not its pointee cloned.
 	savedKeep := in.cloneKeepsRef
@@ -2575,6 +2583,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	in.cloneKeepsRef = savedKeep
 	in.dynArgs = savedDyn
 	in.methodWant = savedWant
+	in.methodArgTys = savedArgTys
 	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
@@ -3076,6 +3085,12 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 	if m == nil {
 		return in.dynamicMethod(def, name, v)
 	}
+	if m.alts == nil && m.impl != nil && m.impl.Trait != nil && in.callerBoundRejects(m, in.valueTy(v)) {
+		// `bytes.as_ref()` in `fn new<B: AsRef<[u8]>>(bytes: &B)` with B =
+		// [u8] (winnow's BStr): the user's `AsRef<BStr> for [u8]` is not the
+		// bound's trait instance; std's `AsRef<[T]> for [T]` is.
+		return nil
+	}
 	if m.native != nil {
 		// `|x: &T| x.is_ascii()` in `fn f<T: Unit>` with T = char: the bound's
 		// trait method, not char's inherent one, as rustc resolves on T.
@@ -3104,6 +3119,35 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 			var picked []*methodRef
 			for _, alt := range match {
 				if in.implMatchesTraitArgs(alt.impl, in.dynArgs) {
+					picked = append(picked, alt)
+				}
+			}
+			if len(picked) > 0 {
+				match = picked
+			}
+		}
+		if len(match) > 1 && in.methodArgTys != nil {
+			// `cur.offset_from(&cp)` with `Offset for &str` and
+			// `Offset<Checkpoint<&str>> for &str` (winnow): the impl whose
+			// parameters take the checker-typed arguments.
+			var picked []*methodRef
+			for _, alt := range match {
+				if alt.fn == nil || alt.fn.Item == nil || len(alt.fn.Item.Sig.Params) != len(in.methodArgTys) {
+					continue
+				}
+				env := in.implEnvFor(alt.impl, t)
+				fits := true
+				for i, p := range alt.fn.Item.Sig.Params {
+					at := in.methodArgTys[i]
+					if !at.known() {
+						continue
+					}
+					if pt := in.quietResolveTyEnv(p.Type, alt.impl.Mod, env, t); pt.known() && !tyCompatible(pt, at) {
+						fits = false
+						break
+					}
+				}
+				if fits {
 					picked = append(picked, alt)
 				}
 			}
@@ -3176,10 +3220,69 @@ func (in *Interp) boundTraitOverNative(def *TypeDef, name string, v Value) *meth
 // arguments, the one a bound of the calling generic function names for the
 // receiver's type parameter.
 func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
-	fr := in.callerFr
-	if fr == nil || fr.fn == nil || !t.known() {
-		return nil
+	m, _ := in.callerBoundPick(alts, t)
+	return m
+}
+
+// callerBoundRejects reports whether a bound of the calling generic function
+// on the receiver's type parameter names m's trait, only with trait
+// arguments m's impl does not have.
+func (in *Interp) callerBoundRejects(m *methodRef, t *Ty) bool {
+	// An impl generic over its trait arguments (`impl<A> Thing<A> for
+	// isize`) is every instance: it cannot be the wrong one.
+	if ImplTraitArgsMentionParams(m.impl) || implTraitArgsMentionSelf(m.impl) {
+		return false
 	}
+	got, named := in.callerBoundPick([]*methodRef{m}, t)
+	return got == nil && named
+}
+
+// implTraitArgsMentionSelf reports whether a trait argument of im names Self
+// (`impl IntoResettable<Self> for char`), which the bound matching below
+// does not resolve.
+func implTraitArgsMentionSelf(im *Impl) bool {
+	if im == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return false
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil {
+		return false
+	}
+	for _, a := range ga.Args {
+		if a.Type != nil && a.AssocName == "" && typeMentions(a.Type, "Self") {
+			return true
+		}
+	}
+	return false
+}
+
+// ImplTraitArgsMentionParams reports whether a trait argument of im names
+// one of im's own type parameters.
+func ImplTraitArgsMentionParams(im *Impl) bool {
+	if im == nil || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 || len(im.Params) == 0 {
+		return false
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil {
+		return false
+	}
+	for _, a := range ga.Args {
+		if a.Type != nil && a.AssocName == "" && typeMentionsAny(a.Type, im.Params) {
+			return true
+		}
+	}
+	return false
+}
+
+// callerBoundPick is pickByCallerBound, also reporting whether a bound with
+// known trait arguments naming an alternative's trait applied to the
+// receiver's type parameter.
+func (in *Interp) callerBoundPick(alts []*methodRef, t *Ty) (*methodRef, bool) {
+	fr := in.callerFr
+	if fr == nil || fr.fn == nil || fr.fn.Item == nil || !t.known() {
+		return nil, false
+	}
+	named := false
 	gens := &fr.fn.Item.Sig.Generics
 	try := func(name string, bounds []syntax.Bound) *methodRef {
 		// A parameter still unbound (`f::<u8, _>(x)`) is the receiver's type.
@@ -3213,6 +3316,9 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 				if alt.impl.Trait != tr || alt.impl.TraitPath == nil {
 					continue
 				}
+				if name != "" && len(want) > 0 && allKnown(want) {
+					named = true
+				}
 				i, ok := 0, true
 				var iargs []syntax.GenericArg
 				if iga := alt.impl.TraitPath.Segments[len(alt.impl.TraitPath.Segments)-1].Args; iga != nil {
@@ -3237,7 +3343,7 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 	}
 	for _, p := range gens.Params {
 		if m := try(p.Name, p.Bounds); m != nil {
-			return m
+			return m, true
 		}
 	}
 	for _, wp := range gens.Where {
@@ -3248,18 +3354,27 @@ func (in *Interp) pickByCallerBound(alts []*methodRef, t *Ty) *methodRef {
 		if len(pt.Path.Segments) == 1 {
 			if _, isParam := fr.tyEnv[pt.Path.Segments[0].Name]; isParam {
 				if m := try(pt.Path.Segments[0].Name, wp.Bounds); m != nil {
-					return m
+					return m, true
 				}
 				continue
 			}
 		}
 		if wt := in.resolveTy(wp.Type, fr); wt.known() && wt.Def == t.Def {
 			if m := try("", wp.Bounds); m != nil {
-				return m
+				return m, true
 			}
 		}
 	}
-	return nil
+	return nil, named
+}
+
+func allKnown(ts []*Ty) bool {
+	for _, t := range ts {
+		if !t.known() {
+			return false
+		}
+	}
+	return true
 }
 
 // staticMethodOf finds methods that depend only on the type definition.

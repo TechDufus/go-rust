@@ -28,6 +28,16 @@ func FieldOnlyUses(body Expr) map[string][]string {
 			if v.IsNil() {
 				return
 			}
+			// Only the syntax tree: annotations the checker attaches to
+			// nodes (`MethodCallExpr.DynArgs` holds types, whose
+			// definitions point back into the tree) are not walked.
+			et := v.Elem().Type()
+			if et.Kind() == reflect.Pointer {
+				et = et.Elem()
+			}
+			if et.PkgPath() != syntaxPkg && et.PkgPath() != "" {
+				return
+			}
 			switch n := v.Interface().(type) {
 			case *FieldExpr:
 				if pe, ok := n.X.(*PathExpr); ok && singleName(pe) != "" {
@@ -62,6 +72,8 @@ func FieldOnlyUses(body Expr) map[string][]string {
 	}
 	return fields
 }
+
+var syntaxPkg = reflect.TypeOf(PathExpr{}).PkgPath()
 
 func singleName(pe *PathExpr) string {
 	if pe.Path.QSelf != nil || pe.Path.Global || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Args != nil {

@@ -132,7 +132,13 @@ type inferer struct {
 	// pendingObls are a selected impl's own bounds (lowering only) whose
 	// self type was still open; every later selection round retries them.
 	pendingObls []*obligation
-	selDepth    int // nesting of impl-bound selection (cycle guard)
+	// tryConvs pairs each `?` operand's error type with the Result type the
+	// enclosing fn or closure returns (lowering only; see settleTryConvs).
+	tryConvs [][2]*term
+	// pendingProjs are impl trait arguments projecting from impl
+	// parameters not yet known (lowering only; see applyImplArgs).
+	pendingProjs []*pendingProj
+	selDepth     int // nesting of impl-bound selection (cycle guard)
 	// rangeElems holds the element type of range expressions with a
 	// numeric start (iterators where iterated or called on).
 	rangeElems map[*syntax.RangeExpr]*term
@@ -1354,7 +1360,9 @@ func (in *inferer) fnInstance(fd *FnDef, turbo *syntax.GenericArgs) (params []*t
 	if sig.Ret != nil {
 		in.attachRetLenVar(sig, sig.Ret, ret, sub)
 	}
-	if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque && len(names) == 0 && len(own) == 0 && sig != in.sig {
+	// For lowering the value keeps its `impl Tr<A..>` term: its arguments
+	// tie it to its uses (winnow's `(opt("#"), ws())` shares ws's E).
+	if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque && len(names) == 0 && len(own) == 0 && sig != in.sig && !in.ck.allCrates {
 		// The opaque type of a non-generic function: one type, equal only
 		// to itself (generic ones differ per instantiation: not judged;
 		// within its defining function it is transparent).

@@ -6318,7 +6318,7 @@ func (fb *fnBuilder) lowerStandaloneClosure(cl *syntax.ClosureExpr, want *Type) 
 	for i, p := range cl.Params {
 		var pt *Type
 		if p.Type != nil {
-			pt = fb.l.resolveType(p.Type, fb.mod, fb.selfTy, fb.tyArgs)
+			pt = fb.closureParamType(p)
 		} else if want != nil && (want.Kind == TyFnPtr || want.Kind == TyDynTrait) && i < len(want.Elems) && want.Elems[i] != nil {
 			pt = want.Elems[i]
 		} else {

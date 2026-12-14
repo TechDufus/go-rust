@@ -423,10 +423,89 @@ func (fb *fnBuilder) lowerIntTryConvert(v Operand, target *Type) Operand {
 	return Operand{Kind: OpCopy, Place: res}
 }
 
+// implTraitArgsDiffer reports whether im's trait arguments are concrete and
+// some differs from the corresponding one of args (a bound's).
+func (l *lowerer) implTraitArgsDiffer(im *interp.Impl, args []*Type) bool {
+	if interp.ImplTraitArgsMentionParams(im) || im.TraitPath == nil || len(im.TraitPath.Segments) == 0 {
+		return false
+	}
+	ga := im.TraitPath.Segments[len(im.TraitPath.Segments)-1].Args
+	if ga == nil || im.SelfAST == nil {
+		return false
+	}
+	self := l.resolveType(im.SelfAST, im.Mod, nil, nil) // `impl IntoResettable<Self> for char`
+	i := 0
+	for _, a := range ga.Args {
+		if a.Type == nil || a.AssocName != "" {
+			continue
+		}
+		if i < len(args) && args[i] != nil {
+			if t := l.resolveType(a.Type, im.Mod, self, nil); t != nil && !TypeEq(t, args[i]) {
+				return true
+			}
+		}
+		i++
+	}
+	return false
+}
+
+// inferFromDynTraitArgs binds generics in the trait arguments of bounds
+// (`dyn Tr<A, B>` / `impl Tr<A, B>`) from those of the trait object
+// concrete.
+func (fb *fnBuilder) inferFromDynTraitArgs(bounds []syntax.Bound, concrete *Type, gset map[string]bool, out map[string]*Type) {
+	if concrete == nil || concrete.Kind != TyDynTrait {
+		return
+	}
+	def := fb.l.dynMap[concrete.Name]
+	if def == nil || len(def.TraitArgs) == 0 {
+		return
+	}
+	for _, b := range bounds {
+		if b.Trait == nil || len(b.Trait.Segments) == 0 {
+			continue
+		}
+		last := b.Trait.Segments[len(b.Trait.Segments)-1]
+		if last.Args == nil {
+			continue
+		}
+		ti := 0
+		for _, ga := range last.Args.Args {
+			if ga.AssocName != "" || ga.Type == nil {
+				continue
+			}
+			if ti < len(def.TraitArgs) && def.TraitArgs[ti] != nil {
+				fb.inferTypeParamFromAST(ga.Type, def.TraitArgs[ti], gset, out)
+			}
+			ti++
+		}
+	}
+}
+
 func (fb *fnBuilder) lowerCall(e *syntax.CallExpr, want *Type) Operand {
+	savedHint, savedHintFor := fb.opaqueRetHint, fb.opaqueRetHintFor
+	fb.opaqueRetHint, fb.opaqueRetHintFor = nil, nil
+	if want == nil {
+		// A generic fn returning `impl Tr<A..>` whose arguments only a
+		// later use fixes (winnow's `literal(*self).parse_next(i)`: Input,
+		// `cut_err(p)`: Error): the checker's type of the call, a `dyn
+		// Tr<..>`, binds them. It is only a hint: the call's value keeps
+		// the callee's concrete opaque type.
+		if pe, ok := unwrapParens(e.Fn).(*syntax.PathExpr); ok && pe.Path != nil {
+			if fd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.FnDef); ok && fd.Item != nil && len(fd.Item.Sig.Generics.Params) > 0 {
+				if _, opaque := fd.Item.Sig.Ret.(*syntax.ImplTraitType); opaque {
+					if t := fb.l.inferredExpr(fb.def, e, fb.tyArgs); t != nil && t.Kind == TyDynTrait {
+						fb.opaqueRetHint, fb.opaqueRetHintFor = t, e.Fn
+					}
+				}
+			}
+		}
+	}
 	savedCallee := fb.callee
 	fb.callee = e.Fn
-	defer func() { fb.callee = savedCallee }()
+	defer func() {
+		fb.callee = savedCallee
+		fb.opaqueRetHint, fb.opaqueRetHintFor = savedHint, savedHintFor
+	}()
 	fnExpr := unwrapParens(e.Fn)
 	if me, isMac := fnExpr.(*syntax.MacroExpr); isMac {
 		if exp := fb.l.cp.ExpandExprMacro(me.Mac, fb.mod); exp != nil {
@@ -2156,33 +2235,17 @@ func (fb *fnBuilder) inferTypeParamFromAST(pat syntax.Type, concrete *Type, gset
 			}
 		}
 	case *syntax.ImplTraitType:
-		fb.inferFnSugarBounds(x.Bounds, concrete, gset, out)
+		if fb.inferFnSugarBounds(x.Bounds, concrete, gset, out) {
+			return
+		}
+		// The checker's type of a call returning `impl Parser<I, O, E>`
+		// (winnow's `cut_err(p)`) is a `dyn Parser<..>` with the arguments.
+		fb.inferFromDynTraitArgs(x.Bounds, concrete, gset, out)
 	case *syntax.DynTraitType:
 		if fb.inferFnSugarBounds(x.Bounds, concrete, gset, out) {
 			return
 		}
-		if concrete.Kind == TyDynTrait {
-			if def := fb.l.dynMap[concrete.Name]; def != nil && len(def.TraitArgs) > 0 {
-				for _, b := range x.Bounds {
-					if b.Trait == nil || len(b.Trait.Segments) == 0 {
-						continue
-					}
-					last := b.Trait.Segments[len(b.Trait.Segments)-1]
-					if last.Args != nil {
-						ti := 0
-						for _, ga := range last.Args.Args {
-							if ga.AssocName != "" || ga.Type == nil {
-								continue
-							}
-							if ti < len(def.TraitArgs) && def.TraitArgs[ti] != nil {
-								fb.inferTypeParamFromAST(ga.Type, def.TraitArgs[ti], gset, out)
-							}
-							ti++
-						}
-					}
-				}
-			}
-		}
+		fb.inferFromDynTraitArgs(x.Bounds, concrete, gset, out)
 	case *syntax.RefType:
 		if st, ok := x.Elem.(*syntax.SliceType); ok {
 			if concrete.Kind == TySlice {
@@ -2376,6 +2439,10 @@ func (fb *fnBuilder) fnBoundsToHintDepth(bounds []syntax.Bound, mod *interp.Modu
 			if seg.Args.Output != nil {
 				if !mentionsUnboundParam(seg.Args.Output, unbound, sub) {
 					ret = fb.l.resolveType(seg.Args.Output, mod, selfTy, sub)
+				} else if pt, ok := seg.Args.Output.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && unbound[pt.Path.Segments[0].Name] {
+					// A bare unbound parameter, even one named like a std
+					// type (winnow's `fold<Init, Op, Result>` with `Init:
+					// FnMut() -> Result`): no hint.
 				} else {
 					partial := fb.l.resolveType(seg.Args.Output, mod, selfTy, sub)
 					if partial != nil && partial.Kind == TyResult {
@@ -2433,6 +2500,31 @@ func (fb *fnBuilder) fnBoundHint(fn *interp.FnDef, paramName string, unbound map
 		}
 	}
 	return nil
+}
+
+// argTypeNoLower is the type of argument a without lowering it: a local
+// (or a reference to one) has its place's type; otherwise the checker's
+// type, unless that rests on an unresolved projection (unit).
+func (fb *fnBuilder) argTypeNoLower(a syntax.Expr) *Type {
+	e := unwrapParens(a)
+	ref, mut := false, false
+	if re, ok := e.(*syntax.RefExpr); ok && !re.Raw {
+		ref, mut = true, re.Mut
+		e = unwrapParens(re.X)
+	}
+	if pe, ok := e.(*syntax.PathExpr); ok && pe.Path != nil && pe.Path.QSelf == nil && len(pe.Path.Segments) == 1 {
+		if p, found := fb.lookupVarPlace(pe.Path.Segments[0].Name); found && p.Type != nil {
+			if ref {
+				return &Type{Kind: TyRef, Elem: p.Type, Mut: mut}
+			}
+			return p.Type
+		}
+	}
+	t := fb.l.inferredExpr(fb.def, a, fb.tyArgs)
+	if t == nil || fb.l.holdsPlaceholder(t, 0) || t.Kind == TyUnit || (t.Kind == TyRef && t.Elem != nil && t.Elem.Kind == TyUnit) {
+		return nil
+	}
+	return t
 }
 
 // traitArgBoundHint types an argument whose parameter type is a bare type
@@ -3163,6 +3255,20 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 			}
 		}
 	}
+	// A provided trait method: the trait's parameters the impl left open
+	// (winnow's default `ParserError::append(self, input: &I, ..)` on an
+	// `impl<I: Stream, C> ParserError<I> for ContextError<C>`) come from
+	// the arguments.
+	if fn.Impl == nil && fn.Trait != nil {
+		for _, p := range fn.Trait.Params {
+			if sub == nil || sub[p] == nil {
+				if unbound == nil {
+					unbound = map[string]bool{}
+				}
+				unbound[p] = true
+			}
+		}
+	}
 	if fn.Item != nil {
 		for _, gp := range fn.Item.Sig.Generics.Params {
 			if gp.Kind == syntax.TypeParam && (sub == nil || sub[gp.Name] == nil) {
@@ -3205,6 +3311,8 @@ func (fb *fnBuilder) emitUserCallWithConsts(fn *interp.FnDef, selfTy *Type, sub 
 			inferConstParamsFromAST(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
 			// `-> TinyAsciiStr<Q>` wanted as `TinyAsciiStr<8>`: Q = 8.
 			fb.l.inferImplConstsFromStruct(fn.Item.Sig.Ret, want, unboundConsts, constArgs)
+		} else if h := fb.opaqueRetHint; h != nil && fb.callee != nil && fb.callee == fb.opaqueRetHintFor && fn.Item.Sig.Ret != nil {
+			fb.inferTypeParamFromAST(fn.Item.Sig.Ret, h, unbound, sub)
 		}
 		// Parameters only the call's later use fixes (digit1's
 		// `take_while(1.., AsChar::is_dec_digit)`: Input from the
@@ -3958,6 +4066,12 @@ func (fb *fnBuilder) inferTraitArgsFromImplDepth(trait *syntax.Path, mod *interp
 	if selfTy != nil && selfTy.Kind == TyDynTrait {
 		if def := fb.l.dynMap[selfTy.Name]; def != nil && def.Trait == tr.Name && len(def.TraitArgs) > 0 {
 			found, impls = def.TraitArgs, nil
+		} else if def != nil && len(def.TraitArgs) > 0 {
+			// `dyn ModalParser<I, O, E>` (an `-> impl ModalParser<..>`
+			// value) implements its supertrait `Parser<I, O, ErrMode<E>>`.
+			if sa := fb.l.dynSuperTraitArgs(def, tr); sa != nil {
+				found, impls = sa, nil
+			}
 		}
 	}
 	for _, im := range impls {
@@ -3980,6 +4094,35 @@ func (fb *fnBuilder) inferTraitArgsFromImplDepth(trait *syntax.Path, mod *interp
 				}
 			}
 		}
+		// The bound's arguments the caller already knows fix the impl's
+		// matching parameters (`P: Parser<I, O, E>` with I = &str: the
+		// tuple impl's I), before its own bounds are consulted.
+		if im.Item != nil {
+			k := 0
+			for _, a := range args {
+				if a.AssocName != "" || a.Type == nil {
+					continue
+				}
+				for k < len(iga.Args) && (iga.Args[k].AssocName != "" || iga.Args[k].Type == nil) {
+					k++
+				}
+				if k >= len(iga.Args) {
+					break
+				}
+				if !mentionsUnboundParam(a.Type, unbound, sub) {
+					if t := fb.l.resolveType(a.Type, mod, nil, sub); t != nil {
+						try := map[string]*Type{}
+						for n, v := range isub {
+							try[n] = v
+						}
+						if fb.l.matchTypePattern(iga.Args[k].Type, im.Mod, t, igset, try) {
+							isub = try
+						}
+					}
+				}
+				k++
+			}
+		}
 		// Impl params the self type leaves open (`impl<I, O1, O2, P1:
 		// Parser<I, O1>, P2: Parser<I, O2>> Parser<I, (O1, O2)> for (P1,
 		// P2)`): inferred from the impl's own bounds on the bound params.
@@ -3997,23 +4140,23 @@ func (fb *fnBuilder) inferTraitArgsFromImplDepth(trait *syntax.Path, mod *interp
 				fb.inferFromBounds(im.Mod, im.Item.Generics, open, isub, depth+1)
 			}
 		}
+		// An argument the impl leaves open (winnow's `impl<I, E> Parser<I,
+		// char, E> for char`: I and E) stays nil; the fixed ones still bind
+		// (`S: Parser<I, O2, E>` with S = char gives O2 = char).
 		var targs []*Type
+		fixed := false
 		for _, a := range iga.Args {
 			if a.AssocName != "" || a.Type == nil {
 				continue
 			}
-			if mentionsUnboundParam(a.Type, igset, isub) {
-				targs = nil
-				break
+			var t *Type
+			if !mentionsUnboundParam(a.Type, igset, isub) {
+				t = fb.l.resolveType(a.Type, im.Mod, selfTy, isub)
 			}
-			t := fb.l.resolveType(a.Type, im.Mod, selfTy, isub)
-			if t == nil {
-				targs = nil
-				break
-			}
+			fixed = fixed || t != nil
 			targs = append(targs, t)
 		}
-		if targs == nil {
+		if !fixed {
 			continue
 		}
 		if found != nil {
@@ -4026,7 +4169,7 @@ func (fb *fnBuilder) inferTraitArgsFromImplDepth(trait *syntax.Path, mod *interp
 		if a.AssocName != "" || a.Type == nil {
 			continue
 		}
-		if i < len(found) {
+		if i < len(found) && found[i] != nil {
 			fb.inferTypeParamFromAST(a.Type, found[i], unbound, sub)
 		}
 		i++
@@ -4382,7 +4525,7 @@ func (fb *fnBuilder) lowerInlineClosure(cl *syntax.ClosureExpr, argExprs []synta
 	for i, p := range cl.Params {
 		var pt *Type
 		if p.Type != nil {
-			pt = fb.l.resolveType(p.Type, fb.mod, fb.selfTy, fb.tyArgs)
+			pt = fb.closureParamType(p)
 		} else if ip, isId := p.Pat.(*syntax.IdentPat); isId {
 			if ce, isCall := unwrapParens(cl.Body).(*syntax.CallExpr); isCall {
 				if cpe, isP := unwrapParens(ce.Fn).(*syntax.PathExpr); isP {
@@ -8543,6 +8686,16 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 	if op, ok := fb.lowerPinMethod(e); ok {
 		return op
 	}
+	if (want == nil || want.Kind == TyFnPtr) && fb.l.isProvidedGenericTraitMethod(e.Method) {
+		// A provided method of a generic user trait whose trait arguments
+		// only a later use fixes (winnow's `".".void()` on `&str`, whose
+		// impl leaves I open): the checker's type of the call. A struct
+		// result never coerces to the fn-pointer hint a `P: Parser<..>`
+		// argument position gives (`cut_err(".".void())`).
+		if t := fb.l.inferredExpr(fb.def, e, fb.tyArgs); t != nil && t.Kind == TyStruct && !fb.l.holdsPlaceholder(t, 0) {
+			want = t
+		}
+	}
 	if fb.isTLSRecv(e.Recv) {
 		if op, ok := fb.lowerLocalKeyMethod(e, want); ok {
 			return op
@@ -8842,11 +8995,21 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		}
 	}
 	primInherentRecv := isPrimRecv(recvTy) && isInherentPrimMethod(recvTy, e.Method) && !fb.boundParamOffers(recvTy, e.Method)
+	// Traits a bound on the receiver names with arguments no impl for its
+	// type has: another instance of the trait is not the bound's.
+	var boundMiss map[string][]*Type
 	if bounds := fb.recvTraitBounds(e.Recv); len(bounds) > 0 && !primInherentRecv {
 		for _, b := range bounds {
 			if fn, st, sub := fb.l.lookupTraitMethodWithTraitArgs(recvTy, b.traitName, e.Method, b.args); fn != nil {
 				foundFn, foundSelf, foundSub = fn, st, sub
+				boundMiss = nil
 				break
+			}
+			if len(b.args) > 0 {
+				if boundMiss == nil {
+					boundMiss = map[string][]*Type{}
+				}
+				boundMiss[b.traitName] = b.args
 			}
 		}
 	}
@@ -8867,6 +9030,14 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 		foundFn, foundSelf, foundSub = fb.l.lookupMethodIn(recvTy, e.Method, fb.mod)
 		if fb.dynOwnTraitImpl(recvTy, foundFn) {
 			foundFn, foundSelf, foundSub = nil, nil, nil
+		}
+		// `bytes.as_ref()` in `fn new<B: AsRef<[u8]>>(bytes: &B)` with B =
+		// [u8] (winnow's BStr): the user's `AsRef<BStr> for [u8]` is not
+		// the bound's instance; std's `AsRef<[T]> for [T]` lowers below.
+		if foundFn != nil && foundFn.Impl != nil && foundFn.Impl.Trait != nil && foundFn.Mod != nil && foundFn.Mod.Crate != fb.l.cp.Std {
+			if args, ok := boundMiss[foundFn.Impl.Trait.Name]; ok && fb.l.implTraitArgsDiffer(foundFn.Impl, args) {
+				foundFn, foundSelf, foundSub = nil, nil, nil
+			}
 		}
 		// A boxed receiver probes like rustc: at each autoderef step U the
 		// trait method whose declared receiver is U wins (`impl T for
@@ -8906,6 +9077,24 @@ func (fb *fnBuilder) lowerMethodCall(e *syntax.MethodCallExpr, want *Type) Opera
 			}
 			if trName != "" {
 				if fn, st, sub := fb.l.lookupTraitMethodMatching(recvTy, trName, e.Method, nil, want); fn != nil {
+					foundFn, foundSelf, foundSub = fn, st, sub
+				}
+			}
+		}
+		// Several impls of one generic trait for the same self type
+		// (winnow's `Offset<Checkpoint<&str, &str>> for &str` beside
+		// `Offset for &str`, `Compare<char>` beside `Compare<&[u8]>` for
+		// `&[u8]`): the checker-typed arguments pick the impl.
+		if foundFn != nil && foundSelf != nil && len(e.Args) > 0 && foundFn.Impl != nil && foundFn.Impl.Trait != nil && len(foundFn.Impl.Trait.Params) > 0 && fb.l.traitImplsForSelf(foundFn.Impl.Trait, foundSelf, e.Method) > 1 {
+			argTys := make([]*Type, len(e.Args))
+			known := true
+			for i, a := range e.Args {
+				if argTys[i] = fb.argTypeNoLower(a); argTys[i] == nil {
+					known = false
+				}
+			}
+			if known {
+				if fn, st, sub := fb.l.lookupTraitMethodMatching(foundSelf, foundFn.Impl.Trait.Name, e.Method, argTys, want); fn != nil && fn.Impl != nil && !isBlanketImpl(fn.Impl) && TypeEq(st, foundSelf) {
 					foundFn, foundSelf, foundSub = fn, st, sub
 				}
 			}
@@ -9662,7 +9851,24 @@ func (fb *fnBuilder) recvTraitBounds(recv syntax.Expr) []traitBoundSpec {
 // with T bound through the trait arguments.
 func (fb *fnBuilder) fieldRecvTraitBounds(fx *syntax.FieldExpr) []traitBoundSpec {
 	pe, ok := unwrapParens(fx.X).(*syntax.PathExpr)
-	if !ok || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Name != "self" || fb.def == nil || fb.def.Impl == nil || fb.def.Impl.Item == nil || fb.def.Impl.SelfDef == nil {
+	if !ok || len(pe.Path.Segments) != 1 || pe.Path.Segments[0].Name != "self" || fb.def == nil || fb.def.Impl == nil || fb.def.Impl.Item == nil {
+		return nil
+	}
+	var gpName string
+	if tt, isTup := fb.def.Impl.SelfAST.(*syntax.TupleType); isTup {
+		// `self.0` in winnow's `impl<.., A: Parser<I, O, E>, ..> Alt<I, O,
+		// E> for (A, B)`: the element's parameter and its bounds.
+		i, err := strconv.Atoi(fx.Name)
+		if err != nil || i < 0 || i >= len(tt.Elems) {
+			return nil
+		}
+		ept, ok := tt.Elems[i].(*syntax.PathType)
+		if !ok || ept.Path == nil || len(ept.Path.Segments) != 1 || ept.Path.Segments[0].Args != nil {
+			return nil
+		}
+		return fb.implParamBounds(ept.Path.Segments[0].Name)
+	}
+	if fb.def.Impl.SelfDef == nil {
 		return nil
 	}
 	td := fb.def.Impl.SelfDef
@@ -9708,7 +9914,13 @@ func (fb *fnBuilder) fieldRecvTraitBounds(fx *syntax.FieldExpr) []traitBoundSpec
 	if !ok || ipt.Path == nil || len(ipt.Path.Segments) != 1 {
 		return nil
 	}
-	gpName := ipt.Path.Segments[0].Name
+	gpName = ipt.Path.Segments[0].Name
+	return fb.implParamBounds(gpName)
+}
+
+// implParamBounds is the trait bounds the enclosing impl puts on its type
+// parameter gpName, with their arguments resolved in this instance.
+func (fb *fnBuilder) implParamBounds(gpName string) []traitBoundSpec {
 	g := &fb.def.Impl.Item.Generics
 	var out []traitBoundSpec
 	add := func(bs []syntax.Bound) {
@@ -20438,6 +20650,11 @@ func (fb *fnBuilder) fnItemRecvWant(e *syntax.MethodCallExpr) *Type {
 	}
 	fd, ok := fb.l.cp.ResolveValue(pe.Path, fb.mod).(*interp.FnDef)
 	if !ok || fd.Item == nil || fd.Impl != nil || len(fd.Item.Sig.Params) != len(e.Args) || len(fd.Item.Sig.Generics.Params) == 0 {
+		return nil
+	}
+	// Only a method of the blanket impl itself passes its arguments on to
+	// the fn (`parse_next`); a provided one (`empty.value(true)`) does not.
+	if !fb.l.blanketImplDefines(e.Method) {
 		return nil
 	}
 	elems := make([]*Type, len(e.Args))
