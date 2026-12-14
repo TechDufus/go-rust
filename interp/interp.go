@@ -278,6 +278,9 @@ type Interp struct {
 	// method call being looked up (MethodCallExpr.DynArgs), which pick among
 	// impls of Tr with different arguments.
 	dynArgs []*Ty
+	// methodWant is the wanted result type of the method call being looked
+	// up (nil when unknown); it picks among several impls of one trait.
+	methodWant *Ty
 	// cloneKeepsRef is set while looking up a `clone` wanted as a reference
 	// type: the receiver reference is copied (see findMethodPlace).
 	cloneKeepsRef bool

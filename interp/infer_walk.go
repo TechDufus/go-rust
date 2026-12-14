@@ -39,12 +39,38 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 		in.pat(p.Pat, in.resolveParamType(p.Type), 0)
 	}
 	in.ret = unitT
+	var declaredOpaque *term
 	if sig.Ret != nil {
 		in.ret = in.resolve(sig.Ret)
+		if ck.allCrates && find(in.ret).k == tErr {
+			// For lowering: digit1's `-> Result<<Input as Stream>::Slice,
+			// Error>` still types the tail's Error (see holeProjections).
+			isParam := func(n string) bool {
+				_, ok := in.sub[n]
+				return ok || n == "Self"
+			}
+			if h := holeProjections(sig.Ret, isParam); h != sig.Ret {
+				if _, isHole := h.(*syntax.InferType); !isHole {
+					in.ret = in.resolve(h)
+				}
+			}
+		}
 		if _, opaque := sig.Ret.(*syntax.ImplTraitType); opaque {
 			// The hidden type: fixed by the first returned value, which
 			// every later one must match.
 			in.ret = newVar(litNone)
+			if ck.allCrates {
+				// For lowering: the declared `impl Tr<A..>` ties a
+				// returned opaque value's arguments to A (winnow's
+				// take_while returns `trace(..)`, whose E is its Error).
+				isParam := func(n string) bool {
+					_, ok := in.sub[n]
+					return ok || n == "Self"
+				}
+				if d := find(in.resolve(holeProjections(sig.Ret, isParam))); d.dynTr != nil {
+					declaredOpaque = d
+				}
+			}
 		}
 	}
 	bodyExp := in.ret
@@ -58,6 +84,9 @@ func (ck *checker) preInfer(sig *syntax.FnSig, body *syntax.BlockExpr) *inferer 
 			// by the checker, value by value (see markUnit).
 			in.coerce(t, in.ret, startPos(es.Expr))
 		}
+	}
+	if declaredOpaque != nil {
+		in.try(declaredOpaque, in.ret)
 	}
 	if ck.inferredLocals == nil {
 		ck.inferredLocals = map[*syntax.IdentPat]*Ty{}
@@ -113,7 +142,7 @@ func fnItemTy(t *term) *Ty {
 			known = true
 		}
 	}
-	ret := toTy(t.args[len(t.args)-1], 1)
+	ret := toTyPartial(t.args[len(t.args)-1], 1)
 	if ret == nil && !known {
 		return nil
 	}
@@ -1973,6 +2002,20 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			}
 		}
 	}
+	// `v.extend(it)` on a Vec: owned items fix its element type (clap's
+	// spec_vals `als.extend(short_als)`). Reference items are left alone:
+	// `Vec<T>: Extend<&T>` for Copy T makes them ambiguous.
+	if e.Method == "extend" && len(e.Args) == 1 && e.Turbo == nil && in.stdRuleApplies("extend", recv) {
+		if v := in.autoderef(recv); v.k == tCon && v.def == vecDef && len(v.args) == 1 {
+			at := in.expr(e.Args[0])
+			if it := in.iterOrIntoIter(e.Args[0], at); it != nil && len(it.args) == 1 {
+				if item := find(it.args[0]); item.k != tRef && item.k != tVar {
+					in.try(v.args[0], item)
+				}
+			}
+			return unitT
+		}
+	}
 	// `it.flat_map(f)`: f is typed as `fn(T) -> U` (closures get their
 	// parameter), and the result iterates U's items.
 	if e.Method == "flat_map" && len(e.Args) == 1 && e.Turbo == nil && in.stdRuleApplies("flat_map", recv) {
@@ -2080,6 +2123,16 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 			fd = f
 		}
 	}
+	if fd == nil && ck.allCrates && base.k == tFn {
+		if t := in.fnBlanketMethod(e, base, exp); t != nil {
+			return t
+		}
+	}
+	if fd == nil && ck.allCrates && base.k == tErr && base.dynTr != nil {
+		if t := in.opaqueMethod(e, base, exp); t != nil {
+			return t
+		}
+	}
 	if fd == nil {
 		in.checkTraitMethodAmbig(e, base, exp)
 		if t := in.rpititMethod(e, base); t != nil {
@@ -2140,7 +2193,190 @@ func (in *inferer) method(e *syntax.MethodCallExpr, exp *term) *term {
 	if obls := in.boundObligations(fd, sub, params...); len(obls) > 0 {
 		in.selectImpls(obls)
 	}
+	in.bindIterItemBounds(fd, sub)
 	in.checkMethodArgAmbig(e, fd, params, sub)
+	return ret
+}
+
+// fnBlanketMethod types, for lowering, a method call on a fn item through
+// the one blanket impl of a trait for Fn-bounded parameters (winnow's
+// `digit1.parse_to::<u32>()` / `digit1.parse_next(s)` via `impl<I, O, E, F:
+// FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F`): Self is the fn,
+// and the trait's arguments are tied to its signature through the blanket's
+// bound. nil when no such method exists (or several do).
+func (in *inferer) fnBlanketMethod(e *syntax.MethodCallExpr, base *term, exp *term) *term {
+	ck := in.ck
+	var fd *FnDef
+	var blanket *Impl
+	var selfName string
+	var selfBounds []syntax.Bound
+	for _, bi := range ck.in.g.blanketImpls {
+		if bi.Trait == nil || bi.Item == nil {
+			continue
+		}
+		pt, ok := bi.SelfAST.(*syntax.PathType)
+		if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
+			continue
+		}
+		self := pt.Path.Segments[0].Name
+		var bs []syntax.Bound
+		for _, gp := range bi.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == self {
+				bs = append(bs, gp.Bounds...)
+			}
+		}
+		for _, w := range bi.Item.Generics.Where {
+			if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self {
+				bs = append(bs, w.Bounds...)
+			}
+		}
+		snap := in.snapshot()
+		ft := in.fnBound(bs, &FnDef{Mod: bi.Mod}, fresh(bi.Params))
+		in.rollback(snap)
+		if ft == nil {
+			continue
+		}
+		f := bi.Fns[e.Method]
+		if f == nil {
+			f = bi.Trait.Fns[e.Method]
+		}
+		if f == nil || f.Item == nil || f.Item.Sig.SelfParam == nil {
+			continue
+		}
+		if fd != nil {
+			return nil
+		}
+		fd, blanket, selfName, selfBounds = f, bi, self, bs
+	}
+	if fd == nil {
+		return nil
+	}
+	tr := blanket.Trait
+	if fd.Impl == nil {
+		// A provided method of the trait: Self is the fn item and the
+		// trait's arguments are what the blanket impl selects for it.
+		return in.traitMethodOn(e, base, fd, tr.Params, "Self", nil, exp, func(sub map[string]*term) {
+			o := &obligation{self: base, tr: tr}
+			for _, p := range tr.Params {
+				o.args = append(o.args, sub[p])
+			}
+			in.selectFnBlanket(o, base)
+		})
+	}
+	// The blanket impl's own method: its parameters, F the fn item, the
+	// others tied to the fn's signature through F's Fn bound.
+	return in.traitMethodOn(e, base, fd, blanket.Params, selfName, nil, exp, func(sub map[string]*term) {
+		// Argument by argument, as selectFnBlanket does: the fn item's
+		// own identity is not the bound's.
+		if ft := in.fnBound(selfBounds, &FnDef{Mod: blanket.Mod}, sub); ft != nil {
+			if b := find(base); b.k == tFn && len(b.args) == len(ft.args) {
+				for i := range ft.args {
+					in.try(ft.args[i], b.args[i])
+				}
+			}
+		}
+	})
+}
+
+// opaqueMethod types, for lowering, a method call on an opaque `impl Tr<A..>`
+// value (dynTr): Tr's method with Tr's parameters bound to the value's trait
+// arguments (winnow's `twice(p).parse_next(s)` fixes twice's I).
+func (in *inferer) opaqueMethod(e *syntax.MethodCallExpr, base *term, exp *term) *term {
+	tr := base.dynTr
+	fd := tr.Fns[e.Method]
+	if fd == nil || fd.Item == nil || len(base.dynArgs) != len(tr.Params) {
+		return nil
+	}
+	binds := map[string]*term{}
+	for i, p := range tr.Params {
+		binds[p] = base.dynArgs[i]
+	}
+	return in.traitMethodOn(e, base, fd, tr.Params, "Self", binds, exp, nil)
+}
+
+// traitMethodOn types method fd called on base: the method's own generic
+// parameters and names are fresh (binds fixes some of names), selfName is
+// base, the call's turbofish binds the method's own. link, when set, ties the
+// parameters before the arguments are checked.
+func (in *inferer) traitMethodOn(e *syntax.MethodCallExpr, base *term, fd *FnDef, names []string, selfName string, binds map[string]*term, exp *term, link func(map[string]*term)) *term {
+	ck := in.ck
+	sig := &fd.Item.Sig
+	if sig.SelfParam == nil || sig.SelfParam.Type != nil || len(sig.Params) != len(e.Args) {
+		return nil
+	}
+	var own []string
+	for _, p := range sig.Generics.Params {
+		if p.Kind != syntax.LifetimeParam {
+			own = append(own, p.Name)
+		}
+	}
+	all := append(append([]string(nil), own...), names...)
+	sub := fresh(all)
+	for n, t := range binds {
+		sub[n] = t
+	}
+	sub[selfName] = base
+	// The parameters are open (env nil); Self is selfName, bound to base
+	// through sub.
+	env := map[string]*Ty{}
+	for _, n := range all {
+		env[n] = nil
+	}
+	env[selfName] = nil
+	selfTy := &Ty{K: TyParam, Name: selfName}
+	isParam := func(n string) bool {
+		_, ok := env[n]
+		return ok || n == "Self"
+	}
+	res := func(t syntax.Type) *Ty {
+		t = holeProjections(t, isParam)
+		if _, isHole := t.(*syntax.InferType); isHole {
+			return nil
+		}
+		return ck.in.resolveTyIn(t, fd.Mod, env, selfTy)
+	}
+	var ps []*Ty
+	var r *Ty
+	ok := false
+	ck.quiet(func() {
+		for _, p := range sig.Params {
+			ps = append(ps, res(p.Type))
+		}
+		r = unitTy
+		if sig.Ret != nil {
+			r = res(sig.Ret)
+		}
+		ok = true
+	})
+	if !ok {
+		return nil
+	}
+	if turbo := e.Turbo; turbo != nil && !turbo.Paren && suppliedArgs(turbo) == len(own) {
+		k := 0
+		for _, a := range turbo.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if k < len(own) && a.Type != nil {
+				in.unify(sub[own[k]], in.fromTy(ck.resolve(a.Type), nil))
+			}
+			k++
+		}
+	}
+	params := []*term{base}
+	for _, p := range ps {
+		params = append(params, in.fromTy(p, sub))
+	}
+	ret := in.fromTy(r, sub)
+	if link != nil {
+		link(sub)
+	}
+	if exp != nil {
+		in.try(ret, exp)
+	}
+	for i, a := range e.Args {
+		in.coerceArg(in.exprExp(a, params[i+1]), params[i+1], a, e.Pos)
+	}
 	return ret
 }
 

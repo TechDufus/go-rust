@@ -18,6 +18,63 @@ type obligation struct {
 	done bool
 }
 
+// bindIterItemBounds unifies the `Item` binding of fd's type parameters
+// bounded by std's IntoIterator or Iterator (`I: IntoIterator<Item = T>`)
+// with the items of what each parameter was instantiated to: clap's
+// `FlatSet::extend(group_members)` fixes the set's T from the Vec<Id>.
+func (in *inferer) bindIterItemBounds(fd *FnDef, sub map[string]*term) {
+	if fd.Item == nil {
+		return
+	}
+	env := map[string]*Ty{}
+	for n := range sub {
+		env[n] = nil
+	}
+	visit := func(name string, bs []syntax.Bound) {
+		self, ok := sub[name]
+		if !ok {
+			return
+		}
+		for _, b := range bs {
+			if b.Trait == nil || b.Maybe || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if (last.Name != "IntoIterator" && last.Name != "Iterator") || last.Args == nil || last.Args.Paren {
+				continue
+			}
+			var tr *TraitDef
+			in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
+			if tr == nil || tr.Mod == nil || tr.Mod.Crate != in.ck.in.g.std {
+				continue
+			}
+			for _, a := range last.Args.Args {
+				if a.AssocName != "Item" || a.Type == nil {
+					continue
+				}
+				item := in.intoIterItem(self)
+				if item.k == tErr {
+					continue
+				}
+				var r *Ty
+				in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, fd.Mod, env, nil) })
+				in.try(in.fromTy(r, sub), item)
+			}
+		}
+	}
+	g := &fd.Item.Sig.Generics
+	for _, gp := range g.Params {
+		if gp.Kind == syntax.TypeParam {
+			visit(gp.Name, gp.Bounds)
+		}
+	}
+	for _, w := range g.Where {
+		if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 {
+			visit(wp.Path.Segments[0].Name, w.Bounds)
+		}
+	}
+}
+
 // boundObligations returns the obligations of fd's own type parameters
 // under sub (bounds of user traits with type arguments only). params, when
 // given, are fd's instantiated parameter terms: an argument-position
@@ -43,34 +100,7 @@ func (in *inferer) boundObligations(fd *FnDef, sub map[string]*term, params ...*
 		addSelf(self, bs)
 	}
 	addSelf = func(self *term, bs []syntax.Bound) {
-		for _, b := range bs {
-			if b.Trait == nil || b.Maybe || len(b.ForLifetimes) > 0 {
-				continue
-			}
-			ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
-			if ga == nil || ga.Paren {
-				continue
-			}
-			var tr *TraitDef
-			in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, fd.Mod, nil).(*TraitDef) })
-			if tr == nil || tr.Mod == nil || !in.ck.ownCrate(tr.Mod.Crate) {
-				continue
-			}
-			var args []*term
-			for _, a := range ga.Args {
-				if a.Lifetime != "" || a.AssocName != "" {
-					continue
-				}
-				if a.Type == nil {
-					args = nil
-					break
-				}
-				args = append(args, res(a.Type))
-			}
-			if len(args) > 0 {
-				out = append(out, &obligation{self: self, tr: tr, args: args})
-			}
-		}
+		out = append(out, in.boundObls(fd.Mod, res, self, bs)...)
 	}
 	if len(params) > 0 {
 		off := len(params) - len(sig.Params)
@@ -103,6 +133,77 @@ func (in *inferer) boundObligations(fd *FnDef, sub map[string]*term, params ...*
 		for _, w := range g.Where {
 			if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && len(w.ForLifetimes) == 0 {
 				add(pt.Path.Segments[0].Name, w.Bounds)
+			}
+		}
+	}
+	return out
+}
+
+// boundObls is the obligations `self: Tr<args>` of bounds bs written in mod
+// (user traits with type arguments only); res resolves an argument type.
+func (in *inferer) boundObls(mod *Module, res func(syntax.Type) *term, self *term, bs []syntax.Bound) []*obligation {
+	var out []*obligation
+	for _, b := range bs {
+		if b.Trait == nil || b.Maybe || len(b.ForLifetimes) > 0 {
+			continue
+		}
+		ga := b.Trait.Segments[len(b.Trait.Segments)-1].Args
+		if ga == nil || ga.Paren {
+			continue
+		}
+		var tr *TraitDef
+		in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, mod, nil).(*TraitDef) })
+		if tr == nil || tr.Mod == nil {
+			continue
+		}
+		// std's Into too, for lowering: selectImpls fixes an open literal
+		// argument through the target's From impls.
+		stdInto := in.ck.allCrates && tr.Name == "Into" && tr.Mod.Crate == in.ck.in.g.std
+		if !stdInto && !in.ck.ownCrate(tr.Mod.Crate) {
+			continue
+		}
+		var args []*term
+		for _, a := range ga.Args {
+			if a.Lifetime != "" || a.AssocName != "" {
+				continue
+			}
+			if a.Type == nil {
+				args = nil
+				break
+			}
+			args = append(args, res(a.Type))
+		}
+		if len(args) > 0 {
+			out = append(out, &obligation{self: self, tr: tr, args: args})
+		}
+	}
+	return out
+}
+
+// implBoundObls is the obligations of a selected impl's own bounds on its
+// instantiated parameters sub: winnow's `impl<P: Parser<I, O, E>, ..>
+// Parser<I, O2, E> for ParseTo<P, I, O, O2, E>` puts `digit1: Parser<I, ..>`
+// in play, whose fn blanket ties digit1's Input to I.
+func (in *inferer) implBoundObls(im *Impl, sub map[string]*term, env map[string]*Ty) []*obligation {
+	if im.Item == nil || len(sub) == 0 {
+		return nil
+	}
+	res := func(t syntax.Type) *term {
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(t, im.Mod, env, nil) })
+		return in.fromTy(r, sub)
+	}
+	var out []*obligation
+	g := &im.Item.Generics
+	for _, p := range g.Params {
+		if self, ok := sub[p.Name]; ok && p.Kind == syntax.TypeParam {
+			out = append(out, in.boundObls(im.Mod, res, self, p.Bounds)...)
+		}
+	}
+	for _, w := range g.Where {
+		if pt, ok := w.Type.(*syntax.PathType); ok && pt.Path != nil && pt.Path.QSelf == nil && len(pt.Path.Segments) == 1 && len(w.ForLifetimes) == 0 {
+			if self, ok := sub[pt.Path.Segments[0].Name]; ok {
+				out = append(out, in.boundObls(im.Mod, res, self, w.Bounds)...)
 			}
 		}
 	}
@@ -210,6 +311,9 @@ func (in *inferer) selectFnBlanket(o *obligation, s *term) {
 
 // selectImpls resolves the obligations whose self type is now known.
 func (in *inferer) selectImpls(obls []*obligation) {
+	if len(in.pendingObls) > 0 && in.selDepth == 0 {
+		obls = append(append([]*obligation(nil), obls...), in.pendingObls...)
+	}
 	if in.ck.allCrates {
 		// Nominal selves first: their impls fix the arguments (`E`) a fn
 		// item's blanket selection then reads.
@@ -231,6 +335,25 @@ func (in *inferer) selectImpls(obls []*obligation) {
 			o.done = true
 			continue
 		}
+		if o.tr.Name == "Into" && o.tr.Mod != nil && o.tr.Mod.Crate == in.ck.in.g.std {
+			// `occurrences: impl Into<Range>` given `1..` (winnow): X's From
+			// impls decide the literal (lowering only, see boundObls).
+			if len(o.args) == 1 && hasOpenLit(s, 0) {
+				o.done = in.selectFromImplFor(o.args[0], s)
+			} else if !hasOpenLit(s, 0) {
+				o.done = true
+			}
+			continue
+		}
+		if s.k == tErr && s.dynTr == o.tr && len(s.dynArgs) == len(o.args) {
+			// An opaque `impl Tr<A..>` (winnow's `separated(..)` passed to
+			// `delimited`) implements Tr with its own arguments.
+			o.done = true
+			for i := range o.args {
+				in.try(o.args[i], s.dynArgs[i])
+			}
+			continue
+		}
 		if s.k != tCon || s.def == nil {
 			continue
 		}
@@ -247,54 +370,103 @@ func (in *inferer) selectImpls(obls []*obligation) {
 		if blanket && !in.ck.allCrates {
 			continue
 		}
-		var cand *Impl
+		var cands []*Impl
 		for _, im := range o.tr.Impls {
 			if im.SelfDef == nil {
 				if in.ck.allCrates {
 					continue
 				}
-				cand = nil
+				cands = nil
 				break
 			}
 			if im.SelfDef == s.def {
-				if cand != nil {
-					cand = nil
-					break
+				cands = append(cands, im)
+			}
+		}
+		if len(cands) > 1 {
+			// Several impls for s's type (clap's `IntoResettable<StyledStr>`
+			// and `IntoResettable<OsStr>` for `Option<&'static str>`): the one
+			// whose self type and trait arguments fit the obligation's.
+			var fit *Impl
+			for _, im := range cands {
+				snap := in.snapshot()
+				ok := in.applyImplArgs(o, im, s, true)
+				in.rollback(snap)
+				if ok {
+					if fit != nil {
+						fit = nil
+						break
+					}
+					fit = im
 				}
-				cand = im
+			}
+			cands = nil
+			if fit != nil {
+				cands = []*Impl{fit}
 			}
 		}
-		if cand == nil || cand.Item == nil || cand.Item.Trait == nil {
-			continue
-		}
-		implSub, env, ok := in.implInstance(cand, s)
-		if !ok {
-			continue
-		}
-		ga := cand.Item.Trait.Segments[len(cand.Item.Trait.Segments)-1].Args
-		if ga == nil || ga.Paren {
-			continue
-		}
-		var implArgs []*term
-		for _, a := range ga.Args {
-			if a.Lifetime != "" || a.AssocName != "" {
-				continue
-			}
-			if a.Type == nil {
-				implArgs = nil
-				break
-			}
-			var r *Ty
-			in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, cand.Mod, env, nil) })
-			implArgs = append(implArgs, in.fromTy(r, implSub))
-		}
-		if len(implArgs) != len(o.args) {
-			continue
-		}
-		for i := range implArgs {
-			in.try(o.args[i], implArgs[i])
+		if len(cands) == 1 {
+			in.applyImplArgs(o, cands[0], s, false)
 		}
 	}
+}
+
+// applyImplArgs unifies obligation o (self s) with impl im: its self type,
+// then its trait arguments against o's. With strict, every argument must
+// unify; otherwise each is tried on its own. It reports whether all fit.
+func (in *inferer) applyImplArgs(o *obligation, im *Impl, s *term, strict bool) bool {
+	if im.Item == nil || im.Item.Trait == nil {
+		return false
+	}
+	implSub, env, ok := in.implInstance(im, s)
+	if !ok {
+		return false
+	}
+	ga := im.Item.Trait.Segments[len(im.Item.Trait.Segments)-1].Args
+	if ga == nil || ga.Paren {
+		return !strict
+	}
+	var implArgs []*term
+	for _, a := range ga.Args {
+		if a.Lifetime != "" || a.AssocName != "" {
+			continue
+		}
+		if a.Type == nil {
+			return false
+		}
+		var r *Ty
+		in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, im.Mod, env, nil) })
+		implArgs = append(implArgs, in.fromTy(r, implSub))
+	}
+	if len(implArgs) != len(o.args) {
+		return false
+	}
+	all := true
+	for i := range implArgs {
+		if strict {
+			if !in.unify(o.args[i], implArgs[i]) {
+				return false
+			}
+		} else if !in.try(o.args[i], implArgs[i]) {
+			all = false
+		}
+	}
+	if !strict && in.ck.allCrates && in.selDepth < 8 {
+		// The impl's own bounds become obligations (on its parameters as
+		// this match instantiated them), selected now when their selves
+		// are known, otherwise on a later round.
+		if extra := in.implBoundObls(im, implSub, env); len(extra) > 0 {
+			in.selDepth++
+			in.selectImpls(extra)
+			in.selDepth--
+			for _, x := range extra {
+				if !x.done {
+					in.pendingObls = append(in.pendingObls, x)
+				}
+			}
+		}
+	}
+	return all
 }
 
 // implInstance matches im's self type against s. A generic impl
@@ -302,9 +474,6 @@ func (in *inferer) selectImpls(obls []*obligation) {
 // parameters, fixed by that match; sub maps them and env names them for
 // resolving the impl's other types. ok is false when s is not an instance.
 func (in *inferer) implInstance(im *Impl, s *term) (sub map[string]*term, env map[string]*Ty, ok bool) {
-	if len(im.Params) == 0 {
-		return nil, nil, true
-	}
 	sub = map[string]*term{}
 	env = map[string]*Ty{}
 	for _, p := range im.Params {
@@ -313,7 +482,12 @@ func (in *inferer) implInstance(im *Impl, s *term) (sub map[string]*term, env ma
 	}
 	var st *Ty
 	in.ck.quiet(func() { st = in.ck.in.resolveTyIn(im.SelfAST, im.Mod, env, nil) })
-	if st == nil || !in.try(in.fromTy(st, sub), s) {
+	// A non-generic impl still fixes s's open arguments (clap's `impl
+	// IntoResettable<StyledStr> for Option<&'static str>` types a `None`).
+	if st == nil {
+		return sub, env, len(im.Params) == 0
+	}
+	if !in.try(in.fromTy(st, sub), s) {
 		return nil, nil, false
 	}
 	return sub, env, true
@@ -375,77 +549,101 @@ func (in *inferer) selectIntoBlanket(o *obligation, s *term) bool {
 	if !hasOpenLit(s, 0) {
 		return false
 	}
-	var bi *Impl
-	for _, im := range in.ck.in.g.blanketImpls {
-		if im.Trait == o.tr {
-			if bi != nil {
-				return false
+	// The blanket impl of the obligation's trait whose trait arguments fit
+	// (clap has `impl<I: Into<X>> IntoResettable<X> for I` for several X;
+	// `num_args(0..)` wants IntoResettable<ValueRange>), and its X.
+	intoTarget := func(bi *Impl) *term {
+		if bi.Item == nil || bi.Item.Trait == nil {
+			return nil
+		}
+		pt, ok := bi.SelfAST.(*syntax.PathType)
+		if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
+			return nil
+		}
+		self := pt.Path.Segments[0].Name
+		var bs []syntax.Bound
+		for _, gp := range bi.Item.Generics.Params {
+			if gp.Kind == syntax.TypeParam && gp.Name == self {
+				bs = append(bs, gp.Bounds...)
 			}
-			bi = im
 		}
-	}
-	if bi == nil || bi.Item == nil || bi.Item.Trait == nil {
-		return false
-	}
-	pt, ok := bi.SelfAST.(*syntax.PathType)
-	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
-		return false
-	}
-	self := pt.Path.Segments[0].Name
-	var bs []syntax.Bound
-	for _, gp := range bi.Item.Generics.Params {
-		if gp.Kind == syntax.TypeParam && gp.Name == self {
-			bs = append(bs, gp.Bounds...)
+		for _, w := range bi.Item.Generics.Where {
+			if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self {
+				bs = append(bs, w.Bounds...)
+			}
 		}
-	}
-	for _, w := range bi.Item.Generics.Where {
-		if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self {
-			bs = append(bs, w.Bounds...)
-		}
-	}
-	var into syntax.Type
-	for _, b := range bs {
-		if b.Trait == nil || b.Maybe || len(b.Trait.Segments) == 0 {
-			continue
-		}
-		last := b.Trait.Segments[len(b.Trait.Segments)-1]
-		if last.Name != "Into" || last.Args == nil || last.Args.Paren || len(last.Args.Args) != 1 || last.Args.Args[0].Type == nil {
-			continue
-		}
-		var tr *TraitDef
-		in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, bi.Mod, nil).(*TraitDef) })
-		if tr == nil || tr.Mod == nil || tr.Mod.Crate != in.ck.in.g.std {
-			continue
-		}
-		into = last.Args.Args[0].Type
-	}
-	if into == nil {
-		return false
-	}
-	snap := in.snapshot()
-	isub, env, ok := in.implInstance(bi, s)
-	if !ok {
-		in.rollback(snap)
-		return false
-	}
-	if ga := bi.Item.Trait.Segments[len(bi.Item.Trait.Segments)-1].Args; ga != nil && !ga.Paren {
-		i := 0
-		for _, a := range ga.Args {
-			if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+		var into syntax.Type
+		for _, b := range bs {
+			if b.Trait == nil || b.Maybe || len(b.Trait.Segments) == 0 {
 				continue
 			}
-			if i < len(o.args) {
-				var r *Ty
-				in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, bi.Mod, env, nil) })
-				in.try(in.fromTy(r, isub), o.args[i])
+			last := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if last.Name != "Into" || last.Args == nil || last.Args.Paren || len(last.Args.Args) != 1 || last.Args.Args[0].Type == nil {
+				continue
 			}
-			i++
+			var tr *TraitDef
+			in.ck.quiet(func() { tr, _ = in.ck.in.resolvePathIn(b.Trait, nsType, bi.Mod, nil).(*TraitDef) })
+			if tr == nil || tr.Mod == nil || tr.Mod.Crate != in.ck.in.g.std {
+				continue
+			}
+			into = last.Args.Args[0].Type
+		}
+		if into == nil {
+			return nil
+		}
+		snap := in.snapshot()
+		defer in.rollback(snap)
+		isub, env, ok := in.implInstance(bi, s)
+		if !ok {
+			return nil
+		}
+		if ga := bi.Item.Trait.Segments[len(bi.Item.Trait.Segments)-1].Args; ga != nil && !ga.Paren {
+			i := 0
+			for _, a := range ga.Args {
+				if a.Lifetime != "" || a.AssocName != "" || a.Type == nil {
+					continue
+				}
+				if i < len(o.args) {
+					var r *Ty
+					in.ck.quiet(func() { r = in.ck.in.resolveTyIn(a.Type, bi.Mod, env, nil) })
+					if !in.try(in.fromTy(r, isub), o.args[i]) {
+						return nil
+					}
+				}
+				i++
+			}
+		}
+		var xr *Ty
+		in.ck.quiet(func() { xr = in.ck.in.resolveTyIn(into, bi.Mod, env, nil) })
+		if xr == nil || !xr.known() || xr.Def == nil {
+			return nil
+		}
+		// Resolved before the rollback: X's own type is concrete here.
+		return in.fromTy(xr, map[string]*term{})
+	}
+	var xs *term
+	for _, im := range in.ck.in.g.blanketImpls {
+		if im.Trait != o.tr {
+			continue
+		}
+		if x := intoTarget(im); x != nil {
+			if xs != nil {
+				return false
+			}
+			xs = find(x)
 		}
 	}
-	var xr *Ty
-	in.ck.quiet(func() { xr = in.ck.in.resolveTyIn(into, bi.Mod, env, nil) })
-	xs := find(in.fromTy(xr, isub))
-	in.rollback(snap)
+	return in.selectFromImplFor(xs, s)
+}
+
+// selectFromImplFor fixes s's open literals through the one From impl of X
+// (xs) whose argument unifies with s: `RangeFrom<{integer}>: Into<Range>`
+// with `impl From<RangeFrom<usize>> for Range` makes the literal usize.
+func (in *inferer) selectFromImplFor(xs *term, s *term) bool {
+	if xs == nil {
+		return false
+	}
+	xs = find(xs)
 	if xs.k != tCon || xs.def == nil {
 		return false
 	}

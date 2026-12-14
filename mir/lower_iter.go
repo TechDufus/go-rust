@@ -1221,6 +1221,13 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 	if p, ok := fb.byRefStdRoot(root, stages); ok {
 		return fb.lowerCustomIterForPlace(x, p, stages)
 	}
+	// A flat_map stage the index loop below cannot apply goes to the
+	// general paths, decided before the source is lowered (once).
+	for _, st := range stages {
+		if st.kind == "flat_map" {
+			return Operand{}, false
+		}
+	}
 	base, yieldRef, yieldMut, ok := fb.resolveIterSource(root)
 	if !ok {
 		if base.Type != nil {
@@ -1326,6 +1333,20 @@ func (fb *fnBuilder) lowerChainedFor(x *syntax.ForExpr) (Operand, bool) {
 			fb.cur = keepBB
 		case "map":
 			item = fb.applyMapper(st.arg, item, nil, x.Pos)
+		case "filter_map":
+			// `for r in v.iter().filter_map(&func)` (clap's
+			// unroll_arg_requires): only the Some payloads reach the body.
+			mp := fb.toPlace(fb.applyMapper(st.arg, item, nil, x.Pos))
+			if mp.Type == nil || mp.Type.Kind != TyOption {
+				fb.fail(x.Pos, "filter_map closure result %s is not an Option in MIR", typeName(mp.Type))
+				return fb.unitOp(), true
+			}
+			someBB := fb.newBlock()
+			disc := fb.newTemp(I32Ty)
+			fb.emitAssign(disc, Rvalue{Kind: RvDiscriminant, Place: mp, Type: I32Ty})
+			fb.terminate(Terminator{Kind: TermSwitchInt, Discr: Operand{Kind: OpCopy, Place: disc}, Targets: []SwitchTarget{{Value: 1, Target: someBB}}, Otherwise: stepBB})
+			fb.cur = someBB
+			item = Operand{Kind: OpCopy, Place: Place{Local: mp.Local, Projs: append(append([]Projection{}, mp.Projs...), Projection{Kind: ProjField, FieldIdx: 0, FieldName: "val", Type: mp.Type.Elem}), Type: mp.Type.Elem}}
 		}
 	}
 
@@ -2002,6 +2023,21 @@ func (fb *fnBuilder) fromIterCollection(acc Place, want *Type, pos syntax.Pos) O
 			fn, st, sub = fb.l.lookupTraitMethod(want, "FromIterator", "from_iter")
 		}
 		if fn != nil {
+			// A target left open (`collect::<FlatSet<_>>()`, clap): the impl's
+			// self type under the binding the item type gave its parameters.
+			if fn.Impl != nil && fn.Impl.SelfAST != nil && len(fn.Impl.Params) > 0 {
+				bound := true
+				for _, p := range fn.Impl.Params {
+					if sub[p] == nil {
+						bound = false
+					}
+				}
+				if bound {
+					if t := fb.l.resolveType(fn.Impl.SelfAST, fn.Impl.Mod, nil, sub); t != nil && t.Kind == want.Kind && !TypeEq(t, want) {
+						want, st = t, t
+					}
+				}
+			}
 			return fb.emitUserCallOps(fn, st, sub, nil, []Operand{{Kind: OpCopy, Place: acc}}, want, pos)
 		}
 	}

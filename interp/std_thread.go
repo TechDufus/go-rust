@@ -696,6 +696,20 @@ func init() {
 		return noneV()
 	}
 	universalExtra["downcast"] = func(in *Interp, recv *Value, args []Value, c *callCtx) Value {
+		// `Rc<dyn Any>::downcast` / `Arc::downcast::<T>(arc)` (clap's
+		// AnyValue): Ok(the same Rc) when its pointee is a T.
+		rv := recv
+		for rv.T == VRef {
+			rv = rv.Ref()
+		}
+		if rv.T == VNative {
+			if r, ok := rv.R.(*RcPtr); ok {
+				if in.payloadIs(*r.derefPlace(), c) {
+					return okV(*rv)
+				}
+				return errV2(*rv)
+			}
+		}
 		if p := unbox(recv); in.payloadIs(*p, c) {
 			return okV(boxV(*p))
 		}
@@ -770,10 +784,16 @@ func (p *Parallelism) debug(in *Interp, sb *strings.Builder, st *fmtState, pos s
 // payloadIs checks a panic payload or Box<dyn Any> value against the turbofish
 // type of downcast_*.
 func (in *Interp) payloadIs(pv Value, c *callCtx) bool {
-	if c.turbo == nil || len(c.turbo.Args) == 0 || c.turbo.Args[0].Type == nil {
-		return false
+	var t *Ty
+	if c.turbo != nil && len(c.turbo.Args) > 0 && c.turbo.Args[0].Type != nil {
+		t = in.resolveTy(c.turbo.Args[0].Type, c.fr)
+	} else if c.want.known() && c.want.Def == resultDef && len(c.want.Args) > 0 {
+		// `let got: Rc<Vec<u8>> = r.downcast().unwrap()`: the wanted
+		// `Result<Rc<T>, _>` names T.
+		if ok := c.want.arg(0); ok.known() && len(ok.Args) == 1 {
+			t = ok.arg(0)
+		}
 	}
-	t := in.resolveTy(c.turbo.Args[0].Type, c.fr)
 	if !t.known() {
 		return false
 	}

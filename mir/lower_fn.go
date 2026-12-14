@@ -105,6 +105,9 @@ type fnBuilder struct {
 	// init that yields an untyped pointer (`NonNull::dangling()`,
 	// `p.cast()`, possibly in if arms): a later `x.as_ptr()` argument types it.
 	ptrCastLet bool
+	// callee is the function expression of the call being lowered (see
+	// emitUserCallWithConsts: the checker's type of a generic callee path).
+	callee syntax.Expr
 	// iterItemHint is the item type a collect target fixes (a user
 	// FromIterator<A> collection), set while the pipeline's source is lowered
 	// so an owned source (`Some(Pair::End(x))`, `vec![..]`) takes A.

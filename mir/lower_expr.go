@@ -1042,6 +1042,14 @@ func (fb *fnBuilder) lowerPathExpr(x *syntax.PathExpr, want *Type) Operand {
 				if d.Item.Sig.Ret != nil && wantRet != nil {
 					fb.inferTypeParamFromAST(d.Item.Sig.Ret, wantRet, gset, sub)
 				}
+				// What is still open: the checker's result, known perhaps
+				// only in part (digit1's `Result<<Input as Stream>::Slice,
+				// Error>` passed as a parser: Error from the caller).
+				if d.Item.Sig.Ret != nil {
+					if raw := fb.l.bodyTypesOf(fb.def).exprs[x]; raw != nil && interp.TyShape(raw) == "fnptr" {
+						fb.bindParamsFromInterp(d.Item.Sig.Ret, raw.Assoc["Output"], gset, sub, 0)
+					}
+				}
 			}
 		}
 		mangled, err := fb.l.enqueueFn(d, nil, sub)
@@ -2477,8 +2485,15 @@ func (fb *fnBuilder) lowerBinary(x *syntax.BinaryExpr, want *Type) Operand {
 		fb.emitEval(Rvalue{Kind: RvIntrinsic, Intrinsic: "string_push_str", Elems: []Operand{{Kind: OpCopy, Place: refP}, rStr}, Type: UnitTy})
 		return Operand{Kind: OpCopy, Place: out}
 	}
-	// Overloaded operator traits on user structs/enums!
-	if lhs.Type() != nil && (lhs.Type().Kind == TyStruct || lhs.Type().Kind == TyEnum || (lhs.Type().Kind == TyRef && lhs.Type().Elem != nil && (lhs.Type().Elem.Kind == TyStruct || lhs.Type().Elem.Kind == TyEnum))) {
+	// Overloaded operator traits on user structs/enums, and std types
+	// compared to one (`impl PartialEq<OsStr> for str`: `*s == os`).
+	isUserTy := func(t *Type) bool {
+		for t != nil && t.Kind == TyRef {
+			t = t.Elem
+		}
+		return t != nil && (t.Kind == TyStruct || t.Kind == TyEnum)
+	}
+	if lhs.Type() != nil && (lhs.Type().Kind == TyStruct || lhs.Type().Kind == TyEnum || (lhs.Type().Kind == TyRef && lhs.Type().Elem != nil && (lhs.Type().Elem.Kind == TyStruct || lhs.Type().Elem.Kind == TyEnum)) || isUserTy(rhs.Type())) {
 		traitName, methodName := binOpTrait(x.Op)
 		if traitName != "" {
 			isRelOp := x.Op == "==" || x.Op == "!=" || x.Op == "<" || x.Op == "<=" || x.Op == ">" || x.Op == ">="
@@ -3053,6 +3068,36 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 			}
 		}
 	}
+	buildVariant := func(ety *Type, idx int) Operand {
+		ev := fb.l.enumMap[ety.Name].Variants[idx]
+		elems := make([]Operand, len(ev.Fields))
+		for fi, fld := range ev.Fields {
+			for _, fiInit := range x.Fields {
+				if fiInit.Name == fld.Name {
+					var ve syntax.Expr = fiInit.Value
+					if ve == nil {
+						ve = &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: fiInit.Name}}}}
+					}
+					elems[fi] = fb.coerce(fb.lowerExpr(ve, fld.Type), fld.Type)
+					break
+				}
+			}
+		}
+		tmp := fb.newTemp(ety)
+		fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggEnum, AggName: ety.Name, VariantIdx: idx, Elems: elems, Type: ety})
+		return Operand{Kind: OpCopy, Place: tmp}
+	}
+	// `Self::Add { a, b }` in an impl of the enum (clap's derived
+	// Subcommand::from_arg_matches).
+	if len(p.Segments) == 2 && p.QSelf == nil && p.Segments[0].Name == "Self" && fb.selfTy != nil && fb.selfTy.Kind == TyEnum {
+		if en := fb.l.enumMap[fb.selfTy.Name]; en != nil {
+			for vi, ev := range en.Variants {
+				if ev.Name == p.Segments[1].Name {
+					return buildVariant(fb.selfTy, vi)
+				}
+			}
+		}
+	}
 	if isVariantPath {
 		ent := fb.l.cp.ResolveValue(p, fb.mod)
 		if vd, ok := ent.(*interp.VariantDef); ok {
@@ -3064,25 +3109,7 @@ func (fb *fnBuilder) lowerStructExpr(x *syntax.StructExpr, want *Type) Operand {
 					}
 				}
 			}
-			ety := fb.l.instantiateTypeDef(vd.Def, gargs)
-			en := fb.l.enumMap[ety.Name]
-			ev := en.Variants[vd.Idx]
-			elems := make([]Operand, len(ev.Fields))
-			for fi, fld := range ev.Fields {
-				for _, fiInit := range x.Fields {
-					if fiInit.Name == fld.Name {
-						var ve syntax.Expr = fiInit.Value
-						if ve == nil {
-							ve = &syntax.PathExpr{Path: &syntax.Path{Segments: []syntax.PathSegment{{Name: fiInit.Name}}}}
-						}
-						elems[fi] = fb.coerce(fb.lowerExpr(ve, fld.Type), fld.Type)
-						break
-					}
-				}
-			}
-			tmp := fb.newTemp(ety)
-			fb.emitAssign(tmp, Rvalue{Kind: RvAggregate, AggKind: AggEnum, AggName: ety.Name, VariantIdx: vd.Idx, Elems: elems, Type: ety})
-			return Operand{Kind: OpCopy, Place: tmp}
+			return buildVariant(fb.l.instantiateTypeDef(vd.Def, gargs), vd.Idx)
 		}
 	}
 
@@ -5578,6 +5605,15 @@ func (fb *fnBuilder) resolveIterableCollection(e syntax.Expr) (base Place, yield
 		}
 	}
 	if p.Type != nil && (p.Type.Kind == TyStruct || p.Type.Kind == TyEnum) {
+		// An owned user `impl IntoIterator for T` that is no Iterator
+		// itself (clap's FlatSet, `IntoIter = vec::IntoIter<T>`): its items.
+		if nf, _, _ := fb.l.lookupTraitMethod(p.Type, "Iterator", "next"); nf == nil {
+			if vp, ok2 := fb.userIntoIterColl(p); ok2 {
+				return vp, false, false
+			}
+		}
+	}
+	if p.Type != nil && (p.Type.Kind == TyStruct || p.Type.Kind == TyEnum) {
 		if col, ok2 := fb.lowerCustomIterCollect(p, nil, nil, syntax.Pos{}); ok2 {
 			return fb.toPlace(col), false, false
 		}
@@ -6676,6 +6712,22 @@ func (fb *fnBuilder) isPromotableExpr(e syntax.Expr) bool {
 			}
 		}
 		return true
+	case *syntax.ArrayExpr:
+		// `&[Self::Fast, Self::Slow]` returned as `&'a [Self]` (clap's
+		// derived ValueEnum::value_variants).
+		for _, el := range x.Elems {
+			if !fb.isPromotableOperand(el) {
+				return false
+			}
+		}
+		return len(x.Elems) > 0
+	case *syntax.TupleExpr:
+		for _, el := range x.Elems {
+			if !fb.isPromotableOperand(el) {
+				return false
+			}
+		}
+		return len(x.Elems) > 0
 	}
 	return false
 }
@@ -6685,7 +6737,7 @@ func (fb *fnBuilder) isPromotableOperand(e syntax.Expr) bool {
 		return true
 	}
 	switch x := unwrapParens(e).(type) {
-	case *syntax.StructExpr:
+	case *syntax.StructExpr, *syntax.ArrayExpr, *syntax.TupleExpr:
 		return fb.isPromotableExpr(x)
 	case *syntax.PathExpr:
 		if x.Path == nil || x.Path.QSelf != nil || len(x.Path.Segments) == 0 {
@@ -6697,11 +6749,25 @@ func (fb *fnBuilder) isPromotableOperand(e syntax.Expr) bool {
 				return false
 			}
 		}
+		if len(x.Path.Segments) == 2 && x.Path.Segments[0].Name == "Self" && fb.selfTy != nil && fb.selfTy.Kind == TyEnum {
+			// `Self::Fast`: a unit variant of the impl's enum.
+			if en := fb.l.enumMap[fb.selfTy.Name]; en != nil {
+				for _, v := range en.Variants {
+					if v.Name == x.Path.Segments[1].Name {
+						return len(v.Fields) == 0 && !v.Tuple
+					}
+				}
+			}
+			return false
+		}
 		switch ent := fb.l.cp.ResolveValue(x.Path, fb.mod).(type) {
 		case *interp.FnDef:
 			return ent != nil
 		case *interp.ConstDef:
 			return ent != nil && !ent.Static
+		case *interp.VariantDef:
+			// A unit variant (`Mode::Fast`).
+			return ent != nil && ent.Kind == syntax.UnitStruct
 		case nil:
 			// `OffsetHelper::<T, S>::TRAILER_OFFSET`: an associated const.
 			last := x.Path.Segments[len(x.Path.Segments)-1].Name
@@ -6791,6 +6857,11 @@ func (l *lowerer) isFreezeTy(t *Type, depth int) bool {
 		return false
 	case TyArray:
 		return l.isFreezeTy(t.Elem, depth+1)
+	case TyOption:
+		// `Option<Color>` fields (clap's `&STYLES` of anstyle Styles).
+		return l.isFreezeTy(t.Elem, depth+1)
+	case TyResult:
+		return l.isFreezeTy(t.Ok, depth+1) && l.isFreezeTy(t.Err, depth+1)
 	case TyTuple:
 		for _, el := range t.Elems {
 			if !l.isFreezeTy(el, depth+1) {

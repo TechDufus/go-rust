@@ -243,18 +243,23 @@ func (in *inferer) userTraitMethodMayApply(method string, recv *term) bool {
 	if !in.ck.in.g.userMethods[method] {
 		return false
 	}
-	if len(in.ck.in.g.blanketImpls) > 0 {
-		for _, im := range in.ck.in.g.blanketImpls {
-			if im.Trait != nil {
-				if _, ok := im.Trait.Fns[method]; ok {
-					return true
-				}
-			}
-		}
-	}
 	t := find(recv)
 	for i := 0; t.k == tRef && i < 8; i++ {
 		t = find(t.args[0])
+	}
+	nonCallable := t.k == tCon || t.k == tTuple || t.k == tArray || t.k == tSlice
+	for _, im := range in.ck.in.g.blanketImpls {
+		if im.Trait == nil {
+			continue
+		}
+		if _, ok := im.Trait.Fns[method]; ok {
+			// `impl<F: Fn(&str) -> R> TypedValueParser for F` (clap) offers
+			// `map` only to callables, not to an iterator.
+			if nonCallable && blanketSelfFnBounded(im) {
+				continue
+			}
+			return true
+		}
 	}
 	for _, im := range in.ck.in.g.userImpls {
 		if im.Trait == nil {
@@ -263,7 +268,46 @@ func (in *inferer) userTraitMethodMayApply(method string, recv *term) bool {
 		if _, ok := im.Trait.Fns[method]; !ok {
 			continue
 		}
+		if im.SelfDef == nil && nonCallable && blanketSelfFnBounded(im) {
+			continue
+		}
 		if im.SelfDef == nil || (t.k == tCon && t.def == im.SelfDef) || t.k == tVar || t.k == tErr {
+			return true
+		}
+	}
+	return false
+}
+
+// blanketSelfFnBounded reports whether the blanket impl im (`impl<F> Tr for
+// F`) bounds its self parameter by Fn, FnMut or FnOnce: only closures, fn
+// items and fn pointers implement those on stable Rust.
+func blanketSelfFnBounded(im *Impl) bool {
+	if im.Item == nil {
+		return false
+	}
+	pt, ok := im.SelfAST.(*syntax.PathType)
+	if !ok || pt.Path == nil || len(pt.Path.Segments) != 1 {
+		return false
+	}
+	self := pt.Path.Segments[0].Name
+	isFn := func(bs []syntax.Bound) bool {
+		for _, b := range bs {
+			if b.Trait != nil && len(b.Trait.Segments) > 0 {
+				switch b.Trait.Segments[len(b.Trait.Segments)-1].Name {
+				case "Fn", "FnMut", "FnOnce":
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, gp := range im.Item.Generics.Params {
+		if gp.Kind == syntax.TypeParam && gp.Name == self && isFn(gp.Bounds) {
+			return true
+		}
+	}
+	for _, w := range im.Item.Generics.Where {
+		if wp, ok := w.Type.(*syntax.PathType); ok && wp.Path != nil && len(wp.Path.Segments) == 1 && wp.Path.Segments[0].Name == self && isFn(w.Bounds) {
 			return true
 		}
 	}

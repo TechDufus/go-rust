@@ -1196,7 +1196,17 @@ func init() {
 				}
 				parts := make([]string, len(e))
 				for i, v := range e {
-					parts[i] = unwrapRefs(v).Str()
+					x := unwrapRefs(v)
+					// `Vec<Cow<str>>::join`: an item that is not a str
+					// borrows one through its Deref (clap's default values).
+					for depth := 0; depth < 4 && !isStrLike(x) && (x.T == VStruct || x.T == VEnum); depth++ {
+						p := in.userDeref(&x, c.pos)
+						if p == nil {
+							break
+						}
+						x = unwrapRefs(*p)
+					}
+					parts[i] = x.Str()
 				}
 				return stringV(strings.Join(parts, s))
 			}

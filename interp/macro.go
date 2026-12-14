@@ -832,6 +832,15 @@ func (in *Interp) findMacro(path *syntax.Path, m *Module) *MacroDef {
 		if md, ok := mod.Crate.Root.Macros[name]; ok {
 			return in.resolveMacroDef(md)
 		}
+		// `clap::value_parser!`: clap's root re-exports clap_builder's
+		// #[macro_export] macros with `pub use clap_builder::*`.
+		for _, g := range mod.Globs {
+			if gm, ok := in.resolveImport(g, nsType).(*Module); ok && gm != nil && gm != mod {
+				if r := in.resolveMacroDef(gm.Macros[name]); r != nil {
+					return r
+				}
+			}
+		}
 	}
 	return in.g.std.Root.Macros[name]
 }

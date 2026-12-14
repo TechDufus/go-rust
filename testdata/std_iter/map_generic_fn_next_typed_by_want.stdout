@@ -1,0 +1,3 @@
+Ok(Some(7))
+Ok(None)
+Ok(Some("hi"))

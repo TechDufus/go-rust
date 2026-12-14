@@ -1,0 +1,3 @@
+FlatSet { inner: ["<a,b>", "<b,c>"] }
+true false
+[Id("a"), Id("b"), Id("c")]

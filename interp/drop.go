@@ -471,6 +471,26 @@ var consumesSelf = map[string]bool{
 	"into_vec": true, "into_boxed_slice": true, "into_inner": true,
 }
 
+// iterSelfAdapters are Iterator adapters taking `self` by value: the
+// adapter owns its source, so a temporary source iterator
+// (`v.into_iter().flatten()` returned from a fn) is not dropped at the end
+// of its statement.
+var iterSelfAdapters = map[string]bool{
+	"map": true, "filter": true, "filter_map": true, "flat_map": true, "flatten": true,
+	"chain": true, "zip": true, "enumerate": true, "take": true, "skip": true,
+	"take_while": true, "skip_while": true, "map_while": true, "peekable": true,
+	"rev": true, "cloned": true, "copied": true, "fuse": true, "inspect": true,
+	"step_by": true, "scan": true, "cycle": true,
+}
+
+func iterAdapterTakesSelf(v Value, method string) bool {
+	if !iterSelfAdapters[method] || v.T != VNative {
+		return false
+	}
+	_, ok := v.R.(*IterObj)
+	return ok
+}
+
 // dropIter drops the items an owning iterator has not yet yielded.
 func (in *Interp) dropIter(it Iter) {
 	if d, ok := it.(dropper); ok {

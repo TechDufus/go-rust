@@ -1,0 +1,3 @@
+192
+Style(Some(Ansi(1)), true) Style(Some(Rgb(1, 2, 3)), false)
+Style(None, false)

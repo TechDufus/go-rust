@@ -1,0 +1,2 @@
+Arg { help: Some(StyledStr("Input files")), long_help: None }
+Arg { help: Some(StyledStr("x")), long_help: Some(StyledStr("long")) }

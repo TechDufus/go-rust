@@ -1,5 +1,7 @@
 package mir
 
+import "strings"
+
 // nicheOptPayload reports whether t is `Option<P>` for a non-null pointer-like
 // P (`&T`, `Box<T>`, `fn(..)`): rustc stores such an Option as a bare pointer,
 // None being null. MIR's Option is a flag plus payload, so a transmute to or
@@ -9,16 +11,57 @@ func nicheOptPayload(t *Type) (*Type, bool) {
 		return nil, false
 	}
 	p := t.Elem
-	switch p.Kind {
-	case TyRef, TyBox:
-		if p.Elem == nil || p.Elem.Kind == TySlice || p.Elem.Kind == TyStr || p.Elem.Kind == TyDynTrait {
-			return nil, false
-		}
-		return p, true
-	case TyFnPtr:
+	if NicheOptionElem(p) && p.Kind != TyStruct {
 		return p, true
 	}
 	return nil, false
+}
+
+// NicheOptionElem reports whether Option<p> is stored as p alone, None being
+// zero (rustc's layout for a thin non-null pointer: `&T`, `Box<T>`, `Rc<T>`
+// / `Arc<T>`, `NonNull<T>`, `fn(..)`; and for `NonZero<intN>`). A pointer
+// written as raw (`*mut T`, RawPtr) is not: `Some(null)` is valid for it.
+func NicheOptionElem(p *Type) bool {
+	if p == nil {
+		return false
+	}
+	switch p.Kind {
+	case TyRef, TyBox, TyRc:
+		return p.Elem != nil && p.Elem.Kind != TySlice && p.Elem.Kind != TyStr && p.Elem.Kind != TyDynTrait
+	case TyPtr:
+		// tokio's `Option<NonNull<Header>>` links: its task cell offsets
+		// (`get_trailer_offset`) assume the 8-byte layout.
+		return !p.RawPtr && !p.FatPtr && p.Elem != nil && p.Elem.Kind != TySlice && p.Elem.Kind != TyStr && p.Elem.Kind != TyDynTrait
+	case TyFnPtr:
+		return true
+	case TyStruct:
+		return NonZeroBits(p) > 0
+	}
+	return false
+}
+
+// NonZeroBits is the integer width of std's `NonZero<intN>` (the prelude's
+// `struct NonZero<T>(T)`), 0 for any other type (or a 128-bit one, whose
+// niche Option is not modelled).
+func NonZeroBits(p *Type) int {
+	if p == nil || p.Kind != TyStruct {
+		return 0
+	}
+	suffix, ok := strings.CutPrefix(p.Name, "gr_ty_std__NonZero__")
+	if !ok {
+		return 0
+	}
+	switch suffix {
+	case "u8", "i8":
+		return 8
+	case "u16", "i16":
+		return 16
+	case "u32", "i32":
+		return 32
+	case "u64", "i64", "usize", "isize":
+		return 64
+	}
+	return 0
 }
 
 // thinWord reports whether t is a pointer-sized scalar or thin raw pointer.

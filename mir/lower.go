@@ -3336,6 +3336,12 @@ func (l *lowerer) implBoundsMatch(im *interp.Impl, sub map[string]*Type) bool {
 			// Iterator and Future are judged: `impl<F: Future> IntoFuture for F`
 			// must not answer `i64::Output`.
 			if isStd && btr.Name != "Iterator" && btr.Name != "Future" {
+				// A user type implements FromStr only through its own impl:
+				// clap's value_parser! falls past `_impls_FromStr` for one
+				// without.
+				if btr.Name == "FromStr" && (ct.Kind == TyStruct || ct.Kind == TyEnum) && !l.typeImplementsTrait(ct, btr) {
+					return false
+				}
 				continue
 			}
 			if !l.typeImplementsTrait(ct, btr) {
@@ -3975,6 +3981,12 @@ func (l *lowerer) resolveAssocType(base *Type, traitName, assocName string) *Typ
 			}
 		}
 	}
+	// std's `impl<T: Clone> ToOwned for T { type Owned = T; }`: with no
+	// impl found above (str and slices handled first), a sized type's Owned
+	// is itself (clap's `Cow<'_, StyledStr>::into_owned()`).
+	if traitName == "ToOwned" && assocName == "Owned" && base.Kind != TyUnit && base.Kind != TyDynTrait {
+		return base
+	}
 	return UnitTy
 }
 
@@ -4538,6 +4550,9 @@ func isAutoderefPtr(k TypeKind) bool {
 // lookupMethodIn is like lookupMethod, preferring traits visible in callerMod
 // when a type implements multiple traits defining the same method name (e.g. SerializeSeq::end vs SerializeMap::end).
 func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Module) (*interp.FnDef, *Type, map[string]*Type) {
+	if fn, st, sub := l.autorefProbe(recvTy, name, callerMod); fn != nil {
+		return fn, st, sub
+	}
 	base := recvTy
 	for base != nil && isAutoderefPtr(base.Kind) {
 		base = base.Elem
@@ -4757,6 +4772,75 @@ func (l *lowerer) lookupMethodIn(recvTy *Type, name string, callerMod *interp.Mo
 	}
 	if base.Kind == TyString {
 		if fn, st, sub := l.lookupMethodIn(StrTy, name, callerMod); fn != nil {
+			return fn, st, sub
+		}
+	}
+	return nil, nil, nil
+}
+
+// autorefProbe follows rustc's method probe for a receiver of nested
+// references (`(&&&&&&auto).value_parser()`, clap's value_parser!
+// autoref specialization): at each deref step R, first the methods whose
+// receiver type is R (`&self` of an impl for *R, `self` of one for R), then
+// `&self` of an impl for R; the first step with a matching impl (bounds
+// included) wins. Only user trait impls on reference types are probed;
+// anything else is left to lookupMethodIn's general search.
+func (l *lowerer) autorefProbe(recvTy *Type, name string, callerMod *interp.Module) (*interp.FnDef, *Type, map[string]*Type) {
+	depth := 0
+	for t := recvTy; t != nil && t.Kind == TyRef; t = t.Elem {
+		depth++
+	}
+	if depth < 2 {
+		return nil, nil, nil
+	}
+	find := func(self *Type, refSelf bool) (*interp.FnDef, *Type, map[string]*Type) {
+		if self == nil || self.Kind != TyRef {
+			return nil, nil, nil
+		}
+		for _, tr := range l.allTraits {
+			if tr.Mod != nil && tr.Mod.Crate != nil && tr.Mod.Crate.Name == "std" {
+				continue
+			}
+			if callerMod != nil && !l.traitInScope(tr, callerMod) {
+				continue
+			}
+			for _, im := range tr.Impls {
+				if _, isRef := im.SelfAST.(*syntax.RefType); !isRef {
+					continue
+				}
+				fn := im.Fns[name]
+				if fn == nil {
+					if tf, ok := tr.Fns[name]; ok && tf.Item != nil && tf.Item.Body != nil {
+						fn = tf
+					}
+				}
+				if fn == nil || fn.Item == nil || fn.Item.Sig.SelfParam == nil {
+					continue
+				}
+				sp := fn.Item.Sig.SelfParam
+				if sp.Type != nil || sp.Ref != refSelf || sp.Mut {
+					continue
+				}
+				sub, ok := l.matchImplSelf(im, self)
+				if !ok {
+					continue
+				}
+				if fn == im.Fns[name] {
+					return fn, self, sub
+				}
+				return fn, self, l.withTraitArgs(im, tr, self, unshadowed(sub, fn))
+			}
+		}
+		return nil, nil, nil
+	}
+	for r := recvTy; r != nil && r.Kind == TyRef; r = r.Elem {
+		if fn, st, sub := find(r.Elem, true); fn != nil {
+			return fn, st, sub
+		}
+		if fn, st, sub := find(r, false); fn != nil {
+			return fn, st, sub
+		}
+		if fn, st, sub := find(r, true); fn != nil {
 			return fn, st, sub
 		}
 	}

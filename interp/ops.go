@@ -675,6 +675,15 @@ func (in *Interp) valEq(a, b Value, pos syntax.Pos) bool {
 				return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
 			}
 		}
+		// A std value compared to a user one (`impl PartialEq<OsStr> for
+		// str`): the impl on the left type for that right type.
+		if (b.T == VStruct || b.T == VEnum) && a.T != VStruct && a.T != VEnum {
+			if d := typeDefOf(a); d != nil {
+				if m := in.findCmpTraitMethod(d, "PartialEq", "eq", b, false); m != nil {
+					return in.invokeMethod(m, refTo(a), []Value{refTo(b)}, nil, pos).N != 0
+				}
+			}
+		}
 		if a.T == VNative {
 			if eq, ok := in.nativeEq(a, b, pos); ok {
 				return eq

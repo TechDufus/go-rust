@@ -867,13 +867,26 @@ func (in *Interp) resolvePathType(path *syntax.Path, m *Module, fr *Frame, env m
 		return in.applyArgsCtx(d, last.Args, m, fr, env, self)
 	case *TypeAlias:
 		aliasEnv := map[string]*Ty{}
+		i := 0
 		if last.Args != nil {
-			i := 0
 			for _, a := range last.Args.Args {
 				if a.Type != nil && i < len(d.Generics) {
 					aliasEnv[d.Generics[i]] = in.resolveTyCtx(a.Type, m, fr, env, self)
 					i++
 				}
+			}
+		}
+		// An omitted argument takes the parameter's default (winnow's
+		// `type Result<O, E = ContextError>` written `Result<u32>`).
+		if i < len(d.Generics) && d.Item != nil {
+			for _, gp := range d.Item.Generics.Params {
+				if gp.Kind != syntax.TypeParam || gp.Default == nil {
+					continue
+				}
+				if _, set := aliasEnv[gp.Name]; set {
+					continue
+				}
+				aliasEnv[gp.Name] = in.resolveTyIn(gp.Default, d.Mod, aliasEnv, nil)
 			}
 		}
 		return in.resolveTyIn(d.Item.Type, d.Mod, aliasEnv, nil)

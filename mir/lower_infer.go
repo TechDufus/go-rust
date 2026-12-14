@@ -95,6 +95,83 @@ func (l *lowerer) inferredFnItem(fd *interp.FnDef, e syntax.Expr, tyArgs map[str
 	return params, conv(t.Assoc["Output"]), true
 }
 
+// bindParamsFromInterp binds the unbound type parameters (gset) that the
+// written type ast names, from the checker type t matched against it part by
+// part; parts the checker left open (TyInfer) bind nothing.
+func (fb *fnBuilder) bindParamsFromInterp(ast syntax.Type, t *interp.Ty, gset map[string]bool, sub map[string]*Type, depth int) {
+	if ast == nil || t == nil || t.K == interp.TyInfer || depth > 8 {
+		return
+	}
+	switch a := ast.(type) {
+	case *syntax.ParenType:
+		fb.bindParamsFromInterp(a.Elem, t, gset, sub, depth+1)
+	case *syntax.ImplTraitType:
+		// `-> impl Parser<Input, O, Error>` against the checker's opaque
+		// value of that trait: argument by argument.
+		if t.K != interp.TyDyn || len(t.Traits) != 1 {
+			return
+		}
+		for _, b := range a.Bounds {
+			if b.Trait == nil || len(b.Trait.Segments) == 0 {
+				continue
+			}
+			seg := b.Trait.Segments[len(b.Trait.Segments)-1]
+			if seg.Name != t.Traits[0].Name || seg.Args == nil || seg.Args.Paren {
+				continue
+			}
+			var targs []syntax.Type
+			for _, ga := range seg.Args.Args {
+				if ga.Type != nil && ga.AssocName == "" && ga.Lifetime == "" {
+					targs = append(targs, ga.Type)
+				}
+			}
+			if len(targs) == len(t.TraitArgs) {
+				for i := range targs {
+					fb.bindParamsFromInterp(targs[i], t.TraitArgs[i], gset, sub, depth+1)
+				}
+			}
+		}
+	case *syntax.RefType:
+		if interp.TyShape(t) == "ref" && len(t.Args) == 1 {
+			fb.bindParamsFromInterp(a.Elem, t.Args[0], gset, sub, depth+1)
+		}
+	case *syntax.TupleType:
+		if interp.TyShape(t) == "tuple" && len(t.Args) == len(a.Elems) {
+			for i := range a.Elems {
+				fb.bindParamsFromInterp(a.Elems[i], t.Args[i], gset, sub, depth+1)
+			}
+		}
+	case *syntax.PathType:
+		if a.Path == nil || a.Path.QSelf != nil || len(a.Path.Segments) == 0 {
+			return
+		}
+		seg := a.Path.Segments[len(a.Path.Segments)-1]
+		if len(a.Path.Segments) == 1 && seg.Args == nil && gset[seg.Name] {
+			if sub[seg.Name] == nil {
+				if mt := fb.l.typeFromInterp(t, fnTypeMod(fb.def), fb.tyArgs, 0); mt != nil {
+					sub[seg.Name] = mt
+				}
+			}
+			return
+		}
+		if seg.Args == nil || seg.Args.Paren || t.K != interp.TyDef {
+			return
+		}
+		var targs []syntax.Type
+		for _, ga := range seg.Args.Args {
+			if ga.Type != nil && ga.AssocName == "" && ga.Lifetime == "" {
+				targs = append(targs, ga.Type)
+			}
+		}
+		if len(targs) != len(t.Args) {
+			return
+		}
+		for i := range targs {
+			fb.bindParamsFromInterp(targs[i], t.Args[i], gset, sub, depth+1)
+		}
+	}
+}
+
 // inferredExprName names the nominal type the checker inferred for e in fd
 // (references stripped): "PathBuf" vs "OsString" where MIR has one String.
 func (l *lowerer) inferredExprName(fd *interp.FnDef, e syntax.Expr) string {

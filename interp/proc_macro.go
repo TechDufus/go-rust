@@ -1,7 +1,9 @@
 package interp
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -135,9 +137,13 @@ func (in *Interp) invokeProcMacro(spec *ProcMacroSpec, attrText, itemText string
 		failNoCode(syntax.Pos{}, "proc-macro `%s` write attr failed: %v", spec.ExportName, err)
 	}
 	cmd := exec.Command(spec.BinPath, spec.Kind, spec.FnName, inPath, attrPath, outPath)
-	outBytes, err := cmd.CombinedOutput()
+	// rustc lets a proc macro's eprintln! reach the terminal; keep a copy
+	// for the failure report.
+	var errBuf bytes.Buffer
+	cmd.Stderr = io.MultiWriter(os.Stderr, &errBuf)
+	outBytes, err := cmd.Output()
 	if err != nil {
-		failNoCode(syntax.Pos{}, "proc-macro `%s` failed: %v\n%s", spec.ExportName, err, string(outBytes))
+		failNoCode(syntax.Pos{}, "proc-macro `%s` failed: %v\n%s%s", spec.ExportName, err, string(outBytes), errBuf.String())
 	}
 	resBytes, err := os.ReadFile(outPath)
 	if err != nil {

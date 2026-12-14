@@ -642,6 +642,19 @@ func (in *Interp) defaultFor(t *Ty, pos syntax.Pos) Value {
 	case d == strDef:
 		return strV("")
 	case d == refDef:
+		// A user `impl Default for &'_ Styles` (clap) returns its own
+		// reference (to a const), not one to a fresh default pointee.
+		if p := t.arg(0); p.known() && p.Def != nil {
+			for _, im := range p.Def.Impls {
+				rt, isRef := im.SelfAST.(*syntax.RefType)
+				if !isRef || rt.Mut != t.Mut || im.Trait == nil || im.Trait.Name != "Default" || im.Mod == nil || im.Mod.Crate == in.g.std {
+					continue
+				}
+				if f := im.Fns["default"]; f != nil {
+					return in.callUser(f, nil, in.implTyArgs(im, t, nil), t, t, pos)
+				}
+			}
+		}
 		inner := in.defaultFor(t.arg(0), pos)
 		if inner.T == VStr {
 			return inner

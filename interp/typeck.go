@@ -93,6 +93,94 @@ func (ck *checker) resolve(t syntax.Type) (r *Ty) {
 	return r
 }
 
+// holeProjections is t with each associated-type projection replaced by an
+// inference hole `_` (t itself when it has none). Lowering's inference uses
+// it so the rest of a signature type still links: winnow's digit1 result
+// `Result<<Input as Stream>::Slice, Error>` keeps Error.
+func holeProjections(t syntax.Type, isParam func(string) bool) syntax.Type {
+	if t == nil || !hasProjection(t, isParam) {
+		return t
+	}
+	hole := func(x syntax.Type) syntax.Type { return holeProjections(x, isParam) }
+	switch x := t.(type) {
+	case *syntax.PathType:
+		p := x.Path
+		if p == nil || p.QSelf != nil || len(p.Segments) > 1 && isParam(p.Segments[0].Name) {
+			return &syntax.InferType{}
+		}
+		np := *p
+		np.Segments = append([]syntax.PathSegment(nil), p.Segments...)
+		for i := range np.Segments {
+			a := np.Segments[i].Args
+			if a == nil {
+				continue
+			}
+			if a.Paren {
+				return &syntax.InferType{}
+			}
+			na := *a
+			na.Args = append([]syntax.GenericArg(nil), a.Args...)
+			for j := range na.Args {
+				if na.Args[j].Type != nil {
+					if na.Args[j].AssocName != "" && hasProjection(na.Args[j].Type, isParam) {
+						return &syntax.InferType{}
+					}
+					na.Args[j].Type = hole(na.Args[j].Type)
+				}
+			}
+			np.Segments[i].Args = &na
+		}
+		nt := *x
+		nt.Path = &np
+		return &nt
+	case *syntax.RefType:
+		n := *x
+		n.Elem = hole(x.Elem)
+		return &n
+	case *syntax.PtrType:
+		n := *x
+		n.Elem = hole(x.Elem)
+		return &n
+	case *syntax.SliceType:
+		n := *x
+		n.Elem = hole(x.Elem)
+		return &n
+	case *syntax.ArrayType:
+		n := *x
+		n.Elem = hole(x.Elem)
+		return &n
+	case *syntax.ParenType:
+		n := *x
+		n.Elem = hole(x.Elem)
+		return &n
+	case *syntax.TupleType:
+		n := *x
+		n.Elems = make([]syntax.Type, len(x.Elems))
+		for i, e := range x.Elems {
+			n.Elems[i] = hole(e)
+		}
+		return &n
+	case *syntax.ImplTraitType:
+		// `impl Parser<Input, <Input as Stream>::Slice, Error>`: the
+		// bounds' trait paths, holed like a path type's.
+		n := *x
+		n.Bounds = make([]syntax.Bound, len(x.Bounds))
+		for i, b := range x.Bounds {
+			n.Bounds[i] = b
+			if b.Trait == nil {
+				continue
+			}
+			h, ok := hole(&syntax.PathType{Path: b.Trait}).(*syntax.PathType)
+			if !ok {
+				return &syntax.InferType{}
+			}
+			n.Bounds[i].Trait = h.Path
+		}
+		return &n
+	}
+	return &syntax.InferType{}
+}
+
 // hasProjection reports whether t names an associated type (`T::Item`,
 // `Self::Output`, `<X as Tr>::Out`); the runtime resolves those per value,
 // so the checker leaves them unknown.
@@ -2485,7 +2573,15 @@ func (ck *checker) sigTypesAs(fd *FnDef, turbo *syntax.GenericArgs, selfAs *Ty) 
 		}
 		res := func(t syntax.Type) *Ty {
 			if hasProjection(t, isParam) {
-				return nil
+				if !ck.allCrates {
+					return nil
+				}
+				// For lowering, the projections are holes and the rest
+				// of the type still links (see holeProjections).
+				t = holeProjections(t, isParam)
+				if _, isHole := t.(*syntax.InferType); isHole {
+					return nil
+				}
 			}
 			return ck.in.resolveTyIn(t, fd.Mod, env, self)
 		}

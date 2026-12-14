@@ -1,0 +1,7 @@
+["b+", "b"]
+["B", "C"]
+req Present b
+req Equals("x") c
+req Present c
+n 2
+n 1

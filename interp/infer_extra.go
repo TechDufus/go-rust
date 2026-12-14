@@ -404,12 +404,13 @@ func (in *inferer) pickMethodAlt(alts []*methodRef) *FnDef {
 		}
 	}
 	// The only candidate is picked even from a bounded impl (`impl<T:
-	// Pointable> Owned<T> { fn into_shared .. }`): rustc then requires the
-	// bound, it has nothing else to choose.
+	// Pointable> Owned<T> { fn into_shared .. }`, clap's `impl<T: Eq>
+	// Extend<T> for FlatSet<T>`): rustc then requires the bound, it has
+	// nothing else to choose.
 	if len(inh) == 1 && (len(tr) == 0 || !implHasBounds(inh[0].Impl)) {
 		return inh[0]
 	}
-	if len(inh) == 0 && len(tr) == 1 && !implHasBounds(tr[0].Impl) {
+	if len(inh) == 0 && len(tr) == 1 {
 		return tr[0]
 	}
 	return nil

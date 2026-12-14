@@ -182,6 +182,8 @@ impl<T, E> Result<T, E> {
 impl<T> Box<T> {
     fn new(x: T) -> Box<T>;
     fn pin(x: T) -> Pin<Box<T>>;
+    // On `Box<dyn Any>` (T is the trait object): `Ok(Box<U>)` when it holds a U.
+    fn downcast<U>(self) -> Result<Box<U>, Box<T>>;
 }
 
 impl<P> Pin<P> {
@@ -193,11 +195,13 @@ impl<T> Rc<T> {
     fn new(value: T) -> Rc<T>;
     // `Rc::clone(&rc)` (Clone::clone through the type path).
     fn clone(this: &Rc<T>) -> Rc<T>;
+    fn downcast<U>(self) -> Result<Rc<U>, Rc<T>>;
 }
 
 impl<T> Arc<T> {
     fn new(data: T) -> Arc<T>;
     fn clone(this: &Arc<T>) -> Arc<T>;
+    fn downcast<U>(self) -> Result<Arc<U>, Arc<T>>;
 }
 
 impl<T> RefCell<T> {
@@ -455,6 +459,7 @@ impl<T> Iter<T> {
     fn any<F: FnMut(T) -> bool>(&mut self, f: F) -> bool;
     fn all<F: FnMut(T) -> bool>(&mut self, f: F) -> bool;
     fn find<P: FnMut(&T) -> bool>(&mut self, predicate: P) -> Option<T>;
+    fn find_map<B, F: FnMut(T) -> Option<B>>(&mut self, f: F) -> Option<B>;
     fn position<P: FnMut(T) -> bool>(&mut self, predicate: P) -> Option<usize>;
     fn for_each<F: FnMut(T)>(self, f: F);
     fn fold<B, F: FnMut(B, T) -> B>(self, init: B, f: F) -> B;

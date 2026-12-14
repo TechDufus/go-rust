@@ -2105,3 +2105,219 @@ impl<T> std::ops::DerefMut for CachePadded<T> { fn deref_mut(&mut self) -> &mut 
 		t.Fatalf("code %d, got %q, want %q", code, out, want)
 	}
 }
+
+// A generic fn item mapper whose T comes only from a struct field's
+// `Map<.., fn(&AnyValue) -> &T>` type (clap's ArgMatches::get_many). The
+// interpreter has no std `Map` type to carry that, so this is native-only.
+func TestBuildFnItemMapperTypedByStructField(t *testing.T) {
+	src := `use std::any::Any;
+use std::iter::{Flatten, Map};
+use std::slice::Iter;
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct AnyValue { inner: Arc<dyn Any + Send + Sync + 'static> }
+
+fn unwrap_downcast_ref<T: Any + Clone + Send + Sync + 'static>(value: &AnyValue) -> &T {
+    value.inner.downcast_ref::<T>().expect("type")
+}
+
+struct ValuesRef<'a, T> { iter: Map<Flatten<Iter<'a, Vec<AnyValue>>>, fn(&AnyValue) -> &T> }
+
+impl<'a, T: 'a> Iterator for ValuesRef<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
+}
+
+struct Matched { vals: Vec<Vec<AnyValue>> }
+
+impl Matched {
+    fn get_many<T: Any + Clone + Send + Sync + 'static>(&self) -> ValuesRef<'_, T> {
+        let values = self.vals.iter().flatten();
+        ValuesRef { iter: values.map(unwrap_downcast_ref) }
+    }
+}
+
+fn main() {
+    let m = Matched { vals: vec![vec![AnyValue { inner: Arc::new(String::from("a")) }], vec![AnyValue { inner: Arc::new(String::from("b")) }]] };
+    let v: Vec<&String> = m.get_many::<String>().collect();
+    println!("{:?}", v);
+}
+`
+	out, code := buildAndRun(t, "fn_item_mapper_field", src, false)
+	if want := "[\"a\", \"b\"]\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// Option<NonNull<T>> is a bare pointer (rustc's niche layout): tokio-style
+// repr(C) cells reach the trailer through a const offset computed from
+// size_of/align_of, which must agree with the real C field offsets. An Option
+// of a raw pointer keeps Some(null). Native-only: the interpreter does not
+// model field addresses by layout.
+func TestBuildOptionNonNullNicheLayout(t *testing.T) {
+	src := `use std::marker::PhantomData;
+
+#[repr(C)]
+struct Header {
+    state: usize,
+    next: Option<std::ptr::NonNull<Header>>,
+    id: Option<std::num::NonZeroU64>,
+}
+
+#[repr(C)]
+struct Core<T> {
+    scheduler: u64,
+    stage: Option<T>,
+}
+
+#[repr(C)]
+struct Trailer {
+    owned: usize,
+}
+
+#[repr(C)]
+struct Cell<T> {
+    header: Header,
+    core: Core<T>,
+    trailer: Trailer,
+}
+
+const fn get_trailer_offset(header_size: usize, core_size: usize, core_align: usize, trailer_align: usize) -> usize {
+    let mut offset = header_size;
+    let core_misalign = offset % core_align;
+    if core_misalign > 0 {
+        offset += core_align - core_misalign;
+    }
+    offset += core_size;
+    let trailer_misalign = offset % trailer_align;
+    if trailer_misalign > 0 {
+        offset += trailer_align - trailer_misalign;
+    }
+    offset
+}
+
+struct OffsetHelper<T>(PhantomData<T>);
+
+impl<T> OffsetHelper<T> {
+    const TRAILER_OFFSET: usize = get_trailer_offset(
+        std::mem::size_of::<Header>(),
+        std::mem::size_of::<Core<T>>(),
+        std::mem::align_of::<Core<T>>(),
+        std::mem::align_of::<Trailer>(),
+    );
+}
+
+fn trailer<T>(c: &Cell<T>) -> usize {
+    let p = c as *const Cell<T> as *const u8;
+    let t = unsafe { &*(p.add(OffsetHelper::<T>::TRAILER_OFFSET) as *const Trailer) };
+    t.owned
+}
+
+fn main() {
+    let raw: Option<*mut u8> = Some(std::ptr::null_mut());
+    println!("raw some={} null={}", raw.is_some(), raw.map(|p| p.is_null()).unwrap_or(false));
+    let a = Cell { header: Header { state: 1, next: None, id: None }, core: Core { scheduler: 2, stage: Some([7u8; 40]) }, trailer: Trailer { owned: 99 } };
+    let b = Cell { header: Header { state: 1, next: None, id: None }, core: Core { scheduler: 2, stage: Some(5u16) }, trailer: Trailer { owned: 42 } };
+    println!("{} {}", trailer(&a), trailer(&b));
+    println!("hdr={} core40={} core16={} al40={} al16={} tr={}", std::mem::size_of::<Header>(), std::mem::size_of::<Core<[u8; 40]>>(), std::mem::size_of::<Core<u16>>(), std::mem::align_of::<Core<[u8; 40]>>(), std::mem::align_of::<Core<u16>>(), std::mem::align_of::<Trailer>());
+    println!("off40={} off16={}", OffsetHelper::<[u8; 40]>::TRAILER_OFFSET, OffsetHelper::<u16>::TRAILER_OFFSET);
+    println!("real40={} real16={}", (&a.trailer as *const Trailer as usize) - (&a as *const Cell<[u8; 40]> as usize), (&b.trailer as *const Trailer as usize) - (&b as *const Cell<u16> as usize));
+}
+`
+	out, code := buildAndRun(t, "option_nonnull_niche", src, false)
+	if want := "raw some=true null=true\n99 42\nhdr=24 core40=56 core16=16 al40=8 al16=8 tr=8\noff40=80 off16=40\nreal40=80 real16=40\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}
+
+// winnow's `digit1.parse_to::<u32>()`: a provided trait method called on a
+// generic fn item through the blanket `impl<F: FnMut(&mut I) -> Result<O, E>>
+// Parser<I, O, E> for F` ties the fn's Input to the parser's I, and a method
+// on an opaque `impl Parser<I, (O, O), E>` return types through the trait.
+// Native-only: the interpreter does not yet type E through PhantomData.
+func TestBuildFnItemReceiverThroughFnBlanket(t *testing.T) {
+	src := `use std::marker::PhantomData;
+use std::str::FromStr;
+
+trait Stream {
+    type Slice;
+    fn take_digits(&mut self) -> Self::Slice;
+}
+
+impl<'a> Stream for &'a str {
+    type Slice = &'a str;
+    fn take_digits(&mut self) -> &'a str {
+        let n = self.find(|c: char| !c.is_ascii_digit()).unwrap_or(self.len());
+        let (a, b) = self.split_at(n);
+        *self = b;
+        a
+    }
+}
+
+trait Parser<I, O, E> {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E>;
+    fn parse_to<O2>(self) -> ParseTo<Self, I, O, O2, E>
+    where
+        Self: Sized,
+    {
+        ParseTo { p: self, _m: PhantomData }
+    }
+}
+
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn parse_next(&mut self, input: &mut I) -> Result<O, E> {
+        self(input)
+    }
+}
+
+struct ParseTo<P, I, O, O2, E> {
+    p: P,
+    _m: PhantomData<(I, O, O2, E)>,
+}
+
+impl<P, I, O, O2, E> Parser<I, O2, E> for ParseTo<P, I, O, O2, E>
+where
+    P: Parser<I, O, E>,
+    O: AsRef<str>,
+    O2: FromStr,
+    E: From<String>,
+{
+    fn parse_next(&mut self, input: &mut I) -> Result<O2, E> {
+        let o = self.p.parse_next(input)?;
+        o.as_ref().parse::<O2>().map_err(|_| E::from("bad".to_string()))
+    }
+}
+
+fn digit1<Input: Stream, Error>(input: &mut Input) -> Result<<Input as Stream>::Slice, Error> {
+    Ok(input.take_digits())
+}
+
+fn twice<I, O, E>(mut p: impl Parser<I, O, E>) -> impl Parser<I, (O, O), E> {
+    move |i: &mut I| {
+        let a = p.parse_next(i)?;
+        let b = p.parse_next(i)?;
+        Ok((a, b))
+    }
+}
+
+fn num(s: &mut &str) -> Result<u32, String> {
+    digit1.parse_to::<u32>().parse_next(s)
+}
+
+fn pair(s: &mut &str) -> Result<(u32, u32), String> {
+    twice(digit1.parse_to::<u32>()).parse_next(s)
+}
+
+fn main() {
+    let mut s = "123abc";
+    println!("{:?} {:?}", num(&mut s), s);
+    let mut t = "4";
+    println!("{:?}", pair(&mut t));
+}
+`
+	out, code := buildAndRun(t, "fn_item_fn_blanket", src, false)
+	if want := "Ok(123) \"abc\"\nErr(\"bad\")\n"; code != 0 || out != want {
+		t.Fatalf("code %d, got %q, want %q", code, out, want)
+	}
+}

@@ -65,6 +65,11 @@ type term struct {
 	abi       string
 	// For opaque Future terms (`async {}` / `async fn`): the Output type.
 	futureOut *term
+	// For an opaque `impl Tr<A..>` of a user trait (lowering only): the
+	// trait and its arguments, so a method call on the value (winnow's
+	// `twice(p).parse_next(s)`) types through Tr's signature.
+	dynTr   *TraitDef
+	dynArgs []*term
 	// For tArray whose length is a rigid const generic parameter `N` or
 	// an instantiated const generic variable `lenVar`.
 	lenParam string
@@ -124,6 +129,10 @@ type inferer struct {
 	sub    map[string]*term        // rigid generic parameters in scope
 	ambigs []*ambig                // values whose type may stay ambiguous (E0282)
 	fnObls map[*term][]*obligation // trait-bound obligations of fn instances
+	// pendingObls are a selected impl's own bounds (lowering only) whose
+	// self type was still open; every later selection round retries them.
+	pendingObls []*obligation
+	selDepth    int // nesting of impl-bound selection (cycle guard)
 	// rangeElems holds the element type of range expressions with a
 	// numeric start (iterators where iterated or called on).
 	rangeElems map[*syntax.RangeExpr]*term
@@ -205,6 +214,24 @@ func (in *inferer) unify(a, b *term) bool {
 		// the async block's output is the trait object's Output.
 		if a.futureOut != nil && b.futureOut != nil {
 			in.unify(a.futureOut, b.futureOut)
+		}
+		// An opaque trait object (lowering only) binds a plain variable, so
+		// `rc.downcast()` (Result<Rc<U>, Rc<T>>, T the `dyn Any`) exports.
+		if v, o := a, b; v.k == tVar || o.k == tVar {
+			if o.k == tVar {
+				v, o = o, v
+			}
+			if v.lit == litNone && o.k == tErr {
+				if _, opaque := o.id.(*Ty); opaque || o.dynTr != nil {
+					return in.bindVar(v, o)
+				}
+			}
+		}
+		// Two opaque `impl Tr<A..>` values of one trait: the arguments agree.
+		if a.dynTr != nil && a.dynTr == b.dynTr && len(a.dynArgs) == len(b.dynArgs) {
+			for i := range a.dynArgs {
+				in.try(a.dynArgs[i], b.dynArgs[i])
+			}
 		}
 		return true
 	}
@@ -817,6 +844,74 @@ func toTy(t *term, depth int) *Ty { return toTyOpt(t, depth, false) }
 // lowering binds per instantiation.
 func toTyLowering(t *term) *Ty { return toTyOpt(t, 0, true) }
 
+// toTyPartial is toTy for lowering's fn item results: a nominal, reference
+// or tuple type whose parts are partly open keeps its known parts, the open
+// ones TyInfer (digit1's `Result<<Input as Stream>::Slice, Error>` exports
+// Error while the projection stays open). nil when nothing is known.
+func toTyPartial(t *term, depth int) *Ty {
+	t = find(t)
+	if r := toTy(t, depth); r != nil {
+		return r
+	}
+	if depth > 16 {
+		return nil
+	}
+	var d *TypeDef
+	switch t.k {
+	case tErr:
+		// An opaque `impl Tr<A..>` result (take_while's `impl Parser<Input,
+		// ..>`): its trait arguments, partly open.
+		if t.dynTr == nil {
+			return nil
+		}
+		r := &Ty{K: TyDyn, Traits: []*TraitDef{t.dynTr}}
+		known := false
+		for _, a := range t.dynArgs {
+			x := toTyPartial(a, depth+1)
+			if x != nil {
+				known = true
+			} else {
+				x = &Ty{K: TyInfer}
+			}
+			r.TraitArgs = append(r.TraitArgs, x)
+		}
+		if !known {
+			return nil
+		}
+		return r
+	case tCon:
+		if t.def == nil || t.hasConst {
+			return nil
+		}
+		d = t.def
+	case tRef:
+		d = refDef
+	case tPtr:
+		d = ptrDef
+	case tTuple:
+		d = tupleDef
+	case tSlice:
+		d = sliceDef
+	default:
+		return nil
+	}
+	known := false
+	args := make([]*Ty, len(t.args))
+	for i, a := range t.args {
+		if args[i] = toTyPartial(a, depth+1); args[i] != nil {
+			known = true
+		} else {
+			args[i] = &Ty{K: TyInfer}
+		}
+	}
+	if !known {
+		return nil
+	}
+	r := defTy(d, args...)
+	r.Mut = t.mut
+	return r
+}
+
 func toTyOpt(t *term, depth int, paramLen bool) *Ty {
 	t = find(t)
 	if depth > 16 {
@@ -999,6 +1094,13 @@ func (in *inferer) fromTyOpt(t *Ty, sub map[string]*term, useDefaults bool) *ter
 		// arguments may name generic parameters.
 		if in.ck.allCrates && len(t.TraitArgs) == 0 && len(t.Assoc) == 0 {
 			return &term{k: tErr, id: t}
+		}
+		if in.ck.allCrates && len(t.Traits) == 1 && t.Traits[0] != nil && t.Traits[0].Mod != nil && in.ck.ownCrate(t.Traits[0].Mod.Crate) && len(t.TraitArgs) > 0 {
+			o := &term{k: tErr, dynTr: t.Traits[0]}
+			for _, a := range t.TraitArgs {
+				o.dynArgs = append(o.dynArgs, in.fromTyOpt(a, sub, useDefaults))
+			}
+			return o
 		}
 		if len(t.Traits) == 1 && t.Traits[0] != nil && t.Traits[0].Name == "Future" && t.Traits[0].Mod != nil && t.Traits[0].Mod.Crate == in.ck.in.g.std {
 			if out := t.Assoc["Output"]; out != nil {

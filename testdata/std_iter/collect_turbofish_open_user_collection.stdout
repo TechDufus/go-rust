@@ -1,0 +1,8 @@
+dup alias a
+FlatSet { inner: ["add", "a", "rm", "remove"] }
+heading a
+heading remove
+a: 1
+remove: 1
+["first", "add", "rm"]
+FlatSet { inner: ["add", "rm"] } true

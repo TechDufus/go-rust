@@ -615,7 +615,18 @@ func (e *emitter) ensureType(t *mir.Type) {
 		}
 		e.ensureType(t.Elem)
 		e.emitStructOpen(cname)
-		fmt.Fprintf(&e.typeDecls, "    bool is_some; %s val;\n};\n", e.cType(t.Elem))
+		if nicheOptionElem(t.Elem) {
+			// rustc's layout: an Option of a non-null pointer (or NonZero
+			// integer) is the bare value, None being zero
+			// (size_of::<Option<&T>>() == 8, and pointer arithmetic over such
+			// fields, tokio's task cells, sees the same layout). `is_some`
+			// overlays the value's bits: read as a truth value it is Some,
+			// `is_some = false` stores zero, and `is_some = true` is always
+			// followed by the val store.
+			fmt.Fprintf(&e.typeDecls, "    union { %s val; %s is_some; };\n};\n", e.cType(t.Elem), nicheFlagC(t.Elem))
+		} else {
+			fmt.Fprintf(&e.typeDecls, "    bool is_some; %s val;\n};\n", e.cType(t.Elem))
+		}
 		e.emittedTys[cname] = true
 		return
 	case mir.TyResult:
@@ -1978,7 +1989,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 			e.cType(ht.Val), tp, cname, e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), tp, dst, dst, tp, dst)
 	case "hashmap_remove":
 		ht := rv.Elems[0].Type().Elem
-		fmt.Fprintf(out, "    (%s).is_some = %s_remove(%s, %s, &(%s).val);\n", dst, e.cType(ht), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), dst)
+		// The found flag is stored before the value: for a niche Option
+		// (`HashMap<K, Box<V>>`) `is_some` overlays the pointer.
+		tv := e.nextTmp()
+		fmt.Fprintf(out, "    { %s %s; if (%s_remove(%s, %s, &%s)) { (%s).is_some = true; (%s).val = %s; } else { (%s).is_some = false; } }\n",
+			e.cType(ht.Val), tv, e.cType(ht), e.emitOp(fn, rv.Elems[0]), e.emitOp(fn, rv.Elems[1]), tv, dst, dst, tv, dst)
 	case "hashmap_iter", "hashmap_iter_mut", "hashmap_into_iter", "hashmap_keys", "hashmap_values", "hashmap_values_mut", "hashmap_into_values":
 		ht := rv.Elems[0].Type().Elem
 		vname := e.cType(rv.Type)
@@ -2940,6 +2955,11 @@ func (e *emitter) emitIntrinsic(out *strings.Builder, fn *mir.Function, dest *mi
 		fmt.Fprintf(out, "    %s = (%s).vt ? (%s).vt->type_id : 0;\n", dst, dop, dop)
 	case "dyn_data_ptr":
 		fmt.Fprintf(out, "    %s = (%s)((%s).data);\n", dst, e.cType(rv.Type), e.emitOp(fn, rv.Elems[0]))
+	case "dyn_rc_box":
+		// Rc<dyn Any> -> Rc<T>: the box ({strong, weak, val}) starts at
+		// the strong count in front of the data pointer.
+		dop := e.emitOp(fn, rv.Elems[0])
+		fmt.Fprintf(out, "    %s = (%s)gr_rc_dyn_strong((%s).data, (%s).vt->align);\n", dst, e.cType(rv.Type), dop, dop)
 	case "dyn_size_of_val":
 		dop := e.emitOp(fn, rv.Elems[0])
 		fmt.Fprintf(out, "    %s = (%s).vt->size;\n", dst, dop)
@@ -3878,7 +3898,7 @@ func (e *emitter) ensureEqHelper(t *mir.Type) string {
 		}
 		body.WriteString("    return true;\n")
 	case mir.TyOption:
-		body.WriteString("    if (a.is_some != b.is_some) return false;\n")
+		body.WriteString("    if (!a.is_some != !b.is_some) return false;\n")
 		fmt.Fprintf(&body, "    if (!a.is_some) return true;\n    return %s;\n", e.emitStructuralEqExpr(t.Elem, t.Elem, "a.val", "b.val"))
 	case mir.TyResult:
 		body.WriteString("    if (a.is_ok != b.is_ok) return false;\n")
@@ -4017,7 +4037,7 @@ func (e *emitter) ensureCmpHelper(t *mir.Type) string {
 			field(et, fmt.Sprintf("a.f%d", i), fmt.Sprintf("b.f%d", i))
 		}
 	case mir.TyOption:
-		body.WriteString("    if (a.is_some != b.is_some) return a.is_some ? 1 : -1;\n    if (!a.is_some) return 0;\n")
+		body.WriteString("    if (!a.is_some != !b.is_some) return a.is_some ? 1 : -1;\n    if (!a.is_some) return 0;\n")
 		field(t.Elem, "a.val", "b.val")
 	case mir.TyResult:
 		body.WriteString("    if (a.is_ok != b.is_ok) return a.is_ok ? -1 : 1;\n")
@@ -4342,6 +4362,21 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// nicheOptionElem reports whether Option<t> is emitted as t alone (see
+// mir.NicheOptionElem): its `is_some` overlays t's bits.
+func nicheOptionElem(t *mir.Type) bool {
+	return mir.NicheOptionElem(t)
+}
+
+// nicheFlagC is the C type of a niche Option's `is_some` overlay: t's own
+// width (a pointer, or NonZero's integer).
+func nicheFlagC(t *mir.Type) string {
+	if n := mir.NonZeroBits(t); n > 0 {
+		return fmt.Sprintf("uint%d_t", n)
+	}
+	return "uintptr_t"
 }
 
 // isCharsElem reports whether a Vec of t may be a `Chars` (t = char) or

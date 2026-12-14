@@ -1368,7 +1368,7 @@ func (in *Interp) implMatchesTy(im *Impl, t *Ty) bool {
 		env[p] = &Ty{K: TyParam, Name: p}
 	}
 	st := in.resolveTyIn(im.SelfAST, im.Mod, env, nil)
-	return tyCompatible(st, t)
+	return tyCompatibleVal(st, t)
 }
 
 func tyCompatible(pattern, t *Ty) bool {
@@ -1383,6 +1383,30 @@ func tyCompatible(pattern, t *Ty) bool {
 	}
 	for i := range pattern.Args {
 		if i < len(t.Args) && !tyCompatible(pattern.Args[i], t.Args[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// tyCompatibleVal is tyCompatible against a value's type, where a `&str` /
+// `&[T]` value is typed as its unsized referent (`Some("n")` is an
+// `Option<str>` value, an instance of `impl .. for Option<&'static str>`).
+func tyCompatibleVal(pattern, t *Ty) bool {
+	if pattern == nil || t == nil || pattern.K != TyDef || t.K != TyDef {
+		return true
+	}
+	if pattern.Def == refDef && t.Def != refDef && (t.Def == strDef || t.Def == sliceDef) {
+		return tyCompatibleVal(pattern.arg(0), t)
+	}
+	if pattern.Def != t.Def {
+		return false
+	}
+	if pattern.Def == tupleDef && len(pattern.Args) != len(t.Args) {
+		return false
+	}
+	for i := range pattern.Args {
+		if i < len(t.Args) && !tyCompatibleVal(pattern.Args[i], t.Args[i]) {
 			return false
 		}
 	}
@@ -1477,6 +1501,12 @@ func (in *Interp) intoHolds(t, x *Ty) bool {
 			return true
 		}
 	}
+	// The interpreter probes a `&str` / `&[T]` value as its unsized referent;
+	// `impl From<&'static str> for StyledStr` takes the reference (clap's
+	// `help("..")` through `impl<I: Into<StyledStr>> IntoResettable for I`).
+	if t.Def == strDef || t.Def == sliceDef {
+		return in.intoHolds(defTy(refDef, t), x)
+	}
 	return false
 }
 
@@ -1489,6 +1519,17 @@ func (in *Interp) quietResolveTy(t syntax.Type, m *Module) (r *Ty) {
 		}
 	}()
 	return in.resolveTyIn(t, m, nil, nil)
+}
+
+// quietResolveTyEnv resolves a type written in module m under env and self,
+// or nil when it does not resolve.
+func (in *Interp) quietResolveTyEnv(t syntax.Type, m *Module, env map[string]*Ty, self *Ty) (r *Ty) {
+	defer func() {
+		if recover() != nil {
+			r = nil
+		}
+	}()
+	return in.resolveTyIn(t, m, env, self)
 }
 
 func (in *Interp) typeImplementsDirect(d *TypeDef, tr *TraitDef) bool {
@@ -1553,7 +1594,7 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 				return unitV
 			}
 			if m := in.tryLookupMethod(args[0], a.Name); m != nil && in.methodHasSelf(m) {
-				return in.invokeMethod(m, args[0], args[1:], want, pos)
+				return in.invokeMethodTurbo(m, args[0], args[1:], want, pos, a.Args, fr)
 			}
 			if want.known() {
 				return in.callAssocValues(&assocItem{Ty: want, Name: a.Name, Trait: a.Trait, Args: a.Args}, args, fr, want, pos)
@@ -1751,7 +1792,8 @@ func (in *Interp) callAssoc(a *assocItem, argExprs []syntax.Expr, fr *Frame, wan
 			}
 		}
 		if m := in.tryLookupMethod(recv, a.Name); m != nil {
-			return in.invokeMethod(m, recv, args[1:], want, pos)
+			// `Arc::downcast::<T>(arc)`: the path's turbofish types the native.
+			return in.invokeMethodTurbo(m, recv, args[1:], want, pos, a.Args, fr)
 		}
 		// Blanket `impl<T> From<T> for T` and `impl<T, U: Into<T>> TryFrom<U> for T`.
 		if len(args) == 1 && (a.Trait == nil || a.Trait.Name == "From" || a.Trait.Name == "TryFrom") {
@@ -2172,9 +2214,46 @@ func enumVariant(t *Ty, name string) *VariantDef {
 	return nil
 }
 
+// CmpTraitCallAsBinary rewrites `PartialEq::eq(a, b)` (and ne, and
+// PartialOrd's lt/le/gt/ge) as the operator form `*a == *b`, which is its
+// definition: the impl is picked by both operand types, not by `a`'s alone
+// (clap's `PartialEq::eq(self.as_str(), other)` with other: &str must not
+// take clap's `impl PartialEq<OsStr> for str`).
+func CmpTraitCallAsBinary(trait, method string, args []syntax.Expr, pos syntax.Pos) (*syntax.BinaryExpr, bool) {
+	if len(args) != 2 {
+		return nil, false
+	}
+	var op string
+	switch trait + "::" + method {
+	case "PartialEq::eq":
+		op = "=="
+	case "PartialEq::ne":
+		op = "!="
+	case "PartialOrd::lt":
+		op = "<"
+	case "PartialOrd::le":
+		op = "<="
+	case "PartialOrd::gt":
+		op = ">"
+	case "PartialOrd::ge":
+		op = ">="
+	default:
+		return nil, false
+	}
+	base := syntax.ExprBase{Pos: pos}
+	return &syntax.BinaryExpr{ExprBase: base, Op: op,
+		L: &syntax.UnaryExpr{ExprBase: base, Op: "*", X: args[0]},
+		R: &syntax.UnaryExpr{ExprBase: base, Op: "*", X: args[1]}}, true
+}
+
 // callTraitItem calls Trait::name(args) (e.g. Default::default(), From::from(x),
 // Iterator::next(&mut it)).
 func (in *Interp) callTraitItem(r *traitItemRef, argExprs []syntax.Expr, fr *Frame, want *Ty, pos syntax.Pos) Value {
+	if r.TraitArgs == nil && r.Trait.Mod != nil && r.Trait.Mod.Crate == in.g.std {
+		if be, ok := CmpTraitCallAsBinary(r.Trait.Name, r.Name, argExprs, pos); ok {
+			return in.eval(be, fr, want)
+		}
+	}
 	tf := r.Trait.Fns[r.Name]
 	if tf != nil && tf.HasSelf() && len(argExprs) > 0 {
 		args := in.evalArgs(argExprs, fr, nil)
@@ -2424,7 +2503,7 @@ func (in *Interp) selfArgTy(tf *FnDef, args []Value) *Ty {
 // Method calls
 
 func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) Value {
-	if !want.known() && (e.Method == "unwrap_or_default") {
+	if !want.known() && (e.Method == "unwrap_or_default" || e.Method == "downcast" && e.Turbo == nil) {
 		// `None.map(|s| s.to_string()).unwrap_or_default()`: the None carries
 		// no T at runtime; the checker fixed it from the closure's result.
 		if t := in.g.exprTypes[e]; hintTy(t) {
@@ -2468,6 +2547,11 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	in.callerFr = fr
 	savedDyn := in.dynArgs
 	in.dynArgs, _ = e.DynArgs.([]*Ty)
+	savedWant := in.methodWant
+	in.methodWant = nil
+	if want.known() {
+		in.methodWant = want
+	}
 	// `self.t.clone()` wanted as T = &isize (a bound `T: Clone` resolves to
 	// <&isize as Clone>): the reference is copied, not its pointee cloned.
 	savedKeep := in.cloneKeepsRef
@@ -2490,6 +2574,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 	}
 	in.cloneKeepsRef = savedKeep
 	in.dynArgs = savedDyn
+	in.methodWant = savedWant
 	in.mutPlace = savedMut
 	in.callerMod, in.callerFr = savedMod, savedFr
 	if m.native != nil {
@@ -2512,7 +2597,7 @@ func (in *Interp) evalMethodCall(e *syntax.MethodCallExpr, fr *Frame, want *Ty) 
 			recvRef = 1 + int(recvPlace.K)
 		}
 		res := m.native(in, selfPlace, args, &callCtx{want: want, pos: e.Pos, exprPos: leftmost(e).ExprPos(), turbo: e.Turbo, fr: fr, name: e.Method, recvRef: recvRef})
-		if in.g.anyDrop && recvPlace.T != VRef && consumesSelf[e.Method] {
+		if in.g.anyDrop && recvPlace.T != VRef && (consumesSelf[e.Method] || iterAdapterTakesSelf(*selfPlace, e.Method)) {
 			in.markMoved(selfPlace) // the by-value receiver now belongs to the result
 		}
 		return res
@@ -2651,6 +2736,12 @@ func (in *Interp) moveSelf(p *Value) Value {
 
 // invokeMethod calls a resolved method with an explicit receiver value.
 func (in *Interp) invokeMethod(m *methodRef, self Value, args []Value, want *Ty, pos syntax.Pos) Value {
+	return in.invokeMethodTurbo(m, self, args, want, pos, nil, nil)
+}
+
+// invokeMethodTurbo is invokeMethod for a UFCS call `Type::m::<..>(self, ..)`:
+// a native method sees the turbofish as a method call's would.
+func (in *Interp) invokeMethodTurbo(m *methodRef, self Value, args []Value, want *Ty, pos syntax.Pos, turbo *syntax.GenericArgs, fr *Frame) Value {
 	if m.native != nil {
 		p := new(Value)
 		*p = self
@@ -2658,7 +2749,7 @@ func (in *Interp) invokeMethod(m *methodRef, self Value, args []Value, want *Ty,
 		for p.T == VRef {
 			p = p.Ref()
 		}
-		return m.native(in, p, args, &callCtx{want: want, pos: pos})
+		return m.native(in, p, args, &callCtx{want: want, pos: pos, turbo: turbo, fr: fr})
 	}
 	fn := m.fn
 	sp := fn.Item.Sig.SelfParam
@@ -3020,6 +3111,23 @@ func (in *Interp) methodOf(def *TypeDef, name string, v Value) *methodRef {
 				match = picked
 			}
 		}
+		if len(match) > 1 && in.methodWant != nil {
+			// `let n: Resettable<Name> = Some("n").into_resettable()` with
+			// `IntoResettable<StyledStr>` and `IntoResettable<Name>` both for
+			// `Option<&str>` (clap): the impl whose result is the wanted type.
+			var picked []*methodRef
+			for _, alt := range match {
+				if alt.fn == nil || alt.fn.Item == nil || alt.fn.Item.Sig.Ret == nil {
+					continue
+				}
+				if rt := in.quietResolveTyEnv(alt.fn.Item.Sig.Ret, alt.impl.Mod, in.implEnvFor(alt.impl, t), t); rt.known() && tyCompatible(rt, in.methodWant) {
+					picked = append(picked, alt)
+				}
+			}
+			if len(picked) > 0 {
+				match = picked
+			}
+		}
 		if len(match) > 1 {
 			// `impl Tr<u8> for X` and `impl Tr<usize> for X`: the caller's
 			// bound `M: Tr<T>` names the instantiation.
@@ -3270,6 +3378,9 @@ func (in *Interp) implBoundsHold(im *Impl, t *Ty) bool {
 			// std trait impls of runtime types are partly native, so only a
 			// user trait's absence is conclusive.
 			if tr, ok := in.resolvePathIn(b.Trait, nsType, im.Mod, nil).(*TraitDef); ok && tr.Mod.Crate != in.g.std && !in.typeImplements(pt, tr) {
+				return false
+			} else if ok && tr.Name == "FromStr" && pt.Def != nil && (pt.Def.Kind == TDStruct || pt.Def.Kind == TDEnum) && pt.Def.Mod != nil && pt.Def.Mod.Crate != in.g.std && !in.typeImplements(pt, tr) {
+				// A user type is FromStr only through its own impl.
 				return false
 			}
 		}
@@ -3632,15 +3743,37 @@ func (in *Interp) refStepMethod(def *TypeDef, name string, k int, p *Value) (*me
 	if !def.hasRefImpls {
 		return nil, nil
 	}
+	// The referent's type, for impl bounds: clap's value_parser! autoref
+	// specialization (`impl<P: ValueParserFactory> _impls_ValueParserFactory
+	// for &&&&&&_infer_ValueParser_for<P>`) must skip impls whose bounds fail.
+	base := p
+	for i := 0; i < k && base.T == VRef && base.Ref() != nil; i++ {
+		base = base.Ref()
+	}
+	baseTy := in.valueTy(*base)
 	find := func(match func(d int, sp *syntax.SelfParam) bool) *methodRef {
 		for _, im := range def.Impls {
 			f, ok := im.Fns[name]
 			if !ok && im.Trait != nil {
 				f = in.traitDefaultFn(im.Trait, name)
 			}
-			if f != nil && f.HasSelf() && match(refDepth(im.SelfAST), f.Item.Sig.SelfParam) {
-				return &methodRef{fn: f, impl: im}
+			if f == nil || !f.HasSelf() {
+				continue
 			}
+			d := refDepth(im.SelfAST)
+			if !match(d, f.Item.Sig.SelfParam) {
+				continue
+			}
+			if baseTy.known() {
+				t := baseTy
+				for i := 0; i < d; i++ {
+					t = defTy(refDef, t)
+				}
+				if !in.implBoundsHold(im, t) {
+					continue
+				}
+			}
+			return &methodRef{fn: f, impl: im}
 		}
 		return nil
 	}

@@ -3509,6 +3509,16 @@ func (ck *checker) isStdFmtWriteInScope() bool {
 	if tr, ok := ent.(*TraitDef); ok && tr != nil && tr.Mod != nil && tr.Mod.Crate == ck.in.g.std {
 		return true
 	}
+	// `use std::fmt::Write as _;` (clap): in scope without a name.
+	for _, mod := range []string{"fmt", "io"} {
+		var w any
+		ck.quiet(func() {
+			w = ck.in.resolvePathIn(&syntax.Path{Global: true, Segments: []syntax.PathSegment{{Name: "std"}, {Name: mod}, {Name: "Write"}}}, nsType, ck.mod, nil)
+		})
+		if tr, ok := w.(*TraitDef); ok && tr != nil && ck.traitInScope(tr) {
+			return true
+		}
+	}
 	return false
 }
 
